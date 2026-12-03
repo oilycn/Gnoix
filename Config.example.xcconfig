@@ -1,0 +1,10 @@
+// Copy this file to Config.local.xcconfig (gitignored) and fill in your own
+// Apple Developer Team ID and Bundle Identifier prefix before building for a physical device.
+//
+// Config.xcconfig (committed) automatically does:
+//   #include? "Config.local.xcconfig"
+// so after copying this file run `pod install` once to make sure the generated
+// Pods xcconfigs pick up the local overrides.
+
+DEVELOPMENT_TEAM =
+GNOIX_BUNDLE_ID_PREFIX = com.example.gnoix

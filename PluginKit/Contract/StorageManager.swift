@@ -877,6 +877,17 @@ public final class StorageManager: ObservableObject {
         if name == "cert.p12" || name == "pass.txt" || name == "embedded.mobileprovision" {
             return true
         }
+        // 目录级保护：这些目录一旦被整目录删除，会连带丢失容器应用、数据容器、书库或插件，
+        // 而删除单个文件的诉求在各专用页面里都有入口。
+        let protectedDirectories: Set<String> = [
+            "applications", "data", "books", "livecontainer", "sibootrescue",
+            "plugins", "tweaks", "switcherplugin", "systemlogs", "exports", "export",
+            "documents", "library"
+        ]
+        if protectedDirectories.contains(name),
+           (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
+            return true
+        }
         return false
     }
     

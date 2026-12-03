@@ -1,0 +1,63 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Xcode & Build Artifacts
+build/
+build_out/
+DerivedData/
+*.ipa
+*.o
+*.d
+*.dia
+*.mode1v3
+*.mode2v3
+*.perspectivev3
+*.xcuserstate
+xcuserdata/
+
+# CocoaPods
+Pods/
+
+# Ruby
+.ruby-lsp/
+.bundle/
+vendor/bundle
+
+# Fastlane & Testing
+*.xcactivitylog
+*.profdata
+*.coverage
+
+# Temporary files
+*.tmp
+*.bak
+*.swp
+*~
+.SideStore_repo/
+build_derived/
+build_output/
+dist/
+
+# Release credentials & local signing config
+*.env
+!*.example.env
+.env.release
+scripts/release_config.env
+Config.local.xcconfig
+*.mobileprovision
+
+# Python
+__pycache__/
+*.pyc
+
+# Official LiveContainer upstream checkout (synced via scripts/sync_lc_core.sh)
+Vendor/LiveContainer/
+
+# Standalone LCSwitcher tweak repository (managed at oilycn/LCSwitcher)
+Tweaks/LCSwitcher/
+
+# Reloc plugin MFi credentials (never commit)
+RelocPlugin/Resources/MFi/*
+!RelocPlugin/Resources/MFi/.gitkeep

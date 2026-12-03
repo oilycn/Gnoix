@@ -1,0 +1,236 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CADisableMinimumFrameDurationOnPhone</key>
+	<true/>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>$(DEVELOPMENT_LANGUAGE)</string>
+	<key>CFBundleDisplayName</key>
+	<string>Gnoix Process</string>
+	<key>CFBundleExecutable</key>
+	<string>$(EXECUTABLE_NAME)</string>
+	<key>CFBundleIdentifier</key>
+	<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>$(PRODUCT_NAME)</string>
+	<key>CFBundlePackageType</key>
+	<string>XPC!</string>
+	<key>CFBundleShortVersionString</key>
+	<string>$(MARKETING_VERSION)</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>CFBundleURLName</key>
+			<string>cn.oily.gnoix.gnoixprocess</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>liveprocess</string>
+			</array>
+		</dict>
+	</array>
+	<key>CFBundleVersion</key>
+	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>GCSupportedGameControllers</key>
+	<array>
+		<dict>
+			<key>ProfileName</key>
+			<string>DirectionalGamepad</string>
+		</dict>
+		<dict>
+			<key>ProfileName</key>
+			<string>ExtendedGamepad</string>
+		</dict>
+		<dict>
+			<key>ProfileName</key>
+			<string>MicroGamepad</string>
+		</dict>
+	</array>
+	<key>GCSupportsControllerUserInteraction</key>
+	<true/>
+	<key>GCSupportsGameMode</key>
+	<true/>
+	<key>LSApplicationQueriesSchemes</key>
+	<array>
+		<string>weixin</string>
+		<string>weixinULAPI</string>
+		<string>weixinURLParamsAPI</string>
+		<string>wechat</string>
+		<string>mqq</string>
+		<string>mqqapi</string>
+		<string>mqqwpa</string>
+		<string>mqqopensdkapiV2</string>
+		<string>mqqopensdkssologin</string>
+		<string>mqqopensdkapiv4</string>
+		<string>mqzone</string>
+		<string>wtloginmqq2</string>
+		<string>tim</string>
+		<string>alipay</string>
+		<string>alipays</string>
+		<string>alipayshare</string>
+		<string>sinaweibo</string>
+		<string>weibointernational</string>
+		<string>snssdk1128</string>
+		<string>douyinopensdk</string>
+		<string>aweme</string>
+		<string>bilibili</string>
+		<string>xhsdiscover</string>
+		<string>kwai</string>
+		<string>taobao</string>
+		<string>tbopen</string>
+		<string>tmall</string>
+		<string>openapp.jdmobile</string>
+		<string>baidumap</string>
+		<string>iosamap</string>
+		<string>qqmap</string>
+		<string>tg</string>
+		<string>telegram</string>
+		<string>twitter</string>
+		<string>youtube</string>
+		<string>instagram</string>
+		<string>fb</string>
+		<string>line</string>
+		<string>stikdebug</string>
+		<string>stikjit</string>
+		<string>sidestore</string>
+		<string>altstore</string>
+		<string>livecontainer</string>
+		<string>wireguard</string>
+		<string>localdevvpn</string>
+		<string>gnoix</string>
+	</array>
+	<key>MinimumOSVersion</key>
+	<string>16.0</string>
+	<key>NFCReaderUsageDescription</key>
+	<string>The guest app is requesting for this permission.</string>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsArbitraryLoads</key>
+		<true/>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
+	<key>NSAppleMusicUsageDescription</key>
+	<string>The guest app is requesting for this permission.</string>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>The guest app is requesting for this permission.</string>
+	<key>NSBluetoothPeripheralUsageDescription</key>
+	<string>The guest app is requesting for this permission.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_googlecast._tcp</string>
+	</array>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>The guest app is requesting for this permission.</string>
+	<key>NSCalendarsWriteOnlyAccessUsageDescription</key>
+	<string>The guest app is requesting for this permission.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>The guest app is requesting for this permission.</string>
+	<key>NSContactsUsageDescription</key>
+	<string>The guest app is requesting for this permission.</string>
+	<key>NSExtension</key>
+	<dict>
+		<key>NSExtensionAttributes</key>
+		<dict>
+			<key>NSExtensionActivationRule</key>
+			<string>FALSEPREDICATE</string>
+		</dict>
+		<key>NSExtensionContextClass</key>
+		<string>NSExtensionContext</string>
+		<key>NSExtensionContextHostClass</key>
+		<string>NSExtensionContext</string>
+		<key>NSExtensionPointIdentifier</key>
+		<string>com.apple.ar.viewer</string>
+		<key>NSExtensionPrincipalClass</key>
+		<string>LiveProcessHandler</string>
+	</dict>
+	<key>NSFaceIDUsageDescription</key>
+	<string>The guest app is requesting for this permission.</string>
+	<key>NSFallDetectionUsageDescription</key>
+	<string>The guest app is requesting for this permission.</string>
+	<key>NSGKFriendListUsageDescription</key>
+	<string>The guest app is requesting for this permission.</string>
+	<key>NSHealthClinicalHealthRecordsShareUsageDescription</key>
+	<string>The guest app is requesting for this permission.</string>
+	<key>NSHealthShareUsageDescription</key>
+	<string>The guest app is requesting for this permission.</string>
+	<key>NSHealthUpdateUsageDescription</key>
+	<string>The guest app is requesting for this permission.</string>
+	<key>NSHomeKitUsageDescription</key>
+	<string>The guest app is requesting for this permission.</string>
+	<key>NSIdentityUsageDescription</key>
+	<string>The guest app is requesting for this permission.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>The guest app is requesting for this permission.</string>
+	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
+	<string>The guest app is requesting for this permission.</string>
+	<key>NSLocationDefaultAccuracyReduced</key>
+	<true/>
+	<key>NSLocationUsageDescription</key>
+	<string>The guest app is requesting for this permission.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>The guest app is requesting for this permission.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>The guest app is requesting for this permission.</string>
+	<key>NSMotionUsageDescription</key>
+	<string>The guest app is requesting for this permission.</string>
+	<key>NSNearbyInteractionAllowOnceUsageDescription</key>
+	<string>The guest app is requesting for this permission.</string>
+	<key>NSNearbyInteractionUsageDescription</key>
+	<string>The guest app is requesting for this permission.</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>The guest app is requesting for this permission.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>The guest app is requesting for this permission.</string>
+	<key>NSRemindersFullAccessUsageDescription</key>
+	<string>The guest app is requesting for this permission.</string>
+	<key>NSSensorKitUsageDescription</key>
+	<string>The guest app is requesting for this permission.</string>
+	<key>NSSiriUsageDescription</key>
+	<string>The guest app is requesting for this permission.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>The guest app is requesting for this permission.</string>
+	<key>NSUserTrackingUsageDescription</key>
+	<string>The guest app is requesting for this permission.</string>
+	<key>SBAppUsesLocalNotifications</key>
+	<true/>
+	<key>UIApplicationSceneManifest</key>
+	<dict>
+		<key>UIApplicationSupportsMultipleScenes</key>
+		<false/>
+	</dict>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>audio</string>
+		<string>bluetooth-central</string>
+		<string>external-accessory</string>
+		<string>fetch</string>
+		<string>location</string>
+		<string>nearby-interaction</string>
+		<string>remote-notification</string>
+		<string>voip</string>
+	</array>
+	<key>UIDeviceFamily</key>
+	<array>
+		<integer>1</integer>
+		<integer>2</integer>
+	</array>
+	<key>UIRequiredDeviceCapabilities</key>
+	<array>
+		<string>arm64</string>
+	</array>
+	<key>XPCService</key>
+	<dict>
+		<key>ServiceType</key>
+		<string>Application</string>
+		<key>_MultipleInstances</key>
+		<true/>
+		<key>_ProcessType</key>
+		<string>App</string>
+	</dict>
+</dict>
+</plist>

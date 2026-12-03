@@ -1,0 +1,84 @@
+name: Build & Audit Gnoix Host (iOS)
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  security-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Assert no private key or provisioning profile files
+        run: |
+          FOUND=$(find . -not -path './.git/*' \( -name '*.p12' -o -name '*.p8' -o -name '*.key' -o -name '*.mobileprovision' -o -name '*.env' ! -name '*.example.env' \))
+          if [ -n "$FOUND" ]; then
+            echo "::error::Forbidden credential files detected:"
+            echo "$FOUND"
+            exit 1
+          fi
+
+      - name: Run Gitleaks secret scan
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  build-ios:
+    runs-on: macos-15
+    needs: security-audit
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: |
+          xcodebuild -version
+
+      - name: Cache CocoaPods
+        uses: actions/cache@v4
+        with:
+          path: |
+            Pods
+            ~/Library/Caches/CocoaPods
+          key: ${{ runner.os }}-pods-${{ hashFiles('**/Podfile.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-pods-
+
+      - name: Install CocoaPods dependencies
+        run: |
+          pod install --repo-update
+
+      - name: Build Unsigned Gnoix Host & Test Targets (Debug)
+        run: |
+          xcodebuild \
+            -workspace Gnoix.xcworkspace \
+            -scheme Gnoix \
+            -configuration Debug \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            build-for-testing
+
+      - name: Build Unsigned Gnoix Host (Release)
+        run: |
+          xcodebuild \
+            -workspace Gnoix.xcworkspace \
+            -scheme Gnoix \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            build

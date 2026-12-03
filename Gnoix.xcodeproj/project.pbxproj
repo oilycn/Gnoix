@@ -1,0 +1,1763 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		5B405F4BD4334C0AC290F0A7 /* Pods_Gnoix.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = C495C9F4B87F4E8C86D05393 /* Pods_Gnoix.framework */; };
+		85F683DE5FCF2A6997D656F3 /* Pods_GnoixPluginKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = D54D0F30AE1252297728AAD6 /* Pods_GnoixPluginKit.framework */; };
+		B1A000000000000000000013 /* GnoixPluginKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = B1A000000000000000000002 /* GnoixPluginKit.framework */; };
+		B1A000000000000000000014 /* GnoixPluginKit.framework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = B1A000000000000000000002 /* GnoixPluginKit.framework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
+		C9B100062F80000100A1B2C3 /* main.m in Sources */ = {isa = PBXBuildFile; fileRef = C9B100022F80000100A1B2C3 /* main.m */; };
+		C9B100072F80000100A1B2C3 /* LiveContainerShared.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = C9B100052F80000100A1B2C3 /* LiveContainerShared.framework */; };
+		C9B100142F80000100A1B2C3 /* LiveProcess.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = C9B100012F80000100A1B2C3 /* LiveProcess.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		D9C200022F90000100B2C3D4 /* GnoixHostMain.m in Sources */ = {isa = PBXBuildFile; fileRef = D9C200032F90000100B2C3D4 /* GnoixHostMain.m */; };
+		D9C200042F90000100B2C3D4 /* GnoixHostUI.h in Headers */ = {isa = PBXBuildFile; fileRef = D9C200052F90000100B2C3D4 /* GnoixHostUI.h */; settings = {ATTRIBUTES = (Public, ); }; };
+		D9C200062F90000100B2C3D4 /* GnoixHostUI.framework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = D9C200012F90000100B2C3D4 /* GnoixHostUI.framework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
+		D9C200402F90000100B2C3D4 /* main.m in Sources */ = {isa = PBXBuildFile; fileRef = D9C200412F90000100B2C3D4 /* main.m */; };
+		D9C200422F90000100B2C3D4 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = D9C200432F90000100B2C3D4 /* Assets.xcassets */; };
+		D9C200442F90000100B2C3D4 /* LaunchScreenHost.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = D9C200452F90000100B2C3D4 /* LaunchScreenHost.storyboard */; };
+		D9C200462F90000100B2C3D4 /* Localizable.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = D9C200472F90000100B2C3D4 /* Localizable.xcstrings */; };
+		D9C2004C2F90000100B2C3D4 /* DummyExecutable in Resources */ = {isa = PBXBuildFile; fileRef = D9C2004D2F90000100B2C3D4 /* DummyExecutable */; };
+		D9C2004E2F90000100B2C3D4 /* GnoixRootCA.mobileconfig in Resources */ = {isa = PBXBuildFile; fileRef = D9C2004F2F90000100B2C3D4 /* GnoixRootCA.mobileconfig */; };
+		D9C200502F90000100B2C3D4 /* rootCA.crt in Resources */ = {isa = PBXBuildFile; fileRef = D9C200512F90000100B2C3D4 /* rootCA.crt */; };
+		D9C2A1032F90000100B2C3D4 /* TweakLoader.dylib in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = D9C2A1012F90000100B2C3D4 /* TweakLoader.dylib */; settings = {ATTRIBUTES = (CodeSignOnCopy, ); }; };
+		D9C2A1042F90000100B2C3D4 /* CydiaSubstrate.framework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = D9C2A1022F90000100B2C3D4 /* CydiaSubstrate.framework */; settings = {ATTRIBUTES = (CodeSignOnCopy, ); }; };
+		E9D300062FA0000100C3D4E5 /* ShareViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9D300022FA0000100C3D4E5 /* ShareViewController.swift */; };
+		E9D300142FA0000100C3D4E5 /* GnoixShareExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = E9D300012FA0000100C3D4E5 /* GnoixShareExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		2F48A3B42E1A6BE200E78C38 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 2F48A39D2E1A6BE100E78C38 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 2F48A3A42E1A6BE100E78C38;
+			remoteInfo = Gnoix;
+		};
+		2F48A3BE2E1A6BE200E78C38 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 2F48A39D2E1A6BE100E78C38 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 2F48A3A42E1A6BE100E78C38;
+			remoteInfo = Gnoix;
+		};
+		B1A000000000000000000011 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 2F48A39D2E1A6BE100E78C38 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = B1A000000000000000000001;
+			remoteInfo = GnoixPluginKit;
+		};
+		C9B100092F80000100A1B2C3 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 2F48A39D2E1A6BE100E78C38 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = C9B100102F80000100A1B2C3;
+			remoteInfo = LiveProcess;
+		};
+		D9C200092F90000100B2C3D4 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 2F48A39D2E1A6BE100E78C38 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = D9C200102F90000100B2C3D4;
+			remoteInfo = GnoixHostUI;
+		};
+		E9D300092FA0000100C3D4E5 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 2F48A39D2E1A6BE100E78C38 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = E9D300102FA0000100C3D4E5;
+			remoteInfo = GnoixShareExtension;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		C9B100152F80000100A1B2C3 /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				C9B100142F80000100A1B2C3 /* LiveProcess.appex in Embed Foundation Extensions */,
+				E9D300142FA0000100C3D4E5 /* GnoixShareExtension.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		D9C200152F90000100B2C3D4 /* Embed Frameworks */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 10;
+			files = (
+				D9C200062F90000100B2C3D4 /* GnoixHostUI.framework in Embed Frameworks */,
+				B1A000000000000000000014 /* GnoixPluginKit.framework in Embed Frameworks */,
+			);
+			name = "Embed Frameworks";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		D9C2A1052F90000100B2C3D4 /* Embed Frameworks */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 10;
+			files = (
+				D9C2A1032F90000100B2C3D4 /* TweakLoader.dylib in Embed Frameworks */,
+				D9C2A1042F90000100B2C3D4 /* CydiaSubstrate.framework in Embed Frameworks */,
+			);
+			name = "Embed Frameworks";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
+/* Begin PBXFileReference section */
+		2F48A3A52E1A6BE100E78C38 /* Gnoix.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Gnoix.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		2F48A3B32E1A6BE200E78C38 /* GnoixTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = GnoixTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		2F48A3BD2E1A6BE200E78C38 /* GnoixUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = GnoixUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		3E20DB3C9947884CEB37339D /* Pods-Gnoix.debug.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = "Pods-Gnoix.debug.xcconfig"; path = "Target Support Files/Pods-Gnoix/Pods-Gnoix.debug.xcconfig"; sourceTree = "<group>"; };
+		4F03D960D58347A7231E67B4 /* Pods-GnoixPluginKit.debug.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = "Pods-GnoixPluginKit.debug.xcconfig"; path = "Target Support Files/Pods-GnoixPluginKit/Pods-GnoixPluginKit.debug.xcconfig"; sourceTree = "<group>"; };
+		6275279C46C25A2308CE88F5 /* Config.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; path = Config.xcconfig; sourceTree = "<group>"; };
+		86B7D4C16564E262A34D4681 /* Security.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Security.framework; path = System/Library/Frameworks/Security.framework; sourceTree = SDKROOT; };
+		AF0B1B5044105237605475D2 /* Foundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Foundation.framework; path = Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.0.sdk/System/Library/Frameworks/Foundation.framework; sourceTree = DEVELOPER_DIR; };
+		B1A000000000000000000002 /* GnoixPluginKit.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = GnoixPluginKit.framework; sourceTree = BUILT_PRODUCTS_DIR; };
+		C495C9F4B87F4E8C86D05393 /* Pods_Gnoix.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = Pods_Gnoix.framework; sourceTree = BUILT_PRODUCTS_DIR; };
+		C9B100012F80000100A1B2C3 /* LiveProcess.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = LiveProcess.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		C9B100022F80000100A1B2C3 /* main.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = main.m; sourceTree = "<group>"; };
+		C9B100032F80000100A1B2C3 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		C9B100042F80000100A1B2C3 /* LiveProcess.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = LiveProcess.entitlements; sourceTree = "<group>"; };
+		C9B100052F80000100A1B2C3 /* LiveContainerShared.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = LiveContainerShared.framework; path = Frameworks/LiveContainerShared.framework; sourceTree = "<group>"; };
+		D54D0F30AE1252297728AAD6 /* Pods_GnoixPluginKit.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = Pods_GnoixPluginKit.framework; sourceTree = BUILT_PRODUCTS_DIR; };
+		D9C200012F90000100B2C3D4 /* GnoixHostUI.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = GnoixHostUI.framework; sourceTree = BUILT_PRODUCTS_DIR; };
+		D9C200032F90000100B2C3D4 /* GnoixHostMain.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = GnoixHostUI/GnoixHostMain.m; sourceTree = "<group>"; };
+		D9C200052F90000100B2C3D4 /* GnoixHostUI.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = GnoixHostUI/GnoixHostUI.h; sourceTree = "<group>"; };
+		D9C200072F90000100B2C3D4 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = GnoixHostUI/Info.plist; sourceTree = "<group>"; };
+		D9C200082F90000100B2C3D4 /* module.modulemap */ = {isa = PBXFileReference; lastKnownFileType = "sourcecode.module-map"; path = GnoixHostUI/module.modulemap; sourceTree = "<group>"; };
+		D9C200412F90000100B2C3D4 /* main.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = Gnoix/App/main.m; sourceTree = "<group>"; };
+		D9C200432F90000100B2C3D4 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Gnoix/Assets.xcassets; sourceTree = "<group>"; };
+		D9C200452F90000100B2C3D4 /* LaunchScreenHost.storyboard */ = {isa = PBXFileReference; lastKnownFileType = file.storyboard; path = Gnoix/Resources/LaunchScreenHost.storyboard; sourceTree = "<group>"; };
+		D9C200472F90000100B2C3D4 /* Localizable.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = Gnoix/Resources/Localizable.xcstrings; sourceTree = "<group>"; };
+		D9C2004D2F90000100B2C3D4 /* DummyExecutable */ = {isa = PBXFileReference; lastKnownFileType = "compiled.mach-o.executable"; path = Gnoix/AutoSign/DummyExecutable; sourceTree = "<group>"; };
+		D9C2004F2F90000100B2C3D4 /* GnoixRootCA.mobileconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = Gnoix/AutoSign/Certificates/GnoixRootCA.mobileconfig; sourceTree = "<group>"; };
+		D9C200512F90000100B2C3D4 /* rootCA.crt */ = {isa = PBXFileReference; lastKnownFileType = text; path = Gnoix/AutoSign/Certificates/rootCA.crt; sourceTree = "<group>"; };
+		D9C2A1012F90000100B2C3D4 /* TweakLoader.dylib */ = {isa = PBXFileReference; lastKnownFileType = "compiled.mach-o.dylib"; name = TweakLoader.dylib; path = Frameworks/TweakLoader.dylib; sourceTree = SOURCE_ROOT; };
+		D9C2A1022F90000100B2C3D4 /* CydiaSubstrate.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CydiaSubstrate.framework; path = Frameworks/CydiaSubstrate.framework; sourceTree = SOURCE_ROOT; };
+		E6BBB4A51A6A61B955F219A9 /* Pods-GnoixPluginKit.release.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = "Pods-GnoixPluginKit.release.xcconfig"; path = "Target Support Files/Pods-GnoixPluginKit/Pods-GnoixPluginKit.release.xcconfig"; sourceTree = "<group>"; };
+		E9D300012FA0000100C3D4E5 /* GnoixShareExtension.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = GnoixShareExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		E9D300022FA0000100C3D4E5 /* ShareViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareViewController.swift; sourceTree = "<group>"; };
+		E9D300032FA0000100C3D4E5 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		E9D300042FA0000100C3D4E5 /* GnoixShareExtension.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = GnoixShareExtension.entitlements; sourceTree = "<group>"; };
+		FF320DE295E91E582F715F53 /* Pods-Gnoix.release.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = "Pods-Gnoix.release.xcconfig"; path = "Target Support Files/Pods-Gnoix/Pods-Gnoix.release.xcconfig"; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
+		A0B8D0012F19000100A1B2C3 /* Exceptions for "Gnoix" folder in "GnoixHostUI" target */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				App/main.m,
+				Assets.xcassets,
+				AutoSign/Certificates/backloop.p12,
+				AutoSign/Certificates/GnoixRootCA.mobileconfig,
+				AutoSign/Certificates/rootCA.crt,
+				AutoSign/Certificates/server.p12,
+				AutoSign/DummyExecutable,
+				"Gnoix-Bridging-Header.h",
+				Info.plist,
+				Resources/LaunchScreenHost.storyboard,
+				Resources/Localizable.xcstrings,
+			);
+			target = D9C200102F90000100B2C3D4 /* GnoixHostUI */;
+		};
+/* End PBXFileSystemSynchronizedBuildFileExceptionSet section */
+
+/* Begin PBXFileSystemSynchronizedRootGroup section */
+		2F48A3A72E1A6BE100E78C38 /* Gnoix */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			exceptions = (
+				A0B8D0012F19000100A1B2C3 /* Exceptions for "Gnoix" folder in "GnoixHostUI" target */,
+			);
+			path = Gnoix;
+			sourceTree = "<group>";
+		};
+		2F48A3B62E1A6BE200E78C38 /* GnoixTests */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			exceptions = (
+			);
+			path = GnoixTests;
+			sourceTree = "<group>";
+		};
+		2F48A3C02E1A6BE200E78C38 /* GnoixUITests */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			exceptions = (
+			);
+			path = GnoixUITests;
+			sourceTree = "<group>";
+		};
+		B1A000000000000000000003 /* PluginKit */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			exceptions = (
+			);
+			path = PluginKit;
+			sourceTree = "<group>";
+		};
+/* End PBXFileSystemSynchronizedRootGroup section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		2F48A3A22E1A6BE100E78C38 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				5B405F4BD4334C0AC290F0A7 /* Pods_Gnoix.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		2F48A3B02E1A6BE200E78C38 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		2F48A3BA2E1A6BE200E78C38 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		B1A000000000000000000005 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				85F683DE5FCF2A6997D656F3 /* Pods_GnoixPluginKit.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		C9B100122F80000100A1B2C3 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				C9B100072F80000100A1B2C3 /* LiveContainerShared.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		D9C200122F90000100B2C3D4 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B1A000000000000000000013 /* GnoixPluginKit.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		E9D300122FA0000100C3D4E5 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		2F48A39C2E1A6BE100E78C38 = {
+			isa = PBXGroup;
+			children = (
+				2F48A3A72E1A6BE100E78C38 /* Gnoix */,
+				C9B1000B2F80000100A1B2C3 /* LiveProcess */,
+				E9D3000B2FA0000100C3D4E5 /* GnoixShareExtension */,
+				D9C2000B2F90000100B2C3D4 /* GnoixHostUI */,
+				2F48A3B62E1A6BE200E78C38 /* GnoixTests */,
+				2F48A3C02E1A6BE200E78C38 /* GnoixUITests */,
+				2F48A3A62E1A6BE100E78C38 /* Products */,
+				88E85B1C71459EF789477C3F /* Pods */,
+				DEAFB9D9199E2194D149D375 /* Frameworks */,
+				2FA5375A307539B60092B841 /* Recovered References */,
+				6275279C46C25A2308CE88F5 /* Config.xcconfig */,
+			);
+			sourceTree = "<group>";
+		};
+		2F48A3A62E1A6BE100E78C38 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				2F48A3A52E1A6BE100E78C38 /* Gnoix.app */,
+				2F48A3B32E1A6BE200E78C38 /* GnoixTests.xctest */,
+				2F48A3BD2E1A6BE200E78C38 /* GnoixUITests.xctest */,
+				C9B100012F80000100A1B2C3 /* LiveProcess.appex */,
+				E9D300012FA0000100C3D4E5 /* GnoixShareExtension.appex */,
+				D9C200012F90000100B2C3D4 /* GnoixHostUI.framework */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		2FA5375A307539B60092B841 /* Recovered References */ = {
+			isa = PBXGroup;
+			children = (
+				D9C200412F90000100B2C3D4 /* main.m */,
+				D9C200432F90000100B2C3D4 /* Assets.xcassets */,
+				D9C200452F90000100B2C3D4 /* LaunchScreenHost.storyboard */,
+				D9C200472F90000100B2C3D4 /* Localizable.xcstrings */,
+				D9C2004D2F90000100B2C3D4 /* DummyExecutable */,
+				D9C2004F2F90000100B2C3D4 /* GnoixRootCA.mobileconfig */,
+				D9C200512F90000100B2C3D4 /* rootCA.crt */,
+				D9C2A1012F90000100B2C3D4 /* TweakLoader.dylib */,
+				D9C2A1022F90000100B2C3D4 /* CydiaSubstrate.framework */,
+				B1A000000000000000000002 /* GnoixPluginKit.framework */,
+				B1A000000000000000000003 /* PluginKit */,
+			);
+			name = "Recovered References";
+			sourceTree = "<group>";
+		};
+		88E85B1C71459EF789477C3F /* Pods */ = {
+			isa = PBXGroup;
+			children = (
+				3E20DB3C9947884CEB37339D /* Pods-Gnoix.debug.xcconfig */,
+				FF320DE295E91E582F715F53 /* Pods-Gnoix.release.xcconfig */,
+				4F03D960D58347A7231E67B4 /* Pods-GnoixPluginKit.debug.xcconfig */,
+				E6BBB4A51A6A61B955F219A9 /* Pods-GnoixPluginKit.release.xcconfig */,
+			);
+			path = Pods;
+			sourceTree = "<group>";
+		};
+		B7382A882538D24B5895704B /* iOS */ = {
+			isa = PBXGroup;
+			children = (
+				AF0B1B5044105237605475D2 /* Foundation.framework */,
+			);
+			name = iOS;
+			sourceTree = "<group>";
+		};
+		C9B1000B2F80000100A1B2C3 /* LiveProcess */ = {
+			isa = PBXGroup;
+			children = (
+				C9B100022F80000100A1B2C3 /* main.m */,
+				C9B100032F80000100A1B2C3 /* Info.plist */,
+				C9B100042F80000100A1B2C3 /* LiveProcess.entitlements */,
+			);
+			path = LiveProcess;
+			sourceTree = "<group>";
+		};
+		D9C2000B2F90000100B2C3D4 /* GnoixHostUI */ = {
+			isa = PBXGroup;
+			children = (
+				D9C200032F90000100B2C3D4 /* GnoixHostMain.m */,
+				D9C200052F90000100B2C3D4 /* GnoixHostUI.h */,
+				D9C200072F90000100B2C3D4 /* Info.plist */,
+				D9C200082F90000100B2C3D4 /* module.modulemap */,
+			);
+			name = GnoixHostUI;
+			sourceTree = "<group>";
+		};
+		DEAFB9D9199E2194D149D375 /* Frameworks */ = {
+			isa = PBXGroup;
+			children = (
+				C9B100052F80000100A1B2C3 /* LiveContainerShared.framework */,
+				C495C9F4B87F4E8C86D05393 /* Pods_Gnoix.framework */,
+				B7382A882538D24B5895704B /* iOS */,
+				86B7D4C16564E262A34D4681 /* Security.framework */,
+				D54D0F30AE1252297728AAD6 /* Pods_GnoixPluginKit.framework */,
+			);
+			name = Frameworks;
+			sourceTree = "<group>";
+		};
+		E9D3000B2FA0000100C3D4E5 /* GnoixShareExtension */ = {
+			isa = PBXGroup;
+			children = (
+				E9D300022FA0000100C3D4E5 /* ShareViewController.swift */,
+				E9D300032FA0000100C3D4E5 /* Info.plist */,
+				E9D300042FA0000100C3D4E5 /* GnoixShareExtension.entitlements */,
+			);
+			path = GnoixShareExtension;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXHeadersBuildPhase section */
+		B1A000000000000000000006 /* Headers */ = {
+			isa = PBXHeadersBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		D9C200132F90000100B2C3D4 /* Headers */ = {
+			isa = PBXHeadersBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				D9C200042F90000100B2C3D4 /* GnoixHostUI.h in Headers */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXHeadersBuildPhase section */
+
+/* Begin PBXNativeTarget section */
+		2F48A3A42E1A6BE100E78C38 /* Gnoix */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 2F48A3C72E1A6BE200E78C38 /* Build configuration list for PBXNativeTarget "Gnoix" */;
+			buildPhases = (
+				95166A5C610BC2CB04750605 /* [CP] Check Pods Manifest.lock */,
+				2F48A3A12E1A6BE100E78C38 /* Sources */,
+				2F48A3A22E1A6BE100E78C38 /* Frameworks */,
+				2F48A3A32E1A6BE100E78C38 /* Resources */,
+				D9C200152F90000100B2C3D4 /* Embed Frameworks */,
+				6DE4179FEE44675BD84F2591 /* [CP] Embed Pods Frameworks */,
+				D9C200162F90000100B2C3D4 /* Copy AppIcons */,
+				C9B100152F80000100A1B2C3 /* Embed Foundation Extensions */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				D9C2000A2F90000100B2C3D4 /* PBXTargetDependency */,
+				C9B1000A2F80000100A1B2C3 /* PBXTargetDependency */,
+				E9D3000A2FA0000100C3D4E5 /* PBXTargetDependency */,
+			);
+			name = Gnoix;
+			productName = Gnoix;
+			productReference = 2F48A3A52E1A6BE100E78C38 /* Gnoix.app */;
+			productType = "com.apple.product-type.application";
+		};
+		2F48A3B22E1A6BE200E78C38 /* GnoixTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 2F48A3CA2E1A6BE200E78C38 /* Build configuration list for PBXNativeTarget "GnoixTests" */;
+			buildPhases = (
+				2F48A3AF2E1A6BE200E78C38 /* Sources */,
+				2F48A3B02E1A6BE200E78C38 /* Frameworks */,
+				2F48A3B12E1A6BE200E78C38 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				2F48A3B52E1A6BE200E78C38 /* PBXTargetDependency */,
+			);
+			fileSystemSynchronizedGroups = (
+				2F48A3B62E1A6BE200E78C38 /* GnoixTests */,
+			);
+			name = GnoixTests;
+			productName = GnoixTests;
+			productReference = 2F48A3B32E1A6BE200E78C38 /* GnoixTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+		2F48A3BC2E1A6BE200E78C38 /* GnoixUITests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 2F48A3CD2E1A6BE200E78C38 /* Build configuration list for PBXNativeTarget "GnoixUITests" */;
+			buildPhases = (
+				2F48A3B92E1A6BE200E78C38 /* Sources */,
+				2F48A3BA2E1A6BE200E78C38 /* Frameworks */,
+				2F48A3BB2E1A6BE200E78C38 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				2F48A3BF2E1A6BE200E78C38 /* PBXTargetDependency */,
+			);
+			fileSystemSynchronizedGroups = (
+				2F48A3C02E1A6BE200E78C38 /* GnoixUITests */,
+			);
+			name = GnoixUITests;
+			productName = GnoixUITests;
+			productReference = 2F48A3BD2E1A6BE200E78C38 /* GnoixUITests.xctest */;
+			productType = "com.apple.product-type.bundle.ui-testing";
+		};
+		B1A000000000000000000001 /* GnoixPluginKit */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = B1A000000000000000000008 /* Build configuration list for PBXNativeTarget "GnoixPluginKit" */;
+			buildPhases = (
+				13E6199B588E8F1F316C0377 /* [CP] Check Pods Manifest.lock */,
+				B1A000000000000000000004 /* Sources */,
+				B1A000000000000000000005 /* Frameworks */,
+				B1A000000000000000000006 /* Headers */,
+				B1A000000000000000000007 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				B1A000000000000000000003 /* PluginKit */,
+			);
+			name = GnoixPluginKit;
+			productName = GnoixPluginKit;
+			productReference = B1A000000000000000000002 /* GnoixPluginKit.framework */;
+			productType = "com.apple.product-type.framework";
+		};
+		C9B100102F80000100A1B2C3 /* LiveProcess */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = C9B100202F80000100A1B2C3 /* Build configuration list for PBXNativeTarget "LiveProcess" */;
+			buildPhases = (
+				C9B100112F80000100A1B2C3 /* Sources */,
+				C9B100122F80000100A1B2C3 /* Frameworks */,
+				C9B100132F80000100A1B2C3 /* Resources */,
+				D9C2A1052F90000100B2C3D4 /* Embed Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = LiveProcess;
+			productName = LiveProcess;
+			productReference = C9B100012F80000100A1B2C3 /* LiveProcess.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
+		D9C200102F90000100B2C3D4 /* GnoixHostUI */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = D9C200202F90000100B2C3D4 /* Build configuration list for PBXNativeTarget "GnoixHostUI" */;
+			buildPhases = (
+				A7E100012FAA000100D1E2F3 /* Module Boundary Check */,
+				D9C200112F90000100B2C3D4 /* Sources */,
+				D9C200122F90000100B2C3D4 /* Frameworks */,
+				D9C200132F90000100B2C3D4 /* Headers */,
+				D9C200142F90000100B2C3D4 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				B1A000000000000000000012 /* PBXTargetDependency */,
+			);
+			fileSystemSynchronizedGroups = (
+				2F48A3A72E1A6BE100E78C38 /* Gnoix */,
+			);
+			name = GnoixHostUI;
+			productName = GnoixHostUI;
+			productReference = D9C200012F90000100B2C3D4 /* GnoixHostUI.framework */;
+			productType = "com.apple.product-type.framework";
+		};
+		E9D300102FA0000100C3D4E5 /* GnoixShareExtension */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = E9D300202FA0000100C3D4E5 /* Build configuration list for PBXNativeTarget "GnoixShareExtension" */;
+			buildPhases = (
+				E9D300112FA0000100C3D4E5 /* Sources */,
+				E9D300122FA0000100C3D4E5 /* Frameworks */,
+				E9D300132FA0000100C3D4E5 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = GnoixShareExtension;
+			productName = GnoixShareExtension;
+			productReference = E9D300012FA0000100C3D4E5 /* GnoixShareExtension.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		2F48A39D2E1A6BE100E78C38 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 1640;
+				LastUpgradeCheck = 1640;
+				TargetAttributes = {
+					2F48A3A42E1A6BE100E78C38 = {
+						CreatedOnToolsVersion = 16.4;
+					};
+					2F48A3B22E1A6BE200E78C38 = {
+						CreatedOnToolsVersion = 16.4;
+						TestTargetID = 2F48A3A42E1A6BE100E78C38;
+					};
+					2F48A3BC2E1A6BE200E78C38 = {
+						CreatedOnToolsVersion = 16.4;
+						TestTargetID = 2F48A3A42E1A6BE100E78C38;
+					};
+					C9B100102F80000100A1B2C3 = {
+						CreatedOnToolsVersion = 16.4;
+					};
+				};
+			};
+			buildConfigurationList = 2F48A3A02E1A6BE100E78C38 /* Build configuration list for PBXProject "Gnoix" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+				"zh-Hans",
+			);
+			mainGroup = 2F48A39C2E1A6BE100E78C38;
+			minimizedProjectReferenceProxies = 1;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 2F48A3A62E1A6BE100E78C38 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				2F48A3A42E1A6BE100E78C38 /* Gnoix */,
+				D9C200102F90000100B2C3D4 /* GnoixHostUI */,
+				B1A000000000000000000001 /* GnoixPluginKit */,
+				C9B100102F80000100A1B2C3 /* LiveProcess */,
+				E9D300102FA0000100C3D4E5 /* GnoixShareExtension */,
+				2F48A3B22E1A6BE200E78C38 /* GnoixTests */,
+				2F48A3BC2E1A6BE200E78C38 /* GnoixUITests */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		2F48A3A32E1A6BE100E78C38 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				D9C200422F90000100B2C3D4 /* Assets.xcassets in Resources */,
+				D9C200442F90000100B2C3D4 /* LaunchScreenHost.storyboard in Resources */,
+				D9C200462F90000100B2C3D4 /* Localizable.xcstrings in Resources */,
+				D9C2004C2F90000100B2C3D4 /* DummyExecutable in Resources */,
+				D9C2004E2F90000100B2C3D4 /* GnoixRootCA.mobileconfig in Resources */,
+				D9C200502F90000100B2C3D4 /* rootCA.crt in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		2F48A3B12E1A6BE200E78C38 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		2F48A3BB2E1A6BE200E78C38 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		B1A000000000000000000007 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		C9B100132F80000100A1B2C3 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		D9C200142F90000100B2C3D4 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		E9D300132FA0000100C3D4E5 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		13E6199B588E8F1F316C0377 /* [CP] Check Pods Manifest.lock */ = {
+			isa = PBXShellScriptBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+				"${PODS_PODFILE_DIR_PATH}/Podfile.lock",
+				"${PODS_ROOT}/Manifest.lock",
+			);
+			name = "[CP] Check Pods Manifest.lock";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+				"$(DERIVED_FILE_DIR)/Pods-GnoixPluginKit-checkManifestLockResult.txt",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "diff \"${PODS_PODFILE_DIR_PATH}/Podfile.lock\" \"${PODS_ROOT}/Manifest.lock\" > /dev/null\nif [ $? != 0 ] ; then\n    # print error to STDERR\n    echo \"error: The sandbox is not in sync with the Podfile.lock. Run 'pod install' or update your CocoaPods installation.\" >&2\n    exit 1\nfi\n# This output is used by Xcode 'outputs' to avoid re-running this script phase.\necho \"SUCCESS\" > \"${SCRIPT_OUTPUT_FILE_0}\"\n";
+			showEnvVarsInLog = 0;
+		};
+		6DE4179FEE44675BD84F2591 /* [CP] Embed Pods Frameworks */ = {
+			isa = PBXShellScriptBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+				"${PODS_ROOT}/Target Support Files/Pods-Gnoix/Pods-Gnoix-frameworks-${CONFIGURATION}-input-files.xcfilelist",
+			);
+			name = "[CP] Embed Pods Frameworks";
+			outputFileListPaths = (
+				"${PODS_ROOT}/Target Support Files/Pods-Gnoix/Pods-Gnoix-frameworks-${CONFIGURATION}-output-files.xcfilelist",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "\"${PODS_ROOT}/Target Support Files/Pods-Gnoix/Pods-Gnoix-frameworks.sh\"\n";
+			showEnvVarsInLog = 0;
+		};
+		95166A5C610BC2CB04750605 /* [CP] Check Pods Manifest.lock */ = {
+			isa = PBXShellScriptBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+				"${PODS_PODFILE_DIR_PATH}/Podfile.lock",
+				"${PODS_ROOT}/Manifest.lock",
+			);
+			name = "[CP] Check Pods Manifest.lock";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+				"$(DERIVED_FILE_DIR)/Pods-Gnoix-checkManifestLockResult.txt",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "diff \"${PODS_PODFILE_DIR_PATH}/Podfile.lock\" \"${PODS_ROOT}/Manifest.lock\" > /dev/null\nif [ $? != 0 ] ; then\n    # print error to STDERR\n    echo \"error: The sandbox is not in sync with the Podfile.lock. Run 'pod install' or update your CocoaPods installation.\" >&2\n    exit 1\nfi\n# This output is used by Xcode 'outputs' to avoid re-running this script phase.\necho \"SUCCESS\" > \"${SCRIPT_OUTPUT_FILE_0}\"\n";
+			showEnvVarsInLog = 0;
+		};
+		A7E100012FAA000100D1E2F3 /* Module Boundary Check */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Module Boundary Check";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "\"${SRCROOT}/scripts/check_module_deps.sh\" || { echo \"error: 模块边界被破坏，详见 docs/MODULARIZATION_PLAN.md\"; exit 1; }\n";
+			showEnvVarsInLog = 0;
+		};
+		D9C200162F90000100B2C3D4 /* Copy AppIcons */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Copy AppIcons";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "cp -f \"${SRCROOT}/Gnoix/AppIcons/\"*.png \"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/\" 2>/dev/null || true\nif [ -f \"${SRCROOT}/Frameworks/LCSwitcher.dylib\" ]; then\n  mkdir -p \"${TARGET_BUILD_DIR}/${FRAMEWORKS_FOLDER_PATH}\"\n  cp -f \"${SRCROOT}/Frameworks/LCSwitcher.dylib\" \"${TARGET_BUILD_DIR}/${FRAMEWORKS_FOLDER_PATH}/LCSwitcher.dylib\"\n  /usr/bin/codesign --force --sign \"${EXPANDED_CODE_SIGN_IDENTITY:--}\" --timestamp=none \"${TARGET_BUILD_DIR}/${FRAMEWORKS_FOLDER_PATH}/LCSwitcher.dylib\" 2>/dev/null || true\nfi\n\n# 官方 LiveContainer 内核要求 TweakLoader / CydiaSubstrate 位于 LiveProcess 扩展自身的 Frameworks 内，\n# 否则多任务客态不会加载 GuestHooks，窗口永远挂不上（白屏）。\n# build.sh 打包时会做这一步，Xcode 直连构建同样需要。\nif [ -f \"${SRCROOT}/Frameworks/TweakLoader.dylib\" ]; then\n  mkdir -p \"${TARGET_BUILD_DIR}/${FRAMEWORKS_FOLDER_PATH}\"\n  cp -f \"${SRCROOT}/Frameworks/TweakLoader.dylib\" \"${TARGET_BUILD_DIR}/${FRAMEWORKS_FOLDER_PATH}/TweakLoader.dylib\"\n  /usr/bin/codesign --force --sign \"${EXPANDED_CODE_SIGN_IDENTITY:--}\" --timestamp=none \"${TARGET_BUILD_DIR}/${FRAMEWORKS_FOLDER_PATH}/TweakLoader.dylib\" 2>/dev/null || true\nfi\n\n# 主 App 只编译极简壳 main.m，App Intents 元数据随 GnoixHostUI.framework 编译；\n# 系统只在主包根目录查找 Metadata.appintents，这里同步一份，确保「快捷指令」能发现 Gnoix。\nAI_SRC=\"${TARGET_BUILD_DIR}/${FRAMEWORKS_FOLDER_PATH}/GnoixHostUI.framework/Metadata.appintents\"\nAI_DST=\"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/Metadata.appintents\"\nif [ -d \"$AI_SRC\" ]; then\n  rm -rf \"$AI_DST\"\n  cp -R \"$AI_SRC\" \"$AI_DST\"\nfi\n";
+			showEnvVarsInLog = 0;
+		};
+/* End PBXShellScriptBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		2F48A3A12E1A6BE100E78C38 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				D9C200402F90000100B2C3D4 /* main.m in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		2F48A3AF2E1A6BE200E78C38 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		2F48A3B92E1A6BE200E78C38 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		B1A000000000000000000004 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		C9B100112F80000100A1B2C3 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				C9B100062F80000100A1B2C3 /* main.m in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		D9C200112F90000100B2C3D4 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				D9C200022F90000100B2C3D4 /* GnoixHostMain.m in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		E9D300112FA0000100C3D4E5 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				E9D300062FA0000100C3D4E5 /* ShareViewController.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		2F48A3B52E1A6BE200E78C38 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 2F48A3A42E1A6BE100E78C38 /* Gnoix */;
+			targetProxy = 2F48A3B42E1A6BE200E78C38 /* PBXContainerItemProxy */;
+		};
+		2F48A3BF2E1A6BE200E78C38 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 2F48A3A42E1A6BE100E78C38 /* Gnoix */;
+			targetProxy = 2F48A3BE2E1A6BE200E78C38 /* PBXContainerItemProxy */;
+		};
+		B1A000000000000000000012 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = B1A000000000000000000001 /* GnoixPluginKit */;
+			targetProxy = B1A000000000000000000011 /* PBXContainerItemProxy */;
+		};
+		C9B1000A2F80000100A1B2C3 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = C9B100102F80000100A1B2C3 /* LiveProcess */;
+			targetProxy = C9B100092F80000100A1B2C3 /* PBXContainerItemProxy */;
+		};
+		D9C2000A2F90000100B2C3D4 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = D9C200102F90000100B2C3D4 /* GnoixHostUI */;
+			targetProxy = D9C200092F90000100B2C3D4 /* PBXContainerItemProxy */;
+		};
+		E9D3000A2FA0000100C3D4E5 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = E9D300102FA0000100C3D4E5 /* GnoixShareExtension */;
+			targetProxy = E9D300092FA0000100C3D4E5 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		2F48A3C52E1A6BE200E78C38 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 6275279C46C25A2308CE88F5 /* Config.xcconfig */;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ASSETCATALOG_COMPILER_GENERATE_ASSET_SYMBOLS = NO;
+				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_COVERAGE_MAPPING = NO;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++20";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_ALLOW_ENTITLEMENTS_MODIFICATION = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_CODE_COVERAGE = NO;
+				ENABLE_DEBUG_DYLIB = NO;
+				ENABLE_PREVIEWS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				GCC_C_LANGUAGE_STANDARD = gnu17;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"DEBUG=1",
+					"$(inherited)",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				SUPPORTED_PLATFORMS = "iphonesimulator iphoneos";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
+				SWIFT_COMPILATION_MODE = singlefile;
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+			};
+			name = Debug;
+		};
+		2F48A3C62E1A6BE200E78C38 /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 6275279C46C25A2308CE88F5 /* Config.xcconfig */;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ASSETCATALOG_COMPILER_GENERATE_ASSET_SYMBOLS = NO;
+				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++20";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_ALLOW_ENTITLEMENTS_MODIFICATION = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_DEBUG_DYLIB = NO;
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_PREVIEWS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				GCC_C_LANGUAGE_STANDARD = gnu17;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				SDKROOT = iphonesimulator;
+				SUPPORTED_PLATFORMS = "iphonesimulator iphoneos";
+				SWIFT_COMPILATION_MODE = wholemodule;
+			};
+			name = Release;
+		};
+		2F48A3C82E1A6BE200E78C38 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 3E20DB3C9947884CEB37339D /* Pods-Gnoix.debug.xcconfig */;
+			buildSettings = {
+				ALWAYS_EMBED_SWIFT_STANDARD_LIBRARIES = YES;
+				ASSETCATALOG_COMPILER_APPICON_NAME = "";
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS = NO;
+				ASSETCATALOG_COMPILER_OPTIMIZATION = time;
+				CODE_SIGN_ALLOW_ENTITLEMENTS_MODIFICATION = YES;
+				CODE_SIGN_ENTITLEMENTS = Gnoix/Gnoix.entitlements;
+				CODE_SIGN_IDENTITY = "Apple Development";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 121;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_DEBUG_DYLIB = NO;
+				ENABLE_HARDENED_RUNTIME = YES;
+				ENABLE_PREVIEWS = NO;
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(SRCROOT)/Frameworks",
+				);
+				GENERATE_INFOPLIST_FILE = NO;
+				HEADER_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(SRCROOT)/Gnoix/AutoSign/AltSign",
+					"$(SRCROOT)/Gnoix/AutoSign/ZSign",
+					"$(SRCROOT)/Gnoix/AutoSign/ZSign/common",
+					"$(SRCROOT)/Frameworks/OpenSSL.framework/Headers",
+				);
+				INFOPLIST_FILE = Gnoix/Info.plist;
+				"INFOPLIST_KEY_UIApplicationSceneManifest_Generation[sdk=iphoneos*]" = NO;
+				"INFOPLIST_KEY_UIApplicationSceneManifest_Generation[sdk=iphonesimulator*]" = NO;
+				"INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents[sdk=iphoneos*]" = YES;
+				"INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents[sdk=iphonesimulator*]" = YES;
+				"INFOPLIST_KEY_UILaunchScreen_Generation[sdk=iphoneos*]" = NO;
+				"INFOPLIST_KEY_UILaunchScreen_Generation[sdk=iphonesimulator*]" = NO;
+				"INFOPLIST_KEY_UIStatusBarStyle[sdk=iphoneos*]" = UIStatusBarStyleDefault;
+				"INFOPLIST_KEY_UIStatusBarStyle[sdk=iphonesimulator*]" = UIStatusBarStyleDefault;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 1.3.27;
+				ONLY_ACTIVE_ARCH = YES;
+				OTHER_CFLAGS = (
+					"$(inherited)",
+					"-DCORECRYPTO_DONOT_USE_TRANSPARENT_UNION=1",
+				);
+				PODS_BUILD_DIR = "${BUILD_DIR}";
+				PODS_CONFIGURATION_BUILD_DIR = "${PODS_BUILD_DIR}/$(CONFIGURATION)$(EFFECTIVE_PLATFORM_NAME)";
+				PODS_PODFILE_DIR_PATH = "${SRCROOT}/.";
+				PODS_ROOT = "${SRCROOT}/Pods";
+				PRODUCT_BUNDLE_IDENTIFIER = "$(GNOIX_BUNDLE_ID_PREFIX)";
+				PRODUCT_NAME = Gnoix;
+				PROVISIONING_PROFILE_SPECIFIER = "";
+				REGISTER_APP_GROUPS = YES;
+				SDKROOT = auto;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_COMPILATION_MODE = singlefile;
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				XROS_DEPLOYMENT_TARGET = 2.5;
+			};
+			name = Debug;
+		};
+		2F48A3C92E1A6BE200E78C38 /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = FF320DE295E91E582F715F53 /* Pods-Gnoix.release.xcconfig */;
+			buildSettings = {
+				ALWAYS_EMBED_SWIFT_STANDARD_LIBRARIES = YES;
+				ASSETCATALOG_COMPILER_APPICON_NAME = "";
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS = NO;
+				CODE_SIGN_ALLOW_ENTITLEMENTS_MODIFICATION = YES;
+				CODE_SIGN_ENTITLEMENTS = Gnoix/Gnoix.entitlements;
+				CODE_SIGN_IDENTITY = "Apple Development";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 121;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_DEBUG_DYLIB = NO;
+				ENABLE_HARDENED_RUNTIME = YES;
+				ENABLE_PREVIEWS = NO;
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(SRCROOT)/Frameworks",
+				);
+				GENERATE_INFOPLIST_FILE = NO;
+				HEADER_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(SRCROOT)/Gnoix/AutoSign/AltSign",
+					"$(SRCROOT)/Gnoix/AutoSign/ZSign",
+					"$(SRCROOT)/Gnoix/AutoSign/ZSign/common",
+					"$(SRCROOT)/Frameworks/OpenSSL.framework/Headers",
+				);
+				INFOPLIST_FILE = Gnoix/Info.plist;
+				"INFOPLIST_KEY_UIApplicationSceneManifest_Generation[sdk=iphoneos*]" = NO;
+				"INFOPLIST_KEY_UIApplicationSceneManifest_Generation[sdk=iphonesimulator*]" = NO;
+				"INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents[sdk=iphoneos*]" = YES;
+				"INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents[sdk=iphonesimulator*]" = YES;
+				"INFOPLIST_KEY_UILaunchScreen_Generation[sdk=iphoneos*]" = NO;
+				"INFOPLIST_KEY_UILaunchScreen_Generation[sdk=iphonesimulator*]" = NO;
+				"INFOPLIST_KEY_UIStatusBarStyle[sdk=iphoneos*]" = UIStatusBarStyleDefault;
+				"INFOPLIST_KEY_UIStatusBarStyle[sdk=iphonesimulator*]" = UIStatusBarStyleDefault;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 1.3.27;
+				OTHER_CFLAGS = (
+					"$(inherited)",
+					"-DCORECRYPTO_DONOT_USE_TRANSPARENT_UNION=1",
+				);
+				PODS_BUILD_DIR = "${BUILD_DIR}";
+				PODS_CONFIGURATION_BUILD_DIR = "${PODS_BUILD_DIR}/$(CONFIGURATION)$(EFFECTIVE_PLATFORM_NAME)";
+				PODS_PODFILE_DIR_PATH = "${SRCROOT}/.";
+				PODS_ROOT = "${SRCROOT}/Pods";
+				PRODUCT_BUNDLE_IDENTIFIER = "$(GNOIX_BUNDLE_ID_PREFIX)";
+				PRODUCT_NAME = Gnoix;
+				PROVISIONING_PROFILE_SPECIFIER = "";
+				REGISTER_APP_GROUPS = YES;
+				SDKROOT = auto;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				XROS_DEPLOYMENT_TARGET = 2.5;
+			};
+			name = Release;
+		};
+		2F48A3CB2E1A6BE200E78C38 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_IDENTITY = "Apple Development";
+				CODE_SIGN_STYLE = Manual;
+				CURRENT_PROJECT_VERSION = 121;
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(BUILT_PRODUCTS_DIR)",
+					"$(BUILT_PRODUCTS_DIR)/FeedKit",
+					"$(BUILT_PRODUCTS_DIR)/Kanna",
+					"$(BUILT_PRODUCTS_DIR)/Kingfisher",
+					"$(BUILT_PRODUCTS_DIR)/Masonry",
+					"$(BUILT_PRODUCTS_DIR)/SJBaseVideoPlayer",
+					"$(BUILT_PRODUCTS_DIR)/SJUIKit",
+					"$(BUILT_PRODUCTS_DIR)/SJVideoPlayer",
+					"$(BUILT_PRODUCTS_DIR)/SQLite.swift",
+					"$(BUILT_PRODUCTS_DIR)/SnapKit",
+					"$(BUILT_PRODUCTS_DIR)/SwiftSoup",
+					"$(BUILT_PRODUCTS_DIR)/YYModel",
+					"$(BUILT_PRODUCTS_DIR)/ZIPFoundation",
+				);
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+				MACOSX_DEPLOYMENT_TARGET = 15.5;
+				MARKETING_VERSION = 1.3.27;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(GNOIX_BUNDLE_ID_PREFIX)Tests";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				PROVISIONING_PROFILE_SPECIFIER = "";
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_INCLUDE_PATHS = "$(inherited) $(BUILT_PRODUCTS_DIR)";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2,7";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Gnoix.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Gnoix";
+				XROS_DEPLOYMENT_TARGET = 2.5;
+			};
+			name = Debug;
+		};
+		2F48A3CC2E1A6BE200E78C38 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_IDENTITY = "Apple Development";
+				CODE_SIGN_STYLE = Manual;
+				CURRENT_PROJECT_VERSION = 121;
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(BUILT_PRODUCTS_DIR)",
+					"$(BUILT_PRODUCTS_DIR)/FeedKit",
+					"$(BUILT_PRODUCTS_DIR)/Kanna",
+					"$(BUILT_PRODUCTS_DIR)/Kingfisher",
+					"$(BUILT_PRODUCTS_DIR)/Masonry",
+					"$(BUILT_PRODUCTS_DIR)/SJBaseVideoPlayer",
+					"$(BUILT_PRODUCTS_DIR)/SJUIKit",
+					"$(BUILT_PRODUCTS_DIR)/SJVideoPlayer",
+					"$(BUILT_PRODUCTS_DIR)/SQLite.swift",
+					"$(BUILT_PRODUCTS_DIR)/SnapKit",
+					"$(BUILT_PRODUCTS_DIR)/SwiftSoup",
+					"$(BUILT_PRODUCTS_DIR)/YYModel",
+					"$(BUILT_PRODUCTS_DIR)/ZIPFoundation",
+				);
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+				MACOSX_DEPLOYMENT_TARGET = 15.5;
+				MARKETING_VERSION = 1.3.27;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(GNOIX_BUNDLE_ID_PREFIX)Tests";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				PROVISIONING_PROFILE_SPECIFIER = "";
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_INCLUDE_PATHS = "$(inherited) $(BUILT_PRODUCTS_DIR)";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2,7";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Gnoix.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Gnoix";
+				XROS_DEPLOYMENT_TARGET = 2.5;
+			};
+			name = Release;
+		};
+		2F48A3CE2E1A6BE200E78C38 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Manual;
+				CURRENT_PROJECT_VERSION = 121;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+				MACOSX_DEPLOYMENT_TARGET = 15.5;
+				MARKETING_VERSION = 1.3.27;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(GNOIX_BUNDLE_ID_PREFIX)UITests";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				PROVISIONING_PROFILE_SPECIFIER = "";
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2,7";
+				TEST_TARGET_NAME = Gnoix;
+				XROS_DEPLOYMENT_TARGET = 2.5;
+			};
+			name = Debug;
+		};
+		2F48A3CF2E1A6BE200E78C38 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Manual;
+				CURRENT_PROJECT_VERSION = 121;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+				MACOSX_DEPLOYMENT_TARGET = 15.5;
+				MARKETING_VERSION = 1.3.27;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(GNOIX_BUNDLE_ID_PREFIX)UITests";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				PROVISIONING_PROFILE_SPECIFIER = "";
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2,7";
+				TEST_TARGET_NAME = Gnoix;
+				XROS_DEPLOYMENT_TARGET = 2.5;
+			};
+			name = Release;
+		};
+		B1A000000000000000000009 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 4F03D960D58347A7231E67B4 /* Pods-GnoixPluginKit.debug.xcconfig */;
+			buildSettings = {
+				BUILD_LIBRARY_FOR_DISTRIBUTION = YES;
+				CLANG_ENABLE_MODULES = YES;
+				CURRENT_PROJECT_VERSION = 121;
+				DEFINES_MODULE = YES;
+				DYLIB_COMPATIBILITY_VERSION = 1;
+				DYLIB_CURRENT_VERSION = 1;
+				DYLIB_INSTALL_NAME_BASE = "@rpath";
+				INFOPLIST_FILE = "PluginSupport/PluginKit-Info.plist";
+				INSTALL_PATH = "$(LOCAL_LIBRARY_DIR)/Frameworks";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				MARKETING_VERSION = 1.3.27;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(GNOIX_BUNDLE_ID_PREFIX).pluginkit";
+				PRODUCT_NAME = "$(TARGET_NAME:c99extidentifier)";
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		B1A000000000000000000010 /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = E6BBB4A51A6A61B955F219A9 /* Pods-GnoixPluginKit.release.xcconfig */;
+			buildSettings = {
+				BUILD_LIBRARY_FOR_DISTRIBUTION = YES;
+				CLANG_ENABLE_MODULES = YES;
+				CURRENT_PROJECT_VERSION = 121;
+				DEFINES_MODULE = YES;
+				DYLIB_COMPATIBILITY_VERSION = 1;
+				DYLIB_CURRENT_VERSION = 1;
+				DYLIB_INSTALL_NAME_BASE = "@rpath";
+				INFOPLIST_FILE = "PluginSupport/PluginKit-Info.plist";
+				INSTALL_PATH = "$(LOCAL_LIBRARY_DIR)/Frameworks";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				MARKETING_VERSION = 1.3.27;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(GNOIX_BUNDLE_ID_PREFIX).pluginkit";
+				PRODUCT_NAME = "$(TARGET_NAME:c99extidentifier)";
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		C9B100212F80000100A1B2C3 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_MODULES_AUTOLINK = NO;
+				CODE_SIGN_ALLOW_ENTITLEMENTS_MODIFICATION = YES;
+				CODE_SIGN_ENTITLEMENTS = LiveProcess/LiveProcess.entitlements;
+				CODE_SIGN_IDENTITY = "Apple Development";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 121;
+				DEAD_CODE_STRIPPING = YES;
+				ENABLE_DEBUG_DYLIB = NO;
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(SRCROOT)/Frameworks",
+				);
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = LiveProcess/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 1.3.27;
+				ONLY_ACTIVE_ARCH = YES;
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-framework",
+					Foundation,
+					"-framework",
+					CoreFoundation,
+					"-framework",
+					Security,
+					"-Wl,-e,_NSExtensionMain",
+					"-Wl,-u,_UIApplicationMain",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "$(GNOIX_BUNDLE_ID_PREFIX).gnoixprocess";
+				PRODUCT_NAME = LiveProcess;
+				PROVISIONING_PROFILE_SPECIFIER = "";
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		C9B100222F80000100A1B2C3 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_MODULES_AUTOLINK = NO;
+				CODE_SIGN_ALLOW_ENTITLEMENTS_MODIFICATION = YES;
+				CODE_SIGN_ENTITLEMENTS = LiveProcess/LiveProcess.entitlements;
+				CODE_SIGN_IDENTITY = "Apple Development";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 121;
+				DEAD_CODE_STRIPPING = YES;
+				ENABLE_DEBUG_DYLIB = NO;
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(SRCROOT)/Frameworks",
+				);
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = LiveProcess/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 1.3.27;
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-framework",
+					Foundation,
+					"-framework",
+					CoreFoundation,
+					"-framework",
+					Security,
+					"-Wl,-e,_NSExtensionMain",
+					"-Wl,-u,_UIApplicationMain",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "$(GNOIX_BUNDLE_ID_PREFIX).gnoixprocess";
+				PRODUCT_NAME = LiveProcess;
+				PROVISIONING_PROFILE_SPECIFIER = "";
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		D9C200212F90000100B2C3D4 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CLANG_ALLOW_NON_MODULAR_INCLUDES_IN_FRAMEWORK_MODULES = YES;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_WARN_NON_MODULAR_INCLUDES_IN_FRAMEWORK_MODULES = NO;
+				CODE_SIGN_IDENTITY = "Apple Development";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 121;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				DEFINES_MODULE = YES;
+				DYLIB_COMPATIBILITY_VERSION = 1;
+				DYLIB_CURRENT_VERSION = 1;
+				DYLIB_INSTALL_NAME_BASE = "@rpath";
+				ENABLE_DEBUG_DYLIB = NO;
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(SRCROOT)/Frameworks",
+					"${PODS_CONFIGURATION_BUILD_DIR}/DisplayCriteria",
+					"${PODS_CONFIGURATION_BUILD_DIR}/FeedKit",
+					"${PODS_CONFIGURATION_BUILD_DIR}/KSPlayer",
+					"${PODS_CONFIGURATION_BUILD_DIR}/Kanna",
+					"${PODS_CONFIGURATION_BUILD_DIR}/Kingfisher",
+					"${PODS_CONFIGURATION_BUILD_DIR}/SQLite.swift",
+					"${PODS_CONFIGURATION_BUILD_DIR}/SnapKit",
+					"${PODS_CONFIGURATION_BUILD_DIR}/SwiftSoup",
+					"${PODS_CONFIGURATION_BUILD_DIR}/ZIPFoundation",
+				);
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"COCOAPODS=1",
+				);
+				GENERATE_INFOPLIST_FILE = NO;
+				GNOIX_STR_TEST = "a b c";
+				HEADER_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(SRCROOT)/Gnoix",
+					"$(SRCROOT)/Gnoix/Container",
+					"$(SRCROOT)/Gnoix/AutoSign/AltSign",
+					"$(SRCROOT)/Gnoix/AutoSign/ZSign",
+					"$(SRCROOT)/Gnoix/AutoSign/ZSign/common",
+					"$(SRCROOT)/Frameworks/OpenSSL.framework/Headers",
+					"$(SDKROOT)/usr/include/libxml2",
+					"${PODS_CONFIGURATION_BUILD_DIR}/DisplayCriteria/DisplayCriteria.framework/Headers",
+					"${PODS_CONFIGURATION_BUILD_DIR}/FeedKit/FeedKit.framework/Headers",
+					"${PODS_CONFIGURATION_BUILD_DIR}/KSPlayer/KSPlayer.framework/Headers",
+					"${PODS_CONFIGURATION_BUILD_DIR}/Kanna/Kanna.framework/Headers",
+					"${PODS_CONFIGURATION_BUILD_DIR}/Kingfisher/Kingfisher.framework/Headers",
+					"${PODS_CONFIGURATION_BUILD_DIR}/SQLite.swift/SQLite.framework/Headers",
+					"${PODS_CONFIGURATION_BUILD_DIR}/SnapKit/SnapKit.framework/Headers",
+					"${PODS_CONFIGURATION_BUILD_DIR}/SwiftSoup/SwiftSoup.framework/Headers",
+					"${PODS_CONFIGURATION_BUILD_DIR}/ZIPFoundation/ZIPFoundation.framework/Headers",
+				);
+				INFOPLIST_FILE = GnoixHostUI/Info.plist;
+				INSTALL_PATH = "$(LOCAL_LIBRARY_DIR)/Frameworks";
+				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				LIBRARY_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(SRCROOT)/Frameworks/libimobiledevice.xcframework/ios-arm64",
+					"${TOOLCHAIN_DIR}/usr/lib/swift/${PLATFORM_NAME}",
+					/usr/lib/swift,
+					"$(SDKROOT)/usr/lib/swift",
+				);
+				MARKETING_VERSION = 1.3.27;
+				MODULEMAP_FILE = GnoixHostUI/module.modulemap;
+				ONLY_ACTIVE_ARCH = YES;
+				OTHER_CFLAGS = (
+					"$(inherited)",
+					"-DCORECRYPTO_DONOT_USE_TRANSPARENT_UNION=1",
+				);
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-ObjC",
+					"-limobiledevice",
+					"-lresolv",
+					"-lsqlite3",
+					"-lswiftCoreGraphics",
+					"-lxml2",
+					"-Wl,-framework,OpenSSL",
+					"-Wl,-framework,Accelerate",
+					"-Wl,-framework,CFNetwork",
+					"-Wl,-framework,Kingfisher",
+					"-Wl,-framework,ZIPFoundation",
+					"-Wl,-weak_framework,Combine",
+					"-Wl,-weak_framework,SwiftUI",
+				);
+				OTHER_SWIFT_FLAGS = "$(inherited) -D COCOAPODS";
+				PODS_BUILD_DIR = "${BUILD_DIR}";
+				PODS_CONFIGURATION_BUILD_DIR = "${PODS_BUILD_DIR}/$(CONFIGURATION)$(EFFECTIVE_PLATFORM_NAME)";
+				PODS_ROOT = "${SRCROOT}/Pods";
+				PODS_XCFRAMEWORKS_BUILD_DIR = "$(PODS_CONFIGURATION_BUILD_DIR)/XCFrameworkIntermediates";
+				PRODUCT_BUNDLE_IDENTIFIER = "$(GNOIX_BUNDLE_ID_PREFIX).GnoixHostUI";
+				PRODUCT_MODULE_NAME = GnoixHostUI;
+				PRODUCT_NAME = GnoixHostUI;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_COMPILATION_MODE = singlefile;
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		D9C200222F90000100B2C3D4 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CLANG_ALLOW_NON_MODULAR_INCLUDES_IN_FRAMEWORK_MODULES = YES;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_WARN_NON_MODULAR_INCLUDES_IN_FRAMEWORK_MODULES = NO;
+				CODE_SIGN_IDENTITY = "Apple Development";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 121;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				DEFINES_MODULE = YES;
+				DYLIB_COMPATIBILITY_VERSION = 1;
+				DYLIB_CURRENT_VERSION = 1;
+				DYLIB_INSTALL_NAME_BASE = "@rpath";
+				ENABLE_DEBUG_DYLIB = NO;
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(SRCROOT)/Frameworks",
+					"${PODS_CONFIGURATION_BUILD_DIR}/DisplayCriteria",
+					"${PODS_CONFIGURATION_BUILD_DIR}/FeedKit",
+					"${PODS_CONFIGURATION_BUILD_DIR}/KSPlayer",
+					"${PODS_CONFIGURATION_BUILD_DIR}/Kanna",
+					"${PODS_CONFIGURATION_BUILD_DIR}/Kingfisher",
+					"${PODS_CONFIGURATION_BUILD_DIR}/SQLite.swift",
+					"${PODS_CONFIGURATION_BUILD_DIR}/SnapKit",
+					"${PODS_CONFIGURATION_BUILD_DIR}/SwiftSoup",
+					"${PODS_CONFIGURATION_BUILD_DIR}/ZIPFoundation",
+				);
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"COCOAPODS=1",
+				);
+				GENERATE_INFOPLIST_FILE = NO;
+				HEADER_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(SRCROOT)/Gnoix",
+					"$(SRCROOT)/Gnoix/Container",
+					"$(SRCROOT)/Gnoix/AutoSign/AltSign",
+					"$(SRCROOT)/Gnoix/AutoSign/ZSign",
+					"$(SRCROOT)/Gnoix/AutoSign/ZSign/common",
+					"$(SRCROOT)/Frameworks/OpenSSL.framework/Headers",
+					"$(SDKROOT)/usr/include/libxml2",
+					"${PODS_CONFIGURATION_BUILD_DIR}/DisplayCriteria/DisplayCriteria.framework/Headers",
+					"${PODS_CONFIGURATION_BUILD_DIR}/FeedKit/FeedKit.framework/Headers",
+					"${PODS_CONFIGURATION_BUILD_DIR}/KSPlayer/KSPlayer.framework/Headers",
+					"${PODS_CONFIGURATION_BUILD_DIR}/Kanna/Kanna.framework/Headers",
+					"${PODS_CONFIGURATION_BUILD_DIR}/Kingfisher/Kingfisher.framework/Headers",
+					"${PODS_CONFIGURATION_BUILD_DIR}/SQLite.swift/SQLite.framework/Headers",
+					"${PODS_CONFIGURATION_BUILD_DIR}/SnapKit/SnapKit.framework/Headers",
+					"${PODS_CONFIGURATION_BUILD_DIR}/SwiftSoup/SwiftSoup.framework/Headers",
+					"${PODS_CONFIGURATION_BUILD_DIR}/ZIPFoundation/ZIPFoundation.framework/Headers",
+				);
+				INFOPLIST_FILE = GnoixHostUI/Info.plist;
+				INSTALL_PATH = "$(LOCAL_LIBRARY_DIR)/Frameworks";
+				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				LIBRARY_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(SRCROOT)/Frameworks/libimobiledevice.xcframework/ios-arm64",
+					"${TOOLCHAIN_DIR}/usr/lib/swift/${PLATFORM_NAME}",
+					/usr/lib/swift,
+					"$(SDKROOT)/usr/lib/swift",
+				);
+				MARKETING_VERSION = 1.3.27;
+				MODULEMAP_FILE = GnoixHostUI/module.modulemap;
+				OTHER_CFLAGS = (
+					"$(inherited)",
+					"-DCORECRYPTO_DONOT_USE_TRANSPARENT_UNION=1",
+				);
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-ObjC",
+					"-limobiledevice",
+					"-lresolv",
+					"-lsqlite3",
+					"-lswiftCoreGraphics",
+					"-lxml2",
+					"-Wl,-framework,OpenSSL",
+					"-Wl,-framework,Accelerate",
+					"-Wl,-framework,CFNetwork",
+					"-Wl,-framework,Kingfisher",
+					"-Wl,-framework,ZIPFoundation",
+					"-Wl,-weak_framework,Combine",
+					"-Wl,-weak_framework,SwiftUI",
+				);
+				OTHER_SWIFT_FLAGS = "$(inherited) -D COCOAPODS";
+				PODS_BUILD_DIR = "${BUILD_DIR}";
+				PODS_CONFIGURATION_BUILD_DIR = "${PODS_BUILD_DIR}/$(CONFIGURATION)$(EFFECTIVE_PLATFORM_NAME)";
+				PODS_ROOT = "${SRCROOT}/Pods";
+				PODS_XCFRAMEWORKS_BUILD_DIR = "$(PODS_CONFIGURATION_BUILD_DIR)/XCFrameworkIntermediates";
+				PRODUCT_BUNDLE_IDENTIFIER = "$(GNOIX_BUNDLE_ID_PREFIX).GnoixHostUI";
+				PRODUCT_MODULE_NAME = GnoixHostUI;
+				PRODUCT_NAME = GnoixHostUI;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		E9D300212FA0000100C3D4E5 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = GnoixShareExtension/GnoixShareExtension.entitlements;
+				CODE_SIGN_IDENTITY = "Apple Development";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 121;
+				ENABLE_DEBUG_DYLIB = NO;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = GnoixShareExtension/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 1.3.27;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(GNOIX_BUNDLE_ID_PREFIX).share";
+				PRODUCT_NAME = GnoixShareExtension;
+				PROVISIONING_PROFILE_SPECIFIER = "";
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		E9D300222FA0000100C3D4E5 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = GnoixShareExtension/GnoixShareExtension.entitlements;
+				CODE_SIGN_IDENTITY = "Apple Development";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 121;
+				ENABLE_DEBUG_DYLIB = NO;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = GnoixShareExtension/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 1.3.27;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(GNOIX_BUNDLE_ID_PREFIX).share";
+				PRODUCT_NAME = GnoixShareExtension;
+				PROVISIONING_PROFILE_SPECIFIER = "";
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		2F48A3A02E1A6BE100E78C38 /* Build configuration list for PBXProject "Gnoix" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				2F48A3C52E1A6BE200E78C38 /* Debug */,
+				2F48A3C62E1A6BE200E78C38 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		2F48A3C72E1A6BE200E78C38 /* Build configuration list for PBXNativeTarget "Gnoix" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				2F48A3C82E1A6BE200E78C38 /* Debug */,
+				2F48A3C92E1A6BE200E78C38 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		2F48A3CA2E1A6BE200E78C38 /* Build configuration list for PBXNativeTarget "GnoixTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				2F48A3CB2E1A6BE200E78C38 /* Debug */,
+				2F48A3CC2E1A6BE200E78C38 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		2F48A3CD2E1A6BE200E78C38 /* Build configuration list for PBXNativeTarget "GnoixUITests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				2F48A3CE2E1A6BE200E78C38 /* Debug */,
+				2F48A3CF2E1A6BE200E78C38 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		B1A000000000000000000008 /* Build configuration list for PBXNativeTarget "GnoixPluginKit" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				B1A000000000000000000009 /* Debug */,
+				B1A000000000000000000010 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		C9B100202F80000100A1B2C3 /* Build configuration list for PBXNativeTarget "LiveProcess" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				C9B100212F80000100A1B2C3 /* Debug */,
+				C9B100222F80000100A1B2C3 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		D9C200202F90000100B2C3D4 /* Build configuration list for PBXNativeTarget "GnoixHostUI" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				D9C200212F90000100B2C3D4 /* Debug */,
+				D9C200222F90000100B2C3D4 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		E9D300202FA0000100C3D4E5 /* Build configuration list for PBXNativeTarget "GnoixShareExtension" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				E9D300212FA0000100C3D4E5 /* Debug */,
+				E9D300222FA0000100C3D4E5 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 2F48A39D2E1A6BE100E78C38 /* Project object */;
+}

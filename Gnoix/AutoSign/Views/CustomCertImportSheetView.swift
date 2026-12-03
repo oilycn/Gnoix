@@ -1,0 +1,303 @@
+import SwiftUI
+import UniformTypeIdentifiers
+
+/// 本地独立 P12 证书与描述文件管理与导入弹窗
+public struct CustomCertImportSheetView: View {
+    @Environment(\.presentationMode) var presentationMode
+    @ObservedObject var manager = AutoSignManager.shared
+    
+    @State private var p12Data: Data? = nil
+    @State private var p12FileName: String = ""
+    @State private var p12Password: String = ""
+    @State private var provisionData: Data? = nil
+    @State private var provisionFileName: String = ""
+    
+    @State private var isProcessing: Bool = false
+    @State private var errorMessage: String? = nil
+    @State private var successMessage: String? = nil
+    
+    public init() {}
+    
+    public var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 16) {
+                    if manager.hasCustomCertificate {
+                        VStack(spacing: 0) {
+                            HStack {
+                                Text("证书")
+                                    .font(.system(size: 14))
+                                    .foregroundColor(.secondary)
+                                Spacer()
+                                Text(manager.certInfo.certificateName)
+                                    .font(.system(size: 14, weight: .medium))
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 13)
+                            
+                            Divider()
+                                .padding(.leading, 16)
+                            
+                            HStack {
+                                Text("剩余")
+                                    .font(.system(size: 14))
+                                    .foregroundColor(.secondary)
+                                Spacer()
+                                Text("\(max(0, manager.certInfo.daysRemaining))天")
+                                    .font(.system(size: 14, weight: .medium))
+                                    .foregroundColor(manager.certInfo.daysRemaining > 3 ? .primary : .orange)
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 13)
+                            
+                            Divider()
+                                .padding(.leading, 16)
+                            
+                            Button(action: {
+                                manager.removeCustomCertificate()
+                                successMessage = "已移除证书"
+                            }) {
+                                HStack {
+                                    Spacer()
+                                    Text("移除证书")
+                                        .font(.system(size: 14, weight: .medium))
+                                        .foregroundColor(.red)
+                                    Spacer()
+                                }
+                                .padding(.vertical, 13)
+                            }
+                        }
+                        .background(Color(UIColor.secondarySystemGroupedBackground))
+                        .cornerRadius(14)
+                    }
+                    
+                    VStack(spacing: 0) {
+                        HStack {
+                            Text("证书文件")
+                                .font(.system(size: 15))
+                            Spacer()
+                            Button(action: selectP12) {
+                                Text(p12FileName.isEmpty ? "选取 .p12" : p12FileName)
+                                    .font(.system(size: 13, weight: .medium))
+                                    .lineLimit(1)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(p12FileName.isEmpty ? Color(UIColor.tertiarySystemFill) : Color.accentColor.opacity(0.12))
+                                    .foregroundColor(p12FileName.isEmpty ? .secondary : .accentColor)
+                                    .cornerRadius(8)
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
+                        
+                        Divider()
+                            .padding(.leading, 16)
+                        
+                        HStack {
+                            Text("证书密码")
+                                .font(.system(size: 15))
+                            Spacer()
+                            SecureField("选填", text: $p12Password)
+                                .multilineTextAlignment(.trailing)
+                                .font(.system(size: 14, design: .monospaced))
+                                .autocapitalization(.none)
+                                .disableAutocorrection(true)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 13)
+                        
+                        Divider()
+                            .padding(.leading, 16)
+                        
+                        HStack {
+                            Text("描述文件")
+                                .font(.system(size: 15))
+                            Spacer()
+                            Button(action: selectProvision) {
+                                Text(provisionFileName.isEmpty ? "选取 .mobileprovision" : provisionFileName)
+                                    .font(.system(size: 13, weight: .medium))
+                                    .lineLimit(1)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(provisionFileName.isEmpty ? Color(UIColor.tertiarySystemFill) : Color.accentColor.opacity(0.12))
+                                    .foregroundColor(provisionFileName.isEmpty ? .secondary : .accentColor)
+                                    .cornerRadius(8)
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
+                    }
+                    .background(Color(UIColor.secondarySystemGroupedBackground))
+                    .cornerRadius(14)
+                    
+                    // 免开系统文件弹窗：一键从「文件 App -> 我的 iPhone -> Gnoix」目录自动扫描读取证书
+                    Button(action: scanSandboxCertsWithoutPicker) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "bolt.shield.fill")
+                                .font(.system(size: 14, weight: .semibold))
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("⚡ 免弹窗读取：扫描 Gnoix 文件夹内证书")
+                                    .font(.system(size: 13, weight: .bold))
+                                Text("将 .p12 与 .mobileprovision 放入「我的 iPhone -> Gnoix」即可直接载入")
+                                    .font(.system(size: 11))
+                                    .opacity(0.85)
+                            }
+                            Spacer()
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .background(Color.teal.opacity(0.14))
+                        .foregroundColor(.teal)
+                        .cornerRadius(12)
+                    }
+                    
+                    if let err = errorMessage {
+                        Text(err)
+                            .font(.system(size: 13))
+                            .foregroundColor(.red)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 4)
+                    }
+                    
+                    if let succ = successMessage {
+                        Text(succ)
+                            .font(.system(size: 13))
+                            .foregroundColor(.green)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 4)
+                    }
+                    
+                    Button(action: performImport) {
+                        HStack {
+                            Spacer()
+                            if isProcessing {
+                                ProgressView()
+                                    .progressViewStyle(CircularProgressViewStyle(tint: .white))
+                                    .scaleEffect(0.85)
+                                    .padding(.trailing, 4)
+                            }
+                            Text(isProcessing ? "导入中..." : "导入证书")
+                                .font(.system(size: 15, weight: .semibold))
+                            Spacer()
+                        }
+                        .padding(.vertical, 13)
+                        .background(canSubmit ? Color.accentColor : Color(UIColor.tertiarySystemFill))
+                        .foregroundColor(canSubmit ? .white : Color(UIColor.tertiaryLabel))
+                        .cornerRadius(12)
+                    }
+                    .disabled(!canSubmit || isProcessing)
+                    .padding(.top, 4)
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 16)
+            }
+            .background(Color(UIColor.systemGroupedBackground).ignoresSafeArea())
+            .navigationTitle("证书管理")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("完成") {
+                        presentationMode.wrappedValue.dismiss()
+                    }
+                    .font(.system(size: 15, weight: .semibold))
+                }
+            }
+            .onAppear {
+                autoPreloadFromSandboxIfAvailable()
+            }
+        }
+    }
+    
+    private var canSubmit: Bool {
+        return p12Data != nil && provisionData != nil
+    }
+    
+    /// 进入页面时静默检查 Gnoix 沙盒目录是否已有待导入的 .p12 / .mobileprovision，若有则自动预填，免去打开系统文件弹窗
+    private func autoPreloadFromSandboxIfAvailable() {
+        let p12Files = DocumentPickerHelper.scanSandboxFiles(matchingExtensions: ["p12", "pfx"]).filter {
+            $0.lastPathComponent != "cert.p12" && $0.lastPathComponent != "ALTCertificate.p12"
+        }
+        let provFiles = DocumentPickerHelper.scanSandboxFiles(matchingExtensions: ["mobileprovision"])
+        
+        if p12Data == nil, let firstP12 = p12Files.first, let data = try? DocumentPickerHelper.readFileDataSafely(from: firstP12) {
+            self.p12Data = data
+            self.p12FileName = firstP12.lastPathComponent
+        }
+        if provisionData == nil, let firstProv = provFiles.first, let data = try? DocumentPickerHelper.readFileDataSafely(from: firstProv) {
+            self.provisionData = data
+            self.provisionFileName = firstProv.lastPathComponent
+        }
+    }
+    
+    private func scanSandboxCertsWithoutPicker() {
+        let p12Files = DocumentPickerHelper.scanSandboxFiles(matchingExtensions: ["p12", "pfx"])
+        let provFiles = DocumentPickerHelper.scanSandboxFiles(matchingExtensions: ["mobileprovision"])
+        
+        var loadedAny = false
+        if let firstP12 = p12Files.first(where: { $0.lastPathComponent != "cert.p12" }) ?? p12Files.first,
+           let data = try? DocumentPickerHelper.readFileDataSafely(from: firstP12) {
+            self.p12Data = data
+            self.p12FileName = firstP12.lastPathComponent
+            loadedAny = true
+        }
+        if let firstProv = provFiles.first,
+           let data = try? DocumentPickerHelper.readFileDataSafely(from: firstProv) {
+            self.provisionData = data
+            self.provisionFileName = firstProv.lastPathComponent
+            loadedAny = true
+        }
+        
+        if loadedAny {
+            self.errorMessage = nil
+            self.successMessage = "✅ 已从 Gnoix 文件夹免弹窗加载：\(p12FileName.isEmpty ? "" : p12FileName) \(provisionFileName.isEmpty ? "" : provisionFileName)"
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+        } else {
+            self.errorMessage = "未在「我的 iPhone -> Gnoix」文件夹内发现 .p12 或 .mobileprovision 文件。请先在系统「文件 App」中将证书文件复制到 Gnoix 文件夹下。"
+        }
+    }
+    
+    private func selectP12() {
+        DocumentPickerHelper.pickCustomCertFile(isP12: true) { data, fileName in
+            self.p12Data = data
+            self.p12FileName = fileName
+            self.errorMessage = nil
+        } onError: { err in
+            self.errorMessage = err
+        }
+    }
+    
+    private func selectProvision() {
+        DocumentPickerHelper.pickCustomCertFile(isP12: false) { data, fileName in
+            self.provisionData = data
+            self.provisionFileName = fileName
+            self.errorMessage = nil
+        } onError: { err in
+            self.errorMessage = err
+        }
+    }
+    
+    private func performImport() {
+        guard let p12 = p12Data, let prov = provisionData else { return }
+        isProcessing = true
+        errorMessage = nil
+        
+        let trimmedPassword = p12Password.trimmingCharacters(in: .whitespacesAndNewlines)
+        
+        // 移至后台线程执行 Keychain 写入与证书解析，避免主线程卡顿
+        DispatchQueue.global(qos: .userInitiated).async {
+            let res = self.manager.importCustomCertificate(p12Data: p12, password: trimmedPassword, provisionData: prov)
+            DispatchQueue.main.async {
+                self.isProcessing = false
+                if res.success {
+                    self.successMessage = res.message
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                        self.presentationMode.wrappedValue.dismiss()
+                    }
+                } else {
+                    self.errorMessage = res.message
+                }
+            }
+        }
+    }
+}

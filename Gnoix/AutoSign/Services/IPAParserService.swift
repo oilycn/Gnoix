@@ -1,0 +1,884 @@
+import Foundation
+import UIKit
+import ZIPFoundation
+import CommonCrypto
+
+/// IPA 文件解包与元数据解析服务
+public final class IPAParserService {
+    public static let shared = IPAParserService()
+    
+    public struct IPAMetadata {
+        public let appName: String
+        public let bundleID: String
+        public let version: String
+        public let iconImage: UIImage?
+        public let payloadAppPath: URL
+    }
+    
+    private init() {}
+    
+    /// 从外部导入的 IPA 快速解析元数据（仅按需提取 Info.plist 与图标，毫秒级响应）
+    public func inspectIPA(at ipaURL: URL) throws -> IPAMetadata {
+        let fileManager = FileManager.default
+        let tempExtractDir = fileManager.temporaryDirectory.appendingPathComponent("inspect_\(UUID().uuidString)")
+        try fileManager.createDirectory(at: tempExtractDir, withIntermediateDirectories: true, attributes: nil)
+        defer {
+            try? fileManager.removeItem(at: tempExtractDir)
+        }
+        
+        // 1. 打开 IPA 压缩包 (ZIP 格式)
+        guard let archive = Archive(url: ipaURL, accessMode: .read) else {
+            throw NSError(domain: "IPAParserError", code: 1, userInfo: [NSLocalizedDescriptionKey: "无法打开 IPA 文件：不是有效的 ZIP 压缩包"])
+        }
+        
+        // 2. 寻找主程序 Info.plist 条目 (通常为 Payload/<AppName>.app/Info.plist)
+        var plistEntry: Entry? = nil
+        for entry in archive {
+            let pathComponents = entry.path.split(separator: "/")
+            if pathComponents.count == 3 && pathComponents[0] == "Payload" && pathComponents[1].hasSuffix(".app") && pathComponents[2] == "Info.plist" {
+                plistEntry = entry
+                break
+            }
+        }
+        
+        // 容错备选匹配
+        if plistEntry == nil {
+            for entry in archive {
+                if entry.path.hasPrefix("Payload/") && entry.path.hasSuffix(".app/Info.plist") {
+                    plistEntry = entry
+                    break
+                }
+            }
+        }
+        
+        guard let targetPlistEntry = plistEntry else {
+            throw NSError(domain: "IPAParserError", code: 2, userInfo: [NSLocalizedDescriptionKey: "IPA 内部未找到有效的 Info.plist 应用程序配置"])
+        }
+        
+        let destinationURL = tempExtractDir.appendingPathComponent("Info.plist")
+        _ = try archive.extract(targetPlistEntry, to: destinationURL)
+        
+        guard let plistData = try? Data(contentsOf: destinationURL),
+              let plist = try? PropertyListSerialization.propertyList(from: plistData, options: [], format: nil) as? [String: Any] else {
+            throw NSError(domain: "IPAParserError", code: 3, userInfo: [NSLocalizedDescriptionKey: "无法解析该应用的 Info.plist"])
+        }
+        
+        let appName = (plist["CFBundleDisplayName"] as? String)
+            ?? (plist["CFBundleName"] as? String)
+            ?? (ipaURL.deletingPathExtension().lastPathComponent)
+        
+        let bundleID = plist["CFBundleIdentifier"] as? String ?? "com.unknown.app"
+        let version = plist["CFBundleShortVersionString"] as? String ?? (plist["CFBundleVersion"] as? String ?? "1.0")
+        
+        // 3. 尝试多级按需提取应用图标
+        var icon: UIImage? = nil
+        var candidateIconNames: [String] = []
+        for iconsKey in ["CFBundleIcons", "CFBundleIcons~ipad"] {
+            if let iconFiles = plist[iconsKey] as? [String: Any],
+               let primaryIcon = iconFiles["CFBundlePrimaryIcon"] as? [String: Any] {
+                if let iconArray = primaryIcon["CFBundleIconFiles"] as? [String] {
+                    candidateIconNames.append(contentsOf: iconArray)
+                }
+                if let iconName = primaryIcon["CFBundleIconName"] as? String {
+                    candidateIconNames.append(iconName)
+                }
+            }
+        }
+        if let rootFiles = plist["CFBundleIconFiles"] as? [String] {
+            candidateIconNames.append(contentsOf: rootFiles)
+        }
+        if let rootFile = plist["CFBundleIconFile"] as? String {
+            candidateIconNames.append(rootFile)
+        }
+        candidateIconNames.append(contentsOf: ["AppIcon60x60", "AppIcon76x76", "AppIcon83.5x83.5", "AppIcon", "icon", "Icon"])
+        
+        // 3.1 优先倒序匹配声明的图标文件名
+        for name in candidateIconNames.reversed() {
+            let cleanName = name.replacingOccurrences(of: ".png", with: "")
+            if let entry = archive.first(where: {
+                let p = $0.path
+                return (p.contains("/\(cleanName)") || p.hasSuffix("/\(cleanName).png")) && p.hasSuffix(".png")
+            }) {
+                let iconDst = tempExtractDir.appendingPathComponent("icon.png")
+                try? fileManager.removeItem(at: iconDst)
+                if (try? archive.extract(entry, to: iconDst)) != nil {
+                    if let img = UIImage(contentsOfFile: iconDst.path) {
+                        icon = img
+                        break
+                    }
+                }
+            }
+        }
+        
+        // 3.2 若仍未提取到，扫描 Payload 内部符合 icon/iTunesArtwork 命名的 png 条目兜底
+        if icon == nil {
+            let fallbackEntries = archive.filter {
+                let p = $0.path.lowercased()
+                return p.hasPrefix("payload/") && (p.contains("icon") || p.contains("itunesartwork")) && p.hasSuffix(".png")
+            }.sorted(by: { $0.uncompressedSize > $1.uncompressedSize })
+            
+            for entry in fallbackEntries {
+                let iconDst = tempExtractDir.appendingPathComponent("icon_fallback.png")
+                try? fileManager.removeItem(at: iconDst)
+                if (try? archive.extract(entry, to: iconDst)) != nil {
+                    if let img = UIImage(contentsOfFile: iconDst.path) {
+                        icon = img
+                        break
+                    }
+                }
+            }
+        }
+        
+        return IPAMetadata(
+            appName: appName,
+            bundleID: bundleID,
+            version: version,
+            iconImage: icon,
+            payloadAppPath: destinationURL.deletingLastPathComponent()
+        )
+    }
+    
+    /// 从未签名的 .ipa 文件按需提取主程序原生的 App Group 权限列表（仅流式读取 Info.plist / embedded.mobileprovision / 主可执行文件，不解压整个压缩包）
+    public func extractAppGroups(fromIPA ipaURL: URL) -> [String] {
+        guard let archive = Archive(url: ipaURL, accessMode: .read) else { return [] }
+        
+        var plistEntry: Entry?
+        var appPrefix = ""
+        for entry in archive {
+            let parts = entry.path.split(separator: "/")
+            if parts.count == 3 && parts[0] == "Payload" && parts[1].hasSuffix(".app") && parts[2] == "Info.plist" {
+                plistEntry = entry
+                appPrefix = "\(parts[0])/\(parts[1])/"
+                break
+            }
+        }
+        guard let infoEntry = plistEntry else { return [] }
+        
+        var infoData = Data()
+        _ = try? archive.extract(infoEntry, bufferSize: 64 * 1024) { chunk in
+            infoData.append(chunk)
+        }
+        guard let plist = (try? PropertyListSerialization.propertyList(from: infoData, options: [], format: nil)) as? [String: Any] else {
+            return []
+        }
+        
+        var groups: [String] = []
+        
+        // 1. 优先尝试从原包 embedded.mobileprovision 读取声明的应用组
+        if let provEntry = archive["\(appPrefix)embedded.mobileprovision"] {
+            var provData = Data()
+            _ = try? archive.extract(provEntry, bufferSize: 64 * 1024) { chunk in
+                provData.append(chunk)
+            }
+            if let profile = ALTProvisioningProfile(data: provData),
+               let provGroups = profile.entitlements[.appGroups] as? [String] {
+                groups.append(contentsOf: provGroups)
+            }
+        }
+        
+        // 2. 从主二进制 Mach-O 内嵌签名 entitlements 读取应用组
+        if let execName = plist["CFBundleExecutable"] as? String, !execName.isEmpty,
+           let execEntry = archive["\(appPrefix)\(execName)"] {
+            var execData = Data()
+            _ = try? archive.extract(execEntry, bufferSize: 256 * 1024) { chunk in
+                execData.append(chunk)
+            }
+            groups.append(contentsOf: Self.extractAppGroupsFromExecutableData(execData))
+        }
+        
+        var seen = Set<String>()
+        return groups
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && seen.insert($0).inserted }
+    }
+    
+    /// 从已解包的 .app 目录提取主程序原生的 App Group 权限列表
+    public static func extractAppGroups(fromAppBundle appURL: URL) -> [String] {
+        var groups: [String] = []
+        let provURL = appURL.appendingPathComponent("embedded.mobileprovision")
+        if let provData = try? Data(contentsOf: provURL),
+           let profile = ALTProvisioningProfile(data: provData),
+           let provGroups = profile.entitlements[.appGroups] as? [String] {
+            groups.append(contentsOf: provGroups)
+        }
+        
+        let infoURL = appURL.appendingPathComponent("Info.plist")
+        if let infoData = try? Data(contentsOf: infoURL),
+           let plist = (try? PropertyListSerialization.propertyList(from: infoData, options: [], format: nil)) as? [String: Any],
+           let execName = plist["CFBundleExecutable"] as? String, !execName.isEmpty {
+            let execURL = appURL.appendingPathComponent(execName)
+            if let execData = try? Data(contentsOf: execURL, options: [.mappedIfSafe]) {
+                groups.append(contentsOf: extractAppGroupsFromExecutableData(execData))
+            }
+        }
+        
+        var seen = Set<String>()
+        return groups
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && seen.insert($0).inserted }
+    }
+    
+    /// 快速扫描 Mach-O 二进制内嵌的 entitlements XML 段，提取 com.apple.security.application-groups 列表
+    public static func extractAppGroupsFromExecutableData(_ data: Data) -> [String] {
+        guard !data.isEmpty else { return [] }
+        let keyNeedle = Data("<key>com.apple.security.application-groups</key>".utf8)
+        let plistOpenNeedle = Data("<plist".utf8)
+        let plistCloseNeedle = Data("</plist>".utf8)
+        
+        var collected: [String] = []
+        var searchStart = data.startIndex
+        let maxWindow = 32 * 1024
+        
+        while searchStart < data.endIndex,
+              let keyRange = data.range(of: keyNeedle, options: [], in: searchStart..<data.endIndex) {
+            let backStart = data.index(keyRange.lowerBound, offsetBy: -min(maxWindow, data.distance(from: data.startIndex, to: keyRange.lowerBound)))
+            let forwardEnd = data.index(keyRange.upperBound, offsetBy: min(maxWindow, data.distance(from: keyRange.upperBound, to: data.endIndex)))
+            
+            if let openRange = data.range(of: plistOpenNeedle, options: [.backwards], in: backStart..<keyRange.lowerBound),
+               let closeRange = data.range(of: plistCloseNeedle, options: [], in: keyRange.upperBound..<forwardEnd) {
+                let slice = Data(data[openRange.lowerBound..<closeRange.upperBound])
+                if let entDict = (try? PropertyListSerialization.propertyList(from: slice, options: [], format: nil)) as? [String: Any],
+                   let arr = entDict["com.apple.security.application-groups"] as? [String] {
+                    collected.append(contentsOf: arr)
+                }
+            }
+            searchStart = keyRange.upperBound
+        }
+        
+        var seen = Set<String>()
+        return collected
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && seen.insert($0).inserted }
+    }
+    
+    /// 将新的描述文件注入 IPA 并生成已重签名的 IPA 文件
+    /// 毫秒级零解压扫描 IPA 内部包含的顶层 App Extension（Payload/*.app/PlugIns/*.appex 或 Extensions/*.appex）
+    public func inspectExtensionsInIPA(at url: URL) -> [String] {
+        guard let archive = Archive(url: url, accessMode: .read) else { return [] }
+        var found: Set<String> = []
+        for entry in archive {
+            let parts = entry.path.split(separator: "/").map(String.init)
+            // 形如 Payload/<App>.app/PlugIns/<Ext>.appex/...
+            if parts.count >= 4,
+               parts[0] == "Payload",
+               parts[1].hasSuffix(".app"),
+               (parts[2] == "PlugIns" || parts[2] == "Extensions"),
+               parts[3].hasSuffix(".appex") {
+                found.insert(parts[3])
+            }
+        }
+        return found.sorted()
+    }
+
+    public func repackageWithNewProvision(
+        ipaURL: URL,
+        provisionData: Data,
+        targetBundleID: String? = nil,
+        targetAppName: String,
+        keepExtensions: Bool = false,
+        allowedExtensionNames: Set<String>? = nil,
+        progressHandler: ((String, Double) -> Void)? = nil
+    ) throws -> URL {
+        let fileManager = FileManager.default
+        let tempExtractDir = fileManager.temporaryDirectory.appendingPathComponent("repack_\(UUID().uuidString)")
+        try fileManager.createDirectory(at: tempExtractDir, withIntermediateDirectories: true, attributes: nil)
+        defer {
+            try? fileManager.removeItem(at: tempExtractDir)
+        }
+        
+        // 1. 解压源 IPA
+        progressHandler?("正在读取源 IPA 压缩包架构...", 0.15)
+        usleep(60_000)
+        guard let archive = Archive(url: ipaURL, accessMode: .read) else {
+            throw NSError(domain: "IPAParserError", code: 10, userInfo: [NSLocalizedDescriptionKey: "无法读取源 IPA 压缩包"])
+        }
+        
+        progressHandler?("正在解压 Payload 应用资源包...", 0.25)
+        usleep(60_000)
+        for entry in archive {
+            let destinationURL = tempExtractDir.appendingPathComponent(entry.path)
+            try fileManager.createDirectory(at: destinationURL.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: nil)
+            do {
+                _ = try archive.extract(entry, to: destinationURL, skipCRC32: true, allowUncontainedSymlinks: true)
+            } catch {
+                NSLog("[IPAParser] 解压条目 %@ 警告: %@ (已容错继续)", entry.path, error.localizedDescription)
+            }
+        }
+        
+        // 2. 定位 Payload/*.app
+        let payloadDir = tempExtractDir.appendingPathComponent("Payload")
+        let appDirs = try fileManager.contentsOfDirectory(at: payloadDir, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)
+            .filter { $0.pathExtension == "app" }
+        guard let appURL = appDirs.first else {
+            throw NSError(domain: "IPAParserError", code: 11, userInfo: [NSLocalizedDescriptionKey: "IPA 内部未找到有效的 .app 应用程序包"])
+        }
+        
+        // 3. 校验并校准 Bundle Identifier (仅当显式指定且与原包不同时才进行修改，例如宿主软件更新覆盖安装；保留其他应用原生独立 Bundle ID)
+        progressHandler?("校准应用配置与 Bundle Identifier...", 0.50)
+        usleep(60_000)
+        let effectiveBundleID: String?
+        if let target = targetBundleID, !target.isEmpty {
+            effectiveBundleID = target
+            let infoPlistURL = appURL.appendingPathComponent("Info.plist")
+            if let plistData = try? Data(contentsOf: infoPlistURL),
+               var plist = try? PropertyListSerialization.propertyList(from: plistData, options: .mutableContainersAndLeaves, format: nil) as? [String: Any] {
+                let oldBundleID = plist["CFBundleIdentifier"] as? String
+                if oldBundleID != target {
+                    plist["CFBundleIdentifier"] = target
+                    if let updatedData = try? PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0) {
+                        try? updatedData.write(to: infoPlistURL)
+                    }
+                }
+            }
+        } else {
+            effectiveBundleID = nil
+        }
+        
+        // 4. 清理旧签名文件夹、DRM 与单描述文件无法支持的扩展与手表组件
+        progressHandler?("清理旧签名缓存与冗余扩展...", 0.60)
+        usleep(40_000)
+        let codeSignatureURL = appURL.appendingPathComponent("_CodeSignature")
+        if fileManager.fileExists(atPath: codeSignatureURL.path) {
+            try? fileManager.removeItem(at: codeSignatureURL)
+        }
+        let scInfoURL = appURL.appendingPathComponent("SC_Info")
+        if fileManager.fileExists(atPath: scInfoURL.path) {
+            try? fileManager.removeItem(at: scInfoURL)
+        }
+        let plugInsURL = appURL.appendingPathComponent("PlugIns")
+        if fileManager.fileExists(atPath: plugInsURL.path) {
+            if keepExtensions {
+                // 保留扩展并同步更新各扩展的 Bundle ID；描述文件必须与扩展 App ID 匹配，
+                // 不能把主应用那份直接写进去（会导致 0x8008016 / 扩展签名无效）
+                let mainBundleIDForExt = targetBundleID ?? (
+                    (try? PropertyListSerialization.propertyList(
+                        from: Data(contentsOf: appURL.appendingPathComponent("Info.plist")),
+                        options: [], format: nil
+                    ) as? [String: Any])?["CFBundleIdentifier"] as? String ?? "cn.oily.app"
+                )
+                let mainProfile = ALTProvisioningProfile(data: provisionData)
+                let mainProfileTeam = (mainProfile?.teamIdentifier ?? "").lowercased()
+                let mainProfileIsWildcard = mainProfile?.bundleIdentifier.contains("*") ?? true
+
+                let extURLs = (try? fileManager.contentsOfDirectory(at: plugInsURL, includingPropertiesForKeys: nil, options: .skipsHiddenFiles))?
+                    .filter { $0.pathExtension == "appex" } ?? []
+                var removedExtensionCount = 0
+                for extURL in extURLs {
+                    if let allowedExtensionNames {
+                        let extFileName = extURL.lastPathComponent
+                        let extBaseName = extURL.deletingPathExtension().lastPathComponent
+                        let isAllowed = allowedExtensionNames.contains {
+                            $0.caseInsensitiveCompare(extFileName) == .orderedSame ||
+                            $0.caseInsensitiveCompare(extBaseName) == .orderedSame
+                        }
+                        if !isAllowed {
+                            try? fileManager.removeItem(at: extURL)
+                            continue
+                        }
+                    }
+                    let extPlistURL = extURL.appendingPathComponent("Info.plist")
+                    var newExtBundleID: String?
+                    if let d = try? Data(contentsOf: extPlistURL),
+                       var extPlist = (try? PropertyListSerialization.propertyList(from: d, options: .mutableContainersAndLeaves, format: nil)) as? [String: Any] {
+                        let rawSuffix = (extPlist["CFBundleIdentifier"] as? String)?.components(separatedBy: ".").last
+                            ?? extURL.deletingPathExtension().lastPathComponent
+                        let cleanSuffix = rawSuffix.filter { $0.isLetter || $0.isNumber || $0 == "-" }
+                        let suffix = cleanSuffix.isEmpty ? "ext" : cleanSuffix
+                        let candidateID = "\(mainBundleIDForExt).\(suffix)"
+                        extPlist["CFBundleIdentifier"] = candidateID
+                        newExtBundleID = candidateID
+                        if let out = try? PropertyListSerialization.data(fromPropertyList: extPlist, format: .xml, options: 0) {
+                            try? out.write(to: extPlistURL)
+                        }
+                    }
+
+                    // 1) 扩展自带同证书、同 App ID 的有效描述文件 → 直接复用
+                    let extProvURL = extURL.appendingPathComponent("embedded.mobileprovision")
+                    let existingProfile = (try? Data(contentsOf: extProvURL)).flatMap { ALTProvisioningProfile(data: $0) }
+                    let canReuseExisting: Bool = {
+                        guard let p = existingProfile, p.expirationDate > Date() else { return false }
+                        let sameTeam = !mainProfileTeam.isEmpty &&
+                            p.teamIdentifier.caseInsensitiveCompare(mainProfileTeam) == .orderedSame
+                        let idMatches = newExtBundleID.map { p.bundleIdentifier.caseInsensitiveCompare($0) == .orderedSame } ?? false
+                        return sameTeam && (idMatches || p.bundleIdentifier.contains("*"))
+                    }()
+
+                    if canReuseExisting {
+                        NSLog("[IPAParser] 扩展 %@ 自带匹配描述文件，直接复用", extURL.lastPathComponent)
+                    } else if mainProfileIsWildcard {
+                        // 2) 通配符描述文件可覆盖扩展 App ID
+                        try? provisionData.write(to: extProvURL)
+                    } else {
+                        // 3) 非通配符描述文件只对主 App ID 有效，保留扩展必然签名不匹配 → 剥离并提示
+                        NSLog("[IPAParser] ⚠️ 当前独立证书描述文件不支持扩展 App ID，已移除扩展 %@", extURL.lastPathComponent)
+                        try? fileManager.removeItem(at: extURL)
+                        removedExtensionCount += 1
+                    }
+                }
+                if removedExtensionCount > 0 {
+                    progressHandler?("当前独立证书仅支持主应用 ID，已移除 \(removedExtensionCount) 个扩展组件", 0.66)
+                }
+            } else {
+                try? fileManager.removeItem(at: plugInsURL)
+            }
+        }
+        let extensionsURL = appURL.appendingPathComponent("Extensions")
+        if fileManager.fileExists(atPath: extensionsURL.path) && !keepExtensions {
+            try? fileManager.removeItem(at: extensionsURL)
+        }
+        for watchDirName in ["Watch", "WatchKit", "com.apple.WatchPlaceholder"] {
+            let watchURL = appURL.appendingPathComponent(watchDirName)
+            if fileManager.fileExists(atPath: watchURL.path) {
+                try? fileManager.removeItem(at: watchURL)
+            }
+        }
+        if let enumerator = fileManager.enumerator(at: appURL, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) {
+            var oldSigs: [URL] = []
+            for case let itemURL as URL in enumerator {
+                if itemURL.lastPathComponent == "_CodeSignature" {
+                    oldSigs.append(itemURL)
+                }
+            }
+            for sig in oldSigs {
+                try? fileManager.removeItem(at: sig)
+            }
+        }
+        
+        // 5. 写入目标 embedded.mobileprovision
+        progressHandler?("注入 1 年独立描述文件 embedded.mobileprovision...", 0.68)
+        usleep(40_000)
+        let provisionURL = appURL.appendingPathComponent("embedded.mobileprovision")
+        try provisionData.write(to: provisionURL)
+        
+        // 6. 核心：调用原生 Mach-O 签名引擎 ZSign 对 .app 目录与 Frameworks 进行真实签名与 CodeResources 构建
+        progressHandler?("端内原生 Mach-O 签名中 (写入 LC_CODE_SIGNATURE 与动态库)...", 0.75)
+        guard let creds = SigningEngine.shared.getActiveCustomSigningCredentials() else {
+            throw NSError(domain: "SigningEngineError", code: 12, userInfo: [NSLocalizedDescriptionKey: "未找到有效的 1 年证书 P12 私钥文件，无法完成 Mach-O 代码签名"])
+        }
+        
+        do {
+            try ZSignBridge.signAppFolder(
+                appURL.path,
+                p12Path: creds.p12Path,
+                password: creds.password,
+                provisionPath: creds.provisionPath,
+                bundleId: effectiveBundleID
+            )
+        } catch {
+            throw NSError(domain: "ZSignError", code: 13, userInfo: [NSLocalizedDescriptionKey: "原生 Mach-O 代码签名失败: \(error.localizedDescription)"])
+        }
+        
+        // 8. 重新打包为输出 IPA
+        progressHandler?("正在重新压缩并生成最终已签名 IPA...", 0.88)
+        usleep(60_000)
+        let outputDir = SigningEngine.shared.getOutputIPADirectory()
+        let cleanName = targetAppName.replacingOccurrences(of: " ", with: "_")
+        let outputIPAURL = outputDir.appendingPathComponent("\(cleanName)_signed.ipa")
+        if fileManager.fileExists(atPath: outputIPAURL.path) {
+            try? fileManager.removeItem(at: outputIPAURL)
+        }
+        
+        try fileManager.zipItem(at: tempExtractDir, to: outputIPAURL, shouldKeepParent: false)
+        progressHandler?("IPA 重新打包完成！1 年独立证书签名就绪！", 1.0)
+        usleep(60_000)
+        return outputIPAURL
+    }
+    
+    /// 构建 iOS 系统标准的 CodeResources 资源哈希校验清单
+    private func generateCodeResources(for appURL: URL, outputURL: URL) throws {
+        let fileManager = FileManager.default
+        guard let enumerator = fileManager.enumerator(at: appURL, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]) else {
+            return
+        }
+        
+        var filesDict: [String: Any] = [:]
+        var files2Dict: [String: Any] = [:]
+        let appPath = appURL.path
+        
+        let execName = (try? PropertyListSerialization.propertyList(from: Data(contentsOf: appURL.appendingPathComponent("Info.plist")), options: [], format: nil) as? [String: Any])?["CFBundleExecutable"] as? String ?? ""
+        
+        for case let fileURL as URL in enumerator {
+            guard let isRegular = try? fileURL.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile, isRegular == true else {
+                continue
+            }
+            let subPath = String(fileURL.path.dropFirst(appPath.count + 1))
+            if subPath.hasPrefix("_CodeSignature") || (!execName.isEmpty && subPath == execName) {
+                continue
+            }
+            
+            if let fileData = try? Data(contentsOf: fileURL) {
+                var sha1 = [UInt8](repeating: 0, count: Int(CC_SHA1_DIGEST_LENGTH))
+                fileData.withUnsafeBytes { ptr in
+                    _ = CC_SHA1(ptr.baseAddress, CC_LONG(fileData.count), &sha1)
+                }
+                var sha256 = [UInt8](repeating: 0, count: Int(CC_SHA256_DIGEST_LENGTH))
+                fileData.withUnsafeBytes { ptr in
+                    _ = CC_SHA256(ptr.baseAddress, CC_LONG(fileData.count), &sha256)
+                }
+                
+                let sha1Data = Data(sha1)
+                let sha256Data = Data(sha256)
+                
+                filesDict[subPath] = sha1Data
+                files2Dict[subPath] = [
+                    "hash": sha1Data,
+                    "hash2": sha256Data
+                ]
+            }
+        }
+        
+        let codeResources: [String: Any] = [
+            "files": filesDict,
+            "files2": files2Dict,
+            "rules": [
+                "^.*": true,
+                "^.*\\.lproj/": ["weight": 100],
+                "^version\\.plist$": true
+            ],
+            "rules2": [
+                "^.*": true,
+                "^.*\\.lproj/": ["weight": 100],
+                "^version\\.plist$": true
+            ]
+        ]
+        
+        let plistData = try PropertyListSerialization.data(fromPropertyList: codeResources, format: .xml, options: 0)
+        try plistData.write(to: outputURL, options: .atomic)
+    }
+    
+    /// 为 Bundle ID 生成确定性的短后缀 (FNV-1a 32bit → 8 位十六进制)。
+    ///
+    /// 用途：当第三方 IPA 的 Bundle ID 与宿主冲突、必须隔离重命名时，
+    /// 后缀必须对同一个原始 ID 永远保持一致，否则每次重签都会在苹果开发者中心
+    /// 新建一个 App ID，把每周 10 个免费配额全部烧光。
+    public static func stableShortSuffix(for bundleID: String) -> String {
+        let normalized = bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var hash: UInt32 = 2_166_136_261
+        for byte in normalized.utf8 {
+            hash ^= UInt32(byte)
+            hash = hash &* 16_777_619
+        }
+        return String(format: "%08x", hash)
+    }
+
+    /// 权威规范化 Bundle Identifier：
+    /// 1. 剔除头部可能附带的 10 位 Team ID 前缀 (例如 "836WW7U6VX.cn.oily.gnoix" -> "cn.oily.gnoix")
+    /// 2. 剥离尾部所有的 Team ID / 随机后缀 (例如 "cn.oily.gnoix.836ww7u6vx" -> "cn.oily.gnoix")
+    /// 3. 统一转换为全小写，确保与苹果开发者服务端的 RFC 1034 规范 100% 匹配
+    public static func normalizeBundleIdentifier(_ bundleID: String, specificTeamID: String? = nil) -> String {
+        var trimmed = bundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return trimmed }
+        
+        // 剥离头部可能存在的 10 位 Team ID 前缀 (如 836WW7U6VX.cn.oily.Gnoix)
+        if let team = specificTeamID?.trimmingCharacters(in: .whitespacesAndNewlines), !team.isEmpty {
+            let prefixWithDot = "\(team)."
+            if trimmed.lowercased().hasPrefix(prefixWithDot.lowercased()) {
+                trimmed = String(trimmed.dropFirst(prefixWithDot.count))
+            }
+        }
+        let parts = trimmed.components(separatedBy: ".")
+        if parts.count > 2 && parts[0].count == 10 && parts[0].allSatisfy({ $0.isLetter || $0.isNumber }) {
+            trimmed = parts.dropFirst().joined(separator: ".")
+        }
+        
+        // 剥离尾部 Team ID 后缀
+        trimmed = stripAllTeamIDSuffixes(from: trimmed, specificTeamID: specificTeamID)
+        return trimmed.lowercased()
+    }
+    
+    /// 判断指定 Bundle ID 是否为多任务子进程扩展（Gnoix Process `.gnoixprocess` 或 LiveProcess `.liveprocess`）
+    public static func isMultitaskProcessExtension(
+        _ bundleID: String,
+        specificTeamID: String? = nil
+    ) -> Bool {
+        let lower = bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let stripped = stripAllTeamIDSuffixes(from: lower, specificTeamID: specificTeamID).lowercased()
+        let suffixes = [".gnoixprocess", ".liveprocess"]
+        for suffix in suffixes {
+            if lower.hasSuffix(suffix) || lower.contains("\(suffix).") || stripped.hasSuffix(suffix) {
+                return true
+            }
+        }
+        if lower.contains("gnoixprocess") || lower.contains("liveprocess") {
+            return true
+        }
+        return false
+    }
+
+    /// 从多任务子扩展 Bundle ID（如 com.kdt.livecontainer.liveprocess.XXXXXXXXXX 或 com.kdt.livecontainer.XXXXXXXXXX.liveprocess）
+    /// 彻底剥离扩展名及 Team ID，还原出父级主应用的纯净根标识符（例如 com.kdt.livecontainer）
+    public static func parentBaseID(
+        forExtensionBundleID bundleID: String,
+        specificTeamID: String? = nil
+    ) -> String {
+        var clean = stripAllTeamIDSuffixes(from: bundleID, specificTeamID: specificTeamID).lowercased()
+        if clean.hasSuffix(".liveprocess") {
+            clean = String(clean.dropLast(".liveprocess".count))
+        } else if clean.hasSuffix(".gnoixprocess") {
+            clean = String(clean.dropLast(".gnoixprocess".count))
+        } else {
+            var parts = clean.components(separatedBy: ".")
+            if let idx = parts.lastIndex(where: { $0 == "liveprocess" || $0 == "gnoixprocess" }) {
+                parts = Array(parts.prefix(idx))
+                clean = parts.joined(separator: ".")
+            } else if parts.count > 1 {
+                parts.removeLast()
+                clean = parts.joined(separator: ".")
+            }
+        }
+        clean = stripAllTeamIDSuffixes(from: clean, specificTeamID: specificTeamID).lowercased()
+        return clean
+    }
+
+    /// 智能识别目标 Bundle ID / 应用名是否为宿主应用《Gnoix》
+    /// 无论用户在 Xcode 中如何自定义宿主后缀（如 .admin, .VX8N6X9T3K, .dev, .beta），只要属于宿主同源即判定为宿主
+    public static func isHostApplication(
+        bundleID: String,
+        appName: String? = nil,
+        specificTeamID: String? = nil
+    ) -> Bool {
+        let hostRealID = Bundle.main.bundleIdentifier ?? "cn.oily.Gnoix"
+        
+        // 0. 任何 App Extension（如 .gnoixprocess / .liveprocess / .share / .shareextension 等）属于独立扩展，绝不能被误判为宿主 .app 本体
+        if isMultitaskProcessExtension(bundleID, specificTeamID: specificTeamID) {
+            return false
+        }
+        let lowerBundleForExtCheck = bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lowerBundleForExtCheck.hasSuffix(".share")
+            || lowerBundleForExtCheck.hasSuffix(".shareextension")
+            || lowerBundleForExtCheck.contains(".share.")
+            || lowerBundleForExtCheck.contains("shareextension") {
+            return false
+        }
+
+        // 1. 精确匹配当前运行宿主的 Bundle ID
+        if bundleID.caseInsensitiveCompare(hostRealID) == .orderedSame {
+            return true
+        }
+        
+        // 2. 剥除 Team ID 后完全一致
+        let cleanHost = stripAllTeamIDSuffixes(from: hostRealID, specificTeamID: specificTeamID).lowercased()
+        let cleanInput = stripAllTeamIDSuffixes(from: bundleID, specificTeamID: specificTeamID).lowercased()
+        if cleanInput == cleanHost {
+            return true
+        }
+        
+        // 3. 应用名称为 Gnoix（不区分大小写）
+        if let name = appName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), name == "gnoix" {
+            return true
+        }
+        
+        // 4. 输入包与宿主均属于 Gnoix 根前缀 (如 cn.oily.gnoix 与 cn.oily.gnoix.admin)
+        let isInputGnoixRoot = cleanInput == "cn.oily.gnoix" || cleanInput.hasPrefix("cn.oily.gnoix.")
+        let isHostGnoixRoot = cleanHost == "cn.oily.gnoix" || cleanHost.hasPrefix("cn.oily.gnoix.")
+        if isInputGnoixRoot && isHostGnoixRoot {
+            return true
+        }
+        
+        // 5. 宿主带自定义后缀 (如 cn.oily.gnoix.admin)，而传入的是官方标准根 ID (cn.oily.gnoix)
+        if cleanHost.hasPrefix(cleanInput + ".") || cleanInput.hasPrefix(cleanHost + ".") {
+            return true
+        }
+        
+        return false
+    }
+
+    /// 彻底剥离 Bundle ID 末尾的所有 Team ID 后缀，还原出最纯粹的根 Bundle ID
+    /// 例如：
+    /// - "com.kdt.livecontainer.VX8N6X9T3K.VX8N6X9T3K" -> "com.kdt.livecontainer"
+    /// - "com.kdt.livecontainer.ABCDE12345" -> "com.kdt.livecontainer"
+    /// - "cn.oily.Gnoix" -> "cn.oily.Gnoix"
+    public static func stripAllTeamIDSuffixes(from bundleID: String, specificTeamID: String? = nil) -> String {
+        var trimmed = bundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return trimmed }
+        
+        let specificLower = specificTeamID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        
+        var changed = true
+        while changed {
+            changed = false
+            let parts = trimmed.components(separatedBy: ".")
+            guard parts.count > 2 else { break }
+            
+            let lastPart = parts[parts.count - 1]
+            let lastLower = lastPart.lowercased()
+            
+            // 1. 匹配已知指定的当前登录 Team ID
+            if let spec = specificLower, !spec.isEmpty, spec != "未知", lastLower == spec {
+                trimmed = parts.dropLast().joined(separator: ".")
+                changed = true
+                continue
+            }
+            
+            // 2. 匹配相邻完全相同的重复段 (如 .TEAMID.TEAMID)
+            if parts.count >= 4 && lastLower == parts[parts.count - 2].lowercased() {
+                trimmed = parts.dropLast().joined(separator: ".")
+                changed = true
+                continue
+            }
+            
+            // 3. 匹配内嵌在 App Extension 子扩展倒数第二段的 Team ID (如 host.TEAMID.extension -> host.extension)
+            if parts.count >= 3 {
+                let secondToLast = parts[parts.count - 2].lowercased()
+                let isMatchSpec = specificLower != nil && !specificLower!.isEmpty && specificLower != "未知" && secondToLast == specificLower!
+                let isTenCharTeamID = parts[parts.count - 2].count == 10 &&
+                    parts[parts.count - 2].allSatisfy { $0.isLetter || $0.isNumber } &&
+                    parts[parts.count - 2].contains { $0.isNumber } &&
+                    parts[parts.count - 2].contains { $0.isLetter }
+                if isMatchSpec || isTenCharTeamID {
+                    var newParts = parts
+                    newParts.remove(at: parts.count - 2)
+                    trimmed = newParts.joined(separator: ".")
+                    changed = true
+                    continue
+                }
+            }
+            
+            // 4. 匹配苹果官方标准的 10 位混合 Team ID (如 VX8N6X9T3K)
+            // 苹果开发者 Team ID 规则：长度恰好 10 字符，由大写字母与数字组成
+            if lastPart.count == 10 {
+                let isAlphanumeric = lastPart.allSatisfy { $0.isLetter || $0.isNumber }
+                let hasDigit = lastPart.contains { $0.isNumber }
+                let hasLetter = lastPart.contains { $0.isLetter }
+                if isAlphanumeric && hasDigit && hasLetter {
+                    trimmed = parts.dropLast().joined(separator: ".")
+                    changed = true
+                    continue
+                }
+            }
+        }
+        
+        return trimmed
+    }
+    
+    /// SideStore 官方标准：生成符合 Apple 规范的基础 Bundle ID
+    /// 核心铁律：底层的 isideload / apple_codesign 会且仅会在 Mach-O 代码签名时，
+    /// 自动读取 Info.plist 的 CFBundleIdentifier，并无条件追加单一的 .<teamID>。
+    /// 因此传递给底层签名引擎的 Info.plist 中的 Bundle ID，必须是干干净净的基础根标识符 (例如 com.kdt.livecontainer)。
+    /// 严禁在此处预先附加 .<teamID>，否则底层会再次追加导致出现双重 Team ID (.VX8N6X9T3K.VX8N6X9T3K)
+    /// 并在苹果开发者中心注册重复的垃圾 App ID，极其严重地浪费每周仅有 10 个的珍贵配额！
+    public static func sanitizeBundleID(
+        originalID: String,
+        appName: String,
+        teamID: String? = nil,
+        existingAppIDs: [String] = []
+    ) -> String {
+        let baseBundleID = stripAllTeamIDSuffixes(from: originalID, specificTeamID: teamID)
+        NSLog("[IPAParser] 净化原始 Bundle ID: %@ -> 基础根标识符: %@ (供 isideload 追加唯一 .<TeamID>)", originalID, baseBundleID)
+        return baseBundleID
+    }
+    
+    /// 在代码签名之前对 IPA 进行净化和防冲突预处理：
+    /// 1. 解构 Payload/*.app
+    /// 2. 将 CFBundleIdentifier 重写为安全的团队唯一标识符，防止 Apple 报 9401 错误并复用配额
+    /// 3. 按需移除或保留 PlugIns (App Extensions)：默认剥离以节省 App ID 槽位，
+    ///    宿主/MultiTask 场景可保留，交给 isideload 为每个 appex 单独申请描述文件
+    /// 4. 清理旧 _CodeSignature 与 embedded.mobileprovision
+    /// 5. 重新组装为供 apple_codesign 签名的净版 IPA
+    public func prepareIPAForSigning(
+        ipaURL: URL,
+        teamID: String? = nil,
+        existingAppIDs: [String] = [],
+        keepExtensions: Bool = false,
+        allowedExtensionNames: Set<String>? = nil
+    ) throws -> (sanitizedIPAURL: URL, bundleID: String, appName: String) {
+        let fileManager = FileManager.default
+        let tempExtractDir = fileManager.temporaryDirectory.appendingPathComponent("sanitize_\(UUID().uuidString)")
+        try fileManager.createDirectory(at: tempExtractDir, withIntermediateDirectories: true, attributes: nil)
+        defer {
+            try? fileManager.removeItem(at: tempExtractDir)
+        }
+        
+        // 1. 读取原 IPA 压缩包
+        guard let archive = Archive(url: ipaURL, accessMode: .read) else {
+            throw NSError(domain: "IPAParserError", code: 20, userInfo: [NSLocalizedDescriptionKey: "无法打开待签名 IPA 文件"])
+        }
+        
+        for entry in archive {
+            let destinationURL = tempExtractDir.appendingPathComponent(entry.path)
+            try fileManager.createDirectory(at: destinationURL.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: nil)
+            do {
+                _ = try archive.extract(entry, to: destinationURL, skipCRC32: true, allowUncontainedSymlinks: true)
+            } catch {
+                NSLog("[IPAParser] 解压条目 %@ 警告: %@ (已容错继续)", entry.path, error.localizedDescription)
+            }
+        }
+        
+        // 2. 定位 Payload/*.app
+        let payloadDir = tempExtractDir.appendingPathComponent("Payload")
+        let appDirs = (try? fileManager.contentsOfDirectory(at: payloadDir, includingPropertiesForKeys: nil, options: .skipsHiddenFiles))?
+            .filter { $0.pathExtension == "app" } ?? []
+        guard let appURL = appDirs.first else {
+            throw NSError(domain: "IPAParserError", code: 21, userInfo: [NSLocalizedDescriptionKey: "IPA 内部未找到有效的 .app 应用程序包"])
+        }
+        
+        // 3. 读取并修改 Info.plist
+        let infoPlistURL = appURL.appendingPathComponent("Info.plist")
+        guard let plistData = try? Data(contentsOf: infoPlistURL),
+              var plist = (try? PropertyListSerialization.propertyList(from: plistData, options: .mutableContainersAndLeaves, format: nil)) as? [String: Any] else {
+            throw NSError(domain: "IPAParserError", code: 22, userInfo: [NSLocalizedDescriptionKey: "无法解析应用 Info.plist 配置"])
+        }
+        
+        let appName = (plist["CFBundleDisplayName"] as? String)
+            ?? (plist["CFBundleName"] as? String)
+            ?? ipaURL.deletingPathExtension().lastPathComponent
+        
+        let originalBundleID = plist["CFBundleIdentifier"] as? String ?? "com.unknown.app"
+        let newBundleID = Self.sanitizeBundleID(
+            originalID: originalBundleID,
+            appName: appName,
+            teamID: teamID,
+            existingAppIDs: existingAppIDs
+        )
+        
+        plist["CFBundleIdentifier"] = newBundleID
+        let updatedPlistData = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+        try updatedPlistData.write(to: infoPlistURL)
+        
+        // 4. 清理旧签名与 PlugIns
+        let codeSigURL = appURL.appendingPathComponent("_CodeSignature")
+        if fileManager.fileExists(atPath: codeSigURL.path) {
+            try? fileManager.removeItem(at: codeSigURL)
+        }
+        let plugInsURL = appURL.appendingPathComponent("PlugIns")
+        if fileManager.fileExists(atPath: plugInsURL.path) {
+            if keepExtensions {
+                // isideload 会把每个 appex 重挂到 <appID>.<suffix> 并单独申请 7 天描述文件，
+                // 因此保留扩展不会串用主应用描述文件
+                if let allowedExtensionNames, !allowedExtensionNames.isEmpty {
+                    let extItems = (try? fileManager.contentsOfDirectory(at: plugInsURL, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)) ?? []
+                    for extURL in extItems where extURL.pathExtension == "appex" {
+                        let fileName = extURL.lastPathComponent
+                        let baseName = extURL.deletingPathExtension().lastPathComponent
+                        let allowed = allowedExtensionNames.contains {
+                            $0.caseInsensitiveCompare(fileName) == .orderedSame ||
+                            $0.caseInsensitiveCompare(baseName) == .orderedSame
+                        }
+                        if !allowed {
+                            try? fileManager.removeItem(at: extURL)
+                        }
+                    }
+                }
+                NSLog("[IPAParser] 已保留 PlugIns 扩展，交由 isideload 逐个扩展签名")
+            } else {
+                try? fileManager.removeItem(at: plugInsURL)
+            }
+        }
+        let provURL = appURL.appendingPathComponent("embedded.mobileprovision")
+        if fileManager.fileExists(atPath: provURL.path) {
+            try? fileManager.removeItem(at: provURL)
+        }
+        
+        // 5. 打包为净版输出 IPA
+        let outputDir = fileManager.temporaryDirectory.appendingPathComponent("CleanIPAs", isDirectory: true)
+        try? fileManager.createDirectory(at: outputDir, withIntermediateDirectories: true)
+        let sanitizedIPAURL = outputDir.appendingPathComponent("clean_\(UUID().uuidString).ipa")
+        if fileManager.fileExists(atPath: sanitizedIPAURL.path) {
+            try? fileManager.removeItem(at: sanitizedIPAURL)
+        }
+        
+        try fileManager.zipItem(at: tempExtractDir, to: sanitizedIPAURL, shouldKeepParent: false)
+        return (sanitizedIPAURL, newBundleID, appName)
+    }
+}
+

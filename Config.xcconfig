@@ -1,0 +1,6 @@
+// Default open-source build settings.
+// Copy Config.example.xcconfig to Config.local.xcconfig to override locally;
+// this file includes it automatically, so no project edits are required.
+GNOIX_BUNDLE_ID_PREFIX = com.example.gnoix
+DEVELOPMENT_TEAM =
+#include? "Config.local.xcconfig"

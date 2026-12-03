@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>PayloadContent</key>
+	<array>
+		<dict>
+			<key>PayloadCertificateFileName</key>
+			<string>GnoixRootCA.cer</string>
+			<key>PayloadContent</key>
+			<data>
+			MIIDWTCCAkGgAwIBAgIULg9JynoMn56PwMoRvgV98hrbPccwDQYJKoZIhvcNAQELBQAwOzELMAkGA1UEBhMCQ04xDjAMBgNVBAoMBUdub2l4MRwwGgYDVQQDDBNHbm9peCBMb2NhbCBSb290IENBMCAXDTI2MTAxNDAzNDEyOFoYDzIwNTYxMDA2MDM0MTI4WjA7MQswCQYDVQQGEwJDTjEOMAwGA1UECgwFR25vaXgxHDAaBgNVBAMME0dub2l4IExvY2FsIFJvb3QgQ0EwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQC9fzxDbHK6qu05QeAhMalmul0Pl8VIGBWnyrFJ460sLk2hfzE2UwFHTWu9OtvYNVrelhqKuyZzrQ8Iu0tJNjilgiezqNJsJwVwMj0wBgxvY7jYESHA6YSiQBLtu4eu9w3Bz3nfEqjdtUdfoMBnudDxj09sCzGy6oxOHBuhL8hXUSv0HP9PSq7Fn0Su/2Wuz/hjeOLiitzWQCvre2Z4YqQx87DmSrevZeBsNuKuc5ZhjfZ/emfnvG87Qnsvfx2ANCp7TWfSFheX6vUQgPndOdbKYJTscmkoklCxWuso3lgAQaiktnIDIyeZp0xNRtTDUSf4TNUrEwh/wHxAgesBZRAZAgMBAAGjUzBRMB0GA1UdDgQWBBQZyytKO6tXWJGDPTjABHimGHI/ozAfBgNVHSMEGDAWgBQZyytKO6tXWJGDPTjABHimGHI/ozAPBgNVHRMBAf8EBTADAQH/MA0GCSqGSIb3DQEBCwUAA4IBAQCfu3uDY2P/+LTiThVJMEPXywJK+/y4MO1nNtucmotaYAk3/PN/Vl6DXAie2NnFfScG0lZNMg3euDTcgkm2G/ZE1FjLwCheebLH/pt9d+9S16+z68v/J1aAaBo56Lc856UZeA5/4bsjMW0qizBze81ztEIvu9o5fQmj+B5yMjI0/3I5I6ufIT5wYhTTQV3rQpBShsTIRqYMhM12c5w8rIfik25U0j1fH/LwAgugDSscPS4GudkAlp/01HA5yzWwA2IWPjnMrEX5A5Uv+SxQAFWbgyQ8E44TASnF/zYZQSj5kDzzKk/EvdYcuZFV5HuWYQIBrVv359X3pOQuaEFEecRr
+			</data>
+			<key>PayloadDescription</key>
+			<string>安装 Gnoix 本地根证书，用于支持在无 Wi-Fi、无 VPN 环境下直接通过本地安全通道将应用安装至桌面。</string>
+			<key>PayloadDisplayName</key>
+			<string>Gnoix 本地直装根证书</string>
+			<key>PayloadIdentifier</key>
+			<string>cn.oily.Gnoix.rootca</string>
+			<key>PayloadType</key>
+			<string>com.apple.security.root</string>
+			<key>PayloadUUID</key>
+			<string>F25B0E1E-74B4-4B44-9B02-86A80C9C2210</string>
+			<key>PayloadVersion</key>
+			<integer>1</integer>
+		</dict>
+	</array>
+	<key>PayloadDescription</key>
+	<string>配置 Gnoix 本地信任凭据，开启蜂窝网络与离线免 VPN 极速直装通道。</string>
+	<key>PayloadDisplayName</key>
+	<string>Gnoix 本地免网直装凭据</string>
+	<key>PayloadIdentifier</key>
+	<string>cn.oily.Gnoix.profile</string>
+	<key>PayloadOrganization</key>
+	<string>Gnoix</string>
+	<key>PayloadRemovalDisallowed</key>
+	<false/>
+	<key>PayloadType</key>
+	<string>Configuration</string>
+	<key>PayloadUUID</key>
+	<string>98C93DE7-526B-4122-A103-12A55D3FB10A</string>
+	<key>PayloadVersion</key>
+	<integer>1</integer>
+</dict>
+</plist>

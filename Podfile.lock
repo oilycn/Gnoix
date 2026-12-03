@@ -1,0 +1,20 @@
+PODS:
+  - Kingfisher (8.5.0)
+  - ZIPFoundation (0.9.20)
+
+DEPENDENCIES:
+  - Kingfisher
+  - ZIPFoundation
+
+SPEC REPOS:
+  trunk:
+    - Kingfisher
+    - ZIPFoundation
+
+SPEC CHECKSUMS:
+  Kingfisher: ff0d31a1f07bdff6a1ebb3ba08b8e6e567b6500c
+  ZIPFoundation: dfd3d681c4053ff7e2f7350bc4e53b5dba3f5351
+
+PODFILE CHECKSUM: c5b96608eeee38ad621ade312d255a3da7033a33
+
+COCOAPODS: 1.16.2

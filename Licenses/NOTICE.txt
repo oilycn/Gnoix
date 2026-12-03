@@ -1,0 +1,15 @@
+Gnoix Third-Party Notices
+
+This product includes software developed by the OpenSSL Project for use in
+the OpenSSL Toolkit (https://www.openssl.org/), licensed under the Apache
+License, Version 2.0.
+
+This product includes prebuilt binaries derived from LiveContainer
+(https://github.com/LiveContainer/LiveContainer), licensed under GNU AGPL-3.0.
+See Frameworks/LC_CORE_VERSION.txt and scripts/sync_lc_core.sh for exact
+upstream commit pinning and source synchronization.
+
+This product includes ElleKit / CydiaSubstrate stub (Copyright (c) 2022
+Évelyne Bélanger), licensed under the BSD-3-Clause License.
+
+This product includes libimobiledevice, licensed under GNU LGPL-2.1.

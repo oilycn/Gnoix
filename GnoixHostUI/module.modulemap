@@ -1,0 +1,6 @@
+framework module GnoixHostUI {
+  umbrella header "GnoixHostUI.h"
+
+  export *
+  module * { export * }
+}
