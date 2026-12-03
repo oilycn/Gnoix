@@ -79,7 +79,6 @@ struct AutoSignSettingsSheetView: View {
     /// 低频与极客功能默认收起，保持主界面清爽
     @State private var showAdvancedGeekOptions: Bool = false
     /// 高危操作的二次确认
-    @State private var showingRevokeCertsConfirm: Bool = false
     @State private var showingLogoutConfirm: Bool = false
     @State private var showingRemoveP12Confirm: Bool = false
     var body: some View {
@@ -112,21 +111,6 @@ struct AutoSignSettingsSheetView: View {
                     }
                     .font(.system(size: 15, weight: .semibold))
                 }
-            }
-            .confirmationDialog(
-                "撤销云端全部开发证书？",
-                isPresented: $showingRevokeCertsConfirm,
-                titleVisibility: .visible
-            ) {
-                Button("撤销全部证书", role: .destructive) {
-                    presentationMode.wrappedValue.dismiss()
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                        manager.revokeCloudCertificates()
-                    }
-                }
-                Button("取消", role: .cancel) { }
-            } message: {
-                Text("会向 Apple 撤销该账号名下的所有开发证书，包括其他设备或工具正在使用的证书。相关应用会立即掉签，需要重新签名安装。")
             }
             .confirmationDialog(
                 "退出 Apple ID？",
@@ -286,19 +270,6 @@ struct AutoSignSettingsSheetView: View {
                     }
                     
                     Spacer()
-                    
-                    // 撤销旧证书 (解决 7460)
-                    Button {
-                        showingRevokeCertsConfirm = true
-                    } label: {
-                        Text("清理旧证书")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundColor(.orange)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(Color.orange.opacity(0.1))
-                            .clipShape(Capsule())
-                    }
                     
                     // 退出 Apple ID
                     Button(role: .destructive) {

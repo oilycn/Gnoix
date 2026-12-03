@@ -1359,7 +1359,7 @@ extension AutoSignManager {
             domain: "GnoixSigning",
             code: 7460,
             userInfo: [
-                NSLocalizedDescriptionKey: "Apple ID 的云端开发证书数量已达上限 (7460)。\n\n为避免影响其它设备或已安装应用正在使用的 7 天签名，Gnoix 不会自动吊销云端证书。\n\n请前往「自动签名」设置页，点击「清理旧证书」释放名额后重试。"
+                NSLocalizedDescriptionKey: "Apple ID 的云端开发证书数量已达上限 (7460)。\n\n为避免影响其它设备或已安装应用正在使用的 7 天签名，Gnoix 不会自动吊销云端证书。\n\n请在弹出的「云端证书」列表中按需选择撤销旧证书后重试。"
             ]
         )
     }

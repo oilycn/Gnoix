@@ -11,8 +11,8 @@ import GnoixPluginKit
 
 @MainActor
 enum BuiltinModules {
-    /// 外壳在这里登记内置模块。红果为内置业务模块；
-    /// 视频 / 小说 / 音乐 / 定位仍以运行时插件提供。
-    /// 新增模块只需在此追加一行，ModuleKit 与其余外壳代码无需改动。
+    /// 外壳在这里登记内置模块。
+    /// 红果 / 视频 / 小说 / 音乐 / 定位现在都以运行时插件提供，宿主本身不内置任何业务模块。
+    /// 新增内置模块只需在此追加一行，ModuleKit 与其余外壳代码无需改动。
     static let registrars: [any GnoixModuleRegistrar.Type] = []
 }

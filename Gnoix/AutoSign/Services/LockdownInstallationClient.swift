@@ -92,10 +92,15 @@ public final class LockdownInstallationClient {
         }
         
         let startSessionResp = try lockdownConn.sendReceivePlist(startSessionReq)
-        let sessionResult = startSessionResp["Result"] as? String
-        if sessionResult != "Success" {
-            let errMsg = startSessionResp["Error"] as? String ?? "未知授权错误"
+        if let errMsg = startSessionResp["Error"] as? String {
             let userDesc = "配对授权失败 (\(errMsg))。请确认配对文件与当前设备匹配且未在系统中解除信任。"
+            onProgress(.failed(reason: userDesc))
+            throw NSError(domain: "LockdownInstallationClient", code: 3, userInfo: [NSLocalizedDescriptionKey: userDesc])
+        }
+        let sessionID = startSessionResp["SessionID"] as? String ?? ""
+        let sessionResult = startSessionResp["Result"] as? String
+        if sessionID.isEmpty && sessionResult != "Success" {
+            let userDesc = "配对授权失败 (设备未返回 SessionID: \(startSessionResp))。请确认配对文件与当前设备匹配且未在系统中解除信任。"
             onProgress(.failed(reason: userDesc))
             throw NSError(domain: "LockdownInstallationClient", code: 3, userInfo: [NSLocalizedDescriptionKey: userDesc])
         }
@@ -235,10 +240,13 @@ public final class LockdownInstallationClient {
         }
         
         let startSessionResp = try lockdownConn.sendReceivePlist(startSessionReq)
-        let sessionResult = startSessionResp["Result"] as? String
-        if sessionResult != "Success" {
-            let errMsg = startSessionResp["Error"] as? String ?? "未知授权错误"
+        if let errMsg = startSessionResp["Error"] as? String {
             throw NSError(domain: "LockdownInstallationClient", code: 3, userInfo: [NSLocalizedDescriptionKey: "配对授权失败: \(errMsg)"])
+        }
+        let sessionID = startSessionResp["SessionID"] as? String ?? ""
+        let sessionResult = startSessionResp["Result"] as? String
+        if sessionID.isEmpty && sessionResult != "Success" {
+            throw NSError(domain: "LockdownInstallationClient", code: 3, userInfo: [NSLocalizedDescriptionKey: "配对授权失败: 设备未返回 SessionID (\(startSessionResp))"])
         }
         
         let enableSSL = (startSessionResp["EnableSessionSSL"] as? Bool) ?? (startSessionResp["EnableServiceSSL"] as? Bool) ?? true
@@ -600,7 +608,11 @@ final class LockdownConnection: NSObject, StreamDelegate {
         // 等待底层 TCP 三次握手真正完成
         let deadline = Date().addingTimeInterval(4.0)
         while Date() < deadline {
-            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            if Thread.isMainThread {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            } else {
+                Thread.sleep(forTimeInterval: 0.02)
+            }
             if let err = connectionError {
                 close()
                 throw err
@@ -672,7 +684,11 @@ final class LockdownConnection: NSObject, StreamDelegate {
         // 等待 TLS 握手协商完成
         let deadline = Date().addingTimeInterval(3.0)
         while Date() < deadline {
-            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            if Thread.isMainThread {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            } else {
+                Thread.sleep(forTimeInterval: 0.02)
+            }
             if let err = connectionError {
                 throw err
             }
