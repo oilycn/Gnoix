@@ -671,6 +671,7 @@ final class LockdownConnection: NSObject, StreamDelegate {
         
         let sslSettings: [CFString: Any] = [
             kCFStreamSSLValidatesCertificateChain: kCFBooleanFalse as Any,
+            kCFStreamSSLPeerName: kCFNull as Any,
             kCFStreamSSLIsServer: kCFBooleanFalse as Any,
             kCFStreamSSLCertificates: [identity] as CFArray
         ]

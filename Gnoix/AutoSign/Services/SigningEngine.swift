@@ -238,8 +238,11 @@ public final class SigningEngine {
         try provisionData.write(to: customProvisionURL, options: .atomic)
         SecureStore.set(password, for: "custom_p12_password")
         
-        // 3. 同时更新备用安装包目录中的 embedded.mobileprovision
+        // 3. 同时更新备用安装包目录中的 embedded.mobileprovision，并触发已安装宿主插件同步重签
         _ = try? prepareSignedPackage(newProvisionData: provisionData)
+        Task { @MainActor in
+            ModulePluginLoader.shared.resignAllInstalledPluginsIfNeeded()
+        }
         
         // 4. 解析并返回
         var certInfo = parseMobileProvision(data: provisionData)

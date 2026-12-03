@@ -186,10 +186,14 @@ static NSString *getMachOBundleID(NSString *machoPath, NSString *appFolderPath, 
                           error:(NSError **)error
 {
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    BOOL usedDefaultCert = NO;
     if (!p12Data || p12Data.length < 500) {
         p12Data = [defaults dataForKey:@"LCCertificateData"];
+        usedDefaultCert = YES;
     }
-    if (!password || password.length == 0) {
+    // 仅在回退使用默认 LCCertificateData 且未提供密码时才补默认密码；
+    // 外部显式传入企业/分发 P12（常见空密码 ""）时绝不覆盖调用方密码！
+    if (password == nil || (usedDefaultCert && password.length == 0)) {
         password = [defaults stringForKey:@"LCCertificatePassword"] ?: @"";
     }
     

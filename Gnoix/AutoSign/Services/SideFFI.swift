@@ -258,6 +258,8 @@ enum SideFFI {
     static let forgetAppleSession: FnForgetAppleSession = load("si_forget_apple_session")
     
     static let misagentConnect: FnMisagentConnect? = loadIDevice("misagent_connect")
+    static let afcClientConnect: FnMisagentConnect? = loadIDevice("afc_client_connect")
+    static let installationProxyConnect: FnMisagentConnect? = loadIDevice("installation_proxy_connect")
     static let misagentInstall: FnMisagentInstall? = loadIDevice("misagent_install")
     static let misagentRemove: FnMisagentRemove? = loadIDevice("misagent_remove")
     static let misagentCopyAll: FnMisagentCopyAll = loadPreferIDevice("misagent_copy_all")

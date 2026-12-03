@@ -38,6 +38,7 @@ public struct GnoixPluginRecord: Identifiable, Equatable {
     public let entryClass: String
     public let author: String?
     public let details: String?
+    public let updateURL: String?
     public let source: Source
     public let directory: URL
     public var isEnabled: Bool
@@ -46,6 +47,7 @@ public struct GnoixPluginRecord: Identifiable, Equatable {
     public static func == (lhs: GnoixPluginRecord, rhs: GnoixPluginRecord) -> Bool {
         lhs.id == rhs.id &&
         lhs.version == rhs.version &&
+        lhs.updateURL == rhs.updateURL &&
         lhs.source == rhs.source &&
         lhs.isEnabled == rhs.isEnabled &&
         lhs.outcome.description == rhs.outcome.description
@@ -187,6 +189,7 @@ public final class ModulePluginLoader: ObservableObject {
                 entryClass: m.entryClass,
                 author: m.author,
                 details: m.details,
+                updateURL: m.updateURL,
                 source: item.source,
                 directory: item.directory,
                 isEnabled: enabled,
@@ -223,7 +226,8 @@ public final class ModulePluginLoader: ObservableObject {
             entryClass: entry,
             binaryPath: nil,
             author: plist["GnoixPluginAuthor"] as? String,
-            details: plist["GnoixPluginDescription"] as? String
+            details: plist["GnoixPluginDescription"] as? String,
+            updateURL: plist["GnoixPluginUpdateURL"] as? String
         )
     }
 
@@ -282,6 +286,7 @@ public final class ModulePluginLoader: ObservableObject {
                 entryClass: item.manifest.entryClass,
                 author: item.manifest.author,
                 details: item.manifest.details,
+                updateURL: item.manifest.updateURL,
                 source: item.source,
                 directory: item.directory,
                 isEnabled: enabled,
@@ -452,13 +457,72 @@ public final class ModulePluginLoader: ObservableObject {
 
     private static let signStampFilename = ".gnoix_sign_stamp"
 
-    /// 计算当前外部插件的签名指纹（P12 哈希 + 宿主 BundleID + 插件版本 + 主二进制大小）
-    private func computeSigningFingerprint(manifest: GnoixPluginManifest, binaryURL: URL) -> String? {
+    private struct ResolvedSigningCredentials {
+        let p12Data: Data
+        let password: String
+        let provisionPath: String?
+        let label: String
+    }
+
+    /// 智能解析与当前宿主同源的签名凭据：
+    /// 同时兼容「独立导入的企业证书 / 一年分发证书 (CustomCert.p12)」与「7天个人免 JIT 证书 (LCCertificateData)」，
+    /// 并优先挑选与宿主 embedded.mobileprovision Team ID 严格一致的证书，确保非越狱真机 dlopen 稳定通过 AMFI 校验。
+    private func resolvePluginSigningCredentials() -> ResolvedSigningCredentials? {
+        let hostTeamID = SigningEngine.shared.getCurrentAppTeamIdentifier()?.uppercased()
+        var candidates: [(cred: ResolvedSigningCredentials, teamID: String?)] = []
+
+        // 候选 1：用户主动导入的独立定制证书（企业证书 / 一年个人分发证书 / Ad-Hoc 证书）
+        if let custom = SigningEngine.shared.getActiveCustomSigningCredentials(),
+           let data = try? Data(contentsOf: URL(fileURLWithPath: custom.p12Path)),
+           data.count >= 500,
+           ZSignBridge.verifyP12Data(data, password: custom.password) {
+            let info = GnoixContainerManager.getP12CertificateInfo(p12Data: data, password: custom.password)
+            candidates.append((
+                ResolvedSigningCredentials(
+                    p12Data: data,
+                    password: custom.password,
+                    provisionPath: custom.provisionPath,
+                    label: "独立分发/企业证书"
+                ),
+                info.teamId?.uppercased()
+            ))
+        }
+
+        // 候选 2：沙盒容器免 JIT 证书（个人 Apple ID 7天签或单独导入容器的 P12）
         let ud = UserDefaults.standard
-        guard let p12Data = ud.data(forKey: UDKey.Container.certificateData), p12Data.count >= 500 else {
+        if let jitData = ud.data(forKey: UDKey.Container.certificateData), jitData.count >= 500 {
+            let storedPass = GnoixContainerManager.loadJITLessCertificatePassword()
+            let passCandidates: [String] = storedPass.isEmpty ? ["", "password"] : [storedPass, "", "password"]
+            if let validPass = passCandidates.first(where: { ZSignBridge.verifyP12Data(jitData, password: $0) }) {
+                let info = GnoixContainerManager.getP12CertificateInfo(p12Data: jitData, password: validPass)
+                candidates.append((
+                    ResolvedSigningCredentials(
+                        p12Data: jitData,
+                        password: validPass,
+                        provisionPath: GnoixContainerManager.shared.getEffectiveContainerProvisionPath(),
+                        label: "容器免 JIT 证书"
+                    ),
+                    info.teamId?.uppercased()
+                ))
+            }
+        }
+
+        guard !candidates.isEmpty else { return nil }
+
+        // 优先命中与宿主真实 Team ID 完全一致的证书（避免 7 天证书与一年分发/企业证书混用）
+        if let hostTeamID, !hostTeamID.isEmpty,
+           let matched = candidates.first(where: { $0.teamID == hostTeamID }) {
+            return matched.cred
+        }
+        return candidates[0].cred
+    }
+
+    /// 计算当前外部插件的签名指纹（实际选中的 P12 哈希 + 宿主 BundleID + 插件版本 + 主二进制大小）
+    private func computeSigningFingerprint(manifest: GnoixPluginManifest, binaryURL: URL) -> String? {
+        guard let cred = resolvePluginSigningCredentials() else {
             return nil
         }
-        let certHash = SHA256.hash(data: p12Data).compactMap { String(format: "%02x", $0) }.joined()
+        let certHash = SHA256.hash(data: cred.p12Data).compactMap { String(format: "%02x", $0) }.joined()
         let hostBundleId = Bundle.main.bundleIdentifier ?? "cn.oily.gnoix"
         let fileSize = (try? FileManager.default.attributesOfItem(atPath: binaryURL.path)[.size] as? NSNumber)?.int64Value ?? 0
         return "\(certHash)|\(hostBundleId)|\(manifest.id)|\(manifest.version)|\(fileSize)"
@@ -482,28 +546,35 @@ public final class ModulePluginLoader: ObservableObject {
     }
 
     private func resignIfPossible(directory: URL, manifest: GnoixPluginManifest? = nil, binaryURL: URL? = nil) -> Bool {
-        let ud = UserDefaults.standard
-        guard let p12Data = ud.data(forKey: UDKey.Container.certificateData), p12Data.count >= 500 else {
+        guard let cred = resolvePluginSigningCredentials() else {
             return false
         }
-        let password = ud.string(forKey: UDKey.Container.certificatePassword) ?? "password"
         let hostBundleId = Bundle.main.bundleIdentifier ?? "cn.oily.gnoix"
-        let provisionPath = GnoixContainerManager.shared.getEffectiveContainerProvisionPath()
         do {
             try ZSignBridge.signContainerMachOFiles(
                 directory.path,
-                p12Data: p12Data,
-                password: password,
-                provisionPath: provisionPath,
+                p12Data: cred.p12Data,
+                password: cred.password,
+                provisionPath: cred.provisionPath,
                 bundleId: hostBundleId
             )
             if let manifest, let binaryURL {
                 writeSignatureStamp(directory: directory, manifest: manifest, binaryURL: binaryURL)
             }
+            log("已使用[\(cred.label)]完成插件递归重签：\(directory.lastPathComponent)", level: .info)
             return true
         } catch {
-            log("重签失败：\(error.localizedDescription)", level: .error)
+            log("使用[\(cred.label)]重签失败：\(error.localizedDescription)", level: .error)
             return false
+        }
+    }
+
+    /// 当用户新导入/更换企业证书或一年分发证书后，立即用新证书重签全部已安装的外部插件
+    public func resignAllInstalledPluginsIfNeeded() {
+        let discovered = discover().filter { $0.source == .installed }
+        for item in discovered {
+            let binaryURL = locateBinary(manifest: item.manifest, directory: item.directory)
+            _ = resignIfPossible(directory: item.directory, manifest: item.manifest, binaryURL: binaryURL)
         }
     }
 

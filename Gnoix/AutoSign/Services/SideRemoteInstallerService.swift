@@ -875,62 +875,99 @@ public final class SideRemoteInstallerService {
         AutoSignManager.log(">>> [桌面安装] 目标应用 Bundle ID: \(bundleID)")
         
         // 3. 建立或复用持久 RSD 隧道与 AFC 传输通道；
-        //    若当前系统为 iOS 16 ~ 17.3（无 CoreDeviceProxy / RSD）或配对文件仅含传统 Lockdown 凭证，自动降级至原生 Lockdown 62078 通道完成安装
-        let afc: OpaquePointer
+        //    若当前系统为 iOS 16 ~ 17.3（无 CoreDeviceProxy / RSD）或配对文件仅含传统 Lockdown 凭证，
+        //    优先使用开源 IDevice.framework 原生 Lockdown 62078（Rust TLS，彻底绕过苹果 CFStream -9807 证书链拦截），
+        //    仅在 IDevice 原生 Lockdown 不可用时再退回纯 Swift LockdownInstallationClient。
+        var afcHandle: OpaquePointer? = nil
+        var lockdownProvider: OpaquePointer? = nil
+        var useLockdownProvider = false
+        defer {
+            if let afcHandle {
+                SideFFI.clientFree(afcHandle)
+            }
+            if let lockdownProvider {
+                SideFFI.ideviceProviderFree(lockdownProvider)
+            }
+        }
+
         do {
             guard pairingFile.hasRemotePairingCredentials else {
-                throw fail("配对文件仅包含传统 Lockdown 凭证，直接切换至 Lockdown 62078 安装通道")
+                throw fail("配对文件仅包含传统 Lockdown 凭证，直接切换至原生 Lockdown 62078 通道")
             }
             onProgress("正在连接 iOS 17 RSD 隧道 (RemotePairing)...", 0.15)
             AutoSignManager.log(">>> [桌面安装] 正在建立或复用 RemotePairing RSD 隧道...")
-            afc = try await connectAfcWithPersistenceAndGlitchSupport(pairing: pairingFile, onProgress: onProgress)
+            afcHandle = try await connectAfcWithPersistenceAndGlitchSupport(pairing: pairingFile, onProgress: onProgress)
+            guard self.adapter != nil, self.handshake != nil else {
+                throw fail("设备未连接")
+            }
+            AutoSignManager.log(">>> [桌面安装] ✅ RSD 隧道与 AFC 传输通道已就绪")
+            NSLog("[SideRemoteInstaller] RSD AFC 客户端连接成功！")
         } catch let rsdError {
             guard pairingFile.hasLockdownCredentials else {
                 throw rsdError
             }
-            NSLog("[SideRemoteInstaller] ⚡️ RSD 安装通道未就绪 (%@)，自动降级至原生 Lockdown 62078 安装通道...", rsdError.localizedDescription)
-            AutoSignManager.log(">>> [桌面安装] RSD 通道未就绪，自动降级至 Lockdown 62078 (兼容 iOS 16 ~ 17.3)...")
-            onProgress("正在切换至 Lockdown 62078 兼容安装通道...", 0.18)
-            do {
-                try await LockdownInstallationClient.shared.installSignedApp(
-                    packageURL: finalIPAURL,
-                    bundleID: bundleID,
-                    pairingFile: pairingFile
-                ) { state in
-                    switch state {
-                    case .discoveringEndpoint:
-                        onProgress("正在探测本地 Lockdown 62078 通道...", 0.20)
-                    case .connectingLockdown(let host):
-                        onProgress("正在连接 Lockdown (\(host):62078)...", 0.24)
-                    case .authenticating:
-                        onProgress("正在进行 Lockdown 双向 TLS 认证...", 0.28)
-                    case .uploadingPackage(let p):
-                        onProgress("正在通过 AFC 上传安装包 (\(Int(p * 100))%)...", 0.30 + p * 0.40)
-                    case .installing(let status, let p):
-                        onProgress("系统安装中: \(status) (\(Int(p * 100))%)...", 0.70 + p * 0.30)
-                    case .completed:
-                        onProgress("安装完成", 1.0)
-                    case .idle, .failed:
-                        break
+            NSLog("[SideRemoteInstaller] ⚡️ RSD 安装通道未就绪 (%@)，切换至 IDevice 原生 Lockdown 62078 通道...", rsdError.localizedDescription)
+            AutoSignManager.log(">>> [桌面安装] 切换至 IDevice 原生 Lockdown 62078 通道 (兼容 iOS 16 ~ 17.3)...")
+            onProgress("正在连接原生 Lockdown 62078 通道...", 0.16)
+
+            if let afcConnectFn = SideFFI.afcClientConnect, SideFFI.installationProxyConnect != nil {
+                do {
+                    let provider = try createLockdownProvider(pairing: pairingFile)
+                    lockdownProvider = provider
+                    var lockdownAfc: OpaquePointer?
+                    try check(afcConnectFn(provider, &lockdownAfc), "Lockdown 62078 AFC 连接失败")
+                    guard let validAfc = lockdownAfc else {
+                        throw fail("Lockdown 62078 AFC 客户端为空")
+                    }
+                    afcHandle = validAfc
+                    useLockdownProvider = true
+                    AutoSignManager.log(">>> [桌面安装] ✅ IDevice 原生 Lockdown 62078 与 AFC 传输通道已就绪")
+                    NSLog("[SideRemoteInstaller] ✅ IDevice 原生 Lockdown 62078 AFC 连接成功！")
+                } catch let nativeLockdownError {
+                    NSLog("[SideRemoteInstaller] ⚠️ IDevice 原生 Lockdown 62078 连接失败: %@，尝试纯 Swift Lockdown 兜底...", nativeLockdownError.localizedDescription)
+                    if let p = lockdownProvider {
+                        SideFFI.ideviceProviderFree(p)
+                        lockdownProvider = nil
+                    }
+                    do {
+                        try await LockdownInstallationClient.shared.installSignedApp(
+                            packageURL: finalIPAURL,
+                            bundleID: bundleID,
+                            pairingFile: pairingFile
+                        ) { state in
+                            switch state {
+                            case .discoveringEndpoint:
+                                onProgress("正在探测本地 Lockdown 62078 通道...", 0.20)
+                            case .connectingLockdown(let host):
+                                onProgress("正在连接 Lockdown (\(host):62078)...", 0.24)
+                            case .authenticating:
+                                onProgress("正在进行 Lockdown 双向 TLS 认证...", 0.28)
+                            case .uploadingPackage(let p):
+                                onProgress("正在通过 AFC 上传安装包 (\(Int(p * 100))%)...", 0.30 + p * 0.40)
+                            case .installing(let status, let p):
+                                onProgress("系统安装中: \(status) (\(Int(p * 100))%)...", 0.70 + p * 0.30)
+                            case .completed:
+                                onProgress("安装完成", 1.0)
+                            case .idle, .failed:
+                                break
+                            }
+                        }
+                        AutoSignManager.log(">>> [桌面安装] 🎉 已通过纯 Swift Lockdown 62078 兜底通道完成安装！")
+                        return
+                    } catch {
+                        if !pairingFile.hasRemotePairingCredentials {
+                            throw nativeLockdownError
+                        }
+                        throw fail("\(rsdError.localizedDescription)\n（原生 Lockdown 62078 降级亦未通过：\(nativeLockdownError.localizedDescription)）")
                     }
                 }
-                AutoSignManager.log(">>> [桌面安装] 🎉 已通过 Lockdown 62078 兼容通道完成安装！")
-                return
-            } catch let lockdownError {
-                NSLog("[SideRemoteInstaller] Lockdown 62078 降级安装失败: %@", lockdownError.localizedDescription)
-                if !pairingFile.hasRemotePairingCredentials {
-                    throw lockdownError
-                }
-                throw fail("\(rsdError.localizedDescription)\n（已尝试 Lockdown 62078 降级通道亦未通过：\(lockdownError.localizedDescription)）")
+            } else {
+                throw rsdError
             }
         }
-        guard let adapter = self.adapter, let handshake = self.handshake else {
-            SideFFI.clientFree(afc)
-            throw fail("设备未连接")
+        guard let afc = afcHandle else {
+            throw fail("AFC 传输通道未就绪")
         }
-        defer { SideFFI.clientFree(afc) }
-        AutoSignManager.log(">>> [桌面安装] ✅ RSD 隧道与 AFC 传输通道已就绪")
-        NSLog("[SideRemoteInstaller] RSD AFC 客户端连接成功！")
         
         // 确保 PublicStaging 目录存在 (注意：AFC jail 相对路径绝无前导斜杠)
         // 使用固定文件名覆盖写入，避免多次安装/续签在 /PublicStaging 持续堆积 50MB+ 历史临时包
@@ -1034,12 +1071,30 @@ public final class SideRemoteInstallerService {
             Unmanaged<ProgressBox>.fromOpaque(contextPtr).release()
         }
         
+        let rsdAdapter = self.adapter
+        let rsdHandshake = self.handshake
+        let capturedLockdownProvider = lockdownProvider
+        let capturedUseLockdown = useLockdownProvider
         let installErr: UnsafeMutablePointer<IdeviceFfiError>? = await withCheckedContinuation { continuation in
             let ipaPath = remoteIPAFileName
             DispatchQueue.global(qos: .userInitiated).async {
-                NSLog("[SideRemoteInstaller] 正在专用后台线程连接 installation_proxy...")
+                NSLog("[SideRemoteInstaller] 正在专用后台线程连接 installation_proxy (Lockdown模式=%d)...", capturedUseLockdown ? 1 : 0)
                 var ip: OpaquePointer?
-                let connErr = SideFFI.installationProxyConnectRsd(adapter, handshake, &ip)
+                let connErr: UnsafeMutablePointer<IdeviceFfiError>?
+                if capturedUseLockdown {
+                    if let provider = capturedLockdownProvider, let connectFn = SideFFI.installationProxyConnect {
+                        connErr = connectFn(provider, &ip)
+                    } else {
+                        continuation.resume(returning: nil)
+                        return
+                    }
+                } else {
+                    guard let adapter = rsdAdapter, let handshake = rsdHandshake else {
+                        continuation.resume(returning: nil)
+                        return
+                    }
+                    connErr = SideFFI.installationProxyConnectRsd(adapter, handshake, &ip)
+                }
                 if let connErr = connErr {
                     continuation.resume(returning: connErr)
                     return

@@ -2,7 +2,7 @@
 //  PluginManagementView.swift
 //  Gnoix
 //
-//  Gnoix 插件管理界面：导入任意 .gnoixplugin / .zip / .framework、查看加载状态、启用/禁用与卸载。
+//  Gnoix 插件管理界面：导入 .gnoixplugin / .zip / .framework、检查并自更新、启用/禁用与卸载。
 //
 
 import SwiftUI
@@ -11,72 +11,129 @@ import GnoixPluginKit
 
 struct PluginManagementView: View {
     @ObservedObject private var loader = ModulePluginLoader.shared
+    @ObservedObject private var updater = PluginUpdateService.shared
     @State private var alertTitle: String = "提示"
     @State private var alertMessage: String = ""
     @State private var showingAlert: Bool = false
     @State private var isImporting: Bool = false
+    @State private var isUpdatingAll: Bool = false
     @State private var pendingDeletePlugin: GnoixPluginRecord?
 
     var body: some View {
         List {
+            if updater.availableUpdateCount > 0 {
+                Section {
+                    HStack(spacing: 12) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(
+                                    LinearGradient(
+                                        colors: [Color.blue, Color.cyan],
+                                        startPoint: .topLeading,
+                                        endPoint: .bottomTrailing
+                                    )
+                                )
+                                .frame(width: 36, height: 36)
+                            Image(systemName: "arrow.down.circle.fill")
+                                .font(.system(size: 18, weight: .semibold))
+                                .foregroundColor(.white)
+                        }
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("发现 \(updater.availableUpdateCount) 个插件可更新")
+                                .font(.system(size: 14.5, weight: .semibold))
+                            Text("校验通过后将自动同源重签并覆盖安装")
+                                .font(.system(size: 11.5))
+                                .foregroundColor(.secondary)
+                        }
+                        Spacer()
+                        Button {
+                            updateAllPlugins()
+                        } label: {
+                            if isUpdatingAll {
+                                ProgressView()
+                                    .controlSize(.small)
+                            } else {
+                                Text("全部更新")
+                                    .font(.system(size: 12.5, weight: .semibold))
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(isUpdatingAll)
+                    }
+                    .padding(.vertical, 3)
+                }
+            }
+
             if loader.needsRestartToApplyChanges {
                 Section {
                     HStack(spacing: 12) {
                         Image(systemName: "arrow.clockwise.circle.fill")
-                            .font(.system(size: 22))
+                            .font(.system(size: 20))
                             .foregroundColor(.orange)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("Gnoix 插件变更已保存")
+                            Text("插件变更已保存")
                                 .font(.system(size: 14, weight: .semibold))
-                            Text("请彻底退出并重新打开 Gnoix，以生效新的插件状态。")
-                                .font(.system(size: 12))
+                            Text("彻底退出并重新打开 Gnoix 后生效")
+                                .font(.system(size: 11.5))
                                 .foregroundColor(.secondary)
                         }
                     }
-                    .padding(.vertical, 4)
+                    .padding(.vertical, 2)
                 }
             }
 
             Section {
                 HStack(spacing: 12) {
                     ZStack {
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(Color.blue.opacity(0.14))
-                            .frame(width: 40, height: 40)
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .fill(
+                                LinearGradient(
+                                    colors: [Color.blue.opacity(0.9), Color.indigo.opacity(0.85)],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                )
+                            )
+                            .frame(width: 42, height: 42)
                         Image(systemName: "puzzlepiece.extension.fill")
-                            .font(.system(size: 18, weight: .semibold))
-                            .foregroundColor(.blue)
+                            .font(.system(size: 19, weight: .semibold))
+                            .foregroundColor(.white)
                     }
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("已启用 \(loader.enabledLoadedCount) / \(loader.records.count) 个 Gnoix 插件")
-                            .font(.system(size: 15, weight: .semibold))
-                        Text("宿主功能插件 · 契约版本 API v\(ModulePluginLoader.apiVersion)")
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("已启用 \(loader.enabledLoadedCount) / \(loader.records.count) 个插件")
+                            .font(.system(size: 15.5, weight: .semibold))
+                        Text("宿主运行时插件 · API v\(ModulePluginLoader.apiVersion)")
                             .font(.system(size: 12))
                             .foregroundColor(.secondary)
                     }
                     Spacer()
                 }
-                .padding(.vertical, 2)
+                .padding(.vertical, 3)
 
                 Button {
                     pickAndInstallPlugin()
                 } label: {
                     HStack(spacing: 12) {
                         Image(systemName: "plus.circle.fill")
-                            .font(.system(size: 18))
+                            .font(.system(size: 19))
                             .foregroundColor(.blue)
-                        Text(isImporting ? "正在导入插件..." : "导入 Gnoix 插件 (.gnoixplugin / .zip)")
+                        Text(isImporting ? "正在导入插件..." : "导入插件 (.gnoixplugin / .zip)")
                             .font(.system(size: 15, weight: .medium))
                             .foregroundColor(.primary)
                         Spacer()
                         if isImporting {
                             ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(Color(UIColor.tertiaryLabel))
                         }
                     }
                 }
                 .disabled(isImporting)
             } footer: {
-                Text("Gnoix 插件用于扩展宿主自身（新增底部 Tab、设置项与播放能力），导入后需重启 Gnoix 生效。\n注入到沙盒应用里的 .dylib / .deb 是「沙盒插件」，请到「容器/自签 → 沙盒设置 → 公共沙盒插件库」或应用详情中管理，两者互不通用。")
+                Text("Gnoix 插件用于扩展宿主自身，导入或更新后需重启生效。沙盒应用注入的 .dylib / .deb 请在「容器/自签 → 沙盒设置」中管理。")
                     .font(.system(size: 11.5))
             }
 
@@ -85,16 +142,16 @@ struct PluginManagementView: View {
                     VStack(spacing: 10) {
                         Image(systemName: "shippingbox")
                             .font(.system(size: 32))
-                            .foregroundColor(.secondary.opacity(0.7))
+                            .foregroundColor(.secondary.opacity(0.65))
                         Text("尚未安装 Gnoix 插件")
                             .font(.system(size: 15, weight: .semibold))
-                        Text("宿主仅保留自签与容器沙盒核心，未安装任何宿主功能插件。点击上方按钮即可按需导入。")
+                        Text("宿主保持纯净微内核运行，点击上方即可按需导入。")
                             .font(.system(size: 12.5))
                             .foregroundColor(.secondary)
                             .multilineTextAlignment(.center)
                     }
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 24)
+                    .padding(.vertical, 26)
                 } else {
                     ForEach(loader.records) { record in
                         pluginRow(record)
@@ -110,14 +167,36 @@ struct PluginManagementView: View {
                     }
                 }
             } header: {
-                Text("已安装的 Gnoix 插件")
+                Text("已安装插件")
             }
         }
         .listStyle(.insetGrouped)
         .navigationTitle("Gnoix 插件")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .navigationBarTrailing) {
+                Button {
+                    Task {
+                        await updater.checkAllInstalledPlugins(force: true)
+                    }
+                } label: {
+                    if updater.isChecking {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Image(systemName: "arrow.triangle.2.circlepath")
+                            .font(.system(size: 15, weight: .medium))
+                    }
+                }
+                .accessibilityLabel("检查插件更新")
+                .disabled(updater.isChecking || isUpdatingAll)
+            }
+        }
         .onAppear {
             loader.refreshDiscoveredRecords()
+        }
+        .task {
+            await updater.checkAllInstalledPlugins(force: false)
         }
         .alert(alertTitle, isPresented: $showingAlert) {
             Button("确定", role: .cancel) {}
@@ -148,36 +227,55 @@ struct PluginManagementView: View {
         }
     }
 
+    // MARK: - 插件行（精简 2 行高颜值卡片）
+
     @ViewBuilder
     private func pluginRow(_ record: GnoixPluginRecord) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 10) {
-                Circle()
-                    .fill(statusColor(for: record))
-                    .frame(width: 8, height: 8)
+        let candidate = updater.updateCandidate(for: record.id)
+        let state = updater.installState(for: record.id)
 
-                VStack(alignment: .leading, spacing: 2) {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 12) {
+                pluginIconBadge(for: record)
+
+                // 核心 2 行信息：第 1 行「名称 + 版本胶囊」，第 2 行「简洁副标题 / 异常状态」
+                VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
                         Text(record.name)
-                            .font(.system(size: 15, weight: .semibold))
-                        Text("v\(record.version)")
-                            .font(.system(size: 11, weight: .medium, design: .monospaced))
-                            .foregroundColor(.secondary)
-                        Text(record.source.label)
-                            .font(.system(size: 10, weight: .semibold))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(record.source == .installed ? Color.blue.opacity(0.12) : Color.secondary.opacity(0.12))
-                            .foregroundColor(record.source == .installed ? .blue : .secondary)
-                            .clipShape(Capsule())
+                            .font(.system(size: 15.5, weight: .semibold))
+                            .foregroundColor(record.isEnabled ? .primary : .secondary)
+                            .lineLimit(1)
+
+                        if let candidate {
+                            Text("v\(record.version) → v\(candidate.latestVersion)")
+                                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(candidate.isAPICompatible ? Color.green.opacity(0.14) : Color.orange.opacity(0.14))
+                                .foregroundColor(candidate.isAPICompatible ? .green : .orange)
+                                .clipShape(Capsule())
+                        } else {
+                            Text("v\(record.version)")
+                                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color(UIColor.tertiarySystemFill))
+                                .foregroundColor(.secondary)
+                                .clipShape(Capsule())
+                        }
                     }
 
-                    Text("ID: \(record.id) · API v\(record.apiVersion)")
-                        .font(.system(size: 11.5, design: .monospaced))
-                        .foregroundColor(.secondary)
+                    Text(compactSubtitle(for: record, state: state))
+                        .font(.system(size: 12))
+                        .foregroundColor(compactSubtitleColor(for: record, state: state))
+                        .lineLimit(1)
                 }
 
-                Spacer()
+                Spacer(minLength: 6)
+
+                if let candidate {
+                    updateActionControl(pluginID: record.id, candidate: candidate, state: state)
+                }
 
                 Toggle("", isOn: Binding(
                     get: { record.isEnabled },
@@ -186,32 +284,168 @@ struct PluginManagementView: View {
                 .labelsHidden()
             }
 
-            if let details = record.details, !details.isEmpty {
-                Text(details)
-                    .font(.system(size: 12))
+            if let candidate, let changelog = candidate.changelog, !changelog.isEmpty {
+                Text(changelog)
+                    .font(.system(size: 11.5))
                     .foregroundColor(.secondary)
+                    .lineLimit(2)
+                    .padding(.leading, 50)
             }
-
-            Text(statusDescription(for: record))
-                .font(.system(size: 11.5))
-                .foregroundColor(statusColor(for: record))
-                .lineLimit(3)
         }
         .padding(.vertical, 4)
     }
 
-    /// 禁用态不能沿用 outcome 的“已加载”描述，否则开关与文案自相矛盾
-    private func statusDescription(for record: GnoixPluginRecord) -> String {
-        guard !record.isEnabled else { return record.outcome.description }
-        return record.outcome.isLoaded ? "⏸ 已禁用 · 重启 Gnoix 后卸载" : "⏸ 已禁用 · 重启 Gnoix 后仍不加载"
+    @ViewBuilder
+    private func pluginIconBadge(for record: GnoixPluginRecord) -> some View {
+        let style = pluginVisualStyle(for: record.id)
+        ZStack(alignment: .bottomTrailing) {
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(
+                    LinearGradient(
+                        colors: record.isEnabled ? style.colors : [Color.gray.opacity(0.35), Color.gray.opacity(0.25)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+                .frame(width: 38, height: 38)
+                .overlay(
+                    Image(systemName: style.symbol)
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundColor(.white)
+                )
+
+            Circle()
+                .fill(statusColor(for: record))
+                .frame(width: 10, height: 10)
+                .overlay(
+                    Circle()
+                        .stroke(Color(UIColor.secondarySystemGroupedBackground), lineWidth: 1.8)
+                )
+                .offset(x: 2, y: 2)
+        }
+    }
+
+    private func pluginVisualStyle(for id: String) -> (symbol: String, colors: [Color]) {
+        switch id.lowercased() {
+        case "video":
+            return ("play.tv.fill", [.blue, .cyan])
+        case "novel", "bookshelf":
+            return ("book.fill", [.orange, .pink])
+        case "music":
+            return ("music.note", [.pink, .purple])
+        case "reloc", "location":
+            return ("location.fill", [.green, .teal])
+        case "hongguo":
+            return ("film.stack.fill", [.red, .orange])
+        default:
+            return ("puzzlepiece.extension.fill", [.indigo, .blue])
+        }
+    }
+
+    /// 紧凑第 2 行副标题：仅呈现关键元信息或异常/更新态，彻底告别多余的底部状态行
+    private func compactSubtitle(for record: GnoixPluginRecord, state: PluginUpdateInstallState) -> String {
+        switch state {
+        case .completed(let ver):
+            return "已更新至 v\(ver) · 重启生效"
+        case .failed(let msg):
+            return "更新失败：\(msg)"
+        default:
+            break
+        }
+
+        if !record.isEnabled {
+            return "\(record.id) · 已禁用（重启生效）"
+        }
+        switch record.outcome {
+        case .loaded:
+            return "\(record.id) · API v\(record.apiVersion)"
+        case .skipped(let reason):
+            return "\(record.id) · \(reason)"
+        case .failed(let reason):
+            return "加载失败：\(reason)"
+        }
+    }
+
+    private func compactSubtitleColor(for record: GnoixPluginRecord, state: PluginUpdateInstallState) -> Color {
+        switch state {
+        case .completed:
+            return .green
+        case .failed:
+            return .red
+        default:
+            break
+        }
+        if !record.isEnabled { return .secondary }
+        switch record.outcome {
+        case .loaded: return .secondary
+        case .skipped: return .orange
+        case .failed: return .red
+        }
     }
 
     private func statusColor(for record: GnoixPluginRecord) -> Color {
-        if !record.isEnabled { return .secondary }
+        if !record.isEnabled { return .gray }
         switch record.outcome {
         case .loaded: return .green
         case .skipped: return .orange
         case .failed: return .red
+        }
+    }
+
+    @ViewBuilder
+    private func updateActionControl(
+        pluginID: String,
+        candidate: PluginUpdateCandidate,
+        state: PluginUpdateInstallState
+    ) -> some View {
+        switch state {
+        case .downloading(let progress):
+            HStack(spacing: 4) {
+                ProgressView()
+                    .controlSize(.mini)
+                Text("\(Int(progress * 100))%")
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .foregroundColor(.blue)
+            }
+        case .verifying, .installing:
+            ProgressView()
+                .controlSize(.mini)
+        default:
+            Button {
+                updateSinglePlugin(id: pluginID)
+            } label: {
+                Text("更新")
+                    .font(.system(size: 12, weight: .semibold))
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.mini)
+            .disabled(!candidate.isAPICompatible || isUpdatingAll)
+        }
+    }
+
+    private func updateSinglePlugin(id: String) {
+        Task { @MainActor in
+            do {
+                let manifest = try await updater.installUpdate(for: id)
+                alertTitle = "插件更新完成"
+                alertMessage = "「\(manifest.name)」已更新至 v\(manifest.version) 并完成同源重签。\n请彻底退出并重新打开 Gnoix 生效。"
+                showingAlert = true
+            } catch {
+                alertTitle = "插件更新失败"
+                alertMessage = error.localizedDescription
+                showingAlert = true
+            }
+        }
+    }
+
+    private func updateAllPlugins() {
+        isUpdatingAll = true
+        Task { @MainActor in
+            defer { isUpdatingAll = false }
+            let result = await updater.installAllAvailableUpdates()
+            alertTitle = result.failed == 0 ? "全部插件已更新" : "部分插件更新完成"
+            alertMessage = "成功更新 \(result.succeeded) 个插件" + (result.failed > 0 ? "，失败 \(result.failed) 个。" : "。\n请彻底退出并重新打开 Gnoix 生效。")
+            showingAlert = true
         }
     }
 

@@ -24,6 +24,8 @@ public struct GnoixPluginManifest: Codable, Identifiable, Equatable {
     /// 作者/说明（可选）
     public let author: String?
     public let details: String?
+    /// 插件自更新地址（可选，HTTPS）：支持聚合索引 JSON、单插件元数据 JSON 或 GitHub Releases API
+    public let updateURL: String?
 
     public init(
         id: String,
@@ -33,7 +35,8 @@ public struct GnoixPluginManifest: Codable, Identifiable, Equatable {
         entryClass: String,
         binaryPath: String? = nil,
         author: String? = nil,
-        details: String? = nil
+        details: String? = nil,
+        updateURL: String? = nil
     ) {
         self.id = id
         self.name = name
@@ -43,9 +46,10 @@ public struct GnoixPluginManifest: Codable, Identifiable, Equatable {
         self.binaryPath = binaryPath
         self.author = author
         self.details = details
+        self.updateURL = updateURL
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, name, version, apiVersion, entryClass, binaryPath, author, details
+        case id, name, version, apiVersion, entryClass, binaryPath, author, details, updateURL
     }
 }
