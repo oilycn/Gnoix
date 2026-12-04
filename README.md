@@ -66,6 +66,7 @@ open Gnoix.xcworkspace
 - [`QUICKSTART.md`](./QUICKSTART.md) — 快速上手与本地调试
 - [`docs/BUILD.md`](./docs/BUILD.md) — 完整构建说明与工程约定
 - [`DEPENDENCIES.md`](./DEPENDENCIES.md) — 依赖与预编译二进制对应源码清单
+- [`SECURITY.md`](./SECURITY.md) — 漏洞报告渠道、密钥与凭据处理约定
 - [`Anisette服务简便搭建.md`](./Anisette服务简便搭建.md) — 自建 Anisette V3 服务指南
 - [`Gnoix视频源开发指南与技术说明文档.md`](./Gnoix视频源开发指南与技术说明文档.md) — 视频源与扩展开发说明
 

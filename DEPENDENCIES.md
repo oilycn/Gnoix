@@ -24,3 +24,18 @@ Installed via `pod install`:
 ## 3. Private Keys & Certificates Policy
 
 No `.p12`, `.p8`, `.key`, or `.mobileprovision` private credential files are shipped in the open-source repository. Local OTA/loopback TLS certificates (if used for local HTTPS manifest serving) must be generated locally by the builder or provided at runtime.
+
+The host does not ship third-party content decryption keys. `AutoDecryptImageProcessor` exposes a runtime `registerKey` hook, and `.gnoixplugin` modules are responsible for registering any key they are authorized to use.
+
+## 4. LGPL-2.1 Compliance (`libimobiledevice`)
+
+`Frameworks/libimobiledevice.xcframework` is statically linked under LGPL-2.1. To keep the library relinkable:
+
+- The unmodified upstream source is available at https://github.com/libimobiledevice/libimobiledevice. The shipped `arm64` slice is cross-compiled from that source with the upstream `configure`/`make` flow (see the upstream README); no Gnoix-specific patches are applied.
+- If you distribute a modified version of the library, publish the modified source and the object files/build artifacts needed to relink it.
+- The library is used unmodified in official builds; no Gnoix-specific patches are applied.
+
+## 5. Prebuilt Binary Signatures
+
+Some prebuilt artifacts may carry the upstream maintainer's code signature (for example, `OpenSSL.framework` built by a third party). Apache-2.0 and the other upstream licenses permit redistribution, but the signature does **not** imply endorsement by that maintainer. The release pipeline re-signs every embedded framework and dylib ad-hoc before packaging the IPA.
+

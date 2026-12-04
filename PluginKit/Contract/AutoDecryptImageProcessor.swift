@@ -26,14 +26,8 @@ public struct AutoDecryptImageProcessor: ImageProcessor {
     
     private static let lock = NSLock()
     
-    /// 已注册的 AES 密钥对列表 (初始内置黄果短剧等知名源的 AES 密钥)
-    private static var _registeredKeys: [AESKeyIVPair] = [
-        // 黄果短剧 AES-128-CBC 密钥: AES_KEY="f5d965df75336270", AES_IV="97b60394abc2fbe1"
-        AESKeyIVPair(
-            key: Data("f5d965df75336270".utf8),
-            iv: Data("97b60394abc2fbe1".utf8)
-        )
-    ]
+    /// 已注册的 AES 密钥对列表（开源构建不内置任何第三方密钥，由插件在运行时通过 registerKey 注册）
+    private static var _registeredKeys: [AESKeyIVPair] = []
     
     public static var registeredKeys: [AESKeyIVPair] {
         lock.lock()

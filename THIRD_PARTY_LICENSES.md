@@ -16,7 +16,7 @@ Gnoix is built on top of several outstanding open-source projects. We gratefully
 | **Kingfisher** | Asynchronous image downloading & caching | MIT | https://github.com/onevcat/Kingfisher |
 | **ZIPFoundation** | Pure-Swift ZIP archive creation & extraction | MIT | https://github.com/weichsel/ZIPFoundation |
 | **GnoixPluginKit SDK** (`PluginKit/`) | Public plugin ABI, contracts & entry-point protocols | MIT | This repository (`PluginKit/LICENSE`) |
-| **lvguo-core** (`HongGuoPlugin/Vendor/lvguo`) | 红果本地分集、取流、CENC 解密与本地媒体服务 | GNU GPL-3.0 | https://github.com/Amor5207/lvguo-core |
+| **lvguo-core** (`HongGuoPlugin/Vendor/lvguo`) | 红果独立插件的本地分集、取流与本地媒体服务（不包含在开源宿主与官方 IPA 中） | GNU GPL-3.0 | https://github.com/Amor5207/lvguo-core |
 
 ## License Summary
 

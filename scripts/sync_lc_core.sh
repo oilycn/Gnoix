@@ -4,7 +4,8 @@
 #  一键拉取官方 LiveContainer 最新源码、编译核心沙盒内核并同步至 Gnoix/Frameworks/
 #
 #  用法:
-#    ./scripts/sync_lc_core.sh          # 拉取最新官方 LC 并编译同步
+#    ./scripts/sync_lc_core.sh          # 默认检出 LC_CORE_VERSION.txt 记录的提交并编译（保证二进制与源码一致）
+#    ./scripts/sync_lc_core.sh --latest # 拉取官方最新提交并编译
 #    ./scripts/sync_lc_core.sh --local  # 跳过 git pull，直接用本地 Vendor/LiveContainer 重新编译同步
 #
 
@@ -18,9 +19,11 @@ DERIVED_DATA="/tmp/LC_Core_DerivedData"
 FRAMEWORKS_DIR="$PROJECT_ROOT/Frameworks"
 
 SKIP_PULL=0
-if [[ "${1:-}" == "--local" ]]; then
-    SKIP_PULL=1
-fi
+USE_LATEST=0
+case "${1:-}" in
+    --local) SKIP_PULL=1 ;;
+    --latest) USE_LATEST=1 ;;
+esac
 
 echo "=========================================="
 echo "🔄 Gnoix ⇄ LiveContainer 官方内核一键同步"
@@ -32,14 +35,39 @@ mkdir -p "$PROJECT_ROOT/Vendor" "$FRAMEWORKS_DIR"
 if [[ ! -d "$LC_DIR/.git" ]]; then
     echo "📥 [1/4] 首次克隆官方 LiveContainer 仓库..."
     git clone --depth 1 "$LC_REPO" "$LC_DIR"
-elif [[ "$SKIP_PULL" -eq 0 ]]; then
-    echo "📥 [1/4] 正在拉取官方 LiveContainer 最新提交..."
-    git -C "$LC_DIR" pull --ff-only || {
-        echo "⚠️ ff-only 失败，重置至上游默认分支最新提交..."
+fi
+
+if [[ "$SKIP_PULL" -eq 0 ]]; then
+    if [[ "$USE_LATEST" -eq 1 ]]; then
+        echo "📥 [1/4] 正在拉取官方 LiveContainer 最新提交..."
         git -C "$LC_DIR" fetch --depth 1 origin
         DEFAULT_BRANCH="$(git -C "$LC_DIR" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's|^origin/||' || echo main)"
         git -C "$LC_DIR" reset --hard "origin/$DEFAULT_BRANCH"
-    }
+    else
+        PIN_SHA=""
+        if [[ -f "$FRAMEWORKS_DIR/LC_CORE_VERSION.txt" ]]; then
+            PIN_SHA="$(awk '/^Commit:/ {print $2; exit}' "$FRAMEWORKS_DIR/LC_CORE_VERSION.txt")"
+        fi
+        if [[ -n "$PIN_SHA" ]]; then
+            echo "📌 [1/4] 检出 LC_CORE_VERSION.txt 记录的提交 $PIN_SHA（AGPL 源码对应）..."
+            if ! git -C "$LC_DIR" cat-file -e "${PIN_SHA}^{commit}" 2>/dev/null; then
+                git -C "$LC_DIR" fetch --depth 1 origin "$PIN_SHA" || true
+            fi
+            if git -C "$LC_DIR" cat-file -e "${PIN_SHA}^{commit}" 2>/dev/null; then
+                git -C "$LC_DIR" checkout --detach "$PIN_SHA"
+            else
+                echo "⚠️ 无法获取 $PIN_SHA，回退到官方默认分支最新提交"
+                git -C "$LC_DIR" fetch --depth 1 origin
+                DEFAULT_BRANCH="$(git -C "$LC_DIR" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's|^origin/||' || echo main)"
+                git -C "$LC_DIR" reset --hard "origin/$DEFAULT_BRANCH"
+            fi
+        else
+            echo "📥 [1/4] 未找到版本记录，拉取官方最新提交..."
+            git -C "$LC_DIR" fetch --depth 1 origin
+            DEFAULT_BRANCH="$(git -C "$LC_DIR" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's|^origin/||' || echo main)"
+            git -C "$LC_DIR" reset --hard "origin/$DEFAULT_BRANCH"
+        fi
+    fi
 else
     echo "⏭️ [1/4] 跳过 git pull，使用本地 Vendor/LiveContainer"
 fi
