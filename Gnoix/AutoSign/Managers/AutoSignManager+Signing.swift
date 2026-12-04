@@ -181,6 +181,45 @@ extension AutoSignManager {
     
 
     // MARK: - 核心自签与续签流水线 (使用已保存的 Session Token 静默运行)
+
+    /// misagent / Lockdown 注入都是同步阻塞网络操作，必须离开主线程执行，
+    /// 否则会卡住“注入”进度并和主 RunLoop 重入导致闪退。
+    private func injectProfileOffMain(
+        _ profileData: Data,
+        pairing: PairingFile,
+        skipWaitForNetworkRestore: Bool
+    ) async throws {
+        try await Task.detached(priority: .userInitiated) {
+            try await SideRemoteInstallerService.shared.installProvisioningProfile(
+                profileData: profileData,
+                pairing: pairing,
+                skipWaitForNetworkRestore: skipWaitForNetworkRestore
+            )
+        }.value
+    }
+
+    private func injectProfileViaLockdownOffMain(
+        _ profileData: Data,
+        pairing: PairingFile
+    ) async throws {
+        try await Task.detached(priority: .userInitiated) {
+            try await LockdownInstallationClient.shared.installProvisioningProfile(
+                profileData: profileData,
+                pairingFile: pairing
+            )
+        }.value
+    }
+
+    /// iOS 17.0 ~ 17.3 的 Minimuxer misagent 注入（旧版本已验证可用的通道）。
+    /// Minimuxer 内部会处理 lockdownd heartbeat 与服务会话，避免直接裸调 62078 被系统断开。
+    private func injectProfileViaMinimuxerOffMain(
+        _ profileData: Data,
+        pairing: PairingFile
+    ) async throws {
+        try await Task.detached(priority: .userInitiated) {
+            try MinimuxerService.shared.installProvisioningProfile(profileData: profileData, pairing: pairing)
+        }.value
+    }
     
     public func performRenew(force: Bool = false) async -> (success: Bool, message: String) {
         guard !isProcessing else {
@@ -340,7 +379,7 @@ extension AutoSignManager {
             if let pairing = pairingFile, pairing.hasValidCredentials {
                 do {
                     NSLog("[AutoSignManager] 使用已导入的本地独立描述文件为《%@》注入刷新...", app.appName)
-                    try await SideRemoteInstallerService.shared.installProvisioningProfile(profileData: customData, pairing: pairing)
+                    try await injectProfileOffMain(customData, pairing: pairing, skipWaitForNetworkRestore: false)
                     progress = 1.0
                     let successMsg = "🎉 《\(app.appName)》续签成功！(已通过本地通道注入描述文件)"
                     statusMessage = successMsg
@@ -455,12 +494,41 @@ extension AutoSignManager {
             let isVPNActive = LoopbackVPNManager.shared.is10_7_LoopbackActive
             let isNoWiFi = CellularNetworkChecker.shared.isNoWiFi
             let skipRestore = (phase == .injectOnly)
-            
+            let osVer = ProcessInfo.processInfo.operatingSystemVersion
+            let isPre174 = (osVer.majorVersion < 17) || (osVer.majorVersion == 17 && osVer.minorVersion < 4)
+
+            // 🌟 iOS 17.0 ~ 17.3：CoreDeviceProxy 尚不存在，优先恢复 SideStore 官方 Minimuxer
+            // （旧版本已验证可用的通道；minimuxer 内部处理 heartbeat 与 misagent 会话细节）
+            if isPre174 && pairing.hasLockdownCredentials && (!isNoWiFi || isVPNActive) {
+                do {
+                    NSLog("[AutoSignManager] ⚡️ 优先通过 Minimuxer misagent 为《%@》注入 7 天描述文件...", app.appName)
+                    try await injectProfileViaMinimuxerOffMain(profileData, pairing: pairing)
+                    misagentSuccess = true
+                } catch {
+                    let mErr = error.localizedDescription
+                    NSLog("[AutoSignManager] Minimuxer misagent 报告: %@", mErr)
+                    errorLogs.append("Minimuxer: \(mErr)")
+                }
+            }
+
+            // 🌟 iOS 16 ~ 17.3.1 或纯 Lockdown 配对凭证：优先直走 OpenSSL 原生 Lockdown 62078 misagent 通道（秒级完成，彻底避开 RSD InvalidService 与 IDevice BrokenPipe）
+            if !misagentSuccess && (isPre174 || !pairing.hasRemotePairingCredentials) && (!isNoWiFi || isVPNActive) && pairing.hasLockdownCredentials {
+                do {
+                    NSLog("[AutoSignManager] ⚡️ 优先通过 OpenSSL Lockdown 62078 misagent 为《%@》注入 7 天描述文件...", app.appName)
+                    try await LockdownInstallationClient.shared.installProvisioningProfile(profileData: profileData, pairingFile: pairing)
+                    misagentSuccess = true
+                } catch {
+                    let lErr = error.localizedDescription
+                    NSLog("[AutoSignManager] OpenSSL Lockdown misagent 报告: %@", lErr)
+                    errorLogs.append("OpenSSL Lockdown: \(lErr)")
+                }
+            }
+
             // 🌟 纯蜂窝环境策略：未连接 Wi-Fi 时强制优先启动支持断网卡点感知调度 (Glitch Handshake) 的直连通道！
-            if isNoWiFi && pairing.hasValidCredentials {
+            if !misagentSuccess && isNoWiFi && pairing.hasValidCredentials {
                 do {
                     NSLog("[AutoSignManager] 📱 检测到纯蜂窝网络 (免 Wi-Fi)，立即启动交互式断网卡点注入通道...")
-                    try await SideRemoteInstallerService.shared.installProvisioningProfile(profileData: profileData, pairing: pairing, skipWaitForNetworkRestore: skipRestore)
+                    try await injectProfileOffMain(profileData, pairing: pairing, skipWaitForNetworkRestore: skipRestore)
                     misagentSuccess = true
                 } catch {
                     let rErr = error.localizedDescription
@@ -473,7 +541,7 @@ extension AutoSignManager {
             if !misagentSuccess && !isNoWiFi && (pairing.hasRemotePairingCredentials || pairing.hasLockdownCredentials) {
                 do {
                     NSLog("[AutoSignManager] 正在通过原生 IDevice misagent 为《%@》注入 7 天描述文件...", app.appName)
-                    try await SideRemoteInstallerService.shared.installProvisioningProfile(profileData: profileData, pairing: pairing, skipWaitForNetworkRestore: skipRestore)
+                    try await injectProfileOffMain(profileData, pairing: pairing, skipWaitForNetworkRestore: skipRestore)
                     misagentSuccess = true
                 } catch {
                     let rErr = error.localizedDescription
@@ -485,7 +553,7 @@ extension AutoSignManager {
             // 备用通道：原生 Lockdown TLS misagent 服务 (支持局域网或 10.7.0.1 回环 VPN)
             if !misagentSuccess && (!isNoWiFi || isVPNActive) && pairing.hasLockdownCredentials {
                 do {
-                    try await LockdownInstallationClient.shared.installProvisioningProfile(profileData: profileData, pairingFile: pairing)
+                    try await injectProfileViaLockdownOffMain(profileData, pairing: pairing)
                     misagentSuccess = true
                 } catch {
                     let lErr = error.localizedDescription
@@ -626,8 +694,8 @@ extension AutoSignManager {
             }
 
             guard let pairing else { return }
-            try await SideRemoteInstallerService.shared.installProvisioningProfile(
-                profileData: extProfile,
+            try await injectProfileOffMain(
+                extProfile,
                 pairing: pairing,
                 skipWaitForNetworkRestore: true
             )
@@ -679,8 +747,8 @@ extension AutoSignManager {
             }
 
             guard let pairing else { return }
-            try await SideRemoteInstallerService.shared.installProvisioningProfile(
-                profileData: extProfile,
+            try await injectProfileOffMain(
+                extProfile,
                 pairing: pairing,
                 skipWaitForNetworkRestore: true
             )
@@ -691,8 +759,8 @@ extension AutoSignManager {
                   let pairing,
                   let cachedProfile = Self.cachedShareExtensionProfile(bundleID: extBundleID, teamTag: teamTag) else { return }
             do {
-                try await SideRemoteInstallerService.shared.installProvisioningProfile(
-                    profileData: cachedProfile,
+                try await injectProfileOffMain(
+                    cachedProfile,
                     pairing: pairing,
                     skipWaitForNetworkRestore: true
                 )

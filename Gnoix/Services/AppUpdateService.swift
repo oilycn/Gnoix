@@ -38,6 +38,10 @@ public struct ServerVersionResponse: Codable {
     public let telegramPostURL: String?
     public let sha256: String?
     public let isBeta: Bool?
+    /// 可选：服务端显式提供的 GitHub Release 资产直链；缺失时客户端按版本号自动拼装。
+    public let githubDownloadURL: String?
+    /// 可选：GitHub Release 页面地址。
+    public let githubReleaseURL: String?
     
     public init(
         version: String,
@@ -53,7 +57,9 @@ public struct ServerVersionResponse: Codable {
         isTelegramAttachment: Bool? = nil,
         telegramPostURL: String? = nil,
         sha256: String? = nil,
-        isBeta: Bool? = nil
+        isBeta: Bool? = nil,
+        githubDownloadURL: String? = nil,
+        githubReleaseURL: String? = nil
     ) {
         self.version = version
         self.build = build
@@ -69,6 +75,8 @@ public struct ServerVersionResponse: Codable {
         self.telegramPostURL = telegramPostURL
         self.sha256 = sha256
         self.isBeta = isBeta
+        self.githubDownloadURL = githubDownloadURL
+        self.githubReleaseURL = githubReleaseURL
     }
     
     enum CodingKeys: String, CodingKey {
@@ -86,6 +94,8 @@ public struct ServerVersionResponse: Codable {
         case telegramPostURL
         case sha256
         case isBeta
+        case githubDownloadURL
+        case githubReleaseURL
     }
 }
 
@@ -119,6 +129,8 @@ public struct AppUpdateInfo: Equatable {
     public let telegramPostURL: URL?
     public let sha256: String?
     public let isBetaBuild: Bool
+    /// GitHub Release 页面（用于弹窗中的「查看 Release」入口）
+    public let githubReleaseURL: URL?
     
     public var formattedFileSize: String {
         if let custom = customSizeText, !custom.isEmpty {
@@ -308,6 +320,23 @@ public final class AppUpdateService: NSObject, ObservableObject {
                 let postURL = res.telegramPostURL != nil ? URL(string: res.telegramPostURL!) : nil
                 
                 let remoteSha = (res.sha256 ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+                // GitHub Release 作为正式版/测试版的通用备用下载源。
+                // 服务端未显式给 githubDownloadURL 时，按 vX.Y.Z / Gnoix_vX.Y.Z.ipa 自动拼装。
+                let explicitGitHub = res.githubDownloadURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let autoGitHub = GnoixGitHubLinks.releaseDownloadURL(version: remoteVersion, fileName: ipaName)?.absoluteString
+                let githubDownload = (explicitGitHub?.isEmpty == false ? explicitGitHub : autoGitHub)
+
+                var backupUrls = res.backupDownloadUrls ?? []
+                if let gh = githubDownload, !gh.isEmpty,
+                   !backupUrls.contains(where: { $0.caseInsensitiveCompare(gh) == .orderedSame }) {
+                    backupUrls.append(gh)
+                }
+
+                let githubReleasePage = res.githubReleaseURL
+                    .flatMap { URL(string: $0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+                    ?? GnoixGitHubLinks.releasePageURL(version: remoteVersion)
+
                 let info = AppUpdateInfo(
                     version: remoteVersion,
                     title: title,
@@ -317,11 +346,12 @@ public final class AppUpdateService: NSObject, ObservableObject {
                     fileSize: size,
                     customSizeText: res.customSizeText,
                     ipaFileName: ipaName,
-                    backupDownloadUrls: res.backupDownloadUrls ?? [],
+                    backupDownloadUrls: backupUrls,
                     isTelegramAttachment: isAttachment,
                     telegramPostURL: postURL,
                     sha256: remoteSha.isEmpty ? nil : remoteSha,
-                    isBetaBuild: isBetaUpdateAvailable || (res.isBeta ?? false)
+                    isBetaBuild: isBetaUpdateAvailable || (res.isBeta ?? false),
+                    githubReleaseURL: githubReleasePage
                 )
                 
                 self.updateInfo = info
@@ -441,45 +471,48 @@ public final class AppUpdateService: NSObject, ObservableObject {
     private func makeCandidateDownloadURLs(originalURL: URL, backupUrls: [String] = []) -> [CandidateDownloadLine] {
         var list: [CandidateDownloadLine] = []
         var addedUrls = Set<String>()
-        
-        let originalStr = originalURL.absoluteString
-        
-        // 如果是 GitHub Release 直链，自动为中国大陆网络提供实测最快最稳的加速节点
-        if originalStr.contains("github.com") && originalStr.contains("/releases/download/") {
-            // 首选用户当前选中的节点
-            let primary = GitHubAccelerationHelper.acceleratedURL(for: originalURL)
-            let primeName = "当前主选线路 (\(GitHubAccelerationHelper.currentNode.name))"
-            list.append(CandidateDownloadLine(name: primeName, url: primary))
-            addedUrls.insert(primary.absoluteString)
-            
-            // 依次追加配置中的所有备选节点
-            for node in GitHubAccelerationHelper.availableNodes {
-                let u = GitHubAccelerationHelper.acceleratedURL(for: originalURL, node: node)
-                let uStr = u.absoluteString
-                if !addedUrls.contains(uStr) {
-                    let lineName = node.isDirect ? "GitHub 官方直连" : "\(node.name) (\(node.desc.isEmpty ? node.name : node.desc))"
-                    list.append(CandidateDownloadLine(name: lineName, url: u))
-                    addedUrls.insert(uStr)
-                }
-            }
-        } else {
-            let hostName = originalURL.host ?? "官方主线路"
-            list.append(CandidateDownloadLine(name: "官方直连 (\(hostName))", url: originalURL))
-            addedUrls.insert(originalStr)
+
+        func add(_ url: URL, name: String) {
+            let key = url.absoluteString
+            guard !key.isEmpty, !addedUrls.contains(key) else { return }
+            addedUrls.insert(key)
+            list.append(CandidateDownloadLine(name: name, url: url))
         }
-        
-        // 依次加载备用节点，坚决彻底剔除任何 t.me 或 telegram.org 链接
+
+        // GitHub Release 资产：按用户当前选择的节点优先，随后遍历所有已配置加速节点与官方直连。
+        func addGitHubCandidates(_ url: URL) {
+            let current = GitHubAccelerationHelper.currentNode
+            add(GitHubAccelerationHelper.acceleratedURL(for: url), name: "当前主选线路 (\(current.name))")
+
+            for node in GitHubAccelerationHelper.availableNodes {
+                let candidate = GitHubAccelerationHelper.acceleratedURL(for: url, node: node)
+                let name = node.isDirect
+                    ? "GitHub 官方直连"
+                    : "\(node.name) (\(node.desc.isEmpty ? node.name : node.desc))"
+                add(candidate, name: name)
+            }
+        }
+
+        if GitHubAccelerationHelper.isGitHubURL(originalURL.absoluteString) {
+            addGitHubCandidates(originalURL)
+        } else {
+            add(originalURL, name: "官方直连 (\(originalURL.host ?? "主线路"))")
+        }
+
+        // 依次加载备用节点；GitHub 备用链接同样展开全部加速节点，坚决剔除 t.me / telegram.org。
         for (idx, bStr) in backupUrls.enumerated() {
             let low = bStr.lowercased()
             if low.contains("t.me") || low.contains("telegram.org") {
                 continue
             }
-            guard !addedUrls.contains(bStr), let bUrl = URL(string: bStr) else { continue }
-            let bHost = bUrl.host ?? "备用节点 \(idx + 1)"
-            list.append(CandidateDownloadLine(name: "备用线路 (\(bHost))", url: bUrl))
-            addedUrls.insert(bStr)
+            guard let bUrl = URL(string: bStr) else { continue }
+            if GitHubAccelerationHelper.isGitHubURL(bStr) {
+                addGitHubCandidates(bUrl)
+            } else {
+                add(bUrl, name: "备用线路 (\(bUrl.host ?? "节点 \(idx + 1)"))")
+            }
         }
-        
+
         return list
     }
     
@@ -957,7 +990,9 @@ public final class AppUpdateService: NSObject, ObservableObject {
             changelog: changelogList,
             backupDownloadUrls: backupUrls,
             isTelegramAttachment: false,
-            telegramPostURL: nil
+            telegramPostURL: nil,
+            githubDownloadURL: rawDownloadURL,
+            githubReleaseURL: GnoixGitHubLinks.releasePageURL(version: cleanVer)?.absoluteString
         )
     }
     
@@ -1176,7 +1211,9 @@ public final class AppUpdateService: NSObject, ObservableObject {
                 changelog: changelog,
                 backupDownloadUrls: backupLinks,
                 isTelegramAttachment: false,
-                telegramPostURL: postURLString
+                telegramPostURL: postURLString,
+                githubDownloadURL: GnoixGitHubLinks.releaseDownloadURL(version: version, fileName: ipaName)?.absoluteString,
+                githubReleaseURL: GnoixGitHubLinks.releasePageURL(version: version)?.absoluteString
             )
         }
         

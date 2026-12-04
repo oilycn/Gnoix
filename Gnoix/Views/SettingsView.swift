@@ -28,7 +28,6 @@ struct SettingsView: View {
     @ObservedObject private var updateService = AppUpdateService.shared
     @ObservedObject private var languageManager = LanguageManager.shared
     @ObservedObject private var storageManager = StorageManager.shared
-    @ObservedObject private var systemLogManager = SystemLogManager.shared
     /// 必须观察：否则「Gnoix 插件」行的数量徽标与待重启状态不会随插件启停刷新
     @ObservedObject private var pluginLoader = ModulePluginLoader.shared
     @ObservedObject private var switcherPluginManager = GnoixSwitcherPluginManager.shared
@@ -53,7 +52,6 @@ struct SettingsView: View {
     @State private var showingClearAllSourcesAlert = false
     @State private var showingNativeFilePicker = false
     @State private var showingURLRestoreAlert = false
-    @State private var showingBugReportSheet = false
     @State private var restoreURLInput = ""
     @State private var showingSponsorSheet = false
 
@@ -128,9 +126,6 @@ struct SettingsView: View {
         }
         .sheet(isPresented: $showingSponsorSheet) {
             SponsorView()
-        }
-        .sheet(isPresented: $showingBugReportSheet) {
-            BugReportSheetView()
         }
         .fileExporter(
             isPresented: $showingConfigExporter,
@@ -727,41 +722,19 @@ struct SettingsView: View {
                 }
             }
             
-            NavigationLink {
-                SystemLogView()
-            } label: {
-                HStack(spacing: 12) {
-                    SettingsIconBadge(icon: "terminal.fill", background: .gray)
-                    Text("系统运行日志")
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundColor(.primary)
-                    Spacer()
-                    if systemLogManager.hasLastCrash {
-                        HStack(spacing: 4) {
-                            Circle().fill(Color.red).frame(width: 7, height: 7)
-                            Text("上次有闪退")
-                                .font(.system(size: 12, weight: .bold))
-                                .foregroundColor(.red)
-                        }
-                    } else {
-                        Text("\(systemLogManager.logs.count) 条")
-                            .font(.system(size: 13, weight: .medium, design: .rounded))
-                            .foregroundColor(.secondary)
-                    }
-                }
-            }
+            SettingsSystemLogRow()
             
             Button {
-                showingBugReportSheet = true
+                GitHubIssueReporter.openNewIssue()
             } label: {
                 HStack(spacing: 12) {
                     SettingsIconBadge(icon: "ladybug.fill", background: .red)
-                    Text("反馈 BUG / 问题提报")
+                    Text("GitHub Issue 反馈")
                         .font(.system(size: 15, weight: .medium))
                         .foregroundColor(.primary)
                     Spacer()
                     HStack(spacing: 4) {
-                        Text("一键直传")
+                        Text("在 GitHub 提交")
                             .font(.system(size: 13))
                             .foregroundColor(.secondary)
                         Image(systemName: "chevron.right")
@@ -892,7 +865,25 @@ struct SettingsView: View {
                 Text("Gnoix 团队")
                     .foregroundColor(.secondary)
             }
-            
+
+            Link(destination: GnoixGitHubLinks.repositoryURL) {
+                HStack(spacing: 12) {
+                    SettingsIconBadge(icon: "chevron.left.forwardslash.chevron.right", background: .black)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("GitHub 开源仓库")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundColor(.primary)
+                        Text("oilycn/Gnoix · 源码、Issue 与 Release")
+                            .font(.system(size: 11))
+                            .foregroundColor(.secondary)
+                    }
+                    Spacer()
+                    Image(systemName: "arrow.up.right")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+            }
+
             Link(destination: URL(string: "https://update.gnoix.com/version.json")!) {
                 HStack(spacing: 12) {
                     SettingsIconBadge(icon: "cloud.fill", background: .orange)
@@ -1898,6 +1889,37 @@ private struct GnoixAppIconPickerView: View {
                     errorMessage = error.localizedDescription
                 } else {
                     selectedIconName = option.rawValue
+                }
+            }
+        }
+    }
+}
+
+// MARK: - 独立观察系统日志的轻量子行（避免日志更新触发整个 SettingsView 重绘）
+private struct SettingsSystemLogRow: View {
+    @ObservedObject private var systemLogManager = SystemLogManager.shared
+
+    var body: some View {
+        NavigationLink {
+            SystemLogView()
+        } label: {
+            HStack(spacing: 12) {
+                SettingsIconBadge(icon: "terminal.fill", background: .gray)
+                Text("系统运行日志")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundColor(.primary)
+                Spacer()
+                if systemLogManager.hasLastCrash {
+                    HStack(spacing: 4) {
+                        Circle().fill(Color.red).frame(width: 7, height: 7)
+                        Text("上次有闪退")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundColor(.red)
+                    }
+                } else {
+                    Text("\(systemLogManager.logs.count) 条")
+                        .font(.system(size: 13, weight: .medium, design: .rounded))
+                        .foregroundColor(.secondary)
                 }
             }
         }

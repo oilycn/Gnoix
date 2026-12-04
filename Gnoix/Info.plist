@@ -163,7 +163,7 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.3.30</string>
+	<string>1.3.32</string>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>
@@ -181,7 +181,7 @@
 		</dict>
 	</array>
 	<key>CFBundleVersion</key>
-	<string>124</string>
+	<string>127</string>
 	<key>LSApplicationQueriesSchemes</key>
 	<array>
 		<string>shortcuts</string>
@@ -238,11 +238,15 @@
 	<true/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<true/>
+	<key>NFCReaderUsageDescription</key>
+	<string>容器应用正在申请使用 NFC 感应功能。</string>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsArbitraryLoads</key>
 		<true/>
 	</dict>
+	<key>NSAppleMusicUsageDescription</key>
+	<string>容器应用正在申请访问媒体资料库权限。</string>
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>容器应用正在申请使用蓝牙以连接外部设备。</string>
 	<key>NSBluetoothPeripheralUsageDescription</key>
@@ -256,6 +260,8 @@
 	</array>
 	<key>NSCalendarsFullAccessUsageDescription</key>
 	<string>容器应用正在申请日历访问权限以同步日程。</string>
+	<key>NSCalendarsUsageDescription</key>
+	<string>容器应用正在申请日历访问权限以同步日程。</string>
 	<key>NSCalendarsWriteOnlyAccessUsageDescription</key>
 	<string>容器应用正在申请创建日历日程。</string>
 	<key>NSCameraUsageDescription</key>
@@ -264,22 +270,50 @@
 	<string>容器应用正在申请访问通讯录以匹配联系人。</string>
 	<key>NSFaceIDUsageDescription</key>
 	<string>容器应用（如企业微信）正在申请面容 ID 权限以进行安全身份验证。</string>
+	<key>NSFallDetectionUsageDescription</key>
+	<string>容器应用正在申请摔倒检测权限。</string>
+	<key>NSGKFriendListUsageDescription</key>
+	<string>容器应用正在申请访问 Game Center 好友列表。</string>
+	<key>NSHealthClinicalHealthRecordsShareUsageDescription</key>
+	<string>容器应用正在申请读取临床健康记录。</string>
+	<key>NSHealthShareUsageDescription</key>
+	<string>容器应用正在申请读取健康数据。</string>
+	<key>NSHealthUpdateUsageDescription</key>
+	<string>容器应用正在申请写入健康数据。</string>
+	<key>NSHomeKitUsageDescription</key>
+	<string>容器应用正在申请访问 HomeKit 智能家居数据。</string>
+	<key>NSIdentityUsageDescription</key>
+	<string>容器应用正在申请身份验证权限。</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Gnoix 需要访问本地网络以与设备系统服务通信，实现直接将已签名的应用安装到桌面。</string>
 	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
 	<string>Gnoix 需要使用定位权限维持虚拟定位会话，并为容器应用提供系统定位能力。</string>
+	<key>NSLocationAlwaysUsageDescription</key>
+	<string>Gnoix 需要使用定位权限维持虚拟定位会话，并为容器应用提供系统定位能力。</string>
+	<key>NSLocationUsageDescription</key>
+	<string>Gnoix 需要使用定位权限进行虚拟定位，并为容器应用提供系统定位能力。</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>Gnoix 需要使用定位权限进行虚拟定位，并为容器应用提供系统定位能力。</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>容器应用正在申请麦克风权限以进行语音通话或录音。</string>
 	<key>NSMotionUsageDescription</key>
 	<string>容器应用正在申请运动与健康传感器权限。</string>
+	<key>NSNearbyInteractionAllowOnceUsageDescription</key>
+	<string>容器应用正在申请单次附近交互权限。</string>
+	<key>NSNearbyInteractionUsageDescription</key>
+	<string>容器应用正在申请附近交互权限。</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>容器应用正在申请保存图片至相册。</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>容器应用正在申请访问相册以发送或选取图片。</string>
 	<key>NSRemindersFullAccessUsageDescription</key>
 	<string>容器应用正在申请提醒事项访问权限。</string>
+	<key>NSRemindersUsageDescription</key>
+	<string>容器应用正在申请提醒事项访问权限。</string>
+	<key>NSSensorKitUsageDescription</key>
+	<string>容器应用正在申请访问传感器数据。</string>
+	<key>NSSiriUsageDescription</key>
+	<string>容器应用正在申请使用 Siri 权限。</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>容器应用正在申请语音识别权限。</string>
 	<key>NSUserTrackingUsageDescription</key>

@@ -156,6 +156,31 @@ enum SideFFI {
     typealias FnMisagentClientFree = @convention(c) (OpaquePointer) -> UnsafeMutablePointer<IdeviceFfiError>?
     static let misagentClientFree: FnMisagentClientFree = loadPreferIDevice("misagent_client_free")
 
+    // MARK: - lockdownd heartbeat 符号 (CoreDeviceProxy 必需)
+    // loopback VPN 过来的 lockdownd 连接会被系统当成网络 host，必须持续回答 Marco/Polo；
+    // 否则 CoreDeviceProxy 完成 TLS 后会在 tunnel 请求上被直接挂断。
+    typealias FnHeartbeatConnect = @convention(c) (
+        OpaquePointer,                                                         // provider
+        UnsafeMutablePointer<OpaquePointer?>?                                  // out client
+    ) -> UnsafeMutablePointer<IdeviceFfiError>?
+
+    typealias FnHeartbeatGetMarco = @convention(c) (
+        OpaquePointer,                                                         // client
+        UInt64,                                                                // interval
+        UnsafeMutablePointer<UInt64>?                                          // out new interval
+    ) -> UnsafeMutablePointer<IdeviceFfiError>?
+
+    typealias FnHeartbeatSendPolo = @convention(c) (
+        OpaquePointer                                                          // client
+    ) -> UnsafeMutablePointer<IdeviceFfiError>?
+
+    typealias FnHeartbeatClientFree = @convention(c) (OpaquePointer?) -> Void
+
+    static let heartbeatConnect: FnHeartbeatConnect? = loadIDevice("heartbeat_connect")
+    static let heartbeatGetMarco: FnHeartbeatGetMarco? = loadIDevice("heartbeat_get_marco")
+    static let heartbeatSendPolo: FnHeartbeatSendPolo? = loadIDevice("heartbeat_send_polo")
+    static let heartbeatClientFree: FnHeartbeatClientFree? = loadIDevice("heartbeat_client_free")
+
     // MARK: - installation_proxy 应用管理符号 (卸载与已安装应用检测)
     typealias FnInstallationProxyUninstall = @convention(c) (
         OpaquePointer,                                                         // client

@@ -14,7 +14,6 @@ public struct SystemLogView: View {
     @State private var searchText = ""
     @State private var selectedFilter: LogFilter
     @State private var showingClearConfirm = false
-    @State private var showingBugReportSheet = false
     @State private var showingCrashDetail = false
     @State private var selectedLogDetail: SystemLogEntry?
     @State private var copyNotice: String?
@@ -178,9 +177,9 @@ public struct SystemLogView: View {
                     }
 
                     Button {
-                        showingBugReportSheet = true
+                        GitHubIssueReporter.openNewIssue()
                     } label: {
-                        Label("反馈问题", systemImage: "ladybug")
+                        Label("在 GitHub 反馈", systemImage: "ladybug")
                     }
 
                     Divider()
@@ -218,9 +217,6 @@ public struct SystemLogView: View {
         }
         .onChange(of: selectedFilter) { _ in
             scheduleRebuild()
-        }
-        .sheet(isPresented: $showingBugReportSheet) {
-            BugReportSheetView()
         }
         .sheet(isPresented: $showingCrashDetail) {
             LogTextDetailSheet(

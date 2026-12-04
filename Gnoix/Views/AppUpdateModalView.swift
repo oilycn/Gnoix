@@ -102,7 +102,25 @@ public struct AppUpdateModalView: View {
                 }
                 .padding(.horizontal, 20)
                 .padding(.top, 16)
-                
+
+                // GitHub Release 入口：下载源里也会自动加入 GitHub Release 资产与加速线路。
+                if let githubURL = updateService.updateInfo?.githubReleaseURL {
+                    HStack {
+                        Link(destination: githubURL) {
+                            HStack(spacing: 5) {
+                                Image(systemName: "chevron.left.forwardslash.chevron.right")
+                                    .font(.system(size: 11, weight: .semibold))
+                                Text("在 GitHub 查看 Release")
+                                    .font(.system(size: 12, weight: .medium))
+                            }
+                            .foregroundColor(.accentColor)
+                        }
+                        Spacer()
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.top, 8)
+                }
+
                 // MARK: - 3. 下载/签名状态进度卡片
                 if updateService.isDownloading || updateService.isSigningAndInstalling {
                     VStack(spacing: 8) {

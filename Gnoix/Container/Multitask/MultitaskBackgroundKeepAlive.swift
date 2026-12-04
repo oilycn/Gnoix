@@ -25,9 +25,11 @@ final class MultitaskBackgroundKeepAlive {
 
     private var player: AVAudioPlayer?
     private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
+    private var autoStopTimer: Timer?
     private(set) var isActive = false
     private var activationToken: UInt64 = 0
     private var isPlaybackCategoryPrepared = false
+    private var lastLoggedUpdateSignature: String = ""
 
     private var interruptionObserver: NSObjectProtocol?
     private var secondaryAudioObserver: NSObjectProtocol?
@@ -173,10 +175,53 @@ final class MultitaskBackgroundKeepAlive {
         }
 
         let shouldRun = !keepAliveRunning.isEmpty && (preArmNative || appState == .background || !hasActive)
-        NSLog("[MultitaskKeepAlive] update: 运行中会话=%ld, 保活会话=%ld, 宿主状态=%ld, hasActiveScene=%d, preArmNative=%d, shouldRun=%@",
-              running.count, keepAliveRunning.count, appState.rawValue, hasActive ? 1 : 0, preArmNative ? 1 : 0,
-              shouldRun ? "YES" : "NO")
+        // 仅在存在多任务/保活会话且状态签名发生变化时输出日志，避免普通切前后台刷屏
+        let stateSignature = "\(running.count)|\(keepAliveRunning.count)|\(appState.rawValue)|\(hasActive)|\(preArmNative)|\(shouldRun)"
+        if (!running.isEmpty || isActive || shouldRun), stateSignature != lastLoggedUpdateSignature {
+            lastLoggedUpdateSignature = stateSignature
+            NSLog("[MultitaskKeepAlive] update: 运行中会话=%ld, 保活会话=%ld, 宿主状态=%ld, hasActiveScene=%d, preArmNative=%d, shouldRun=%@",
+                  running.count, keepAliveRunning.count, appState.rawValue, hasActive ? 1 : 0, preArmNative ? 1 : 0,
+                  shouldRun ? "YES" : "NO")
+        }
         setActive(shouldRun)
+        if shouldRun && (appState == .background || !hasActive) {
+            scheduleAutoStopTimerIfNeeded()
+        } else if !shouldRun || (appState == .active && hasActive) {
+            cancelAutoStopTimer()
+        }
+    }
+
+    func refreshAutoStopTimerIfNeeded() {
+        guard isActive else { return }
+        if UIApplication.shared.applicationState == .background || !hasAnyForegroundActiveScene() {
+            scheduleAutoStopTimerIfNeeded()
+        } else {
+            cancelAutoStopTimer()
+        }
+    }
+
+    func cancelAutoStopTimer() {
+        autoStopTimer?.invalidate()
+        autoStopTimer = nil
+    }
+
+    private func scheduleAutoStopTimerIfNeeded() {
+        cancelAutoStopTimer()
+        let minutes = GnoixMultitaskManager.shared.keepAliveTimeoutMinutes
+        guard minutes > 0 else { return }
+        let interval = TimeInterval(minutes * 60)
+        autoStopTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: false) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.isActive else { return }
+                guard UIApplication.shared.applicationState == .background || !self.hasAnyForegroundActiveScene() else {
+                    self.cancelAutoStopTimer()
+                    return
+                }
+                NSLog("[MultitaskKeepAlive] ⏰ 后台保活已达定时上限（%d 分钟），自动停止静音保活以节省电量", minutes)
+                GnoixWriteContainerBootLog("⏰ 后台保活已达 \(minutes) 分钟上限，自动停止省电")
+                self.stop()
+            }
+        }
     }
 
     func setActive(_ active: Bool) {
@@ -280,6 +325,7 @@ final class MultitaskBackgroundKeepAlive {
     }
 
     private func stop() {
+        cancelAutoStopTimer()
         activationToken &+= 1
         let token = activationToken
         let hadActiveAudio = isActive || player != nil

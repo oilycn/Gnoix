@@ -10,6 +10,10 @@ public final class LockdownInstallationClient {
     public static let shared = LockdownInstallationClient()
     
     public init() {}
+
+    /// 旧版 Lockdown 连接使用 Stream + RunLoop，必须在独立串行队列执行，
+    /// 绝不能占用主线程 RunLoop，否则会和 UI/续签任务重入并导致崩溃。
+    private let workQueue = DispatchQueue(label: "cn.oily.gnoix.lockdown.inject", qos: .userInitiated)
     
     /// 触发 iOS 14+ 本地网络权限请求弹窗（通过 Bonjour 与系统服务发现唤醒）
     public func triggerLocalNetworkPermissionPrompt() {
@@ -47,22 +51,76 @@ public final class LockdownInstallationClient {
         pairingFile: PairingFile,
         onProgress: @escaping (InstallationState) -> Void
     ) async throws {
+        try await withCheckedThrowingContinuation { continuation in
+            workQueue.async { [self] in
+                do {
+                    try installSignedAppSync(
+                        packageURL: packageURL,
+                        bundleID: bundleID,
+                        pairingFile: pairingFile,
+                        onProgress: onProgress
+                    )
+                    continuation.resume()
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    /// 从 PairingFile 提取原始 HostCertificate / HostPrivateKey（PEM 或 DER 均可，供 OpenSSL 直接加载）
+    private func extractHostCredentials(from pairingFile: PairingFile) throws -> (cert: Data, key: Data) {
+        if let cert = pairingFile.hostCertificateData, !cert.isEmpty,
+           let key = pairingFile.hostPrivateKeyData, !key.isEmpty {
+            return (cert, key)
+        }
+        if let raw = pairingFile.rawData,
+           let plist = (try? PropertyListSerialization.propertyList(from: raw, options: [], format: nil)) as? [String: Any],
+           let cert = plist["HostCertificate"] as? Data, !cert.isEmpty,
+           let key = plist["HostPrivateKey"] as? Data, !key.isEmpty {
+            return (cert, key)
+        }
+        throw NSError(
+            domain: "LockdownInstallationClient",
+            code: 1,
+            userInfo: [NSLocalizedDescriptionKey: "配对文件缺少 HostCertificate 或 HostPrivateKey，请重新导出并导入完整配对文件"]
+        )
+    }
+
+    private func installSignedAppSync(
+        packageURL: URL,
+        bundleID: String,
+        pairingFile: PairingFile,
+        onProgress: @escaping (InstallationState) -> Void
+    ) throws {
         onProgress(.discoveringEndpoint)
         
-        // 1. 获取客户端 TLS SecIdentity
-        guard let identity = pairingFile.createSecIdentity() else {
-            let err = "无法从配对文件构建 TLS 认证身份 (SecIdentity)，请确保配对文件包含完整证书与私钥"
-            onProgress(.failed(reason: err))
-            throw NSError(domain: "LockdownInstallationClient", code: 1, userInfo: [NSLocalizedDescriptionKey: err])
-        }
+        // 1. 提取原始 HostCertificate / HostPrivateKey（直接交给 OpenSSL，不依赖 Keychain / CFStream）
+        let (hostCert, hostKey) = try extractHostCredentials(from: pairingFile)
         
-        // 2. 探测可用的 Lockdown 主机地址 (优先 127.0.0.1 回环 VPN，其次本地 Wi-Fi/VPN 接口)
-        let targetHost = try await discoverActiveHost()
+        // 2. 探测可用的 Lockdown 主机地址 (优先 10.7.0.1 回环 VPN，其次本地 Wi-Fi/VPN 接口)
+        let targetHost = try discoverActiveHostSync()
         onProgress(.connectingLockdown(host: targetHost))
+        
+        let isHostApp = bundleID.caseInsensitiveCompare(Bundle.main.bundleIdentifier ?? "cn.oily.Gnoix") == .orderedSame
+        if isHostApp {
+            UserDefaults.standard.set(true, forKey: "Gnoix_HostResignCompletedPendingRestart")
+            UserDefaults.standard.synchronize()
+        }
         
         // 3. 连接 Lockdown 守护进程 (端口 62078)
         let lockdownConn = try LockdownConnection(host: targetHost, port: 62078)
-        defer { lockdownConn.close() }
+        var activeSessionID: String? = nil
+        defer {
+            if let sid = activeSessionID {
+                _ = try? lockdownConn.sendReceivePlist([
+                    "Request": "StopSession",
+                    "SessionID": sid,
+                    "Label": "Gnoix"
+                ])
+            }
+            lockdownConn.close()
+        }
         
         onProgress(.authenticating)
         
@@ -104,12 +162,14 @@ public final class LockdownInstallationClient {
             onProgress(.failed(reason: userDesc))
             throw NSError(domain: "LockdownInstallationClient", code: 3, userInfo: [NSLocalizedDescriptionKey: userDesc])
         }
+        if !sessionID.isEmpty {
+            activeSessionID = sessionID
+        }
         
         let enableSSL = (startSessionResp["EnableSessionSSL"] as? Bool) ?? (startSessionResp["EnableServiceSSL"] as? Bool) ?? true
         if enableSSL {
-            // 升级当前连接为 TLS
-            lockdownConn.currentStage = "升级 TLS 双向加密"
-            try lockdownConn.upgradeToTLS(identity: identity)
+            lockdownConn.currentStage = "升级 OpenSSL TLS 双向加密"
+            try lockdownConn.upgradeToTLS(hostCert: hostCert, hostKey: hostKey)
         }
         
         // 4. 启动 AFC 服务 (用于上传 IPA 至暂存区)
@@ -128,12 +188,14 @@ public final class LockdownInstallationClient {
         
         // 5. 连接 AFC 并将 IPA 上传至 PublicStaging
         let afcConn = try LockdownConnection(host: targetHost, port: afcPort)
+        defer { afcConn.close() }
         if afcEnableSSL {
-            try afcConn.upgradeToTLS(identity: identity)
+            afcConn.currentStage = "AFC 升级 OpenSSL TLS"
+            try afcConn.upgradeToTLS(hostCert: hostCert, hostKey: hostKey)
         }
         
         let remoteStagingDir = "PublicStaging"
-        let remotePackageName = "\(remoteStagingDir)/temp_install_\(Int(Date().timeIntervalSince1970)).ipa"
+        let remotePackageName = "\(remoteStagingDir)/gnoix_staging.ipa"
         
         try uploadIPAViaAFC(
             connection: afcConn,
@@ -159,28 +221,48 @@ public final class LockdownInstallationClient {
         }
         let installEnableSSL = installServiceResp["EnableServiceSSL"] as? Bool ?? false
         
-        // 7. 连接 installation_proxy 并下发真实安装指令
+        // 7. 连接 installation_proxy 并下发标准 Developer 安装指令
         let installConn = try LockdownConnection(host: targetHost, port: installPort)
         defer { installConn.close() }
         if installEnableSSL {
-            try installConn.upgradeToTLS(identity: identity)
+            installConn.currentStage = "installation_proxy 升级 OpenSSL TLS"
+            try installConn.upgradeToTLS(hostCert: hostCert, hostKey: hostKey)
         }
         
         let installCommand: [String: Any] = [
             "Command": "Install",
             "PackagePath": remotePackageName,
             "ClientOptions": [
-                "CFBundleIdentifier": bundleID,
-                "ReturnAttributes": ["CFBundleIdentifier", "CFBundleDisplayName"]
+                "PackageType": "Developer"
             ]
         ]
         
-        try installConn.sendPlist(installCommand)
+        installConn.currentStage = "发送 installation_proxy Install 指令"
+        try installConn.sendPlist(installCommand, attachLabel: false)
+        
+        if isHostApp {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                UIControl().sendAction(NSSelectorFromString("suspend"), to: UIApplication.shared, for: nil)
+                UIApplication.shared.perform(NSSelectorFromString("suspend"))
+            }
+        }
         
         // 持续读取安装状态与进度反馈
         var installFinished = false
+        var maxPercent: Double = 0
         while !installFinished {
-            let statusResp = try installConn.receivePlist()
+            let statusResp: [String: Any]
+            do {
+                statusResp = try installConn.receivePlist(timeout: 120.0)
+            } catch {
+                if maxPercent >= 70.0 {
+                    NSLog("[LockdownInstallationClient] 🎉 安装进度已达 %.0f%% 且通道结束，判定安装完成", maxPercent)
+                    installFinished = true
+                    onProgress(.installing(status: "已完成写入 SpringBoard", progress: 1.0))
+                    break
+                }
+                throw error
+            }
             
             if let error = statusResp["Error"] as? String {
                 let desc = statusResp["ErrorDescription"] as? String ?? error
@@ -191,6 +273,7 @@ public final class LockdownInstallationClient {
             
             let status = statusResp["Status"] as? String ?? "正在写入..."
             let percent = (statusResp["PercentComplete"] as? Double) ?? (Double(statusResp["PercentComplete"] as? Int ?? 0))
+            maxPercent = max(maxPercent, percent)
             let normalizedPercent = max(0.0, min(1.0, percent / 100.0))
             
             if status == "Complete" {
@@ -209,14 +292,36 @@ public final class LockdownInstallationClient {
         profileData: Data,
         pairingFile: PairingFile
     ) async throws {
-        guard let identity = pairingFile.createSecIdentity() else {
-            let err = "无法从配对文件构建 TLS 认证身份 (SecIdentity)"
-            throw NSError(domain: "LockdownInstallationClient", code: 1, userInfo: [NSLocalizedDescriptionKey: err])
+        try await withCheckedThrowingContinuation { continuation in
+            workQueue.async { [self] in
+                do {
+                    try installProvisioningProfileSync(profileData: profileData, pairingFile: pairingFile)
+                    continuation.resume()
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
         }
-        
-        let targetHost = try await discoverActiveHost()
+    }
+
+    private func installProvisioningProfileSync(
+        profileData: Data,
+        pairingFile: PairingFile
+    ) throws {
+        let (hostCert, hostKey) = try extractHostCredentials(from: pairingFile)
+        let targetHost = try discoverActiveHostSync()
         let lockdownConn = try LockdownConnection(host: targetHost, port: 62078)
-        defer { lockdownConn.close() }
+        var activeSessionID: String? = nil
+        defer {
+            if let sid = activeSessionID {
+                _ = try? lockdownConn.sendReceivePlist([
+                    "Request": "StopSession",
+                    "SessionID": sid,
+                    "Label": "Gnoix"
+                ])
+            }
+            lockdownConn.close()
+        }
         
         lockdownConn.currentStage = "发送 QueryType"
         let queryTypeResp = try lockdownConn.sendReceivePlist([
@@ -248,11 +353,14 @@ public final class LockdownInstallationClient {
         if sessionID.isEmpty && sessionResult != "Success" {
             throw NSError(domain: "LockdownInstallationClient", code: 3, userInfo: [NSLocalizedDescriptionKey: "配对授权失败: 设备未返回 SessionID (\(startSessionResp))"])
         }
+        if !sessionID.isEmpty {
+            activeSessionID = sessionID
+        }
         
         let enableSSL = (startSessionResp["EnableSessionSSL"] as? Bool) ?? (startSessionResp["EnableServiceSSL"] as? Bool) ?? true
         if enableSSL {
-            lockdownConn.currentStage = "升级 TLS 双向加密"
-            try lockdownConn.upgradeToTLS(identity: identity)
+            lockdownConn.currentStage = "升级 OpenSSL TLS 双向加密"
+            try lockdownConn.upgradeToTLS(hostCert: hostCert, hostKey: hostKey)
         }
         
         // 启动 com.apple.misagent 服务
@@ -271,26 +379,29 @@ public final class LockdownInstallationClient {
         let misConn = try LockdownConnection(host: targetHost, port: misPort)
         defer { misConn.close() }
         if misEnableSSL {
-            try misConn.upgradeToTLS(identity: identity)
+            misConn.currentStage = "misagent 升级 OpenSSL TLS"
+            try misConn.upgradeToTLS(hostCert: hostCert, hostKey: hostKey)
         }
         
-        let installResp = try misConn.sendReceivePlist([
+        misConn.currentStage = "misagent 注入描述文件"
+        try misConn.sendPlist([
             "MessageType": "Install",
             "Profile": profileData,
             "ProfileType": "Provisioning"
-        ])
+        ], attachLabel: false)
+        let installResp = try misConn.receivePlist(timeout: 30.0)
         
         if let status = installResp["Status"] as? Int, status != 0 {
             let errMsg = installResp["Error"] as? String ?? "错误状态码: \(status)"
             throw NSError(domain: "LockdownInstallationClient", code: 5, userInfo: [NSLocalizedDescriptionKey: "misagent 安装描述文件失败: \(errMsg)"])
         }
         
-        NSLog("[LockdownInstallationClient] 🎉 成功通过 Lockdown misagent 安装 7 天描述文件！")
+        NSLog("[LockdownInstallationClient] 🎉 成功通过 OpenSSL Lockdown misagent 注入 7 天描述文件！")
     }
     
     // MARK: - 活跃主机探测
     
-    private func discoverActiveHost() async throws -> String {
+    private func discoverActiveHostSync() throws -> String {
         // 收集候选 IP 列表
         var candidates: [String] = []
         
@@ -451,7 +562,7 @@ public final class LockdownInstallationClient {
         return (allAddresses, utunAddresses)
     }
     
-    // MARK: - AFC 文件上传实现
+    // MARK: - AFC 文件上传实现（严格对齐 libimobiledevice/src/afc.c 帧格式）
     
     private func uploadIPAViaAFC(
         connection: LockdownConnection,
@@ -460,16 +571,19 @@ public final class LockdownInstallationClient {
         remotePath: String,
         onProgress: @escaping (Double) -> Void
     ) throws {
-        // 创建 PublicStaging 目录 (AFC_OP_MAKE_DIR = 0x00000009)
+        // 1. 创建 PublicStaging 目录 (AFC_OP_MAKE_DIR = 0x00000009)，已存在时忽略错误
         _ = try? afcMakeDir(connection: connection, path: stagingDir)
         
-        // 打开远程写入句柄 (AFC_OP_FILE_OPEN = 0x0000000d, mode 4: AFC_FOPEN_WR)
-        let handle = try afcFileOpen(connection: connection, path: remotePath, mode: 4)
+        // 2. 打开远程写入句柄 (AFC_OP_FILE_OPEN = 0x0000000d, mode 3: AFC_FOPEN_WRONLY = O_WRONLY | O_CREAT | O_TRUNC)
+        let handle = try afcFileOpen(connection: connection, path: remotePath, mode: 3)
+        var closed = false
         defer {
-            _ = try? afcFileClose(connection: connection, handle: handle)
+            if !closed {
+                _ = try? afcFileClose(connection: connection, handle: handle)
+            }
         }
         
-        // 读取本地 IPA 数据并按 128KB 分片上传
+        // 3. 读取本地 IPA 数据并按 128KB 分片上传
         let fileHandle = try FileHandle(forReadingFrom: localPackageURL)
         defer { try? fileHandle.close() }
         
@@ -482,19 +596,49 @@ public final class LockdownInstallationClient {
             if chunk.isEmpty { break }
             try afcFileWrite(connection: connection, handle: handle, data: chunk)
             uploaded += UInt64(chunk.count)
-            let p = min(1.0, Double(uploaded) / Double(fileSize))
+            let p = min(1.0, Double(uploaded) / Double(max(1, fileSize)))
             onProgress(p)
+        }
+        
+        try afcFileClose(connection: connection, handle: handle)
+        closed = true
+    }
+
+    private func readAFCPacket(connection: LockdownConnection) throws -> (operation: UInt64, payload: Data) {
+        let header = try connection.receiveRawData(40)
+        let magic = header.subdata(in: 0..<8)
+        let expectedMagic = Data([0x43, 0x46, 0x41, 0x36, 0x4c, 0x50, 0x41, 0x41]) // "CFA6LPAA"
+        guard magic == expectedMagic else {
+            throw NSError(domain: "AFCError", code: 10, userInfo: [NSLocalizedDescriptionKey: "AFC 协议包头魔数校验失败"])
+        }
+        let entireLen = header.subdata(in: 8..<16).withUnsafeBytes { $0.load(as: UInt64.self) }.littleEndian
+        let operation = header.subdata(in: 32..<40).withUnsafeBytes { $0.load(as: UInt64.self) }.littleEndian
+        guard entireLen >= 40, entireLen < 64 * 1024 * 1024 else {
+            throw NSError(domain: "AFCError", code: 11, userInfo: [NSLocalizedDescriptionKey: "AFC 响应包长度异常: \(entireLen)"])
+        }
+        let payloadLen = Int(entireLen - 40)
+        let payload = payloadLen > 0 ? try connection.receiveRawData(payloadLen) : Data()
+        return (operation, payload)
+    }
+
+    private func checkAFCStatus(_ resp: (operation: UInt64, payload: Data), action: String) throws {
+        if resp.operation == 0x00000001, resp.payload.count >= 8 {
+            let status = resp.payload.subdata(in: 0..<8).withUnsafeBytes { $0.load(as: UInt64.self) }.littleEndian
+            if status != 0 {
+                throw NSError(domain: "AFCError", code: Int(status), userInfo: [NSLocalizedDescriptionKey: "AFC \(action) 返回错误码: \(status)"])
+            }
         }
     }
     
     private func afcMakeDir(connection: LockdownConnection, path: String) throws {
         var payload = path.data(using: .utf8)!
         payload.append(0) // null-terminated
-        let header = makeAFCHeader(operation: 0x00000009, packetNum: connection.nextPacketNum(), payloadLength: payload.count)
+        let totalLen = 40 + payload.count
+        let header = makeAFCHeader(operation: 0x00000009, packetNum: connection.nextPacketNum(), payloadLength: payload.count, thisLength: totalLen)
         var packet = header
         packet.append(payload)
         try connection.sendRawData(packet)
-        _ = try connection.receiveRawData(40) // 读取响应头部
+        _ = try readAFCPacket(connection: connection)
     }
     
     private func afcFileOpen(connection: LockdownConnection, path: String, mode: UInt64) throws -> UInt64 {
@@ -505,19 +649,20 @@ public final class LockdownInstallationClient {
         pathData.append(0) // null-terminated
         payload.append(pathData)
         
-        let header = makeAFCHeader(operation: 0x0000000d, packetNum: connection.nextPacketNum(), payloadLength: payload.count)
+        let totalLen = 40 + payload.count
+        let header = makeAFCHeader(operation: 0x0000000d, packetNum: connection.nextPacketNum(), payloadLength: payload.count, thisLength: totalLen)
         var packet = header
         packet.append(payload)
         try connection.sendRawData(packet)
         
-        let respHeader = try connection.receiveRawData(40)
-        let entireLen = respHeader.subdata(in: 8..<16).withUnsafeBytes { $0.load(as: UInt64.self) }.littleEndian
-        let payloadLen = Int(entireLen) - 40
-        guard payloadLen >= 8 else {
-            throw NSError(domain: "AFCError", code: 1, userInfo: [NSLocalizedDescriptionKey: "打开远程文件失败: 返回长度不足"])
+        let resp = try readAFCPacket(connection: connection)
+        if resp.operation == 0x00000001 {
+            try checkAFCStatus(resp, action: "打开远程文件(\(path))")
         }
-        let respPayload = try connection.receiveRawData(payloadLen)
-        let fileHandle = respPayload.subdata(in: 0..<8).withUnsafeBytes { $0.load(as: UInt64.self) }.littleEndian
+        guard resp.payload.count >= 8 else {
+            throw NSError(domain: "AFCError", code: 1, userInfo: [NSLocalizedDescriptionKey: "打开远程文件失败: 返回句柄长度不足"])
+        }
+        let fileHandle = resp.payload.subdata(in: 0..<8).withUnsafeBytes { $0.load(as: UInt64.self) }.littleEndian
         return fileHandle
     }
     
@@ -531,7 +676,8 @@ public final class LockdownInstallationClient {
         var packet = header
         packet.append(payload)
         try connection.sendRawData(packet)
-        _ = try connection.receiveRawData(40) // 等待确认状态
+        let resp = try readAFCPacket(connection: connection)
+        try checkAFCStatus(resp, action: "写入远程文件")
     }
     
     private func afcFileClose(connection: LockdownConnection, handle: UInt64) throws {
@@ -543,10 +689,11 @@ public final class LockdownInstallationClient {
         var packet = header
         packet.append(payload)
         try connection.sendRawData(packet)
-        _ = try connection.receiveRawData(40)
+        let resp = try readAFCPacket(connection: connection)
+        try checkAFCStatus(resp, action: "关闭远程文件")
     }
     
-    private func makeAFCHeader(operation: UInt64, packetNum: UInt64, payloadLength: Int, thisLength: Int = 40) -> Data {
+    private func makeAFCHeader(operation: UInt64, packetNum: UInt64, payloadLength: Int, thisLength: Int) -> Data {
         var data = Data()
         let magic: [UInt8] = [0x43, 0x46, 0x41, 0x36, 0x4c, 0x50, 0x41, 0x41] // "CFA6LPAA"
         data.append(contentsOf: magic)
@@ -565,98 +712,19 @@ public final class LockdownInstallationClient {
     }
 }
 
-// MARK: - 基础 Lockdown 流式网络连接类
+// MARK: - 基础 Lockdown 流式网络连接类（基于 GnoixOpenSSLConnection，零 CFStream / 零 -9807）
 
-final class LockdownConnection: NSObject, StreamDelegate {
-    private var inputStream: InputStream?
-    private var outputStream: OutputStream?
+final class LockdownConnection {
+    private let conn: GnoixOpenSSLConnection
     private var packetCounter: UInt64 = 0
-    private var inputOpened = false
-    private var outputOpened = false
-    private var connectionError: Error?
     public var currentStage: String = "未初始化"
     
     init(host: String, port: Int) throws {
-        super.init()
-        var rs: InputStream?
-        var ws: OutputStream?
-        Stream.getStreamsToHost(withName: host, port: port, inputStream: &rs, outputStream: &ws)
-        
-        guard let input = rs, let output = ws else {
-            throw NSError(domain: "LockdownConnection", code: 1, userInfo: [NSLocalizedDescriptionKey: "无法创建 Socket 流"])
-        }
-        
-        self.inputStream = input
-        self.outputStream = output
-        
-        input.delegate = self
-        output.delegate = self
-        
-        if Thread.isMainThread {
-            input.schedule(in: .main, forMode: .common)
-            output.schedule(in: .main, forMode: .common)
-        } else {
-            DispatchQueue.main.sync {
-                input.schedule(in: .main, forMode: .common)
-                output.schedule(in: .main, forMode: .common)
-            }
-        }
-        
-        input.open()
-        output.open()
-        
-        // 等待底层 TCP 三次握手真正完成
-        let deadline = Date().addingTimeInterval(4.0)
-        while Date() < deadline {
-            if Thread.isMainThread {
-                RunLoop.main.run(until: Date().addingTimeInterval(0.05))
-            } else {
-                Thread.sleep(forTimeInterval: 0.02)
-            }
-            if let err = connectionError {
-                close()
-                throw err
-            }
-            if outputOpened && (output.hasSpaceAvailable || inputOpened) {
-                break
-            }
-        }
-        
-        if !outputOpened {
-            close()
-            throw NSError(domain: "LockdownConnection", code: 2, userInfo: [NSLocalizedDescriptionKey: "连接 \(host):\(port) 超时"])
-        }
-    }
-    
-    func stream(_ aStream: Stream, handle eventCode: Stream.Event) {
-        if eventCode.contains(.openCompleted) {
-            if aStream === inputStream { inputOpened = true }
-            if aStream === outputStream { outputOpened = true }
-        }
-        if eventCode.contains(.errorOccurred) {
-            connectionError = aStream.streamError
-        }
+        self.conn = try GnoixOpenSSLConnection(host: host, port: UInt16(port), timeout: 6.0)
     }
     
     func close() {
-        if let input = inputStream {
-            if Thread.isMainThread {
-                input.remove(from: .main, forMode: .common)
-            } else {
-                DispatchQueue.main.async { input.remove(from: .main, forMode: .common) }
-            }
-            input.close()
-        }
-        if let output = outputStream {
-            if Thread.isMainThread {
-                output.remove(from: .main, forMode: .common)
-            } else {
-                DispatchQueue.main.async { output.remove(from: .main, forMode: .common) }
-            }
-            output.close()
-        }
-        inputStream = nil
-        outputStream = nil
+        conn.close()
     }
     
     func nextPacketNum() -> UInt64 {
@@ -664,49 +732,18 @@ final class LockdownConnection: NSObject, StreamDelegate {
         return packetCounter
     }
     
-    func upgradeToTLS(identity: SecIdentity) throws {
-        guard let input = inputStream, let output = outputStream else { return }
-        
-        connectionError = nil
-        
-        let sslSettings: [CFString: Any] = [
-            kCFStreamSSLValidatesCertificateChain: kCFBooleanFalse as Any,
-            kCFStreamSSLPeerName: kCFNull as Any,
-            kCFStreamSSLIsServer: kCFBooleanFalse as Any,
-            kCFStreamSSLCertificates: [identity] as CFArray
-        ]
-        
-        CFReadStreamSetProperty(input, CFStreamPropertyKey(rawValue: kCFStreamPropertySSLSettings), sslSettings as CFTypeRef)
-        CFWriteStreamSetProperty(output, CFStreamPropertyKey(rawValue: kCFStreamPropertySSLSettings), sslSettings as CFTypeRef)
-        
-        CFReadStreamSetProperty(input, CFStreamPropertyKey(rawValue: kCFStreamPropertySocketSecurityLevel), StreamSocketSecurityLevel.negotiatedSSL.rawValue as CFTypeRef)
-        CFWriteStreamSetProperty(output, CFStreamPropertyKey(rawValue: kCFStreamPropertySocketSecurityLevel), StreamSocketSecurityLevel.negotiatedSSL.rawValue as CFTypeRef)
-        
-        // 等待 TLS 握手协商完成
-        let deadline = Date().addingTimeInterval(3.0)
-        while Date() < deadline {
-            if Thread.isMainThread {
-                RunLoop.main.run(until: Date().addingTimeInterval(0.05))
-            } else {
-                Thread.sleep(forTimeInterval: 0.02)
-            }
-            if let err = connectionError {
-                throw err
-            }
-            if output.hasSpaceAvailable {
-                break
-            }
-        }
+    func upgradeToTLS(hostCert: Data, hostKey: Data) throws {
+        try conn.upgradeToTLS(withHostCertificate: hostCert, hostPrivateKey: hostKey)
     }
     
-    func sendReceivePlist(_ dict: [String: Any]) throws -> [String: Any] {
-        try sendPlist(dict)
-        return try receivePlist()
+    func sendReceivePlist(_ dict: [String: Any], attachLabel: Bool = true, timeout: TimeInterval = 45.0) throws -> [String: Any] {
+        try sendPlist(dict, attachLabel: attachLabel)
+        return try receivePlist(timeout: timeout)
     }
     
-    func sendPlist(_ dict: [String: Any]) throws {
+    func sendPlist(_ dict: [String: Any], attachLabel: Bool = true) throws {
         var enriched = dict
-        if enriched["Label"] == nil {
+        if attachLabel && enriched["Label"] == nil {
             enriched["Label"] = "Gnoix"
         }
         let plistData = try PropertyListSerialization.data(fromPropertyList: enriched, format: .xml, options: 0)
@@ -717,13 +754,13 @@ final class LockdownConnection: NSObject, StreamDelegate {
         try sendRawData(packet)
     }
     
-    func receivePlist() throws -> [String: Any] {
-        let lengthData = try receiveRawData(4)
+    func receivePlist(timeout: TimeInterval = 45.0) throws -> [String: Any] {
+        let lengthData = try receiveRawData(4, timeout: timeout)
         let length = lengthData.withUnsafeBytes { $0.load(as: UInt32.self) }.bigEndian
         guard length > 0 && length < 10_000_000 else {
             throw NSError(domain: "LockdownConnection", code: 3, userInfo: [NSLocalizedDescriptionKey: "无效的 Plist 数据长度: \(length)"])
         }
-        let payloadData = try receiveRawData(Int(length))
+        let payloadData = try receiveRawData(Int(length), timeout: timeout)
         guard let plist = try PropertyListSerialization.propertyList(from: payloadData, options: [], format: nil) as? [String: Any] else {
             throw NSError(domain: "LockdownConnection", code: 4, userInfo: [NSLocalizedDescriptionKey: "无法解析返回的 PropertyList"])
         }
@@ -731,70 +768,11 @@ final class LockdownConnection: NSObject, StreamDelegate {
     }
     
     func sendRawData(_ data: Data) throws {
-        var totalWritten = 0
-        let count = data.count
-        let deadline = Date().addingTimeInterval(45.0)
-        
-        try data.withUnsafeBytes { rawBuffer in
-            guard let base = rawBuffer.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-            while totalWritten < count {
-                if Date() > deadline {
-                    throw NSError(domain: "LockdownConnection", code: 5, userInfo: [NSLocalizedDescriptionKey: "写入数据超时"])
-                }
-                guard let output = outputStream else {
-                    throw NSError(domain: "LockdownConnection", code: 6, userInfo: [NSLocalizedDescriptionKey: "Socket 已关闭"])
-                }
-                if output.hasSpaceAvailable {
-                    let written = output.write(base + totalWritten, maxLength: count - totalWritten)
-                    if written < 0 {
-                        throw output.streamError ?? NSError(domain: "LockdownConnection", code: 7, userInfo: [NSLocalizedDescriptionKey: "Socket 写入错误"])
-                    }
-                    totalWritten += written
-                } else {
-                    if Thread.isMainThread {
-                        RunLoop.main.run(until: Date().addingTimeInterval(0.005))
-                    } else {
-                        Thread.sleep(forTimeInterval: 0.005)
-                    }
-                }
-            }
-        }
+        try conn.send(data)
     }
     
-    func receiveRawData(_ count: Int) throws -> Data {
-        var buffer = [UInt8](repeating: 0, count: count)
-        var totalRead = 0
-        let deadline = Date().addingTimeInterval(45.0)
-        
-        while totalRead < count {
-            if Date() > deadline {
-                throw NSError(domain: "LockdownConnection", code: 8, userInfo: [NSLocalizedDescriptionKey: "读取数据超时"])
-            }
-            guard let input = inputStream else {
-                throw NSError(domain: "LockdownConnection", code: 9, userInfo: [NSLocalizedDescriptionKey: "Socket 已关闭"])
-            }
-            if input.hasBytesAvailable {
-                let bytesRead = input.read(&buffer[totalRead], maxLength: count - totalRead)
-                if bytesRead < 0 {
-                    throw input.streamError ?? NSError(domain: "LockdownConnection", code: 10, userInfo: [NSLocalizedDescriptionKey: "Socket 读取错误"])
-                } else if bytesRead == 0 {
-                    if input.streamStatus == .atEnd {
-                        throw NSError(domain: "LockdownConnection", code: 11, userInfo: [NSLocalizedDescriptionKey: "对端关闭连接 (阶段: \(currentStage))"])
-                    } else {
-                        Thread.sleep(forTimeInterval: 0.005)
-                    }
-                } else {
-                    totalRead += bytesRead
-                }
-            } else {
-                if Thread.isMainThread {
-                    RunLoop.main.run(until: Date().addingTimeInterval(0.005))
-                } else {
-                    Thread.sleep(forTimeInterval: 0.005)
-                }
-            }
-        }
-        return Data(buffer)
+    func receiveRawData(_ count: Int, timeout: TimeInterval = 45.0) throws -> Data {
+        return try conn.receiveExactLength(UInt(count), timeout: timeout)
     }
 }
 

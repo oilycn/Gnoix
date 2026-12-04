@@ -25,11 +25,15 @@
 #import "ALTCertificate.h"
 #import "NSError+ALTErrors.h"
 
+// SideStore 原生 Minimuxer 本地守护进程桥接
+
 // 端内原生 Mach-O 代码签名桥接引擎
 #import "ZSignBridge.h"
 
 // SideInstaller 底层 C FFI 类型定义 (纯结构体与枚举，完全隔离动态库链接)
 #import "AutoSign/Services/SideFFITypes.h"
+// 基于 OpenSSL.framework 的原生 Lockdown 62078 双向 TLS 桥接
+#import "AutoSign/Services/GnoixOpenSSLConnection.h"
 
 // LiveContainer 容器 Mach-O 转换桥接与原生多任务场景投影
 #import "LCMachOHelper.h"

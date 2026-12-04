@@ -884,7 +884,6 @@ public final class GnoixContainerManager: ObservableObject {
         return result
     }
     
-    nonisolated(unsafe) private static var lastLogTime: TimeInterval = 0
     nonisolated(unsafe) private static var lastLogSummary: String = ""
     
     nonisolated private static func logDiagnosisThrottled(
@@ -895,14 +894,11 @@ public final class GnoixContainerManager: ObservableObject {
         isPrivateKeyValid: Bool,
         summary: String
     ) {
-        let now = Date().timeIntervalSince1970
-        let key = "\(hostTeamId ?? "")_\(p12CertSHA1 ?? "")_\(summary)"
-        if key != lastLogSummary || (now - lastLogTime) > 5.0 {
-            lastLogTime = now
-            lastLogSummary = key
-            NSLog("[ContainerCertDiagnosis] 🔍 比对详情: 宿主TeamId=%@, 沙盒TeamId=%@, 宿主Profile-SHA1列表=[%@], 沙盒P12-SHA1=%@, 私钥有效=%d, 最终判定=%@",
-                  hostTeamId ?? "nil", p12TeamId ?? "nil", hostCertSHA1s.joined(separator: ", "), p12CertSHA1 ?? "nil", isPrivateKeyValid ? 1 : 0, summary)
-        }
+        let key = "\(hostTeamId ?? "")_\(p12CertSHA1 ?? "")_\(isPrivateKeyValid)_\(summary)"
+        guard key != lastLogSummary else { return }
+        lastLogSummary = key
+        NSLog("[ContainerCertDiagnosis] 🔍 比对详情: 宿主TeamId=%@, 沙盒TeamId=%@, 宿主Profile-SHA1列表=[%@], 沙盒P12-SHA1=%@, 私钥有效=%d, 最终判定=%@",
+              hostTeamId ?? "nil", p12TeamId ?? "nil", hostCertSHA1s.joined(separator: ", "), p12CertSHA1 ?? "nil", isPrivateKeyValid ? 1 : 0, summary)
     }
     
     /// 核心检测：检查启动或恢复时是否有上次容器闪退报错（如 dlopen errno=1 代码签名无效），若有则自动呼出全息诊断面板

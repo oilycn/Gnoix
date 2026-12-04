@@ -75,7 +75,7 @@ static id lp_nilContainerLock(id self, SEL _cmd, NSString *folderName) {
 
 static void GnoixGuestLoadTweakPath(NSString *path, NSMutableArray<NSDictionary *> *report);
 
-static void GnoixGuestLoadTweakFolder(NSString *folder, NSMutableArray<NSDictionary *> *report) {
+static void GnoixGuestLoadTweakFolder(NSString *folder, BOOL recursive, NSMutableArray<NSDictionary *> *report) {
     if (![folder isKindOfClass:[NSString class]] || folder.length == 0) return;
     NSFileManager *fm = [NSFileManager defaultManager];
     BOOL isDir = NO;
@@ -83,11 +83,16 @@ static void GnoixGuestLoadTweakFolder(NSString *folder, NSMutableArray<NSDiction
 
     NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:folder error:nil];
     for (NSString *child in [items sortedArrayUsingSelector:@selector(localizedStandardCompare:)]) {
+        if ([child hasPrefix:@"."]) continue;
         NSString *full = [folder stringByAppendingPathComponent:child];
         BOOL childIsDir = NO;
         if (![fm fileExistsAtPath:full isDirectory:&childIsDir]) continue;
         if (childIsDir && ![child hasSuffix:@".framework"]) {
-            GnoixGuestLoadTweakFolder(full, report);
+            // 仅在加载应用专属目录/公共插件目录时递归；加载全局 Tweaks 根目录时严禁递归，
+            // 否则会把 Documents/Tweaks/<其他应用>/ 下的专属插件全部串载到当前应用！
+            if (recursive) {
+                GnoixGuestLoadTweakFolder(full, YES, report);
+            }
         } else {
             GnoixGuestLoadTweakPath(full, report);
         }
@@ -103,6 +108,7 @@ static void GnoixGuestLoadTweakPath(NSString *path, NSMutableArray<NSDictionary 
     NSString *target = path;
     if (isDir) {
         if (![path.lastPathComponent hasSuffix:@".framework"]) return;
+        if ([path.lastPathComponent isEqualToString:@"CydiaSubstrate.framework"]) return;
         NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:[path stringByAppendingPathComponent:@"Info.plist"]];
         NSString *binary = info[@"CFBundleExecutable"] ?: path.lastPathComponent.stringByDeletingPathExtension;
         target = [path stringByAppendingPathComponent:binary];
@@ -110,6 +116,7 @@ static void GnoixGuestLoadTweakPath(NSString *path, NSMutableArray<NSDictionary 
 
     NSString *name = target.lastPathComponent;
     if ([name hasSuffix:@".disabled"]) return;
+    if (!isDir && ![name hasSuffix:@".dylib"]) return;
     if ([name isEqualToString:@"TweakLoader.dylib"] || [name isEqualToString:@"GnoixTweakLoader.dylib"]) return;
     // 与单开模式保持一致：跳过已知在 iOS 18+ 会闪退的插件
     if ([name containsString:@"左滑返回"]) {
@@ -154,10 +161,10 @@ static void GnoixGuestLoadAllTweaks(NSDictionary *appInfo) {
         }
     }
 
-    // 1. 全局插件（Documents/Tweaks 与 LiveContainer/Tweaks）
+    // 1. 全局插件（仅加载根目录直属 .dylib/.framework，严禁递归进入各应用的专属子目录）
     if (docs.length > 0) {
-        GnoixGuestLoadTweakFolder([docs stringByAppendingPathComponent:@"Tweaks"], report);
-        GnoixGuestLoadTweakFolder([docs stringByAppendingPathComponent:@"LiveContainer/Tweaks"], report);
+        GnoixGuestLoadTweakFolder([docs stringByAppendingPathComponent:@"Tweaks"], NO, report);
+        GnoixGuestLoadTweakFolder([docs stringByAppendingPathComponent:@"LiveContainer/Tweaks"], NO, report);
     }
 
     // 2. 应用专属插件（LCTweakFolder，可能是相对 Tweaks 的目录名或绝对路径）
@@ -171,7 +178,7 @@ static void GnoixGuestLoadAllTweaks(NSDictionary *appInfo) {
                 folder = relative;
             }
         }
-        GnoixGuestLoadTweakFolder(folder, report);
+        GnoixGuestLoadTweakFolder(folder, YES, report);
     }
 
     // 3. 公共插件库（GnoixSharedTweaks，宿主写入的绝对路径）
@@ -188,7 +195,7 @@ static void GnoixGuestLoadAllTweaks(NSDictionary *appInfo) {
             }
             BOOL dir = NO;
             if ([fm fileExistsAtPath:path isDirectory:&dir] && dir) {
-                GnoixGuestLoadTweakFolder(path, report);
+                GnoixGuestLoadTweakFolder(path, YES, report);
             } else {
                 GnoixGuestLoadTweakPath(path, report);
             }

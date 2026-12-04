@@ -4083,10 +4083,13 @@ static __weak id _lcActiveWindowScene = nil;
                 loadOneTweak([docs stringByAppendingPathComponent:@"Tweaks"], @"全局插件");
                 loadOneTweak([docs stringByAppendingPathComponent:@"LiveContainer/Tweaks"], @"全局插件");
 
-                // 4.3 加载应用专属插件 (LCTweakFolder)
+                // 4.3 加载应用专属插件 (LCTweakFolder，兼容相对 Tweaks 子目录名与绝对路径)
                 NSString *appTweakFolder = guestInfo[@"LCTweakFolder"];
                 if ([appTweakFolder isKindOfClass:[NSString class]] && appTweakFolder.length > 0) {
-                    loadOneTweak(appTweakFolder, @"专属插件");
+                    NSString *resolvedFolder = appTweakFolder.isAbsolutePath
+                        ? appTweakFolder
+                        : [docs stringByAppendingPathComponent:[@"Tweaks" stringByAppendingPathComponent:appTweakFolder]];
+                    loadOneTweak(resolvedFolder, @"专属插件");
                 }
 
                 // 4.4 加载公共共享插件 (GnoixSharedTweaks)

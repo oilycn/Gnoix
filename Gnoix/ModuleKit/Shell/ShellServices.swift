@@ -168,6 +168,11 @@ public final class ShellLogService: GnoixLogging {
     }
 
     public func log(_ message: String, level: GnoixLogLevel, tag: String) {
+        // 过滤底部导航栏切页产生的高频生命周期日志（即使已安装的旧版 .gnoixplugin 也会在此拦截，避免影响切换流畅度）
+        if level == .info,
+           tag == "Lifecycle" || message.contains("模块已激活") || message.contains("模块已挂起") {
+            return
+        }
         let hostLevel: SystemLogLevel
         switch level {
         case .info: hostLevel = .info

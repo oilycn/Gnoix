@@ -40,16 +40,28 @@ public struct SystemLogEntry: Identifiable, Equatable {
     public let tag: String
     public let message: String
     
-    public var formattedTime: String {
+    private static let formatterLock = NSLock()
+    private static let timeFormatter: DateFormatter = {
         let df = DateFormatter()
         df.dateFormat = "HH:mm:ss.SSS"
-        return df.string(from: timestamp)
+        return df
+    }()
+    private static let dateFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return df
+    }()
+
+    public var formattedTime: String {
+        Self.formatterLock.lock()
+        defer { Self.formatterLock.unlock() }
+        return Self.timeFormatter.string(from: timestamp)
     }
     
     public var formattedDate: String {
-        let df = DateFormatter()
-        df.dateFormat = "yyyy-MM-dd HH:mm:ss"
-        return df.string(from: timestamp)
+        Self.formatterLock.lock()
+        defer { Self.formatterLock.unlock() }
+        return Self.dateFormatter.string(from: timestamp)
     }
     
     public var exportLine: String {
@@ -136,18 +148,27 @@ private func writeAsyncSignalCrashFile(
 public final class SystemLogManager: NSObject, ObservableObject {
     public static let shared = SystemLogManager()
     
-    // 内存中保留的最大日志条数 (扩容至 10000 条，完整保留排障轨迹)
-    static let maxMemoryLogCount = 10000
-    // 日志文件最大体积 (10 MB，超过后自动截断只保留最新 5000 行)
-    static let maxLogFileSizeBytes: Int64 = 10 * 1024 * 1024
+    // 内存中保留的最大日志条数（滚动保留最近排障窗口，避免长时运行无限占用内存与拖慢渲染）
+    static let maxMemoryLogCount = 500
+    // 日志文件最大体积 (256 KB，超过后自动截断只保留最新 400 行)
+    static let maxLogFileSizeBytes: Int64 = 256 * 1024
     // 截断时保留的行数
-    static let trimRetainLines = 5000
+    static let trimRetainLines = 400
     
     @Published public private(set) var logs: [SystemLogEntry] = []
     @Published public private(set) var hasLastCrash: Bool = false
     @Published public private(set) var lastCrashDetails: String? = nil
     
     private let logQueue = DispatchQueue(label: "cn.oily.gnoix.systemlog", qos: .utility)
+
+    // 批量合并缓冲（仅在 logQueue 访问）：减少高频日志触发主线程 UI 重绘与逐行磁盘开关文件开销
+    private var pendingUIEntries: [SystemLogEntry] = []
+    private var pendingDiskLines: [String] = []
+    private var flushScheduled = false
+    private var writesSinceLastTrimCheck = 0
+    private static let flushDebounceInterval: TimeInterval = 0.25
+    private static let immediateFlushBatchSize = 16
+    private static let trimCheckEveryFlushCount = 32
 
     // 文件体积缓存（避免 UI 每帧 stat 磁盘）
     private let sizeCacheLock = NSLock()
@@ -297,38 +318,63 @@ public final class SystemLogManager: NSObject, ObservableObject {
             message: message
         )
         
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
-            self.logs.append(entry)
-            if self.logs.count > Self.maxMemoryLogCount {
-                self.logs.removeFirst(self.logs.count - Self.maxMemoryLogCount)
-            }
-        }
-        
-        // 异步追加落盘并自动限容
+        // 统一进入后台串行队列做批量合并，避免突发日志逐条冲击主线程与频繁开关磁盘文件
         logQueue.async { [weak self] in
             guard let self = self else { return }
-            self.appendToFile(entry: entry)
+            self.pendingUIEntries.append(entry)
+            if self.pendingUIEntries.count > Self.maxMemoryLogCount {
+                self.pendingUIEntries.removeFirst(self.pendingUIEntries.count - Self.maxMemoryLogCount)
+            }
+            self.pendingDiskLines.append(entry.exportLine)
+            
+            if level == .error || level == .crash || self.pendingDiskLines.count >= Self.immediateFlushBatchSize {
+                self.flushPendingLocked()
+            } else if !self.flushScheduled {
+                self.flushScheduled = true
+                self.logQueue.asyncAfter(deadline: .now() + Self.flushDebounceInterval) { [weak self] in
+                    self?.flushPendingLocked()
+                }
+            }
+        }
+    }
+
+    /// 必须在 logQueue 上调用：将缓冲日志一次性推送到主线程与磁盘
+    private func flushPendingLocked() {
+        flushScheduled = false
+        let uiBatch = pendingUIEntries
+        let diskBatch = pendingDiskLines
+        pendingUIEntries.removeAll(keepingCapacity: true)
+        pendingDiskLines.removeAll(keepingCapacity: true)
+
+        if !uiBatch.isEmpty {
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                self.logs.append(contentsOf: uiBatch)
+                if self.logs.count > Self.maxMemoryLogCount {
+                    self.logs.removeFirst(self.logs.count - Self.maxMemoryLogCount)
+                }
+            }
+        }
+
+        if !diskBatch.isEmpty {
+            appendLinesToFile(diskBatch)
         }
     }
     
     @objc public static func recordLog(tag: String, message: String, isError: Bool = false) {
-        Task { @MainActor in
-            shared.log(message, level: isError ? .error : .info, tag: tag)
-        }
+        shared.log(message, level: isError ? .error : .info, tag: tag)
     }
     
     // MARK: - 清空与文件管理
     
     public func clearLogs() {
         invalidateSizeCache()
-        DispatchQueue.main.async {
-            self.logs.removeAll()
-            self.hasLastCrash = false
-            self.lastCrashDetails = nil
-        }
         logQueue.async { [weak self] in
             guard let self = self else { return }
+            self.pendingUIEntries.removeAll()
+            self.pendingDiskLines.removeAll()
+            self.flushScheduled = false
+            self.writesSinceLastTrimCheck = 0
             let fm = FileManager.default
             try? fm.removeItem(at: self.logFileURL)
             try? fm.removeItem(at: self.crashMarkerURL)
@@ -337,14 +383,35 @@ public final class SystemLogManager: NSObject, ObservableObject {
                 try? fm.removeItem(at: doc.appendingPathComponent("GnoixGuestCrash.txt"))
                 try? fm.removeItem(at: doc.appendingPathComponent("GnoixLiveProcessCrash.txt"))
             }
+            DispatchQueue.main.async {
+                self.logs.removeAll()
+                self.hasLastCrash = false
+                self.lastCrashDetails = nil
+            }
             Task { @MainActor in
                 StorageManager.shared.refreshStorage()
             }
         }
     }
     
+    /// 获取包含待刷缓冲在内的最新日志快照（保证导出与问题上报一条不漏）
+    private func snapshotAllLogs() -> [SystemLogEntry] {
+        var pending: [SystemLogEntry] = []
+        logQueue.sync {
+            pending = self.pendingUIEntries
+        }
+        if pending.isEmpty {
+            return logs
+        }
+        let combined = logs + pending
+        if combined.count > Self.maxMemoryLogCount {
+            return Array(combined.suffix(Self.maxMemoryLogCount))
+        }
+        return combined
+    }
+
     public func getExportText() -> String {
-        var result = logs.map { $0.exportLine }.joined(separator: "\n")
+        var result = snapshotAllLogs().map { $0.exportLine }.joined(separator: "\n")
         let doc = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
         let bootLogURL = doc.appendingPathComponent("container_boot.log")
         if let bootData = try? Data(contentsOf: bootLogURL), !bootData.isEmpty {
@@ -400,9 +467,9 @@ public final class SystemLogManager: NSObject, ObservableObject {
     
     // MARK: - 内部持久化与文件裁剪
     
-    private func appendToFile(entry: SystemLogEntry) {
-        let line = entry.exportLine + "\n"
-        guard let data = line.data(using: .utf8) else { return }
+    private func appendLinesToFile(_ lines: [String]) {
+        let text = lines.joined(separator: "\n") + "\n"
+        guard let data = text.data(using: .utf8) else { return }
         
         if let handle = try? FileHandle(forWritingTo: logFileURL) {
             handle.seekToEndOfFile()
@@ -412,8 +479,11 @@ public final class SystemLogManager: NSObject, ObservableObject {
             try? data.write(to: logFileURL, options: .atomic)
         }
         
-        // 检查文件大小并适时截断，避免日志无限膨胀
-        trimLogFileIfNeeded()
+        writesSinceLastTrimCheck += 1
+        if writesSinceLastTrimCheck >= Self.trimCheckEveryFlushCount {
+            writesSinceLastTrimCheck = 0
+            trimLogFileIfNeeded()
+        }
     }
     
     private func trimLogFileIfNeeded() {
@@ -424,15 +494,17 @@ public final class SystemLogManager: NSObject, ObservableObject {
         }
         
         guard let content = try? String(contentsOf: logFileURL, encoding: .utf8) else { return }
-        let lines = content.components(separatedBy: "\n")
+        let lines = content.components(separatedBy: "\n").filter { !$0.isEmpty }
         guard lines.count > Self.trimRetainLines else { return }
         
-        let retained = Array(lines.suffix(Self.trimRetainLines)).joined(separator: "\n")
-        let trimmedHeader = "[系统运维] 日志文件已超出 10MB，已自动截断修剪保留最新 \(Self.trimRetainLines) 行。\n"
+        let retained = Array(lines.suffix(Self.trimRetainLines)).joined(separator: "\n") + "\n"
+        let trimmedHeader = "[系统运维] 日志文件已达到上限 (256KB)，已自动滚动保留最新 \(Self.trimRetainLines) 行。\n"
         try? (trimmedHeader + retained).write(to: logFileURL, atomically: true, encoding: .utf8)
+        invalidateSizeCache()
     }
     
     private func loadHistoricalLogs() {
+        trimLogFileIfNeeded()
         guard let content = try? String(contentsOf: logFileURL, encoding: .utf8) else { return }
         let lines = content.components(separatedBy: "\n").filter { !$0.isEmpty }
         
@@ -442,7 +514,12 @@ public final class SystemLogManager: NSObject, ObservableObject {
         }
         
         DispatchQueue.main.async {
-            self.logs = loaded + self.logs
+            let merged = loaded + self.logs
+            if merged.count > Self.maxMemoryLogCount {
+                self.logs = Array(merged.suffix(Self.maxMemoryLogCount))
+            } else {
+                self.logs = merged
+            }
         }
     }
     
@@ -606,9 +683,10 @@ public final class SystemLogManager: NSObject, ObservableObject {
             report += "\n\n💥 上次闪退捕获记录:\n\(crash)"
         }
         
+        let currentLogs = snapshotAllLogs()
         report += "\n\n=================================================="
-        report += "\n📝 最近核心运行与诊断日志 (\(logs.count) 条):\n"
-        report += logs.suffix(150).map { $0.exportLine }.joined(separator: "\n")
+        report += "\n📝 最近核心运行与诊断日志 (\(currentLogs.count) 条):\n"
+        report += currentLogs.suffix(150).map { $0.exportLine }.joined(separator: "\n")
         report += "\n=================================================="
         
         return report

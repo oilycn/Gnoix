@@ -323,6 +323,22 @@ public struct GnoixMultitaskSettingsView: View {
                 }
                 .tint(.green)
 
+                if multitaskManager.defaultKeepAliveInBackground {
+                    Picker(selection: $multitaskManager.keepAliveTimeoutMinutes) {
+                        Text("15 分钟").tag(15)
+                        Text("30 分钟（推荐）").tag(30)
+                        Text("60 分钟").tag(60)
+                        Text("永久不关闭").tag(0)
+                    } label: {
+                        settingsRowLabel("保活定时关闭", systemName: "timer", colors: [.teal, .green])
+                    }
+                }
+
+                Toggle(isOn: $multitaskManager.autoRestartAfterBackgroundTermination) {
+                    settingsRowLabel("后台回收自动重启", systemName: "arrow.triangle.2.circlepath", colors: [.blue, .cyan])
+                }
+                .tint(.blue)
+
                 Toggle(isOn: $multitaskManager.hideStatusBarInFullscreen) {
                     settingsRowLabel("全屏隐藏状态栏", systemName: "eye.slash.fill", colors: [.indigo, .blue])
                 }
@@ -341,6 +357,8 @@ public struct GnoixMultitaskSettingsView: View {
                 }
             } header: {
                 Text("后台与显示")
+            } footer: {
+                Text("开启「保活定时关闭」可在短时切出时保持多任务存活，超时后自动释放省电；开启「后台回收自动重启」后，即便子进程在后台被系统回收，返回前台时也会自动无感重新拉起。")
             }
 
             // 4.5 多任务界面形态（侧边栏 / 卡片切换器）

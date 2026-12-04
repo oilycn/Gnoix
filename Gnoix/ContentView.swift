@@ -22,6 +22,7 @@ struct ContentView: View {
     @ObservedObject private var autoSignManager = AutoSignManager.shared
     @ObservedObject private var languageManager = LanguageManager.shared
     @State private var hasCheckedUpdateOnLaunch: Bool = false
+    @State private var hasCheckedPluginUpdateOnLaunch: Bool = false
     @State private var hasAppliedInitialLaunchTab: Bool = false
     @State private var showingMigrationImportPrompt: Bool = false
     @State private var detectedMigrationBackupURL: URL?
@@ -218,6 +219,14 @@ struct ContentView: View {
                 Task {
                     try? await Task.sleep(nanoseconds: 2_000_000_000)
                     await updateService.checkForUpdates(isManual: false)
+                }
+            }
+            // 插件更新：启动后静默检查一次（真正安装仍需在插件管理页确认）
+            if !hasCheckedPluginUpdateOnLaunch {
+                hasCheckedPluginUpdateOnLaunch = true
+                Task {
+                    try? await Task.sleep(nanoseconds: 3_000_000_000)
+                    await PluginUpdateService.shared.checkAllInstalledPlugins(force: false)
                 }
             }
             GnoixWriteContainerBootLog("ContentView.onAppear 完成")

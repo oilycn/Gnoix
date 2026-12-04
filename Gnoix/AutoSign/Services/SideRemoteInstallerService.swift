@@ -8,6 +8,8 @@ public final class SideRemoteInstallerService {
     
     private var adapter: OpaquePointer?
     private var handshake: OpaquePointer?
+    /// CoreDeviceProxy 隧道期间必须持续回答 lockdownd 的 Marco/Polo，否则系统会挂断隧道。
+    private var heartbeat: LockdownHeartbeat?
     private let connectionLock = NSRecursiveLock()
     private var lastConnectFailTime: Date?
     private var lastConnectFailError: Error?
@@ -69,6 +71,8 @@ public final class SideRemoteInstallerService {
         defer { connectionLock.unlock() }
         self.lastConnectFailTime = nil
         self.lastConnectFailError = nil
+        heartbeat?.stop()
+        heartbeat = nil
         if let handshake {
             SideFFI.rsdHandshakeFree(handshake)
             self.handshake = nil
@@ -406,17 +410,53 @@ public final class SideRemoteInstallerService {
         guard let provider else { throw fail("Lockdown provider 为空") }
         defer { SideFFI.ideviceProviderFree(provider) }
         
+        // iOS 只保留一个 pairing heartbeat：先停掉旧的，再用当前 provider 新建并回答 Marco/Polo。
+        // 没有 heartbeat 时，CoreDeviceProxy 完成 TLS 后会在 tunnel 请求上被 lockdownd 直接挂断。
+        // iOS 17.0 ~ 17.3 根本没有 CoreDeviceProxy 服务，跳过 heartbeat 等待，直接快速失败并降级。
+        let osVer = ProcessInfo.processInfo.operatingSystemVersion
+        let supportsCoreDeviceProxy = (osVer.majorVersion > 17)
+            || (osVer.majorVersion == 17 && osVer.minorVersion >= 4)
+        heartbeat?.stop()
+        heartbeat = nil
+        let newHeartbeat = supportsCoreDeviceProxy ? startHeartbeat(provider, deviceIP: deviceIP) : nil
+
         var newAdapter: OpaquePointer?
         var newHandshake: OpaquePointer?
-        try check(SideFFI.tunnelCreateUsb(provider, &newAdapter, &newHandshake), "CoreDeviceProxy 隧道连接失败")
-        guard newAdapter != nil, newHandshake != nil else {
-            throw fail("CoreDeviceProxy 未返回有效句柄")
+        do {
+            try check(SideFFI.tunnelCreateUsb(provider, &newAdapter, &newHandshake), "CoreDeviceProxy 隧道连接失败")
+            guard newAdapter != nil, newHandshake != nil else {
+                throw fail("CoreDeviceProxy 未返回有效句柄")
+            }
+        } catch {
+            newHeartbeat?.stop()
+            throw error
         }
-        
+
         disconnect()
         self.adapter = newAdapter
         self.handshake = newHandshake
+        self.heartbeat = newHeartbeat
         NSLog("[SideRemoteInstaller] 🎉 CoreDeviceProxy Lockdown 隧道已成功建立！")
+    }
+
+    /// 启动并等待 lockdownd 的首个 Marco；失败时返回 nil，调用方仍继续尝试隧道（与 SideInstaller 行为一致）。
+    private func startHeartbeat(_ provider: OpaquePointer, deviceIP: String) -> LockdownHeartbeat? {
+        guard let connect = SideFFI.heartbeatConnect else {
+            NSLog("[SideRemoteInstaller] ⚠️ IDevice 未导出 heartbeat_connect，CoreDeviceProxy 可能被系统挂断")
+            return nil
+        }
+        var client: OpaquePointer?
+        let errPtr = connect(provider, &client)
+        if let err = ffiError(errPtr, "heartbeat_connect failed") {
+            NSLog("[SideRemoteInstaller] ⚠️ lockdownd heartbeat 启动失败: %@", err.description)
+            return nil
+        }
+        guard let client else { return nil }
+        let hb = LockdownHeartbeat(client: client, deviceIP: deviceIP)
+        if !hb.waitUntilAnswered(timeout: 5.0) {
+            NSLog("[SideRemoteInstaller] ⚠️ lockdownd heartbeat 5 秒内未收到首个 Marco，仍继续尝试隧道")
+        }
+        return hb
     }
     
     // MARK: - 统一连接接口 (带 Single-Flight 并发合并互斥锁与防风暴冷却)
@@ -875,9 +915,11 @@ public final class SideRemoteInstallerService {
         AutoSignManager.log(">>> [桌面安装] 目标应用 Bundle ID: \(bundleID)")
         
         // 3. 建立或复用持久 RSD 隧道与 AFC 传输通道；
-        //    若当前系统为 iOS 16 ~ 17.3（无 CoreDeviceProxy / RSD）或配对文件仅含传统 Lockdown 凭证，
-        //    优先使用开源 IDevice.framework 原生 Lockdown 62078（Rust TLS，彻底绕过苹果 CFStream -9807 证书链拦截），
-        //    仅在 IDevice 原生 Lockdown 不可用时再退回纯 Swift LockdownInstallationClient。
+        //    iOS 16 ~ 17.3.1（无 CoreDeviceProxy / RSD）或仅含传统 Lockdown 凭证时，
+        //    直接使用基于 OpenSSL.framework 的原生 Lockdown 62078 引擎完成 AFC 上传与 installation_proxy 安装
+        //    （彻底绕过 IDevice Lockdown-over-TCP 的 BrokenPipe/early eof 与苹果 CFStream 的 OSStatus -9807）。
+        let osVer = ProcessInfo.processInfo.operatingSystemVersion
+        let isPre174 = (osVer.majorVersion < 17) || (osVer.majorVersion == 17 && osVer.minorVersion < 4)
         var afcHandle: OpaquePointer? = nil
         var lockdownProvider: OpaquePointer? = nil
         var useLockdownProvider = false
@@ -891,8 +933,11 @@ public final class SideRemoteInstallerService {
         }
 
         do {
+            if isPre174 && pairingFile.hasLockdownCredentials {
+                throw fail("当前系统为 iOS \(osVer.majorVersion).\(osVer.minorVersion)，直接启用 OpenSSL Lockdown 62078 安装通道")
+            }
             guard pairingFile.hasRemotePairingCredentials else {
-                throw fail("配对文件仅包含传统 Lockdown 凭证，直接切换至原生 Lockdown 62078 通道")
+                throw fail("配对文件仅包含传统 Lockdown 凭证，直接启用 OpenSSL Lockdown 62078 安装通道")
             }
             onProgress("正在连接 iOS 17 RSD 隧道 (RemotePairing)...", 0.15)
             AutoSignManager.log(">>> [桌面安装] 正在建立或复用 RemotePairing RSD 隧道...")
@@ -906,63 +951,40 @@ public final class SideRemoteInstallerService {
             guard pairingFile.hasLockdownCredentials else {
                 throw rsdError
             }
-            NSLog("[SideRemoteInstaller] ⚡️ RSD 安装通道未就绪 (%@)，切换至 IDevice 原生 Lockdown 62078 通道...", rsdError.localizedDescription)
-            AutoSignManager.log(">>> [桌面安装] 切换至 IDevice 原生 Lockdown 62078 通道 (兼容 iOS 16 ~ 17.3)...")
-            onProgress("正在连接原生 Lockdown 62078 通道...", 0.16)
-
-            if let afcConnectFn = SideFFI.afcClientConnect, SideFFI.installationProxyConnect != nil {
-                do {
-                    let provider = try createLockdownProvider(pairing: pairingFile)
-                    lockdownProvider = provider
-                    var lockdownAfc: OpaquePointer?
-                    try check(afcConnectFn(provider, &lockdownAfc), "Lockdown 62078 AFC 连接失败")
-                    guard let validAfc = lockdownAfc else {
-                        throw fail("Lockdown 62078 AFC 客户端为空")
-                    }
-                    afcHandle = validAfc
-                    useLockdownProvider = true
-                    AutoSignManager.log(">>> [桌面安装] ✅ IDevice 原生 Lockdown 62078 与 AFC 传输通道已就绪")
-                    NSLog("[SideRemoteInstaller] ✅ IDevice 原生 Lockdown 62078 AFC 连接成功！")
-                } catch let nativeLockdownError {
-                    NSLog("[SideRemoteInstaller] ⚠️ IDevice 原生 Lockdown 62078 连接失败: %@，尝试纯 Swift Lockdown 兜底...", nativeLockdownError.localizedDescription)
-                    if let p = lockdownProvider {
-                        SideFFI.ideviceProviderFree(p)
-                        lockdownProvider = nil
-                    }
-                    do {
-                        try await LockdownInstallationClient.shared.installSignedApp(
-                            packageURL: finalIPAURL,
-                            bundleID: bundleID,
-                            pairingFile: pairingFile
-                        ) { state in
-                            switch state {
-                            case .discoveringEndpoint:
-                                onProgress("正在探测本地 Lockdown 62078 通道...", 0.20)
-                            case .connectingLockdown(let host):
-                                onProgress("正在连接 Lockdown (\(host):62078)...", 0.24)
-                            case .authenticating:
-                                onProgress("正在进行 Lockdown 双向 TLS 认证...", 0.28)
-                            case .uploadingPackage(let p):
-                                onProgress("正在通过 AFC 上传安装包 (\(Int(p * 100))%)...", 0.30 + p * 0.40)
-                            case .installing(let status, let p):
-                                onProgress("系统安装中: \(status) (\(Int(p * 100))%)...", 0.70 + p * 0.30)
-                            case .completed:
-                                onProgress("安装完成", 1.0)
-                            case .idle, .failed:
-                                break
-                            }
-                        }
-                        AutoSignManager.log(">>> [桌面安装] 🎉 已通过纯 Swift Lockdown 62078 兜底通道完成安装！")
-                        return
-                    } catch {
-                        if !pairingFile.hasRemotePairingCredentials {
-                            throw nativeLockdownError
-                        }
-                        throw fail("\(rsdError.localizedDescription)\n（原生 Lockdown 62078 降级亦未通过：\(nativeLockdownError.localizedDescription)）")
+            NSLog("[SideRemoteInstaller] ⚡️ 切换至 OpenSSL 原生 Lockdown 62078 安装通道 (%@)...", rsdError.localizedDescription)
+            AutoSignManager.log(">>> [桌面安装] 启用 OpenSSL 原生 Lockdown 62078 通道 (兼容 iOS 16 ~ 17.3.1)...")
+            onProgress("正在连接 OpenSSL Lockdown 62078 通道...", 0.16)
+            do {
+                try await LockdownInstallationClient.shared.installSignedApp(
+                    packageURL: finalIPAURL,
+                    bundleID: bundleID,
+                    pairingFile: pairingFile
+                ) { state in
+                    switch state {
+                    case .discoveringEndpoint:
+                        onProgress("正在探测本地 Lockdown 62078 通道...", 0.20)
+                    case .connectingLockdown(let host):
+                        onProgress("正在连接 Lockdown (\(host):62078)...", 0.24)
+                    case .authenticating:
+                        onProgress("正在进行 OpenSSL Lockdown 双向 TLS 认证...", 0.28)
+                    case .uploadingPackage(let p):
+                        onProgress("正在通过 AFC 上传安装包 (\(Int(p * 100))%)...", 0.30 + p * 0.40)
+                    case .installing(let status, let p):
+                        onProgress("系统安装中: \(status) (\(Int(p * 100))%)...", 0.70 + p * 0.30)
+                    case .completed:
+                        onProgress("安装完成", 1.0)
+                    case .idle, .failed:
+                        break
                     }
                 }
-            } else {
-                throw rsdError
+                AutoSignManager.log(">>> [桌面安装] 🎉 已通过 OpenSSL Lockdown 62078 通道完成安装！")
+                return
+            } catch let lockdownError {
+                NSLog("[SideRemoteInstaller] OpenSSL Lockdown 62078 安装失败: %@", lockdownError.localizedDescription)
+                if isPre174 || !pairingFile.hasRemotePairingCredentials {
+                    throw lockdownError
+                }
+                throw fail("\(rsdError.localizedDescription)\n（OpenSSL Lockdown 62078 降级亦未通过：\(lockdownError.localizedDescription)）")
             }
         }
         guard let afc = afcHandle else {
@@ -2781,6 +2803,96 @@ public final class RemotePairingPortDiscoverer: NSObject, NetServiceBrowserDeleg
         lock.lock()
         activeServices.removeAll { $0 === sender }
         lock.unlock()
+    }
+}
+
+/// 回答 lockdownd 的 `Marco` 并回 `Polo`。
+///
+/// loopback VPN 过来的连接会被 lockdownd 当作网络 host；没有 heartbeat 时，
+/// CoreDeviceProxy 完成 TLS 后会在 tunnel 请求上被挂断（SideInstaller / StikDebug /
+/// Feather / minimuxer 都保持同样的 heartbeat）。iOS 每个 pairing 只保留一个 heartbeat，
+/// 因此新连接建立前必须先停掉旧的。
+final class LockdownHeartbeat {
+    private let client: OpaquePointer
+    private let deviceIP: String
+    private let lock = NSLock()
+    private var stopped = false
+    private var answered = false
+    private var thread: Thread?
+
+    /// idevice 的 `IdeviceError::Heartbeat` 错误码；subCode 1 表示设备即将休眠，2 表示 Marco 迟到。
+    private static let heartbeatErrorCode: Int32 = 100
+
+    init(client: OpaquePointer, deviceIP: String) {
+        self.client = client
+        self.deviceIP = deviceIP
+        // 强引用 self：线程必须在退出前执行 run() 的 defer，把 heartbeat client 释放掉。
+        let t = Thread { [self] in run() }
+        t.name = "gnoix.lockdown.heartbeat"
+        t.qualityOfService = .userInitiated
+        self.thread = t
+        t.start()
+    }
+
+    func waitUntilAnswered(timeout: TimeInterval) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            lock.lock()
+            let ok = answered
+            let isStopped = stopped
+            lock.unlock()
+            if ok { return true }
+            if isStopped { return false }
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+        lock.lock()
+        let ok = answered
+        lock.unlock()
+        return ok
+    }
+
+    func stop() {
+        lock.lock()
+        stopped = true
+        lock.unlock()
+    }
+
+    private var isStopped: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return stopped
+    }
+
+    private func run() {
+        defer { SideFFI.heartbeatClientFree?(client) }
+        var wait: UInt64 = 15
+        while !isStopped {
+            var interval: UInt64 = 0
+            if let err = SideFFI.heartbeatGetMarco?(client, wait, &interval) {
+                let code = err.pointee.code
+                let subCode = err.pointee.sub_code
+                if isStopped { return }
+                if code == Self.heartbeatErrorCode {
+                    // 设备休眠或 Marco 迟到：继续等待，不结束 heartbeat。
+                    continue
+                }
+                NSLog("[SideRemoteInstaller] lockdownd heartbeat 结束 (%@, code=%d, sub=%d)", deviceIP, code, subCode)
+                return
+            }
+            if isStopped { return }
+            if let err = SideFFI.heartbeatSendPolo?(client) {
+                let code = err.pointee.code
+                NSLog("[SideRemoteInstaller] lockdownd heartbeat Polo 发送失败 (code=%d)", code)
+                return
+            }
+            wait = interval + 5
+            lock.lock()
+            let firstAnswer = !answered
+            answered = true
+            lock.unlock()
+            if firstAnswer {
+                NSLog("[SideRemoteInstaller] lockdownd heartbeat 已应答 (%@，间隔 %llu 秒)", deviceIP, interval)
+            }
+        }
     }
 }
 

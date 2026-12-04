@@ -167,6 +167,8 @@ public final class GnoixMultitaskManager: NSObject, ObservableObject {
     private static let bottomWindowBarKey = "GnoixMultitask_BottomWindowBar"
     private static let onlyOneAppOnStageKey = "GnoixMultitask_OnlyOneAppOnStage"
     private static let autoRelaunchOnCrashKey = "GnoixMultitask_AutoRelaunchOnCrash"
+    private static let autoRestartAfterBgTerminationKey = "GnoixMultitask_AutoRestartAfterBgTermination"
+    private static let keepAliveTimeoutMinutesKey = "GnoixMultitask_KeepAliveTimeoutMinutes"
     private static let autoEndPiPKey = "GnoixMultitask_AutoEndPiP"
     public static let followSystemOrientationKey = "GnoixMultitask_FollowSystemOrientation"
     public static let singleTaskFollowSystemOrientationKey = "GnoixContainer_SingleTaskFollowSystemOrientation"
@@ -242,6 +244,24 @@ public final class GnoixMultitaskManager: NSObject, ObservableObject {
             }
         }
     }
+
+    /// 后台保活定时自动关闭时长（分钟）：0 = 永久不关闭，15 / 30 / 60 = 切后台超过对应时长后自动停保活省电
+    @Published public var keepAliveTimeoutMinutes: Int {
+        didSet {
+            UserDefaults.standard.set(keepAliveTimeoutMinutes, forKey: Self.keepAliveTimeoutMinutesKey)
+            MultitaskBackgroundKeepAlive.shared.refreshAutoStopTimerIfNeeded()
+        }
+    }
+
+    /// 对齐 LiveContainer：客态进程在后台被系统回收后，切回前台时自动静默重新拉起上次活跃应用（跳过终止页）
+    @Published public var autoRestartAfterBackgroundTermination: Bool {
+        didSet {
+            UserDefaults.standard.set(autoRestartAfterBackgroundTermination, forKey: Self.autoRestartAfterBgTerminationKey)
+        }
+    }
+
+    /// 记录在后台被系统回收前处于前台焦点的会话 ID，便于用户切回 Gnoix 时自动无感重启
+    private var lastBackgroundTerminatedFocusedSessionID: String?
 
     /// 全屏模式下隐藏状态栏
     @Published public var hideStatusBarInFullscreen: Bool {
@@ -543,6 +563,10 @@ public final class GnoixMultitaskManager: NSObject, ObservableObject {
         }
         self.defaultKeepAliveInBackground = ud.object(forKey: Self.defaultKeepAliveKey) != nil
             ? ud.bool(forKey: Self.defaultKeepAliveKey) : true
+        self.keepAliveTimeoutMinutes = ud.object(forKey: Self.keepAliveTimeoutMinutesKey) != nil
+            ? ud.integer(forKey: Self.keepAliveTimeoutMinutesKey) : 30
+        self.autoRestartAfterBackgroundTermination = ud.object(forKey: Self.autoRestartAfterBgTerminationKey) != nil
+            ? ud.bool(forKey: Self.autoRestartAfterBgTerminationKey) : true
         self.hideStatusBarInFullscreen = ud.object(forKey: Self.hideStatusBarInFullscreenKey) != nil
             ? ud.bool(forKey: Self.hideStatusBarInFullscreenKey) : false
         self.autoCollapseDockOnFullscreen = ud.object(forKey: Self.autoCollapseDockOnFullscreenKey) != nil
@@ -596,10 +620,23 @@ public final class GnoixMultitaskManager: NSObject, ObservableObject {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
-                guard let self, self.autoEndPiP, self.pipController?.isPictureInPictureActive == true else { return }
-                try? await Task.sleep(nanoseconds: 250_000_000)
-                if self.autoEndPiP && self.pipController?.isPictureInPictureActive == true {
-                    self.stopPiP()
+                guard let self else { return }
+                MultitaskBackgroundKeepAlive.shared.cancelAutoStopTimer()
+                if self.autoEndPiP, self.pipController?.isPictureInPictureActive == true {
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                    if self.autoEndPiP && self.pipController?.isPictureInPictureActive == true {
+                        self.stopPiP()
+                    }
+                }
+                // 对齐 LiveContainer：若切走前正在使用的多任务应用在后台被系统回收，返回前台时自动静默重新拉起
+                if self.autoRestartAfterBackgroundTermination,
+                   let pendingID = self.lastBackgroundTerminatedFocusedSessionID {
+                    self.lastBackgroundTerminatedFocusedSessionID = nil
+                    try? await Task.sleep(nanoseconds: 180_000_000)
+                    if let session = self.sessions.first(where: { $0.id == pendingID && $0.isTerminatedInBackground && !$0.isLoading }) {
+                        GnoixWriteContainerBootLog("🔄 返回前台自动重启后台被回收应用: app=\(session.app.folderName), dataUUID=\(session.id)")
+                        self.relaunchTerminatedSession(session)
+                    }
                 }
             }
         }
@@ -616,6 +653,8 @@ public final class GnoixMultitaskManager: NSObject, ObservableObject {
         defaultLaunchFullscreen = false
         defaultScaleRatio = 1.0
         defaultKeepAliveInBackground = true
+        keepAliveTimeoutMinutes = 30
+        autoRestartAfterBackgroundTermination = true
         hideStatusBarInFullscreen = false
         autoCollapseDockOnFullscreen = true
         defaultDockCollapsed = false
@@ -1557,20 +1596,25 @@ extension GnoixMultitaskManager: LCMultitaskSceneDelegate {
             let exitReason = vc.lastExitReason ?? "未知"
             GnoixWriteContainerBootLog("ℹ️ 多任务子进程已退出: app=\(session.app.folderName), pid=\(vc.pid), 存活时间=\(String(format: "%.2f", lifespan))s, 原因=\(exitReason)")
 
-            // 未开启后台保活时，应用在后台被系统挂起/回收属于正常现象：
-            // 不删除会话、不弹崩溃提示，保留卡片；用户再次点击时用同一个 dataUUID 重新拉起。
+            // 应用在后台被系统挂起/回收（无论是否开过保活、或保活定时超时后被系统回收）均属于正常现象：
+            // 对齐 LiveContainer：不删除会话、不弹崩溃提示，保留卡片与快照；
+            // 若回收前正是当前焦点应用，记录 ID 以便返回前台自动静默重启，其余卡片点击时用同一 dataUUID 原地拉起。
+            let isInBackgroundContext = session.wasBackgroundedWithoutKeepAlive
+                || session.sceneVC.isSuspendedToBackground
+                || UIApplication.shared.applicationState == .background
+                || GnoixMultitaskOverlayController.shared.didHostEnterBackground
             let backgroundTermination = !session.isUserClosing
-                && !session.keepAliveInBackground
                 && self.multitaskMode != .nativeWindow
-                && (session.wasBackgroundedWithoutKeepAlive
-                    || session.sceneVC.isSuspendedToBackground
-                    || UIApplication.shared.applicationState == .background
-                    || GnoixMultitaskOverlayController.shared.didHostEnterBackground)
+                && isInBackgroundContext
             if backgroundTermination {
+                let wasFocusedVisible = (self.focusedSessionID == session.id && !session.isMinimized)
                 session.isRunning = false
                 session.isLoading = false
                 session.errorMessage = nil
                 session.isTerminatedInBackground = true
+                if wasFocusedVisible {
+                    self.lastBackgroundTerminatedFocusedSessionID = session.id
+                }
                 if self.focusedSessionID == session.id {
                     self.focusedSessionID = self.sessions.last(where: {
                         $0.id != session.id && $0.isRunning && !$0.isMinimized && !$0.isInPiP
@@ -1581,7 +1625,7 @@ extension GnoixMultitaskManager: LCMultitaskSceneDelegate {
                 GnoixMultitaskBridge.shared.notifySessionsChanged()
                 MultitaskBackgroundKeepAlive.shared.update(for: self.sessions)
                 LCMultitaskSceneViewController.refreshHostIdleTimerState()
-                GnoixWriteContainerBootLog("💤 后台退出，保留卡片等待重开: app=\(session.app.folderName), dataUUID=\(session.id)")
+                GnoixWriteContainerBootLog("💤 后台回收，保留卡片等待重开: app=\(session.app.folderName), dataUUID=\(session.id), wasFocused=\(wasFocusedVisible)")
                 return
             }
 

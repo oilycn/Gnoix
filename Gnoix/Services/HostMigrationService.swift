@@ -26,13 +26,14 @@ public final class HostMigrationService {
     /// 需要迁移的数据目录（相对 Documents）
     private static let migratableFolders = [
         "Applications", "Data", "Tweaks", "LiveContainer", "MultitaskControl",
-        "VideoJSSources", "Books"
+        "VideoJSSources", "YingMuJSSources", "Books"
     ]
 
     /// 需要迁移的根目录单文件（相对 Documents：书架/书源库、观看历史、音乐收藏与歌单等）
     private static let migratableRootFiles = [
         "legado.db",
         "gnoix_history.json",
+        "yingmu_history.json",
         "gnoix_favorite_music.json",
         "gnoix_music_history.json",
         "gnoix_user_playlists.json",
@@ -53,7 +54,7 @@ public final class HostMigrationService {
             return false
         }
         let allowedPrefixes = [
-            "Gnoix_", "GnoixContainer_", "GnoixMultitask_",
+            "Gnoix_", "YingMu_", "GnoixContainer_", "GnoixMultitask_",
             "bookSource", "WFTV_ContentSources", "WFTV_LiveSources"
         ]
         return allowedPrefixes.contains { key.hasPrefix($0) }

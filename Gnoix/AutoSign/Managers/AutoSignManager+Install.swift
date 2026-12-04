@@ -525,6 +525,34 @@ extension AutoSignManager {
                         return (false, packageToInstall, errMsg)
                     }
                     
+                    // 🌟 iOS 17.0 ~ 17.3：CoreDeviceProxy 尚不存在，优先恢复 SideStore 官方 Minimuxer 通道
+                    // （该通道在旧版本中已验证可用；minimuxer 内部会处理 lockdownd heartbeat 与 AFC/instproxy 细节）
+                    let osVer = ProcessInfo.processInfo.operatingSystemVersion
+                    let isPre174 = (osVer.majorVersion < 17) || (osVer.majorVersion == 17 && osVer.minorVersion < 4)
+                    if !installedSuccessfully && isPre174 && pairing.hasLockdownCredentials && !CellularNetworkChecker.shared.isNoWiFi {
+                        logSigning(">>> [桌面安装] 检测到 iOS \(osVer.majorVersion).\(osVer.minorVersion) Lockdown 配对，优先调用 Minimuxer 官方通道...")
+                        do {
+                            try await Task.detached(priority: .userInitiated) {
+                                try await MinimuxerService.shared.installApp(
+                                    packageURL: targetIPAURL,
+                                    bundleID: finalBundleID,
+                                    pairingFile: pairing
+                                ) { [weak self] status, p in
+                                    Task { @MainActor [weak self] in
+                                        self?.statusMessage = status
+                                        self?.progress = 0.70 + p * 0.30
+                                    }
+                                }
+                            }.value
+                            installedSuccessfully = true
+                            logSigning(">>> [桌面安装] 🎉 Minimuxer 通道安装成功！")
+                        } catch {
+                            let miniErr = error.localizedDescription
+                            lastInstallErrorDesc = miniErr
+                            NSLog("[AutoSignManager] Minimuxer 桌面安装失败: %@", miniErr)
+                        }
+                    }
+
                     // 原生 IDevice 隧道直装通道 (支持 iOS 17+ RemotePairing RSD 与传统 Lockdown)
                     if !installedSuccessfully && (pairing.hasRemotePairingCredentials || pairing.hasLockdownCredentials) {
                         logSigning(">>> [桌面安装] 正在通过原生 IDevice (CDTunnel / Lockdown) 通道直装写入桌面...")
@@ -746,7 +774,33 @@ extension AutoSignManager {
         // 通过原生 IDevice 隧道安装
         var installSuccess = false
         var installErrorMessage = ""
-        
+
+        // 🌟 iOS 17.0 ~ 17.3：CoreDeviceProxy 尚不存在，优先恢复已验证可用的 Minimuxer 官方通道
+        let osVer = ProcessInfo.processInfo.operatingSystemVersion
+        let isPre174 = (osVer.majorVersion < 17) || (osVer.majorVersion == 17 && osVer.minorVersion < 4)
+        if !installSuccess && isPre174 && pairing.hasLockdownCredentials && !CellularNetworkChecker.shared.isNoWiFi {
+            do {
+                NSLog("[AutoSignManager] 正在通过 Minimuxer 本地通道写入桌面《%@》...", app.appName)
+                try await Task.detached(priority: .userInitiated) {
+                    try await MinimuxerService.shared.installApp(
+                        packageURL: packageToInstall,
+                        bundleID: finalBundleID,
+                        pairingFile: pairing
+                    ) { [weak self] status, p in
+                        Task { @MainActor [weak self] in
+                            self?.statusMessage = status
+                            self?.progress = 0.4 + p * 0.6
+                        }
+                    }
+                }.value
+                installSuccess = true
+            } catch {
+                let miniErr = error.localizedDescription
+                installErrorMessage = miniErr
+                NSLog("[AutoSignManager] Minimuxer 写入桌面失败: %@", miniErr)
+            }
+        }
+
         if !installSuccess && (pairing.hasRemotePairingCredentials || pairing.hasLockdownCredentials) {
             do {
                 try await SideRemoteInstallerService.shared.installIPA(
