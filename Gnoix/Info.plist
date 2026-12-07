@@ -163,7 +163,7 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.3.32</string>
+	<string>1.3.33</string>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>
@@ -181,7 +181,7 @@
 		</dict>
 	</array>
 	<key>CFBundleVersion</key>
-	<string>127</string>
+	<string>129</string>
 	<key>LSApplicationQueriesSchemes</key>
 	<array>
 		<string>shortcuts</string>
@@ -253,10 +253,59 @@
 	<string>容器应用正在申请使用蓝牙外设权限。</string>
 	<key>NSBonjourServices</key>
 	<array>
+		<string>_FC9F5ED42C8A._tcp</string>
+		<string>_airplay._tcp</string>
+		<string>_raop._tcp</string>
+		<string>_companion-link._tcp</string>
+		<string>_homekit._tcp</string>
+		<string>_airdrop._tcp</string>
 		<string>_apple-mobdev2._tcp</string>
 		<string>_apple-mobdev._tcp</string>
 		<string>_remotepairing._tcp</string>
+		<string>_googlecast._tcp</string>
+		<string>_spotify-connect._tcp</string>
+		<string>_sonos._tcp</string>
+		<string>_roku-rcp._tcp</string>
+		<string>_daap._tcp</string>
+		<string>_dpap._tcp</string>
+		<string>_printer._tcp</string>
+		<string>_ipp._tcp</string>
+		<string>_ipps._tcp</string>
+		<string>_pdl-datastream._tcp</string>
+		<string>_scanner._tcp</string>
+		<string>_uscan._tcp</string>
+		<string>_http._tcp</string>
+		<string>_https._tcp</string>
+		<string>_smb._tcp</string>
+		<string>_afpovertcp._tcp</string>
+		<string>_nfs._tcp</string>
+		<string>_ftp._tcp</string>
+		<string>_sftp-ssh._tcp</string>
+		<string>_webdav._tcp</string>
+		<string>_webdavs._tcp</string>
+		<string>_ssh._tcp</string>
+		<string>_rfb._tcp</string>
+		<string>_rdp._tcp</string>
+		<string>_net-assistant._udp</string>
+		<string>_hap._tcp</string>
+		<string>_matter._tcp</string>
+		<string>_hue._tcp</string>
+		<string>_mqtt._tcp</string>
+		<string>_coap._udp</string>
+		<string>_wemo._tcp</string>
+		<string>_presence._tcp</string>
+		<string>_sip._tcp</string>
+		<string>_h323._tcp</string>
+		<string>_device-info._tcp</string>
+		<string>_sleep-proxy._udp</string>
+		<string>_dns-sd._udp</string>
 		<string>_remotepairing-pairable-host._tcp</string>
+		<string>_stikpairprobe._tcp</string>
+		<string>_flux._udp</string>
+		<string>_dicom._tcp</string>
+		<string>_carplay-ctrl._tcp</string>
+		<string>_tds-carkit._tcp</string>
+		<string>_easyconn._tcp</string>
 	</array>
 	<key>NSCalendarsFullAccessUsageDescription</key>
 	<string>容器应用正在申请日历访问权限以同步日程。</string>

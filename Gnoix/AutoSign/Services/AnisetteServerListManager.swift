@@ -91,6 +91,127 @@ public final class AnisetteServerListManager: ObservableObject {
         return (val?.hasPrefix("http") == true) ? val : nil
     }
     
+    // MARK: - P2-1 节点健康记录（建议层韧性）
+    
+    /// 单个 Anisette 节点的健康记录：连续失败次数、最近成败时间、最近一次成功延迟。
+    /// 仅用于设置页展示与「建议切换」提示（P2-3），不参与任何自动选路/自动重试决策。
+    public struct ServerHealth: Codable, Equatable {
+        public var consecutiveFailures: Int = 0
+        public var lastSuccessAt: Date? = nil
+        public var lastFailureAt: Date? = nil
+        public var lastLatencyMs: Int? = nil
+        
+        public init() {}
+    }
+    
+    private static let healthKey = "gnoix_anisette_server_health_v1"
+    private static let healthLock = NSLock()
+    private nonisolated(unsafe) static var healthCache: [String: ServerHealth]?
+
+    /// 非主线程可读的在线缓存节点地址列表，供非 UI 层健康建议与 UI 侧保持同口径
+    public nonisolated static func cachedServerAddresses() -> [String] {
+        guard let data = UserDefaults.standard.data(forKey: "cached_anisette_servers_v3"),
+              let list = try? JSONDecoder().decode([AnisetteServerItem].self, from: data) else {
+            return []
+        }
+        return list.map { $0.address }
+    }
+    
+    /// 节点 URL 归一化键（与 AnisetteClient.normalizeBaseURL 同口径：trim、缺 scheme 补 https://、去尾斜杠）
+    public nonisolated static func normalizedServerKey(_ raw: String) -> String {
+        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return "" }
+        let lower = trimmed.lowercased()
+        if !lower.hasPrefix("http://") && !lower.hasPrefix("https://") {
+            trimmed = "https://" + trimmed
+        }
+        while trimmed.hasSuffix("/") {
+            trimmed.removeLast()
+        }
+        return trimmed
+    }
+    
+    private nonisolated static func loadHealthRecords() -> [String: ServerHealth] {
+        if let cached = healthCache { return cached }
+        var records: [String: ServerHealth] = [:]
+        if let data = UserDefaults.standard.data(forKey: healthKey),
+           let decoded = try? JSONDecoder().decode([String: ServerHealth].self, from: data) {
+            records = decoded
+        }
+        healthCache = records
+        return records
+    }
+    
+    private nonisolated static func saveHealthRecords(_ records: [String: ServerHealth]) {
+        healthCache = records
+        if let data = try? JSONEncoder().encode(records) {
+            UserDefaults.standard.set(data, forKey: healthKey)
+        }
+    }
+    
+    /// 记录一次节点请求成功（清零连续失败，记时间与延迟）
+    public nonisolated static func recordAnisetteSuccess(serverURL: String, latencyMs: Int) {
+        let key = normalizedServerKey(serverURL)
+        guard !key.isEmpty else { return }
+        healthLock.lock()
+        defer { healthLock.unlock() }
+        var records = loadHealthRecords()
+        var health = records[key] ?? ServerHealth()
+        health.consecutiveFailures = 0
+        health.lastSuccessAt = Date()
+        health.lastLatencyMs = latencyMs
+        records[key] = health
+        saveHealthRecords(records)
+    }
+    
+    /// 记录一次节点请求失败（连续失败 +1，记时间）
+    public nonisolated static func recordAnisetteFailure(serverURL: String) {
+        let key = normalizedServerKey(serverURL)
+        guard !key.isEmpty else { return }
+        healthLock.lock()
+        defer { healthLock.unlock() }
+        var records = loadHealthRecords()
+        var health = records[key] ?? ServerHealth()
+        health.consecutiveFailures += 1
+        health.lastFailureAt = Date()
+        records[key] = health
+        saveHealthRecords(records)
+    }
+    
+    public nonisolated static func healthRecord(forServerURL serverURL: String) -> ServerHealth? {
+        let key = normalizedServerKey(serverURL)
+        guard !key.isEmpty else { return nil }
+        healthLock.lock()
+        defer { healthLock.unlock() }
+        return loadHealthRecords()[key]
+    }
+    
+    public nonisolated static func allHealthRecords() -> [String: ServerHealth] {
+        healthLock.lock()
+        defer { healthLock.unlock() }
+        return loadHealthRecords()
+    }
+    
+    /// P2-3 建议逻辑：当前节点连续失败 ≥3 次时，从候选里挑一个「有成功记录且当前无连续失败」的节点（取最近成功者）。
+    /// 纯建议：不切换配置、不触发重试。无合适候选返回 nil。
+    public nonisolated static func suggestedHealthyServer(excluding currentURL: String, candidates: [String]) -> String? {
+        let currentKey = normalizedServerKey(currentURL)
+        guard let currentHealth = healthRecord(forServerURL: currentURL),
+              currentHealth.consecutiveFailures >= 3 else { return nil }
+        var best: (address: String, successAt: Date)?
+        for candidate in candidates {
+            let key = normalizedServerKey(candidate)
+            guard !key.isEmpty, key != currentKey else { continue }
+            guard let health = healthRecord(forServerURL: candidate),
+                  health.consecutiveFailures == 0,
+                  let successAt = health.lastSuccessAt else { continue }
+            if best == nil || successAt > best!.successAt {
+                best = (candidate, successAt)
+            }
+        }
+        return best?.address
+    }
+    
     @Published public private(set) var servers: [AnisetteServerItem] = []
     @Published public private(set) var isLoading: Bool = false
     @Published public private(set) var lastFetchDate: Date? = nil

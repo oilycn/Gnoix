@@ -12,6 +12,9 @@
 #include <openssl/pem.h>
 #include <openssl/provider.h>
 #include <openssl/err.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <libkern/OSByteOrder.h>
 
 @implementation ZSignBridge
 
@@ -178,6 +181,82 @@ static NSString *getMachOBundleID(NSString *machoPath, NSString *appFolderPath, 
     return machoPath.lastPathComponent ?: defaultBundleId;
 }
 
+/// 读取 Mach-O 文件头判断是否为 MH_OBJECT 目标文件 (包内散装 .o 等中间产物)：
+/// 这类文件不是可加载镜像，签名时直接跳过且不计失败 (字节序处理与本文件既有代码一致)
+static uint32_t GnoixMachOReadU32(int fd, uint64_t offset) {
+    uint32_t value = 0;
+    if (pread(fd, &value, sizeof(value), (off_t)offset) != (ssize_t)sizeof(value)) {
+        return 0;
+    }
+    return value;
+}
+
+static uint64_t GnoixMachOReadU64(int fd, uint64_t offset) {
+    uint64_t value = 0;
+    if (pread(fd, &value, sizeof(value), (off_t)offset) != (ssize_t)sizeof(value)) {
+        return 0;
+    }
+    return value;
+}
+
+static BOOL GnoixMachOIsObjectFile(NSString *path) {
+    static const uint32_t kMHMagic = 0xfeedface;
+    static const uint32_t kMHMagic64 = 0xfeedfacf;
+    static const uint32_t kMHCigam = 0xcefaedfe;
+    static const uint32_t kMHCigam64 = 0xcffaedfe;
+    static const uint32_t kFatMagic = 0xcafebabe;
+    static const uint32_t kFatCigam = 0xbebafeca;
+    static const uint32_t kFatMagic64 = 0xcafebabf;
+    static const uint32_t kFatCigam64 = 0xbfbafeca;
+    static const uint32_t kMHObjectFileType = 0x1; // MH_OBJECT
+
+    int fd = open(path.fileSystemRepresentation, O_RDONLY);
+    if (fd < 0) return NO;
+    uint32_t magic = GnoixMachOReadU32(fd, 0);
+    BOOL result = NO;
+    if (magic == kMHMagic || magic == kMHMagic64 || magic == kMHCigam || magic == kMHCigam64) {
+        // thin 文件: mach_header 的 filetype 位于偏移 12
+        uint32_t filetype = GnoixMachOReadU32(fd, 12);
+        if (magic == kMHCigam || magic == kMHCigam64) {
+            filetype = OSSwapInt32(filetype);
+        }
+        result = (filetype == kMHObjectFileType);
+    } else if (magic == kFatMagic || magic == kFatCigam || magic == kFatMagic64 || magic == kFatCigam64) {
+        // fat / fat64 文件: 全部切片都是 MH_OBJECT 才判定为目标文件
+        BOOL isFat64 = (magic == kFatMagic64 || magic == kFatCigam64);
+        BOOL swap = (magic == kFatCigam || magic == kFatCigam64);
+        uint32_t nfat = GnoixMachOReadU32(fd, 4);
+        if (swap) nfat = OSSwapInt32(nfat);
+        if (nfat > 0 && nfat <= 64) {
+            result = YES;
+            for (uint32_t i = 0; i < nfat; i++) {
+                uint64_t sliceOffset = 0;
+                if (isFat64) {
+                    uint64_t archOffset = 8 + (uint64_t)i * 32; // fat_arch_64 (32 字节)，offset 位于偏移 8
+                    sliceOffset = GnoixMachOReadU64(fd, archOffset + 8);
+                    if (swap) sliceOffset = OSSwapInt64(sliceOffset);
+                } else {
+                    uint64_t archOffset = 8 + (uint64_t)i * 20; // fat_arch (20 字节)，offset 位于偏移 8
+                    uint32_t off32 = GnoixMachOReadU32(fd, archOffset + 8);
+                    if (swap) off32 = OSSwapInt32(off32);
+                    sliceOffset = off32;
+                }
+                uint32_t sliceMagic = GnoixMachOReadU32(fd, sliceOffset);
+                uint32_t filetype = GnoixMachOReadU32(fd, sliceOffset + 12);
+                if (sliceMagic == kMHCigam || sliceMagic == kMHCigam64) {
+                    filetype = OSSwapInt32(filetype);
+                }
+                if (filetype != kMHObjectFileType) {
+                    result = NO;
+                    break;
+                }
+            }
+        }
+    }
+    close(fd);
+    return result;
+}
+
 + (BOOL)signContainerMachOFiles:(NSString *)appFolderPath
                         p12Data:(nullable NSData *)p12Data
                        password:(nullable NSString *)password
@@ -251,6 +330,10 @@ static NSString *getMachOBundleID(NSString *machoPath, NSString *appFolderPath, 
         }
     }
     
+    NSString *mainExecName = guestInfo[@"CFBundleExecutable"];
+    NSString *mainExecPath = (mainExecName && mainExecName.length > 0) ? [appFolderPath stringByAppendingPathComponent:mainExecName] : nil;
+    BOOL hasInfoPlist = [[NSFileManager defaultManager] fileExistsAtPath:infoPlistPath];
+
     NSURL *bundleURL = [NSURL fileURLWithPath:appFolderPath];
     NSDirectoryEnumerator *enumerator = [fm enumeratorAtURL:bundleURL
                                  includingPropertiesForKeys:@[NSURLIsRegularFileKey]
@@ -258,6 +341,7 @@ static NSString *getMachOBundleID(NSString *machoPath, NSString *appFolderPath, 
                                                errorHandler:nil];
     
     NSMutableArray<NSString *> *machOPaths = [NSMutableArray array];
+    NSUInteger objectFileCount = 0;
     for (NSURL *fileURL in enumerator) {
         NSNumber *isRegularFile = nil;
         if (![fileURL getResourceValue:&isRegularFile forKey:NSURLIsRegularFileKey error:nil] || ![isRegularFile boolValue]) {
@@ -270,11 +354,28 @@ static NSString *getMachOBundleID(NSString *machoPath, NSString *appFolderPath, 
             continue;
         }
         if ([LCMachOHelper isMachOFile:path]) {
+            // MH_OBJECT 目标文件不是可加载镜像：跳过签名且不计失败，避免一个散装 .o 拖垮整包签名
+            if (GnoixMachOIsObjectFile(path)) {
+                objectFileCount++;
+                continue;
+            }
             [machOPaths addObject:path];
         }
     }
     
-    NSLog(@"[ZSignBridge] 🔍 检测到 %lu 个 Mach-O 二进制文件需执行切片独立签名 (有效宿主 ID: %@)", (unsigned long)machOPaths.count, effectiveBundleId);
+    NSLog(@"[ZSignBridge] 🔍 检测到 %lu 个 Mach-O 二进制文件需执行切片独立签名 (有效宿主 ID: %@)，另跳过 %lu 个 MH_OBJECT 目标文件", (unsigned long)machOPaths.count, effectiveBundleId, (unsigned long)objectFileCount);
+    // code 5 语义收紧：对 .app 包仅当主可执行文件缺失 / 不是可签名 Mach-O 时触发；
+    // 无 Info.plist 的普通目录 (如插件目录) 维持"零 Mach-O 才触发"的旧语义
+    if (hasInfoPlist) {
+        BOOL mainExecValid = (mainExecPath && [[NSFileManager defaultManager] fileExistsAtPath:mainExecPath]
+                              && [LCMachOHelper isMachOFile:mainExecPath] && !GnoixMachOIsObjectFile(mainExecPath));
+        if (!mainExecValid) {
+            if (error) {
+                *error = [NSError errorWithDomain:@"ZSignError" code:5 userInfo:@{NSLocalizedDescriptionKey: @"未找到应用主可执行文件，或主程序不是有效的 Mach-O 二进制"}];
+            }
+            return NO;
+        }
+    }
     if (machOPaths.count == 0) {
         if (error) {
             *error = [NSError errorWithDomain:@"ZSignError" code:5 userInfo:@{NSLocalizedDescriptionKey: @"应用包中未找到可签名的 Mach-O 文件"}];
@@ -284,10 +385,8 @@ static NSString *getMachOBundleID(NSString *machoPath, NSString *appFolderPath, 
 
     NSUInteger failedCount = 0;
     NSUInteger skippedCount = 0;
-    NSMutableArray<NSString *> *failedFiles = [NSMutableArray array];
-    
-    NSString *mainExecName = guestInfo[@"CFBundleExecutable"];
-    NSString *mainExecPath = (mainExecName && mainExecName.length > 0) ? [appFolderPath stringByAppendingPathComponent:mainExecName] : nil;
+    BOOL mainExecFailed = NO;
+    NSMutableArray<NSString *> *failedRelPaths = [NSMutableArray array];
 
     // 文件级增量切片签名缓存 v2：使用 P12 与描述文件真实 SHA-256 + 宿主可执行文件 mtime/size + effectiveBundleId，
     // 任何换证、重装宿主或切片改动均自动失效；且规范化路径比对主程序，主可执行文件始终强制重签。
@@ -350,8 +449,12 @@ static NSString *getMachOBundleID(NSString *machoPath, NSString *appFolderPath, 
         ZMachO macho;
         if (!macho.Init(machoPath.UTF8String)) {
             NSLog(@"[ZSignBridge] ⚠️ 无法初始化 Mach-O: %@", machoPath);
-            failedCount++;
-            if (failedFiles.count < 8) [failedFiles addObject:machoPath.lastPathComponent];
+            if (isMainExec) {
+                mainExecFailed = YES;
+            } else {
+                failedCount++;
+            }
+            [failedRelPaths addObject:relKey];
             continue;
         }
         
@@ -361,8 +464,12 @@ static NSString *getMachOBundleID(NSString *machoPath, NSString *appFolderPath, 
         
         if (!bRet) {
             NSLog(@"[ZSignBridge] ⚠️ Mach-O 切片签名失败: %@", machoPath.lastPathComponent);
-            failedCount++;
-            if (failedFiles.count < 8) [failedFiles addObject:machoPath.lastPathComponent];
+            if (isMainExec) {
+                mainExecFailed = YES;
+            } else {
+                failedCount++;
+            }
+            [failedRelPaths addObject:relKey];
         } else {
             // 3. 签名成功后立即调用 refreshFile，使系统内核建立全新的 vnode 页面映射 (对齐官方 zsign.mm 第 230 行)
             refreshFile(machoPath);
@@ -374,7 +481,8 @@ static NSString *getMachOBundleID(NSString *machoPath, NSString *appFolderPath, 
         }
     }
 
-    if (failedCount == 0) {
+    if (!mainExecFailed) {
+        // 主程序签名成功即整体成功：写入增量缓存 (失败的非关键文件不在缓存内，下次自动重试)
         NSDictionary *cacheOut = @{ @"key": certSigKey, @"entries": nextEntries };
         [cacheOut writeToFile:cachePath atomically:YES];
         if (skippedCount > 0) {
@@ -383,17 +491,19 @@ static NSString *getMachOBundleID(NSString *machoPath, NSString *appFolderPath, 
         }
     }
 
-    if (failedCount > 0) {
-        NSString *failedSummary = [failedFiles componentsJoinedByString:@", "];
-        NSString *message = [NSString stringWithFormat:@"%lu 个 Mach-O 未能完成签名。失败文件: %@%@",
-                             (unsigned long)failedCount,
-                             failedSummary,
-                             failedCount > failedFiles.count ? @" …" : @""];
+    if (mainExecFailed) {
+        NSString *message = [NSString stringWithFormat:@"主可执行文件 %@ 签名失败，应用无法完成签名", mainExecName.length > 0 ? mainExecName : @"(未知)"];
         NSLog(@"[ZSignBridge] ❌ %@", message);
         if (error) {
             *error = [NSError errorWithDomain:@"ZSignError" code:4 userInfo:@{NSLocalizedDescriptionKey: message}];
         }
         return NO;
+    }
+
+    if (failedCount > 0) {
+        // 逐文件容错：非关键 Mach-O (次要 dylib / 资源型二进制) 签名失败只跳过并记录相对路径清单，不再拖垮整包
+        NSLog(@"[ZSignBridge] ⚠️ %lu 个非关键 Mach-O 签名失败已跳过 (主程序不受影响): %@",
+              (unsigned long)failedCount, [failedRelPaths componentsJoinedByString:@", "]);
     }
     
     // 递归清除沙盒应用包及其 Frameworks 内部旧的 _CodeSignature 目录，避免 dyld 尝试加载失效的 CodeResources 导致 code signature invalid (errno=1)

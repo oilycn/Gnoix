@@ -1260,7 +1260,7 @@ final class GlobalSwipeBackManager: NSObject, UIGestureRecognizerDelegate {
             }
         }
         // 全屏视频播放期间（横屏或 PlayerFullScreenViewController 在顶层）一律交由播放器自身手势处理，
-        // 绝不能直接 dismiss PlayerFullScreenViewController，否则会跳过 KSPlayer 的方向恢复导致方向乱跳！
+        // 绝不能直接 dismiss PlayerFullScreenViewController，否则会跳过播放器的方向恢复导致方向乱跳！
         // 有模块声明了非竖屏诉求（如全屏播放）时，把手势让给模块自己处理
         if let moduleMask = ShellOrientationArbiter.shared.resolvedOrientation(),
            moduleMask != .portrait {

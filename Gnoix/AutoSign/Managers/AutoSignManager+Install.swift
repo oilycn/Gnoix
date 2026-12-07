@@ -69,6 +69,14 @@ extension AutoSignManager {
             return (false, nil, "当前有任务正在执行，请稍候...")
         }
         
+        // 恰时 Team 选择：免费 Apple ID 模式下，多 Team 且无记忆/无历史时先引导用户选定签名 Team，取消则不执行。
+        // 本函数仅由前台交互（手动安装/重签/恢复/商店安装）调用；后台续签不走此函数，不会触发弹窗等待。
+        if isLoggedInApple && !hasCustomCertificate {
+            guard await ensureTeamSelectionForInteractiveUse() else {
+                return (false, nil, "已取消签名 Team 选择，未执行安装")
+            }
+        }
+        
         let effectiveBundleIDOverride: String? = {
             if let explicit = targetBundleIDOverride?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
                 return explicit
@@ -80,6 +88,7 @@ extension AutoSignManager {
         }()
         self.pendingTargetBundleIDOverride = nil
         
+        let operationStart = Date()
         isProcessing = true
         signingCompletedSuccessfully = false
         lastSignedPackageURL = nil
@@ -625,6 +634,16 @@ extension AutoSignManager {
         } catch {
             isProcessing = false
             progress = 0.0
+            // 云端预检拦截（证书专题第 2 步）：本次安装期间发生过预检拦截时转入证书复用决策弹窗，
+            // 不显示普通失败文案；决策完成（导入/吊销）后以原参数自动重试一次。
+            // 注：拦截判定走 AppleAuthService 旁路记录的时间窗——官方通道的错误在内层 catch 里可能被
+            // SideSigner 兜底错误覆盖，靠错误类型/文案识别并不可靠，故不依赖本次 catch 到的 error 本身。
+            if consumeCertReuseBlock(since: operationStart, context: .installExternalIPA(url: url, targetBundleIDOverride: targetBundleIDOverride, keepExtensionsOverride: keepExtensionsOverride)) {
+                let pausedMsg = "⏸ 已暂停安装：云端已有开发证书但本机缺少对应私钥，请在弹窗中选择导入备份或吊销旧证书后自动重试。"
+                statusMessage = pausedMsg
+                logSigning(">>> ⏸ 证书获取被云端预检拦截，已转入证书复用决策弹窗")
+                return (false, nil, pausedMsg)
+            }
             let failMsg = error.localizedDescription
             statusMessage = failMsg
             logSigning(">>> ❌ 签名发生异常: \(failMsg)")
@@ -654,6 +673,8 @@ extension AutoSignManager {
         
         var packageToInstall = ipaURL
         var finalBundleID = app.bundleID
+        // 本次是否刚用新描述文件完成重签：只有重签且安装都成功，才可刷新 7 天到期时间
+        var didResignWithFreshProfile = false
         
         // 0. 安装前环境与配置自检
         let preflight = performInstallPreflightCheck(bundleID: finalBundleID, pairing: pairing)
@@ -746,10 +767,11 @@ extension AutoSignManager {
                        let realID = plist["CFBundleIdentifier"] as? String {
                         finalBundleID = app.isHostApp ? (Bundle.main.bundleIdentifier ?? app.bundleID) : realID
                     }
+                    didResignWithFreshProfile = true
                     if let idx = sideloadedApps.firstIndex(where: { $0.appName == app.appName || $0.bundleID == app.bundleID }) {
                         sideloadedApps[idx].localIPAPath = signedIPAURL.path
                         sideloadedApps[idx].bundleID = finalBundleID
-                        sideloadedApps[idx].expirationDate = Date().addingTimeInterval(7 * 86400)
+                        // expirationDate 不在此处写：安装尚未执行，提前落盘会让安装失败时也显示已续 7 天；改到安装成功分支统一写入
                         saveSideloadedApps()
                     }
                 } catch {
@@ -824,6 +846,15 @@ extension AutoSignManager {
         
         if installSuccess {
             progress = 1.0
+            // 到期时间只在安装真正成功后落盘，避免出现“装失败却显示已续签”的假状态
+            if didResignWithFreshProfile, let idx = sideloadedApps.firstIndex(where: { $0.appName == app.appName || $0.bundleID == app.bundleID }) {
+                sideloadedApps[idx].expirationDate = Date().addingTimeInterval(7 * 86400)
+                // 顺带记录本次实际使用的签名 Team：续签时据此判断能否直接续期描述文件（换 Team 需全量重装）
+                if let effectiveTeamID = currentEffectiveTeamID, sideloadedApps[idx].teamID != effectiveTeamID {
+                    sideloadedApps[idx].teamID = effectiveTeamID
+                }
+                saveSideloadedApps()
+            }
             let cleanAppName = app.appName.replacingOccurrences(of: " ", with: "_")
             let backupURL = getPersistentIPADirectory().appendingPathComponent("\(cleanAppName).ipa")
             cleanupSignedOutputAfterInstall(

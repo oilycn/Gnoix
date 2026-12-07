@@ -68,18 +68,29 @@ public final class SideRemoteInstallerService {
     
     public func disconnect() {
         connectionLock.lock()
-        defer { connectionLock.unlock() }
         self.lastConnectFailTime = nil
         self.lastConnectFailError = nil
-        heartbeat?.stop()
-        heartbeat = nil
-        if let handshake {
-            SideFFI.rsdHandshakeFree(handshake)
-            self.handshake = nil
+        let oldHandshake = self.handshake
+        let oldAdapter = self.adapter
+        self.handshake = nil
+        self.adapter = nil
+
+        // 若存在活跃的常驻 TXM 调试会话，保留旧隧道句柄与 heartbeat 直到最后一个 TXM 会话结束再释放，
+        // 避免无关的 AFC/安装重连把正在运行的游戏/模拟器 JIT 调试通道连带踢断。
+        let keepAliveForTXM = retainTunnelIfTXMActive(adapter: oldAdapter, handshake: oldHandshake)
+        if !keepAliveForTXM {
+            heartbeat?.stop()
+            heartbeat = nil
         }
-        if let adapter {
-            SideFFI.adapterFree(adapter)
-            self.adapter = nil
+        connectionLock.unlock()
+
+        if !keepAliveForTXM {
+            if let oldHandshake {
+                SideFFI.rsdHandshakeFree(oldHandshake)
+            }
+            if let oldAdapter {
+                SideFFI.adapterFree(oldAdapter)
+            }
         }
     }
     
@@ -2117,6 +2128,16 @@ public final class SideRemoteInstallerService {
 
         let isSelfAttach = (pid == getpid())
 
+        // 统一释放 Rust idevice 分配的 C 字符串（对齐 StikDebug，优先走 idevice_string_free 避免 allocator 错配）
+        let freeIDeviceCString: (UnsafeMutablePointer<CChar>?) -> Void = { ptr in
+            guard let ptr else { return }
+            if let fn = SideFFI.ideviceStringFree {
+                fn(ptr)
+            } else {
+                free(ptr)
+            }
+        }
+
         // 情形 A：非自身子进程（如 iOS 16–18 多任务子进程）— 走标准同步 GDB RSP 握手：
         // 先 QStartNoAckMode，再 vAttach 并等待确认（确保 CS_DEBUGGED=1 真正落位），最后优雅 Detach (D) 恢复子进程运行。
         if !isSelfAttach,
@@ -2130,10 +2151,10 @@ public final class SideRemoteInstallerService {
                 let err = sendCmdFn(proxy, cmd, &outResp)
                 if let err {
                     _ = self.ffiError(err, "GDB \(cmdStr) 失败")
-                    if let outResp { free(outResp) }
+                    freeIDeviceCString(outResp)
                     return nil
                 }
-                defer { if let outResp { free(outResp) } }
+                defer { freeIDeviceCString(outResp) }
                 return outResp.map { String(cString: $0) } ?? ""
             }
 
@@ -2173,7 +2194,7 @@ public final class SideRemoteInstallerService {
                     } else if let err {
                         _ = self.ffiError(err, "QStartNoAckMode")
                     }
-                    if let outResp { free(outResp) }
+                    freeIDeviceCString(outResp)
                 }
             }
 
@@ -2199,12 +2220,12 @@ public final class SideRemoteInstallerService {
                 defer { freeCmdFn(cmd) }
                 var outResponse: UnsafeMutablePointer<CChar>?
                 if let err = sendCmdFn(proxy, cmd, &outResponse) {
-                    if let outResponse { free(outResponse) }
+                    freeIDeviceCString(outResponse)
                     if let e = ffiError(err, "vAttach 失败") {
                         throw e
                     }
                 }
-                if let outResponse { free(outResponse) }
+                freeIDeviceCString(outResponse)
             }
         }
 
@@ -2226,26 +2247,108 @@ public final class SideRemoteInstallerService {
     private final class TXMDebugSessionFlag: @unchecked Sendable {
         private let lock = NSLock()
         private var _stopped = false
+        private var _proxy: OpaquePointer?
+        private var _finished = false
+        private let finishedSemaphore = DispatchSemaphore(value: 0)
+
         var isStopped: Bool {
             lock.lock()
             defer { lock.unlock() }
             return _stopped
         }
-        func markStopped() {
+
+        func attachProxy(_ proxy: OpaquePointer) {
+            lock.lock()
+            _proxy = proxy
+            lock.unlock()
+        }
+
+        /// 发送单字节 GDB Ctrl-C (0x03) 中断字节（不修改 _stopped 状态），用于唤醒阻塞中的 `c` 以便在无挂起信号时安全 Detach
+        func sendInterruptByte() {
+            lock.lock()
+            let activeProxy = _proxy
+            lock.unlock()
+
+            if let activeProxy, let sendRaw = SideFFI.debugProxySendRaw {
+                var breakByte: UInt8 = 0x03
+                _ = sendRaw(activeProxy, &breakByte, 1)
+            }
+        }
+
+        /// 对齐 StikDebug：标记停止并发送 GDB Ctrl-C (0x03) 中断字节，唤醒阻塞在 sendGDB("c") 的守护线程使其干净 Detach
+        func markStoppedAndInterrupt() {
             lock.lock()
             _stopped = true
+            let activeProxy = _proxy
             lock.unlock()
+
+            if let activeProxy, let sendRaw = SideFFI.debugProxySendRaw {
+                var breakByte: UInt8 = 0x03
+                _ = sendRaw(activeProxy, &breakByte, 1)
+            }
+        }
+
+        /// 守护线程释放 proxy 前调用：清空句柄避免并发写入已释放连接，并发出完成信号
+        func clearProxyAndMarkFinished() {
+            lock.lock()
+            _proxy = nil
+            let alreadyFinished = _finished
+            _finished = true
+            lock.unlock()
+            if !alreadyFinished {
+                finishedSemaphore.signal()
+            }
+        }
+
+        func waitUntilFinished(timeout: TimeInterval = 0.5) {
+            lock.lock()
+            let done = _finished
+            lock.unlock()
+            if done { return }
+            _ = finishedSemaphore.wait(timeout: .now() + timeout)
         }
     }
 
     private let txmSessionsLock = NSLock()
     private var activeTXMSessions: [pid_t: TXMDebugSessionFlag] = [:]
+    private var retiredTXMTunnels: [(adapter: OpaquePointer, handshake: OpaquePointer)] = []
+
+    /// disconnect() 调用：若存在活跃 TXM 调试会话则暂存旧隧道句柄，延后至所有 TXM 会话结束再释放
+    private func retainTunnelIfTXMActive(adapter: OpaquePointer?, handshake: OpaquePointer?) -> Bool {
+        txmSessionsLock.lock()
+        defer { txmSessionsLock.unlock() }
+        guard !activeTXMSessions.isEmpty else { return false }
+        if let adapter, let handshake {
+            retiredTXMTunnels.append((adapter: adapter, handshake: handshake))
+            NSLog("[TXMDebugger] 🛡️ 检测到 %d 个活跃 TXM 调试会话，暂留旧隧道句柄防踢断", activeTXMSessions.count)
+        }
+        return true
+    }
+
+    private func drainRetiredTXMTunnelsIfIdle() {
+        var toFree: [(adapter: OpaquePointer, handshake: OpaquePointer)] = []
+        txmSessionsLock.lock()
+        if activeTXMSessions.isEmpty && !retiredTXMTunnels.isEmpty {
+            toFree = retiredTXMTunnels
+            retiredTXMTunnels.removeAll()
+        }
+        txmSessionsLock.unlock()
+
+        for pair in toFree {
+            SideFFI.rsdHandshakeFree(pair.handshake)
+            SideFFI.adapterFree(pair.adapter)
+        }
+        if !toFree.isEmpty {
+            NSLog("[TXMDebugger] 🧹 所有 TXM 会话已结束，已安全释放 %d 条暂留隧道", toFree.count)
+        }
+    }
 
     public func stopTXMDebuggerSession(pid: pid_t) {
         txmSessionsLock.lock()
         let flag = activeTXMSessions.removeValue(forKey: pid)
         txmSessionsLock.unlock()
-        flag?.markStopped()
+        flag?.markStoppedAndInterrupt()
+        drainRetiredTXMTunnelsIfIdle()
     }
 
     /// 启动面向 iOS 26+ TXM 多任务子进程的常驻内置调试器：
@@ -2275,17 +2378,45 @@ public final class SideRemoteInstallerService {
             throw fail("底层 IDevice 框架缺少 debug_proxy 调试器完整符号")
         }
 
-        // 停止同一 PID 的旧会话（若存在）
-        stopTXMDebuggerSession(pid: pid)
+        // 停止同一 PID 的旧会话（若存在），发送 0x03 并等待其干净 Detach，避免重复 vAttach 冲突
+        let previousFlag: TXMDebugSessionFlag? = txmSessionsLock.withLock {
+            activeTXMSessions.removeValue(forKey: pid)
+        }
+        if let previousFlag {
+            previousFlag.markStoppedAndInterrupt()
+            previousFlag.waitUntilFinished(timeout: 0.5)
+        }
         let sessionFlag = TXMDebugSessionFlag()
         txmSessionsLock.withLock { activeTXMSessions[pid] = sessionFlag }
 
         NSLog("[TXMDebugger] 🚀 正在为多任务子进程 (PID: %d) 启动内置 TXM 调试器...", pid)
-        let proxy = try connectSubServiceWithAutoHeal(pairing: pairingFile, serviceName: "debug_proxy") { adapter, handshake, outClient in
-            connectFn(adapter, handshake, outClient)
+        let proxy: OpaquePointer
+        do {
+            proxy = try connectSubServiceWithAutoHeal(pairing: pairingFile, serviceName: "debug_proxy") { adapter, handshake, outClient in
+                connectFn(adapter, handshake, outClient)
+            }
+        } catch {
+            sessionFlag.clearProxyAndMarkFinished()
+            txmSessionsLock.withLock {
+                if activeTXMSessions[pid] === sessionFlag {
+                    activeTXMSessions.removeValue(forKey: pid)
+                }
+            }
+            drainRetiredTXMTunnelsIfIdle()
+            throw error
+        }
+        sessionFlag.attachProxy(proxy)
+
+        @Sendable func freeIDeviceCString(_ ptr: UnsafeMutablePointer<CChar>?) {
+            guard let ptr else { return }
+            if let fn = SideFFI.ideviceStringFree {
+                fn(ptr)
+            } else {
+                free(ptr)
+            }
         }
 
-        // GDB RSP 命令发送封装（返回响应字符串，自动释放 C 内存）
+        // GDB RSP 命令发送封装（返回响应字符串，使用 idevice_string_free 严格释放 Rust FFI 内存）
         @Sendable func sendGDB(_ cmdStr: String) -> String? {
             guard let cmd = cmdStr.withCString({ cmdNewFn($0, nil, 0) }) else { return nil }
             defer { cmdFreeFn(cmd) }
@@ -2293,10 +2424,10 @@ public final class SideRemoteInstallerService {
             let err = sendCmdFn(proxy, cmd, &outResp)
             if let err {
                 _ = self.ffiError(err, "GDB command failed")
-                if let outResp { free(outResp) }
+                freeIDeviceCString(outResp)
                 return nil
             }
-            defer { if let outResp { free(outResp) } }
+            defer { freeIDeviceCString(outResp) }
             guard let outResp else { return "" }
             return String(cString: outResp)
         }
@@ -2311,11 +2442,23 @@ public final class SideRemoteInstallerService {
         // 2. 附加目标子进程 PID（置位 CS_DEBUGGED=1 并保持调试会话）
         let attachCmd = String(format: "vAttach;%x", pid)
         guard let attachResp = sendGDB(attachCmd), !attachResp.hasPrefix("E") else {
+            sessionFlag.clearProxyAndMarkFinished()
             freeProxyFn(proxy)
-            stopTXMDebuggerSession(pid: pid)
+            txmSessionsLock.withLock {
+                if activeTXMSessions[pid] === sessionFlag {
+                    activeTXMSessions.removeValue(forKey: pid)
+                }
+            }
+            drainRetiredTXMTunnelsIfIdle()
             throw fail("TXM 调试器附加子进程失败 (PID: \(pid))")
         }
         NSLog("[TXMDebugger] ✅ 已成功附加子进程 (PID: %d)，启动 TXM brk #0xf00d / #0x69 常驻守护循环...", pid)
+
+        // 尝试开启 QPassSignals：让 SIGPIPE/SIGALRM/SIGCHLD/SIGIO/SIGVTALRM/SIGPROF/SIGWINCH/SIGINFO(0x1d)/SIGUSR1/SIGUSR2
+        // 直接交由内核投递给客态（如 Unity BoehmGC 线程挂起信号），避免频繁停住全部线程经过调试器往返。
+        if let passResp = sendGDB("QPassSignals:0d;0e;14;17;1a;1b;1c;1d;1e;1f"), passResp.contains("OK") {
+            NSLog("[TXMDebugger] ⚡️ debugserver 已启用 QPassSignals 高频信号直通")
+        }
 
         // 辅助：64位小端 16 进制编解码（LLDB AArch64 寄存器协议格式）
         @Sendable func decodeLE64(_ hex: String) -> UInt64? {
@@ -2354,31 +2497,39 @@ public final class SideRemoteInstallerService {
             return value
         }
 
-        @Sendable func extractThreadSuffix(from stopReply: String) -> String {
-            // 解析 Stop-Reply 中的 thread:<hex>; 用于多核线程精准读写寄存器
+        @Sendable func extractThreadID(from stopReply: String) -> String? {
             if let range = stopReply.range(of: "thread:") {
                 let rest = stopReply[range.upperBound...]
                 if let semi = rest.firstIndex(of: ";") {
                     let tid = String(rest[..<semi])
-                    if !tid.isEmpty { return ";thread:\(tid);" }
+                    if !tid.isEmpty { return tid }
                 }
+            }
+            return nil
+        }
+
+        @Sendable func extractThreadSuffix(from stopReply: String) -> String {
+            // 解析 Stop-Reply 中的 thread:<hex>; 用于多核线程精准读写寄存器
+            if let tid = extractThreadID(from: stopReply) {
+                return ";thread:\(tid);"
             }
             return ""
         }
 
         let noAckEnabled = isNoAckMode
         let sendRawFn = SideFFI.debugProxySendRaw
+        let readRespFn = SideFFI.debugProxyReadResponse
         let readRawFn = SideFFI.debugProxyRead
 
         /// 流水线批量发送 `$M<pageAddr>,1:69#<cc>` 并精确回收对应数量的 GDB-RSP 回复帧：
-        /// 相比 X 分块发送 512 MiB 全量数据（36.6s 触发 10s Watchdog），每页仅需 19 字节指令（512 MiB 总流量仅 ~608 KiB），
-        /// 耗时从 36.6s 骤降至 ~0.5-1.5s，且按最小帧长 (4B) 动态计算读取上限，绝不越界吞包。
+        /// 对齐 StikDebug JSDebugSupport：优先使用 Rust 原生 `debug_proxy_read_response` 逐帧解析并校验错误，
+        /// 仅在旧库缺失该符号时回退字节状态机；每页 19 字节流水线发送，兼顾亚秒级吞吐与零错帧可靠性。
         @Sendable func sendPipelinedBlessBatch(
             startAddr: UInt64,
             pageCount: Int,
             txBuf: inout [UInt8]
         ) -> Bool {
-            guard let sendRawFn, let readRawFn, pageCount > 0 else { return false }
+            guard let sendRawFn, (readRespFn != nil || readRawFn != nil), pageCount > 0 else { return false }
             let hexDigits: [UInt8] = [
                 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37,
                 0x38, 0x39, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66
@@ -2407,7 +2558,28 @@ public final class SideRemoteInstallerService {
                 return false
             }
 
-            // 状态机精确消费 pageCount 个 `$...#xx` 回复帧
+            // 优先走 Rust idevice 原生 debug_proxy_read_response 完整拆帧（对齐 StikDebug）
+            if let readRespFn {
+                for _ in 0..<pageCount {
+                    if sessionFlag.isStopped { return false }
+                    var outResp: UnsafeMutablePointer<CChar>?
+                    let readErr = readRespFn(proxy, &outResp)
+                    let respText = outResp.map { String(cString: $0) }
+                    freeIDeviceCString(outResp)
+                    if let readErr {
+                        _ = self.ffiError(readErr, "TXM pipelined M readResponse failed")
+                        return false
+                    }
+                    if let respText, respText.hasPrefix("E") {
+                        NSLog("[TXMDebugger] ⚠️ 流水线祝福收到错误帧: %@", respText)
+                        return false
+                    }
+                }
+                return true
+            }
+
+            guard let readRawFn else { return false }
+            // 兜底状态机精确消费 pageCount 个 `$...#xx` 回复帧
             // state: 0=idle(等'$'), 1=body(等'#'), 2=csum1, 3=csum2
             var state = 0
             var completed = 0
@@ -2426,11 +2598,11 @@ public final class SideRemoteInstallerService {
                 let readErr = readRawFn(proxy, max(minBytes, 1), &outResp)
                 if let readErr {
                     _ = self.ffiError(readErr, "TXM pipelined M read failed")
-                    if let outResp { free(outResp) }
+                    freeIDeviceCString(outResp)
                     return false
                 }
                 guard let outResp else { return false }
-                defer { free(outResp) }
+                defer { freeIDeviceCString(outResp) }
 
                 let chunk = String(cString: outResp)
                 if chunk.isEmpty { return false }
@@ -2476,8 +2648,8 @@ public final class SideRemoteInstallerService {
             // iOS 26/27 TXM 按 16 KiB (0x4000) 物理页逐页授权可执行权
             if isFreshAlloc || totalPages > 64 {
                 var pageIdx = 0
-                if noAckEnabled && sendRawFn != nil && readRawFn != nil {
-                    let batchSize = 512
+                if noAckEnabled && sendRawFn != nil && (readRespFn != nil || readRawFn != nil) {
+                    let batchSize = 256
                     var txBuf = [UInt8]()
                     txBuf.reserveCapacity(batchSize * 24)
                     var pipelineFailed = false
@@ -2532,17 +2704,29 @@ public final class SideRemoteInstallerService {
             return targetAddr
         }
 
-        // 3. 在独立后台守护线程持续运行调试事件循环（不阻塞主线程，子进程退出即自动释放）
+        // 3. 在独立后台守护线程持续运行调试事件循环（不阻塞主线程，子进程退出或主动停止即干净 Detach 并释放）
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             defer {
+                sessionFlag.clearProxyAndMarkFinished()
                 freeProxyFn(proxy)
-                self?.stopTXMDebuggerSession(pid: pid)
+                if let self {
+                    self.txmSessionsLock.withLock {
+                        if self.activeTXMSessions[pid] === sessionFlag {
+                            self.activeTXMSessions.removeValue(forKey: pid)
+                        }
+                    }
+                    self.drainRetiredTXMTunnelsIfIdle()
+                }
                 NSLog("[TXMDebugger] ⏹️ 内置 TXM 调试器会话已结束 (PID: %d)", pid)
             }
 
             var nextResumeCmd = "c"
             var lastFaultKey = ""
             var repeatedFaultCount = 0
+            var lastLargeTXMAllocTime: CFAbsoluteTime = 0
+            var runtimeSignalCountAfterLargeAlloc = 0
+            var pendingAutoDetach = false
+            var lastAutoDetachInterruptTime: CFAbsoluteTime = 0
 
             while !sessionFlag.isStopped {
                 // 恢复子进程运行（"c" 消费断点陷阱，"C<sig>" 将非陷阱信号原样透传给客态 QEMU/ART 信号处理器）
@@ -2550,6 +2734,15 @@ public final class SideRemoteInstallerService {
                     break
                 }
                 nextResumeCmd = "c"
+
+                // 若是被 stopTXMDebuggerSession 的 0x03 中断字节唤醒，主动发 D 干净脱离后再退出
+                if sessionFlag.isStopped {
+                    if !reply.hasPrefix("W") && !reply.hasPrefix("X") {
+                        _ = sendGDB("D")
+                        NSLog("[TXMDebugger] 🔌 收到主动停止指令，已干净 Detach 子进程 (PID: %d)", pid)
+                    }
+                    break
+                }
 
                 // 子进程退出或终止 (Wxx / Xxx)
                 if reply.hasPrefix("W") || reply.hasPrefix("X") {
@@ -2570,17 +2763,55 @@ public final class SideRemoteInstallerService {
                 }
 
                 // 非 SIGTRAP (05) 信号：
-                // QEMU TCG 自修改代码页保护 (SIGSEGV 0b / SIGBUS 0a)、vCPU 唤醒 (SIGUSR1 1e / SIGALRM 0e) 及 Android ART
-                // 空指针隐式检查高度依赖进程自身的 sigaction 处理器！
-                // 若发 "c" 会吞掉信号导致死循环崩溃，必须用 "C<sigHex>" 将信号透传回子进程！
+                // QEMU TCG 自修改代码页保护 (SIGSEGV 0b / SIGBUS 0a)、Unity BoehmGC 线程同步 (SIGINFO 1d / SIGUSR1 1e / SIGUSR2 1f)
+                // 及 Android ART 空指针检查高度依赖客态自身 sigaction 处理器！
+                // 关键：在多线程进程中必须使用 `vCont;C<sig>:<tid>;c` 将信号精准投递给触发线程并恢复所有其他线程；
+                // 若只发裸 `C<sig>`，debugserver 会把信号投给默认线程而非触发线程，导致 Unity GC Finalizer 陷入无限信号风暴卡死（0 帧）！
                 if sigHex != "05" {
                     if sigHex == "11" || sigHex == "02" || sigHex.isEmpty {
-                        // SIGSTOP (11) / SIGINT (02) 直接恢复运行
+                        // SIGSTOP (11) / SIGINT (02) 为调试器自身 0x03 中断，无任何待投递的客态业务信号：
+                        // 若已进入自动 Detach 流程，此刻发送 D 不会吞掉任何 BoehmGC 挂起/唤醒信号，零死锁风险。
+                        if pendingAutoDetach {
+                            _ = sendGDB("D")
+                            NSLog("[TXMDebugger] 🚀 大型 TXM 区域已就绪且子进程进入高频运行信号期，已在安全空窗期自动干净 Detach 释放全速性能 (PID: %d)", pid)
+                            break
+                        }
                         nextResumeCmd = "c"
                         continue
                     }
 
-                    let threadSuffix = extractThreadSuffix(from: reply)
+                    let tid = extractThreadID(from: reply)
+                    let resumeWithSignal = tid.map { "vCont;C\(sigHex):\($0);c" } ?? ("C" + sigHex)
+
+                    // 除真正致命/页故障信号 (SIGILL 04 / SIGABRT 06 / SIGBUS 0a / SIGSEGV 0b) 外，
+                    // 其余运行时信号（含 Unity BoehmGC 的 SIGXCPU 18 / SIGINFO 1d / SIGUSR1 1e / SIGUSR2 1f 等）
+                    // 一律零额外 p20 往返、零日志刷屏快路径透传，避免拖卡游戏渲染帧率。
+                    let crashOrFaultSignals: Set<String> = ["04", "06", "0a", "0b"]
+                    if !crashOrFaultSignals.contains(sigHex) {
+                        // 若子进程已完成大型 TXM 池预热（≥ 256 MiB，如 Husk 512 MiB 一次性池），且超过 2 秒未再发新 brk，
+                        // 此刻进入高频 GC/运行时信号期：先原样透传当前信号（避免吞掉 GC 线程挂起信号导致死锁），
+                        // 再延时 150ms 发送 0x03 中断在安全空窗期发 D 干净 Detach（对齐 StikDebug 不常驻策略）。
+                        if lastLargeTXMAllocTime > 0,
+                           (CFAbsoluteTimeGetCurrent() - lastLargeTXMAllocTime) > 2.0 {
+                            runtimeSignalCountAfterLargeAlloc += 1
+                            if runtimeSignalCountAfterLargeAlloc >= 4 {
+                                pendingAutoDetach = true
+                                let now = CFAbsoluteTimeGetCurrent()
+                                if (now - lastAutoDetachInterruptTime) >= 0.25 {
+                                    lastAutoDetachInterruptTime = now
+                                    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.15) {
+                                        if !sessionFlag.isStopped {
+                                            sessionFlag.sendInterruptByte()
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        nextResumeCmd = resumeWithSignal
+                        continue
+                    }
+
+                    let threadSuffix = tid.map { ";thread:\($0);" } ?? ""
                     let faultPC = sendGDB("p20" + threadSuffix).flatMap(decodeLE64) ?? 0
                     let faultKey = "\(sigHex)@\(threadSuffix):\(String(format: "%llx", faultPC))"
                     if faultKey == lastFaultKey {
@@ -2591,8 +2822,8 @@ public final class SideRemoteInstallerService {
                     }
 
                     if repeatedFaultCount == 1 || repeatedFaultCount == 16 {
-                        NSLog("[TXMDebugger] 📡 透传子进程信号 C%@ (PID: %d, pc=0x%llx, count=%d, reply=%@)",
-                              sigHex, pid, faultPC, repeatedFaultCount, String(reply.prefix(64)))
+                        NSLog("[TXMDebugger] 📡 透传子进程信号 %@ (PID: %d, pc=0x%llx, count=%d, reply=%@)",
+                              resumeWithSignal, pid, faultPC, repeatedFaultCount, String(reply.prefix(64)))
                     }
                     if repeatedFaultCount > 24 && (sigHex == "0b" || sigHex == "0a" || sigHex == "04" || sigHex == "06") {
                         NSLog("[TXMDebugger] ❌ 子进程在 pc=0x%llx 处连续触发不可恢复致命信号 0x%@ (%d 次)，安全脱离调试会话",
@@ -2601,12 +2832,13 @@ public final class SideRemoteInstallerService {
                         break
                     }
 
-                    nextResumeCmd = "C" + sigHex
+                    nextResumeCmd = resumeWithSignal
                     continue
                 }
 
                 repeatedFaultCount = 0
                 lastFaultKey = ""
+                pendingAutoDetach = false
 
                 let threadSuffix = extractThreadSuffix(from: reply)
                 guard let pcHex = sendGDB("p20" + threadSuffix),
@@ -2637,6 +2869,10 @@ public final class SideRemoteInstallerService {
                         let resultAddr = blessTXMRegion(addr: reqAddr, length: reqLen)
                         _ = sendGDB("P0=" + encodeLE64(resultAddr) + threadSuffix)
                         _ = sendGDB("P20=" + encodeLE64(pc &+ 4) + threadSuffix)
+                        if reqAddr == 0 && reqLen >= (256 * 1024 * 1024) && resultAddr != 0 {
+                            lastLargeTXMAllocTime = CFAbsoluteTimeGetCurrent()
+                            runtimeSignalCountAfterLargeAlloc = 0
+                        }
                         NSLog("[TXMDebugger] ⚡️ 已响应 brk #0xf00d (x16=1): req=0x%llx len=0x%llx -> res=0x%llx", reqAddr, reqLen, resultAddr)
                     } else {
                         // 其他未知指令码：安全跳过 brk 避免子进程死锁

@@ -7,6 +7,8 @@ enum AutoSignActiveSheet: Identifiable {
     case setupWizard
     case shortcutsHelp
     case twoFactorInput
+    case teamPicker
+    case certReuseDecision
     case shareSheet(url: URL)
     case healthCheck
     case appleLogin
@@ -25,6 +27,8 @@ enum AutoSignActiveSheet: Identifiable {
         case .setupWizard: return "setupWizard"
         case .shortcutsHelp: return "shortcutsHelp"
         case .twoFactorInput: return "twoFactorInput"
+        case .teamPicker: return "teamPicker"
+        case .certReuseDecision: return "certReuseDecision"
         case .shareSheet(let u): return "shareSheet_\(u.path)"
         case .healthCheck: return "healthCheck"
         case .appleLogin: return "appleLogin"
@@ -414,6 +418,15 @@ struct AutoSignView: View {
                 ShareSheetView(activityItems: [url])
             case .twoFactorInput:
                 TwoFactorSheetView(manager: manager)
+            case .teamPicker:
+                TeamPickerSheetView(
+                    teams: manager.pendingTeamChoices,
+                    selectedTeamID: manager.rememberedTeamIDForCurrentAccount,
+                    onSelect: { team in manager.completeTeamSelection(team) },
+                    onCancel: { manager.cancelTeamSelection() }
+                )
+            case .certReuseDecision:
+                CertReuseDecisionSheetView()
             case .healthCheck:
                 HealthCheckSheetView()
             case .importCustomCert:
@@ -437,6 +450,12 @@ struct AutoSignView: View {
         .onChange(of: manager.showingTwoFactorInput) { show in
             handleShowingTwoFactorChange(show)
         }
+        .onChange(of: manager.showingTeamPicker) { show in
+            handleShowingTeamPickerChange(show)
+        }
+        .onChange(of: manager.showingCertReuseDecision) { show in
+            handleShowingCertReuseDecisionChange(show)
+        }
         .onChange(of: manager.showingAlert) { show in
             if show {
                 let msg = manager.alertMessage
@@ -444,6 +463,10 @@ struct AutoSignView: View {
                 // 任何路径触发 7460（云端证书已达上限）一律不弹死胡同报错，直接打开云端证书列表由用户选择撤销或暂不撤销
                 if msg.contains("7460") || msg.contains("Maximum number of certificates") {
                     manager.presentCloudCertificatesFor7460()
+                    return
+                }
+                // 证书复用决策待处理时吞掉普通失败提示：本次失败已转入决策弹窗，避免双弹窗抢占呈现（证书专题第 2 步）
+                if manager.showingCertReuseDecision || manager.pendingCertReuseContext != nil {
                     return
                 }
                 // 若当前处于极客签名控制台窗口且任务仍在进行中，暂保留在控制台；一旦任务已结束，必须立即呈现结束弹窗，绝不造成卡死假象
@@ -2004,6 +2027,48 @@ struct AutoSignView: View {
                 activeSheet = .twoFactorInput
             }
         } else if case .twoFactorInput = activeSheet {
+            activeSheet = nil
+        }
+    }
+    
+    /// 签名 Team 恰时询问的呈现处理（与 2FA 同模式）：需要选择时先收起顶层弹窗再呈现选择器，选定/取消后由 Manager 复位标志自动收起
+    private func handleShowingTeamPickerChange(_ show: Bool) {
+        if show {
+            let hadOpenSheet = (activeSheet != nil || selectedAppForDetail != nil || selectedContainerAppForDetail != nil)
+            if activeSheet != nil { activeSheet = nil }
+            if selectedAppForDetail != nil { selectedAppForDetail = nil }
+            if selectedContainerAppForDetail != nil { selectedContainerAppForDetail = nil }
+            let delay = hadOpenSheet ? 0.35 : 0.05
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                // 延迟期间用户可能已完成选择并复位标志，此时不要再弹出空选择器
+                guard manager.showingTeamPicker else { return }
+                activeSheet = .teamPicker
+            }
+        } else if case .teamPicker = activeSheet {
+            activeSheet = nil
+        }
+    }
+
+    /// 云端证书复用决策的呈现处理（与 Team 恰时询问同模式）：置位时先收起顶层弹窗/模态再呈现决策页，
+    /// 决策完成（重试/取消）后由 Manager 复位标志自动收起
+    private func handleShowingCertReuseDecisionChange(_ show: Bool) {
+        if show {
+            if case .alert = activeModal {
+                activeModal = nil
+            } else if case .signingConsole = activeModal, !manager.isProcessing {
+                activeModal = nil
+            }
+            let hadOpenSheet = (activeSheet != nil || selectedAppForDetail != nil || selectedContainerAppForDetail != nil)
+            if activeSheet != nil { activeSheet = nil }
+            if selectedAppForDetail != nil { selectedAppForDetail = nil }
+            if selectedContainerAppForDetail != nil { selectedContainerAppForDetail = nil }
+            let delay = hadOpenSheet ? 0.35 : 0.05
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                // 延迟期间决策可能已被处理并复位标志，此时不要再弹出空决策页
+                guard manager.showingCertReuseDecision else { return }
+                activeSheet = .certReuseDecision
+            }
+        } else if case .certReuseDecision = activeSheet {
             activeSheet = nil
         }
     }

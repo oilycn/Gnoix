@@ -54,6 +54,9 @@ public struct AutoSignConfig: Codable, Equatable {
     /// 快捷指令安全密钥 (可选，防止未授权调用 URL Scheme)
     public var shortcutsSecretKey: String
     
+    /// 按 Apple ID (小写) 记录用户选定的签名 Team (key = appleID 小写, value = Team identifier)；空 = 未选过
+    public var selectedTeamIDByAppleID: [String: String]
+    
     /// 续签完成后是否发送本地系统通知
     public var sendNotificationOnComplete: Bool
     
@@ -78,6 +81,7 @@ public struct AutoSignConfig: Codable, Equatable {
         appleID: String = "",
         renewThresholdDays: Int = 3,
         shortcutsSecretKey: String = "",
+        selectedTeamIDByAppleID: [String: String] = [:],
         sendNotificationOnComplete: Bool = true,
         targetBundleID: String = Bundle.main.bundleIdentifier ?? "cn.oily.Gnoix",
         clientInfo: String = defaultClientInfo,
@@ -90,6 +94,7 @@ public struct AutoSignConfig: Codable, Equatable {
         self.appleID = appleID
         self.renewThresholdDays = renewThresholdDays
         self.shortcutsSecretKey = shortcutsSecretKey
+        self.selectedTeamIDByAppleID = selectedTeamIDByAppleID
         self.sendNotificationOnComplete = sendNotificationOnComplete
         self.targetBundleID = targetBundleID
         self.clientInfo = clientInfo
@@ -105,6 +110,7 @@ public struct AutoSignConfig: Codable, Equatable {
         self.appleID = try container.decodeIfPresent(String.self, forKey: .appleID) ?? ""
         self.renewThresholdDays = try container.decodeIfPresent(Int.self, forKey: .renewThresholdDays) ?? 3
         self.shortcutsSecretKey = try container.decodeIfPresent(String.self, forKey: .shortcutsSecretKey) ?? ""
+        self.selectedTeamIDByAppleID = try container.decodeIfPresent([String: String].self, forKey: .selectedTeamIDByAppleID) ?? [:]
         self.sendNotificationOnComplete = try container.decodeIfPresent(Bool.self, forKey: .sendNotificationOnComplete) ?? true
         self.targetBundleID = try container.decodeIfPresent(String.self, forKey: .targetBundleID) ?? (Bundle.main.bundleIdentifier ?? "cn.oily.Gnoix")
         self.clientInfo = try container.decodeIfPresent(String.self, forKey: .clientInfo) ?? Self.defaultClientInfo

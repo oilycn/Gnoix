@@ -135,6 +135,116 @@ public final class AnisetteCredentialStore {
         }
     }
 
+    // MARK: - P2-2 按节点分槽的 adi.pb
+    
+    private static let adiSlotMigrationKey = "gnoix_adi_slot_migrated_v1"
+    private static let adiSlotRegistryKey = "gnoix_adi_slot_keys_v1"
+    
+    /// 由服务器 URL 派生槽位键：归一化（与 AnisetteClient.normalizeBaseURL 同口径）后取 host(+端口)，
+    /// 仅保留 [a-z0-9.-]，其余字符替换为下划线。设备 UID 本身保持全局一份，不分槽。
+    public static func adiSlotKey(forServer serverURLString: String) -> String {
+        var trimmed = serverURLString.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return "default" }
+        let lower = trimmed.lowercased()
+        if !lower.hasPrefix("http://") && !lower.hasPrefix("https://") {
+            trimmed = "https://" + trimmed
+        }
+        while trimmed.hasSuffix("/") {
+            trimmed.removeLast()
+        }
+        var hostPart = trimmed
+        if let url = URL(string: trimmed), let host = url.host, !host.isEmpty {
+            hostPart = host.lowercased()
+            if let port = url.port {
+                hostPart += "_\(port)"
+            }
+        }
+        var result = ""
+        for scalar in hostPart.unicodeScalars {
+            let v = scalar.value
+            if (v >= 97 && v <= 122) || (v >= 48 && v <= 57) || scalar == "." || scalar == "-" {
+                result.unicodeScalars.append(scalar)
+            } else if v >= 65 && v <= 90 {
+                result.unicodeScalars.append(Unicode.Scalar(v + 32)!)
+            } else {
+                result.append("_")
+            }
+        }
+        return result.isEmpty ? "default" : result
+    }
+    
+    private func slotBlobKey(_ slotKey: String) -> String { "gnoix_local_adi_pb_blob_v2_\(slotKey)" }
+    private func slotUIDKey(_ slotKey: String) -> String { "gnoix_local_adi_uid_v2_\(slotKey)" }
+    private func slotDirectory(_ slotKey: String) -> URL {
+        provisioningDirectory.appendingPathComponent("slots", isDirectory: true).appendingPathComponent(slotKey, isDirectory: true)
+    }
+    
+    private func registeredSlotKeys() -> [String] {
+        UserDefaults.standard.stringArray(forKey: Self.adiSlotRegistryKey) ?? []
+    }
+    
+    private func registerSlotKey(_ slotKey: String) {
+        var keys = registeredSlotKeys()
+        guard !keys.contains(slotKey) else { return }
+        keys.append(slotKey)
+        UserDefaults.standard.set(keys, forKey: Self.adiSlotRegistryKey)
+    }
+    
+    private func writeSlotAdiPb(identifier: UUID, adiPb: Data, slotKey: String) {
+        SecureStore.set(adiPb.base64EncodedString(), for: slotBlobKey(slotKey))
+        SecureStore.set(identifier.uuidString, for: slotUIDKey(slotKey))
+        let dir = slotDirectory(slotKey)
+        try? fileManager.createDirectory(at: dir, withIntermediateDirectories: true, attributes: nil)
+        try? adiPb.write(to: dir.appendingPathComponent("adi.pb"), options: .atomic)
+        registerSlotKey(slotKey)
+    }
+    
+    /// 一次性迁移：把现存的全局 adi.pb（旧 loadSharedAdiPb 口径）归入「当前配置节点（或 lastGood 节点）」的槽位，不丢弃。
+    /// preferredServer 为本次请求的目标节点，仅在配置与 lastGood 都为空时作为归属兜底。
+    private func migrateLegacyAdiIfNeeded(preferredServer: String?) {
+        guard !UserDefaults.standard.bool(forKey: Self.adiSlotMigrationKey) else { return }
+        defer { UserDefaults.standard.set(true, forKey: Self.adiSlotMigrationKey) }
+        guard let legacy = loadSharedAdiPb() else { return }
+        let configured = AutoSignConfig.loadCurrent().anisetteServerURL
+        let owner = [configured, AnisetteServerListManager.lastGoodServer() ?? "", preferredServer ?? ""]
+            .first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? ""
+        guard !owner.isEmpty else { return }
+        writeSlotAdiPb(identifier: legacy.identifier, adiPb: legacy.adiPb, slotKey: Self.adiSlotKey(forServer: owner))
+        NSLog("[AnisetteCredentialStore] 📦 已将现存全局 adi.pb 迁移到节点槽位: %@", owner)
+    }
+    
+    /// 按节点读取 adi.pb：先跑一次性迁移，再读该节点槽位（Keychain 优先，其次槽位目录）。
+    /// 槽为空返回 nil，由调用方对该节点重新 Provisioning。
+    public func loadAdiPb(forServer serverURLString: String) -> (identifier: UUID, adiPb: Data)? {
+        stateQueue.sync {
+            migrateLegacyAdiIfNeeded(preferredServer: serverURLString)
+            let slotKey = Self.adiSlotKey(forServer: serverURLString)
+            if let b64 = SecureStore.value(for: slotBlobKey(slotKey)),
+               let blob = Data(base64Encoded: b64), !blob.isEmpty {
+                let identifier = SecureStore.value(for: slotUIDKey(slotKey)).flatMap { UUID(uuidString: $0) } ?? getOrGenerateDeviceUID()
+                return (identifier, blob)
+            }
+            let adiPbFile = slotDirectory(slotKey).appendingPathComponent("adi.pb")
+            if fileManager.fileExists(atPath: adiPbFile.path),
+               let blob = try? Data(contentsOf: adiPbFile), !blob.isEmpty {
+                let identifier = SecureStore.value(for: slotUIDKey(slotKey)).flatMap { UUID(uuidString: $0) } ?? getOrGenerateDeviceUID()
+                return (identifier, blob)
+            }
+            return nil
+        }
+    }
+    
+    /// 按节点保存 adi.pb 到该节点槽位；同时按原 saveSharedAdiPb 的格式刷新全局镜像
+    /// （全局 Keychain/旧目录/Rust anisette_state 保持最近一次身份，文件格式不变，已禁用的 Rust 路径不受影响）。
+    public func saveAdiPb(identifier: UUID, adiPb: Data, forServer serverURLString: String) {
+        guard !adiPb.isEmpty else { return }
+        stateQueue.sync {
+            migrateLegacyAdiIfNeeded(preferredServer: serverURLString)
+            writeSlotAdiPb(identifier: identifier, adiPb: adiPb, slotKey: Self.adiSlotKey(forServer: serverURLString))
+            saveSharedAdiPb(identifier: identifier, adiPb: adiPb)
+        }
+    }
+    
     // MARK: - 重置
 
     /// 清空本地 adi.pb、设备 UUID 与侧载签名器的 anisette_state。
@@ -145,6 +255,13 @@ public final class AnisetteCredentialStore {
             SecureStore.removeValue(for: "gnoix_local_adi_pb_blob")
             SecureStore.removeValue(for: "gnoix_local_device_uid_v1")
             SecureStore.removeValue(for: "gnoix_local_machine_id_v1")
+            // P2-2: 一并清除各节点槽位的 Keychain 记录与迁移/注册表标记（槽位目录随 provisioningDirectory 一并删除）
+            for slotKey in registeredSlotKeys() {
+                SecureStore.removeValue(for: slotBlobKey(slotKey))
+                SecureStore.removeValue(for: slotUIDKey(slotKey))
+            }
+            UserDefaults.standard.removeObject(forKey: Self.adiSlotRegistryKey)
+            UserDefaults.standard.removeObject(forKey: Self.adiSlotMigrationKey)
 
             let storageDir = SigningBackendRegistry.shared.current.storageDirectory
             try? fileManager.removeItem(at: storageDir.appendingPathComponent("anisette_state"))

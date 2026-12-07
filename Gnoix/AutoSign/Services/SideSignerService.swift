@@ -695,11 +695,14 @@ public final class SideSignerService {
         // 底层 isideload 会且仅会自动追加单一的 .<currentTeamID>。
         // 彻底杜绝任何历史冗余条目 (.TEAMID.TEAMID) 再次生成，并强制转为小写以符合苹果开发者 RFC 规范
         let sanitizedID = IPAParserService.stripAllTeamIDSuffixes(from: rawID, specificTeamID: currentTeamID).lowercased()
+        // issue #10 同步清洗：isideload 在 Rust 内部用骨架 IPA 的名称组装 App ID 注册名，原始名含中文/特殊字符
+        // 会被苹果以 InvalidAppIDName 拒绝，故写入 plist 前先按与官方链相同的规则清洗（骨架包仅用于取描述文件，改名无副作用）
+        let plistAppName = AppleAuthService.sanitizedAppIDName(appName, bundleID: sanitizedID)
         let infoPlist: [String: Any] = [
             "CFBundleIdentifier": sanitizedID,
             "CFBundleExecutable": "RenewApp",
-            "CFBundleName": appName,
-            "CFBundleDisplayName": appName,
+            "CFBundleName": plistAppName,
+            "CFBundleDisplayName": plistAppName,
             "CFBundleVersion": "1.0",
             "CFBundleShortVersionString": "1.0",
             "CFBundlePackageType": "APPL"

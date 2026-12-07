@@ -9,17 +9,32 @@ extension AutoSignManager {
     /// 一键续签：为通过本软件安装的所有在管应用（宿主《Gnoix》+ 本软件已安装应用）全部执行 7 天续签
     public func runManualRenew() {
         guard !isProcessing else {
+            certReuseRetrySuppressed = false
             alertMessage = "任务正在执行中，请稍候..."
             showingAlert = true
             return
         }
         if shouldPromptReLoginForGrandSlamTicket {
+            certReuseRetrySuppressed = false
             showingMissingGrandSlamTicketPrompt = true
             return
         }
         isProcessing = true
         Task {
+            defer { self.certReuseRetrySuppressed = false }
+            let operationStart = Date()
             statusMessage = "正在开始已安装应用全部续签..."
+            
+            // 恰时 Team 选择：多 Team 且无记忆/无历史时先引导用户选定签名 Team，取消则终止本轮续签
+            guard await self.ensureTeamSelectionForInteractiveUse() else {
+                self.isProcessing = false
+                self.progress = 0.0
+                let cancelMsg = "已取消签名 Team 选择，未执行续签"
+                self.statusMessage = cancelMsg
+                self.alertMessage = cancelMsg
+                self.showingAlert = true
+                return
+            }
             
             var renewErrors: [String] = []
             var renewedCount = 0
@@ -48,6 +63,13 @@ extension AutoSignManager {
             
             self.isProcessing = false
             self.progress = 1.0
+
+            // 云端预检拦截（证书专题第 2 步）：本轮有子操作被预检拦截时转入证书复用决策弹窗，
+            // 不弹聚合失败提示；聚合明细保留在状态文案中，决策完成（导入/吊销）后自动重跑全部续签
+            if !renewErrors.isEmpty, self.consumeCertReuseBlock(since: operationStart, context: .manualRenewAll) {
+                self.statusMessage = "已续签 \(renewedCount) 个应用，部分应用未完成:\n" + renewErrors.joined(separator: "\n") + "\n⏸ 其中证书获取被云端预检拦截，请在弹窗中处理后自动重试。"
+                return
+            }
             
             if renewErrors.isEmpty {
                 let msg = renewedCount > 1 ? "🎉 已安装应用全部续签成功！共 \(renewedCount) 个应用均已延长 7 天有效期" : "🎉 《Gnoix》续签成功！证书有效期已延长 7 天"
@@ -93,6 +115,34 @@ extension AutoSignManager {
             }
         }
         
+        // Team 前置检查（后台收紧）：后台无法弹窗选 Team，多 Team 且既无记忆又无历史时绝不静默用列表首个——
+        // 整轮中止，形态与上方配对/VPN 门禁一致（直接返回失败结果，由 AutoRenewAppsIntent 把 message 展示给用户）。
+        // 放行条件（任一成立）：已有记忆 / 自定义证书模式 / 列表拉取失败（不因检查本身制造新失败，交 resolver 兜底）/
+        // 列表不足 2 个 / 槽中上次实际使用的 Team 仍在列表中（resolver 命中槽时还会把它追认为正式记忆）。
+        // 位置说明：本函数入口没有统一的会话确保点（会话在单应用路径下游才确保），fetchAvailableTeams 直读已存 Token，
+        // 故紧贴入口门禁之后、逐应用循环之前检查；injectOnly 等离线阶段拉取失败会走「拉取失败放行」，不会被误拦。
+        if !SigningEngine.shared.hasCustomCertificate(), rememberedTeamIDForCurrentAccount == nil {
+            let teamFetch: Result<[ALTTeam], Error> = await withCheckedContinuation { continuation in
+                AppleAuthService.shared.fetchAvailableTeams { result in
+                    continuation.resume(returning: result)
+                }
+            }
+            switch teamFetch {
+            case .failure(let error):
+                NSLog("[AutoSignManager] ⚠️ 后台续签 Team 前置检查拉取 Team 列表失败 (%@)，不阻断本轮，交由 resolver 兜底", error.localizedDescription)
+            case .success(let teams):
+                if teams.count > 1 {
+                    let slotTeamID = lastUsedTeamIDFromSlot
+                    let slotHit = slotTeamID.map { slot in
+                        teams.contains(where: { $0.identifier.trimmingCharacters(in: .whitespacesAndNewlines) == slot })
+                    } ?? false
+                    if !slotHit {
+                        return (false, "账号下有多个开发者 Team 且尚未选择签名 Team，本次自动续签已跳过。请打开 Gnoix，在自动签名的签名 Team 设置中选择后重试。", 0)
+                    }
+                }
+            }
+        }
+        
         let phaseTitle: String
         switch phase {
         case .full: phaseTitle = "全部已安装应用续签"
@@ -112,6 +162,8 @@ extension AutoSignManager {
         
         var renewedCount = 0
         var renewErrors: [String] = []
+        // 未进入续签窗口而跳过的应用说明（不计入失败，也不计入 renewedCount）
+        var skippedNotes: [String] = []
         
         // 1. 优先依次为本软件管理的所有活跃第三方应用执行 7 天续签（跳过已休眠 Inactive 应用）
         let appsToRenew = await MainActor.run {
@@ -119,6 +171,14 @@ extension AutoSignManager {
         }
         
         for app in appsToRenew {
+            // 阈值门禁（仅完整续签阶段）：未进入续签窗口的第三方应用直接跳过，
+            // 避免每次快捷指令自动化触发都对全部应用全量拉 profile + 注入（增加苹果接口频次与风控暴露）。
+            // preFetchOnly / injectOnly 是分段自动化步骤，与 performRenewInternal 既有策略一致，不做门禁；
+            // 已标记 needsReinstall 的应用需要覆盖安装，不受门禁阻拦；手动单应用续签走 renewSingleApp，不经过此处、永远执行。
+            if phase == .full && !app.needsReinstall && app.daysRemaining > config.renewThresholdDays {
+                skippedNotes.append("《\(app.appName)》未到期跳过（剩余 \(app.daysRemaining) 天 > 阈值 \(config.renewThresholdDays) 天）")
+                continue
+            }
             await MainActor.run {
                 self.statusMessage = "快捷指令正在后台为《\(app.appName)》执行[\(phaseTitle)]..."
             }
@@ -135,9 +195,17 @@ extension AutoSignManager {
         await MainActor.run {
             self.statusMessage = "快捷指令正在后台为宿主应用《Gnoix》执行[\(phaseTitle)]..."
         }
-        let hostRes = await performRenewInternal(force: true, phase: phase)
+        // 宿主不再写死 force：完整阶段复用 performRenewInternal 内部的阈值门禁（未到期直接跳过）；
+        // 分段阶段（preFetchOnly / injectOnly）保持强制，与该函数既有的「分段不阻断」策略一致。
+        // 手动入口 runManualRenew 的 force: true 是用户显式点击触发，不在此列、保持不变。
+        let hostRes = await performRenewInternal(force: phase != .full, phase: phase)
         if hostRes.success {
-            renewedCount += 1
+            if hostRes.message.contains("跳过续签") {
+                // 阈值门禁的跳过返回 success=true 但并未真正续签，不能计入 renewedCount
+                skippedNotes.append("宿主应用《Gnoix》: \(hostRes.message)")
+            } else {
+                renewedCount += 1
+            }
         } else {
             renewErrors.append("宿主应用《Gnoix》: \(hostRes.message)")
         }
@@ -150,24 +218,32 @@ extension AutoSignManager {
             let okMsg: String
             switch phase {
             case .full:
-                okMsg = renewedCount > 1 
-                    ? "🎉 快捷指令后台全部续签成功！共 \(renewedCount) 个应用均已延长 7 天有效期。"
-                    : "🎉 快捷指令后台续签成功！《Gnoix》证书有效期已延长 7 天。"
+                if renewedCount == 0 && !skippedNotes.isEmpty {
+                    // 全部应用都被阈值门禁跳过时，不能再宣称「已延长 7 天」
+                    okMsg = "✅ 快捷指令后台检查完成：所有在管应用均未进入续签窗口（阈值 \(config.renewThresholdDays) 天），本次无需续签。"
+                } else if renewedCount > 1 {
+                    okMsg = "🎉 快捷指令后台全部续签成功！共 \(renewedCount) 个应用均已延长 7 天有效期。"
+                } else {
+                    okMsg = "🎉 快捷指令后台续签成功！《Gnoix》证书有效期已延长 7 天。"
+                }
             case .preFetchOnly:
                 okMsg = "✅ 快捷指令已成功预下载 \(renewedCount) 个应用的 7 天描述文件！请关闭蜂窝数据后继续执行第二步。"
             case .injectOnly:
                 okMsg = "🎉 快捷指令已成功将 7 天描述文件趁隙注入 \(renewedCount) 个应用！"
             }
-            await MainActor.run { self.statusMessage = okMsg }
+            // 有被门禁跳过的应用时，把跳过明细附在结果里（用户需能区分「已续」与「未到期跳过」）
+            let finalOkMsg = skippedNotes.isEmpty ? okMsg : okMsg + "\n未到期跳过 \(skippedNotes.count) 个应用：\n" + skippedNotes.joined(separator: "\n")
+            await MainActor.run { self.statusMessage = finalOkMsg }
             if config.sendNotificationOnComplete {
                 ShortcutsRouteHandler.shared.sendLocalNotification(
                     title: phase == .preFetchOnly ? "预下载描述文件完成" : (phase == .injectOnly ? "趁隙注入完成" : "后台续签完成"),
-                    body: okMsg
+                    body: finalOkMsg
                 )
             }
-            return (true, okMsg, renewedCount)
+            return (true, finalOkMsg, renewedCount)
         } else {
             let partialMsg = "[\(phaseTitle)] 已处理 \(renewedCount) 个应用，部分应用失败:\n" + renewErrors.joined(separator: "\n")
+                + (skippedNotes.isEmpty ? "" : "\n未到期跳过 \(skippedNotes.count) 个应用：\n" + skippedNotes.joined(separator: "\n"))
             await MainActor.run { self.statusMessage = partialMsg }
             if config.sendNotificationOnComplete {
                 ShortcutsRouteHandler.shared.sendLocalNotification(
@@ -225,9 +301,18 @@ extension AutoSignManager {
         guard !isProcessing else {
             return (false, "续签任务正在执行中...")
         }
+        // 恰时 Team 选择：多 Team 且无记忆/无历史时先引导用户选定签名 Team，取消则不执行
+        guard await ensureTeamSelectionForInteractiveUse() else {
+            return (false, "已取消签名 Team 选择，未执行续签")
+        }
         isProcessing = true
+        let operationStart = Date()
         let res = await performRenewInternal(force: force)
         isProcessing = false
+        // 云端预检拦截（证书专题第 2 步）：转入证书复用决策弹窗，不显示普通失败文案
+        if !res.success, consumeCertReuseBlock(since: operationStart, context: .performRenew(force: force)) {
+            return res
+        }
         await MainActor.run {
             self.alertMessage = res.message
             self.showingAlert = true
@@ -329,9 +414,18 @@ extension AutoSignManager {
             }
             return (false, "请重新登录 Apple ID 以保存长效续签票据")
         }
+        // 恰时 Team 选择：多 Team 且无记忆/无历史时先引导用户选定签名 Team，取消则不执行
+        guard await ensureTeamSelectionForInteractiveUse() else {
+            return (false, "已取消签名 Team 选择，未执行续签")
+        }
         isProcessing = true
+        let operationStart = Date()
         let res = await renewSingleAppInternal(app)
         isProcessing = false
+        // 云端预检拦截（证书专题第 2 步）：转入证书复用决策弹窗，不显示普通失败文案
+        if !res.success, consumeCertReuseBlock(since: operationStart, context: .renewSingleApp(app)) {
+            return res
+        }
         await MainActor.run {
             self.alertMessage = res.message
             self.showingAlert = true
@@ -438,6 +532,14 @@ extension AutoSignManager {
                 return (false, err)
             }
         }
+        
+        // Team 亲和明示：记录显示该应用由其它 Team 签名时，描述文件无法直接续期、本次将全量重签重装，
+        // 把提示拼进本轮所有成功文案，避免用户误以为是秒续；记录无 teamID（旧数据）或取不到当前 Team 时不提示。
+        let teamMismatchNote: String = {
+            guard let recordedTeamID = app.teamID?.trimmingCharacters(in: .whitespacesAndNewlines), !recordedTeamID.isEmpty,
+                  let effectiveTeamID = currentEffectiveTeamID, effectiveTeamID != recordedTeamID else { return "" }
+            return "\n\n⚠️ 该应用由 Team \(recordedTeamID) 签名，与当前签名 Team（\(effectiveTeamID)）不同，将全量重签重装，无法秒续。"
+        }()
         
         // 🌟【首选第一阶段：SideStore 官方正统秒级无感续签】
         // 仅向苹果拉取最新 7 天描述文件，通过系统底层 misagent 直接注入 iOS 证书库！
@@ -565,6 +667,10 @@ extension AutoSignManager {
             if misagentSuccess {
                 if let idx = sideloadedApps.firstIndex(where: { $0.bundleID == app.bundleID || (app.isHostApp && $0.isHostApp) }) {
                     sideloadedApps[idx].expirationDate = parsedCert.expirationDate ?? Date().addingTimeInterval(7 * 86400)
+                    // 顺带记录本次续签实际使用的 Team（老记录借此补填，供后续换 Team 续签时明示）
+                    if let effectiveTeamID = currentEffectiveTeamID, sideloadedApps[idx].teamID != effectiveTeamID {
+                        sideloadedApps[idx].teamID = effectiveTeamID
+                    }
                     saveSideloadedApps()
                 }
                 
@@ -585,9 +691,9 @@ extension AutoSignManager {
                 } else {
                     successMsg = "🎉 《\(app.appName)》续签成功！7 天描述文件已成功注入 iOS 系统 (有效期已延长 7 天)！"
                 }
-                statusMessage = successMsg
-                NSLog("[AutoSignManager] %@", successMsg)
-                return (true, successMsg)
+                statusMessage = successMsg + teamMismatchNote
+                NSLog("[AutoSignManager] %@", successMsg + teamMismatchNote)
+                return (true, successMsg + teamMismatchNote)
             } else {
                 // 🌟【第二阶段：智能自愈兜底覆盖安装】
                 // 仅当 misagent 写入受阻（iOS 17+ 权限阻断或 VPN 握手失败）时触发！
@@ -610,9 +716,9 @@ extension AutoSignManager {
                         } else {
                             successMsg = "🎉 《\(app.appName)》自愈续签成功！已全量重签并覆盖安装 (有效期延长 7 天)"
                         }
-                        statusMessage = successMsg
-                        NSLog("[AutoSignManager] %@", successMsg)
-                        return (true, successMsg)
+                        statusMessage = successMsg + teamMismatchNote
+                        NSLog("[AutoSignManager] %@", successMsg + teamMismatchNote)
+                        return (true, successMsg + teamMismatchNote)
                     } else {
                         NSLog("[AutoSignManager] ⚠️ 全量覆盖自愈安装亦未完成: %@", installMsg)
                     }
@@ -630,6 +736,10 @@ extension AutoSignManager {
                 // 第三方外部工具安装的应用若无本地 IPA
                 if let idx = sideloadedApps.firstIndex(where: { $0.bundleID == app.bundleID || (app.isHostApp && $0.isHostApp) }) {
                     sideloadedApps[idx].expirationDate = parsedCert.expirationDate ?? Date().addingTimeInterval(7 * 86400)
+                    // 同上：顺带记录本次续签实际使用的 Team
+                    if let effectiveTeamID = currentEffectiveTeamID, sideloadedApps[idx].teamID != effectiveTeamID {
+                        sideloadedApps[idx].teamID = effectiveTeamID
+                    }
                     saveSideloadedApps()
                 }
                 
@@ -637,8 +747,8 @@ extension AutoSignManager {
                 await self.syncShareExtensionProfileIfNeeded(for: app, pairing: pairing, phase: phase)
                 progress = 1.0
                 let successMsg = "🎉 官方 7 天描述文件已成功获取并备份！\n\n📌 提示：由于 iOS 17 沙盒限制，外部安装的应用请通过「安装新应用」导入其 IPA 覆盖安装一次即可固化源包。"
-                statusMessage = successMsg
-                return (true, successMsg)
+                statusMessage = successMsg + teamMismatchNote
+                return (true, successMsg + teamMismatchNote)
             }
         } catch {
             let failMsg = "续签《\(app.appName)》失败: \(error.localizedDescription)"
@@ -1487,6 +1597,10 @@ extension AutoSignManager {
         let effectiveBundleIDToFetch = targetBundleIDOverride ?? (isHostApp ? hostRealID : originalBundleID)
         let enableAppGroups = self.config.enableAppGroupsOnSign
         let extractedAppGroups = enableAppGroups ? IPAParserService.shared.extractAppGroups(fromIPA: ipaURL) : []
+        // P1: 提取原应用完整 entitlements（内嵌 profile + Mach-O 内嵌签名取并集），供能力补注册（P1-B）与签发后差异明示（P1-A）。
+        // 提取不到（未签名包等）传 nil，表示「原 entitlements 未知」，不做补注册也不做差异提示。
+        let extractedEntitlementsDict = IPAParserService.shared.extractEntitlements(fromIPA: ipaURL)
+        let extractedOriginalEntitlements: [String: Any]? = extractedEntitlementsDict.isEmpty ? nil : extractedEntitlementsDict
         if isCloneWithOverride {
             self.logSigning(">>> [官方通道] ♻️ 正在复用已占用/指定的 Bundle ID 进行签名: \(targetBundleIDOverride!)")
         }
@@ -1497,6 +1611,7 @@ extension AutoSignManager {
             self.logSigning(">>> [官方通道] ℹ️ 已按用户设置关闭 App Group 自动注入")
         }
         var (profileData, actualBundleID): (Data, String)
+        let profileFetchStart = Date()
         do {
             (profileData, actualBundleID) = try await AppleAuthService.shared.fetchLatestProfileWithStoredToken(
                 bundleID: effectiveBundleIDToFetch,
@@ -1506,7 +1621,8 @@ extension AutoSignManager {
                 targetDeviceUDID: pairingFile?.udid,
                 preserveExactBundleID: isCloneWithOverride,
                 enableAppGroups: enableAppGroups,
-                requestedAppGroups: extractedAppGroups
+                requestedAppGroups: extractedAppGroups,
+                originalEntitlements: extractedOriginalEntitlements
             )
         } catch {
             let errMsg = error.localizedDescription
@@ -1531,7 +1647,8 @@ extension AutoSignManager {
                     targetDeviceUDID: pairingFile?.udid,
                     preserveExactBundleID: isCloneWithOverride,
                     enableAppGroups: enableAppGroups,
-                    requestedAppGroups: extractedAppGroups
+                    requestedAppGroups: extractedAppGroups,
+                    originalEntitlements: extractedOriginalEntitlements
                 )
                 self.logSigning(">>> [官方通道] ✅ 全新开发者证书申请成功，已生成有效描述文件！")
             } else if isHostApp, let fallbackData = SigningEngine.shared.loadHostEmbeddedProvisionData() {
@@ -1572,7 +1689,8 @@ extension AutoSignManager {
                     targetDeviceUDID: pairingFile?.udid,
                     preserveExactBundleID: isCloneWithOverride,
                     enableAppGroups: enableAppGroups,
-                    requestedAppGroups: extractedAppGroups
+                    requestedAppGroups: extractedAppGroups,
+                    originalEntitlements: extractedOriginalEntitlements
                 )
             }
         }
@@ -1618,6 +1736,15 @@ extension AutoSignManager {
         }
         
         self.logSigning(">>> [官方通道] ✅ 成功获取描述文件，分配对齐 Bundle ID: \(actualBundleID)")
+        // P1-A 消费旁路记录：把「原应用有、最终 profile 无」的能力清单写进签名控制台明示（只提示，不阻断签名）
+        if let entitlementReport = AppleAuthService.shared.lastEntitlementLossReport,
+           entitlementReport.recordedAt >= profileFetchStart,
+           !entitlementReport.losses.isEmpty {
+            self.logSigning(">>> ⚠️ [能力提示] 原应用声明的以下能力未包含在最终描述文件中，相关功能在重签后将不可用（多为免费账号/门户限制，签名本身不受影响）：")
+            for loss in entitlementReport.losses {
+                self.logSigning(">>> ⚠️    · \(loss)")
+            }
+        }
         if let altProfile = ALTProvisioningProfile(data: profileData) {
             let devs = altProfile.deviceIDs
             if let targetUDID = pairingFile?.udid, !targetUDID.isEmpty {

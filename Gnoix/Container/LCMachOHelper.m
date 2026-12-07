@@ -4538,6 +4538,40 @@ extern CFTypeRef SecTaskCopyValueForEntitlement(GnoixSecTaskRef task, CFStringRe
                                 existsLocally = [fm fileExistsAtPath:[bundlePath stringByAppendingPathComponent:rel]];
                             }
                             if (!existsLocally) {
+                                // 缩小误杀（existsLocally 豁免扩展）：按文件名在包内常见位置找同名库
+                                // (roothide / 注入包常把库自带在包内别的位置)，绝对越狱路径再额外
+                                // 把 /var/jb 前缀映射回包内 .jbroot 目录核对，命中任一即不算缺失
+                                NSString *depFileName = dep.lastPathComponent;
+                                if (depFileName.length > 0) {
+                                    NSArray<NSString *> *candidates = @[
+                                        [bundlePath stringByAppendingPathComponent:[@"Frameworks" stringByAppendingPathComponent:depFileName]],
+                                        [bundlePath stringByAppendingPathComponent:depFileName],
+                                        [binaryDir stringByAppendingPathComponent:depFileName],
+                                    ];
+                                    for (NSString *candidate in candidates) {
+                                        if ([fm fileExistsAtPath:candidate]) { existsLocally = YES; break; }
+                                    }
+                                    if (!existsLocally) {
+                                        NSString *frameworksDir = [bundlePath stringByAppendingPathComponent:@"Frameworks"];
+                                        for (NSString *item in [fm contentsOfDirectoryAtPath:frameworksDir error:nil] ?: @[]) {
+                                            if ([item.lastPathComponent isEqualToString:depFileName]) { existsLocally = YES; break; }
+                                        }
+                                    }
+                                    if (!existsLocally && [dep hasPrefix:@"/"]) {
+                                        NSString *jbRel = dep;
+                                        for (NSString *jbPrefix in @[@"/private/var/jb", @"/var/jb"]) {
+                                            if ([jbRel hasPrefix:jbPrefix]) {
+                                                jbRel = [jbRel substringFromIndex:jbPrefix.length];
+                                                break;
+                                            }
+                                        }
+                                        if ([fm fileExistsAtPath:[bundlePath stringByAppendingPathComponent:[@".jbroot" stringByAppendingString:jbRel]]]) {
+                                            existsLocally = YES;
+                                        }
+                                    }
+                                }
+                            }
+                            if (!existsLocally) {
                                 [results addObject:dep];
                             }
                         }
@@ -4601,6 +4635,101 @@ extern CFTypeRef SecTaskCopyValueForEntitlement(GnoixSecTaskRef task, CFStringRe
     NSArray<NSString *> *finalResult = results.array ?: @[];
     [sJailbreakDepCache setObject:finalResult forKey:bundlePath];
     return finalResult;
+}
+
+/// 读取单个 64 位 Mach-O 切片的 LC_ENCRYPTION_INFO / LC_ENCRYPTION_INFO_64，判断 cryptid 是否非 0 (FairPlay 加密)
+static BOOL LCMachOSliceHasEncryption(const struct mach_header_64 *header, const uint8_t *mapEnd) {
+    BOOL swap = (header->magic == MH_CIGAM_64);
+    const uint8_t *curr = (const uint8_t *)(header + 1);
+    uint32_t ncmds = swap ? OSSwapInt32(header->ncmds) : header->ncmds;
+    for (uint32_t i = 0; i < ncmds; i++) {
+        if (curr + sizeof(struct load_command) > mapEnd) break;
+        const struct load_command *command = (const struct load_command *)curr;
+        uint32_t cmd = swap ? OSSwapInt32(command->cmd) : command->cmd;
+        uint32_t cmdsize = swap ? OSSwapInt32(command->cmdsize) : command->cmdsize;
+        if (cmdsize < sizeof(struct load_command) || curr + cmdsize > mapEnd) break;
+        if ((cmd == LC_ENCRYPTION_INFO || cmd == LC_ENCRYPTION_INFO_64) &&
+            cmdsize >= sizeof(struct encryption_info_command)) {
+            const struct encryption_info_command *encInfo = (const struct encryption_info_command *)command;
+            uint32_t cryptid = swap ? OSSwapInt32(encInfo->cryptid) : encInfo->cryptid;
+            if (cryptid != 0) return YES;
+        }
+        curr += cmdsize;
+    }
+    return NO;
+}
+
++ (LCContainerPreflightStatus)containerPreflightStatusForExecutable:(NSString *)executablePath {
+    if (!executablePath || executablePath.length == 0) return LCContainerPreflightStatusOK;
+    int fd = open(executablePath.fileSystemRepresentation, O_RDONLY);
+    if (fd < 0) return LCContainerPreflightStatusOK;
+    struct stat s;
+    if (fstat(fd, &s) != 0 || s.st_size < (off_t)sizeof(struct mach_header)) {
+        close(fd);
+        return LCContainerPreflightStatusOK;
+    }
+    void *map = mmap(NULL, (size_t)s.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (map == MAP_FAILED) {
+        close(fd);
+        return LCContainerPreflightStatusOK;
+    }
+    const uint8_t *mapEnd = (const uint8_t *)map + s.st_size;
+    BOOL recognized = NO;
+    BOOL hasARM64Slice = NO;
+    BOOL hasUnencryptedARM64Slice = NO;
+    uint32_t magic = *(const uint32_t *)map;
+    if (magic == MH_MAGIC_64 || magic == MH_CIGAM_64) {
+        recognized = YES;
+        const struct mach_header_64 *header = (const struct mach_header_64 *)map;
+        cpu_type_t cputype = (magic == MH_CIGAM_64) ? (cpu_type_t)OSSwapInt32(header->cputype) : header->cputype;
+        if (cputype == CPU_TYPE_ARM64 || cputype == (CPU_TYPE_ARM64 | CPU_ARCH_ABI64)) {
+            hasARM64Slice = YES;
+            if (!LCMachOSliceHasEncryption(header, mapEnd)) {
+                hasUnencryptedARM64Slice = YES;
+            }
+        }
+    } else if (magic == MH_MAGIC || magic == MH_CIGAM) {
+        recognized = YES;
+        const struct mach_header *header = (const struct mach_header *)map;
+        cpu_type_t cputype = (magic == MH_CIGAM) ? (cpu_type_t)OSSwapInt32(header->cputype) : header->cputype;
+        if (cputype == CPU_TYPE_ARM64 || cputype == (CPU_TYPE_ARM64 | CPU_ARCH_ABI64)) {
+            // 32 位头声明 arm64 属异常组合：只记架构存在，不做加密判定
+            hasARM64Slice = YES;
+            hasUnencryptedARM64Slice = YES;
+        }
+    } else if (magic == FAT_MAGIC || magic == FAT_CIGAM) {
+        recognized = YES;
+        if ((size_t)s.st_size >= sizeof(struct fat_header)) {
+            const struct fat_header *fh = (const struct fat_header *)map;
+            uint32_t nfat = (magic == FAT_CIGAM) ? OSSwapInt32(fh->nfat_arch) : fh->nfat_arch;
+            if (nfat > 32) nfat = 32;
+            const struct fat_arch *arch = (const struct fat_arch *)((const uint8_t *)map + sizeof(struct fat_header));
+            for (uint32_t i = 0; i < nfat; i++) {
+                if ((const uint8_t *)(arch + 1) > mapEnd) break;
+                cpu_type_t cputype = (magic == FAT_CIGAM) ? (cpu_type_t)OSSwapInt32(arch->cputype) : arch->cputype;
+                uint32_t offset = (magic == FAT_CIGAM) ? OSSwapInt32(arch->offset) : arch->offset;
+                if ((cputype == CPU_TYPE_ARM64 || cputype == (CPU_TYPE_ARM64 | CPU_ARCH_ABI64)) &&
+                    (uint64_t)offset + sizeof(struct mach_header_64) <= (uint64_t)s.st_size) {
+                    const struct mach_header_64 *cand = (const struct mach_header_64 *)((const uint8_t *)map + offset);
+                    if (cand->magic == MH_MAGIC_64 || cand->magic == MH_CIGAM_64) {
+                        hasARM64Slice = YES;
+                        if (!LCMachOSliceHasEncryption(cand, mapEnd)) {
+                            hasUnencryptedARM64Slice = YES;
+                        }
+                    }
+                }
+                arch++;
+            }
+        }
+    }
+    munmap(map, (size_t)s.st_size);
+    close(fd);
+    // 非 Mach-O / 无法识别的文件不在此拦截，交由后续动态库化与签名环节按原有逻辑报错
+    if (!recognized) return LCContainerPreflightStatusOK;
+    if (!hasARM64Slice) return LCContainerPreflightStatusNoARM64Slice;
+    // Fat 包若存在至少一个已脱壳的 arm64 切片则放行，所有 arm64 切片均加密才判为加密
+    if (!hasUnencryptedARM64Slice) return LCContainerPreflightStatusEncrypted;
+    return LCContainerPreflightStatusOK;
 }
 
 #pragma mark - 深度应用图标提取引擎 (LiveContainer / IconServices / Assets.car / Info.plist)

@@ -69,6 +69,8 @@ NS_SWIFT_NAME(revoke(_:for:session:completionHandler:));
 
 /// 通过 Apple Portal v1 JSON:API (services/v1/bundleIdCapabilities) 为指定 App ID 开启高级能力
 /// （如 INCREASED_MEMORY_LIMIT、EXTENDED_VIRTUAL_ADDRESSING；旧版 ios/updateAppId.action 会静默忽略这些新能力）
+/// 注意：v1 PATCH 为整表替换语义。capabilityType 也可传逗号分隔的多个能力 ID（如
+/// "INCREASED_MEMORY_LIMIT,PUSH_NOTIFICATIONS"），此时按给定全集一次写入，用于多能力合并补注册（P1-B）。
 - (void)enableCapability:(NSString *)capabilityType
                 forAppID:(ALTAppID *)appID
                     team:(ALTTeam *)team

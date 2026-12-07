@@ -328,7 +328,11 @@ public final class ModulePluginLoader: ObservableObject {
                 skippedResignByCache = true
                 log("[\(manifest.id)] 命中签名缓存，跳过重复重签", level: .info)
             } else if !resignIfPossible(directory: directory, manifest: manifest, binaryURL: binaryURL) {
-                log("[\(manifest.id)] 重签未执行/失败，仍尝试加载（若已是同证书签名则无碍）", level: .warn)
+                // 安全默认：重签未执行/失败时拒绝加载，不再带未验证签名直接 dlopen。
+                // 未签名/异签二进制在非越狱环境 dlopen 本就会被 AMFI 拦截，
+                // 而同证书已签名的插件必然能命中上方的内容指纹缓存，不走此分支。
+                log("[\(manifest.id)] 重签未执行/失败，已拒绝加载（未验证签名不予 dlopen）", level: .error)
+                return .failed("重签失败，已拒绝加载：未验证签名的插件不会被加载，请确认签名证书可用后重试")
             }
         }
 
@@ -374,7 +378,7 @@ public final class ModulePluginLoader: ObservableObject {
 
     // MARK: - 辅助
 
-    /// 预加载插件附带的私有第三方动态框架（如 KSPlayer / SnapKit 等），确保纯净宿主无需内置任何插件依赖
+    /// 预加载插件附带的私有第三方动态框架（如 SnapKit / SwiftSoup 等），确保纯净宿主无需内置任何插件依赖
     private func preloadBundledDependencies(for pluginID: String, directory: URL, binaryURL: URL) {
         let fm = FileManager.default
         var candidateDirs: [URL] = [
@@ -517,15 +521,37 @@ public final class ModulePluginLoader: ObservableObject {
         return candidates[0].cred
     }
 
-    /// 计算当前外部插件的签名指纹（实际选中的 P12 哈希 + 宿主 BundleID + 插件版本 + 主二进制大小）
+    /// 流式计算文件内容的 SHA256（分块读取，避免把整个二进制载入内存）
+    private func sha256Hex(ofFileAt url: URL) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while true {
+            let chunk: Data?
+            do {
+                chunk = try handle.read(upToCount: 256 * 1024)
+            } catch {
+                return nil
+            }
+            guard let chunk, !chunk.isEmpty else { break }
+            hasher.update(data: chunk)
+        }
+        return hasher.finalize().compactMap { String(format: "%02x", $0) }.joined()
+    }
+
+    /// 计算当前外部插件的签名指纹（v2：实际选中的 P12 哈希 + 宿主 BundleID + 插件版本 + 主二进制内容 SHA256）
+    /// v2 起指纹绑定二进制内容本身：同 id/版本/大小的内容替换会使旧签名戳失效并触发重签；
+    /// 旧版仅以文件大小为内容标识的戳会因前缀与格式变化自动失效，升级后首次加载全量重签一次。
     private func computeSigningFingerprint(manifest: GnoixPluginManifest, binaryURL: URL) -> String? {
         guard let cred = resolvePluginSigningCredentials() else {
             return nil
         }
+        guard let contentHash = sha256Hex(ofFileAt: binaryURL) else {
+            return nil
+        }
         let certHash = SHA256.hash(data: cred.p12Data).compactMap { String(format: "%02x", $0) }.joined()
         let hostBundleId = Bundle.main.bundleIdentifier ?? "cn.oily.gnoix"
-        let fileSize = (try? FileManager.default.attributesOfItem(atPath: binaryURL.path)[.size] as? NSNumber)?.int64Value ?? 0
-        return "\(certHash)|\(hostBundleId)|\(manifest.id)|\(manifest.version)|\(fileSize)"
+        return "v2|\(certHash)|\(hostBundleId)|\(manifest.id)|\(manifest.version)|\(contentHash)"
     }
 
     private func isSignatureCacheValid(directory: URL, manifest: GnoixPluginManifest, binaryURL: URL) -> Bool {

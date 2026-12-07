@@ -66,5 +66,8 @@ open Gnoix.xcworkspace
   由 Worker 使用服务端密钥写入 R2 并转发 Telegram。
 - 本地 `scripts/release_config.env`（已 gitignore）只供发布脚本使用
   （`upload_to_r2.py`、`release_to_tg.sh`），不会进入 App 或仓库。
+- 需要同步 GitHub Releases 时，在同一文件里填 `GITHUB_REPO=owner/repo` 与
+  `GITHUB_TOKEN=<classic PAT，勾选 repo 权限>`；也可以临时
+  `export GITHUB_TOKEN=...`，但 `release_config.env` 里的同名变量会覆盖它。
 - 因此即使解包 IPA，也拿不到任何可用的云存储凭据。
 - Worker 未部署时：心跳静默跳过、BUG 上报提示失败，其他功能不受影响。

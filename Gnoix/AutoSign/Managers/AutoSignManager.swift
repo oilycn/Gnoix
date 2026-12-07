@@ -81,6 +81,86 @@ public final class AutoSignManager: ObservableObject {
     @Published public var cloudCert7460PromptMessage: String? = nil
     /// 续签前检测到已登录账号缺少长效 GrandSlam 票据时，弹窗引导重置指纹 + 退出并重登
     @Published public var showingMissingGrandSlamTicketPrompt: Bool = false
+    /// 签名 Team「恰时询问」待呈现标志：多 Team 且无记忆/无历史时由前台入口置位，AutoSignView 据此弹出 Team 选择器
+    @Published public var showingTeamPicker: Bool = false
+    /// 恰时询问时待用户选择的 Team 列表（由 ensureTeamSelectionForInteractiveUse 填充）
+    @Published public var pendingTeamChoices: [ALTTeam] = []
+    /// 恰时询问等待中的放行回调（内部状态，不发布）：true = 已选定可继续，false = 用户取消应终止本次操作
+    var pendingTeamSelectionCompletion: ((Bool) -> Void)? = nil
+
+    // MARK: - 云端证书复用决策（证书专题第 2 步）
+
+    /// 证书复用决策弹窗待呈现标志：前台入口的操作被云端预检拦截时置位，AutoSignView 据此弹出决策页
+    @Published public var showingCertReuseDecision: Bool = false
+    /// 决策页展示用的拦截信息（云端活跃证书张数 / 最近到期日），来自预检旁路记录
+    @Published public var pendingCertReuseInfo: (count: Int, nearestExpiration: String?)? = nil
+    /// 决策完成后要重试的原操作（内部状态，不发布）
+    var pendingCertReuseContext: CertReuseRetryContext? = nil
+    /// 重试轮次标志：决策后重试若再次被预检拦截，按普通失败文案收尾、不再弹窗（防死循环），由 consumeCertReuseBlock 消费
+    var certReuseRetrySuppressed: Bool = false
+
+    /// 决策后重试的原操作上下文：关联值即重调原入口所需的全部参数
+    public enum CertReuseRetryContext {
+        case manualRenewAll
+        case performRenew(force: Bool)
+        case renewSingleApp(SideloadedApp)
+        case installExternalIPA(url: URL, targetBundleIDOverride: String?, keepExtensionsOverride: Bool?)
+    }
+
+    /// 前台入口在操作失败后调用：若本次操作期间发生过云端预检拦截（以 AppleAuthService 旁路记录的时间窗判定），
+    /// 存好重试上下文并置位决策弹窗，返回 true 表示已转入决策流程、调用方不要再显示普通失败文案；
+    /// 否则返回 false，调用方照常收尾。重试轮次（certReuseRetrySuppressed）命中时消费标志并返回 false。
+    /// ⚠️ 仅限前台交互入口调用：后台续签与容器 try? 调用不接决策 UI，行为保持证书第 1 步现状。
+    func consumeCertReuseBlock(since operationStart: Date, context: CertReuseRetryContext) -> Bool {
+        guard let block = AppleAuthService.shared.lastCloudCertReuseBlock,
+              block.recordedAt >= operationStart else { return false }
+        if certReuseRetrySuppressed {
+            certReuseRetrySuppressed = false
+            return false
+        }
+        pendingCertReuseInfo = (count: block.count, nearestExpiration: block.nearestExpiration)
+        pendingCertReuseContext = context
+        showingCertReuseDecision = true
+        return true
+    }
+
+    /// 决策页「导入成功」或「吊销成功」后调用：收起决策页并按 pending 上下文重新调用原入口一次。
+    /// 重调前置位 certReuseRetrySuppressed，保证重试再被拦截时按普通失败收尾、绝不二次弹窗。
+    public func retryAfterCertReuseResolution() {
+        let context = pendingCertReuseContext
+        pendingCertReuseContext = nil
+        pendingCertReuseInfo = nil
+        showingCertReuseDecision = false
+        guard let context = context else { return }
+        certReuseRetrySuppressed = true
+        switch context {
+        case .manualRenewAll:
+            runManualRenew()
+        case .performRenew(let force):
+            Task {
+                defer { self.certReuseRetrySuppressed = false }
+                _ = await performRenew(force: force)
+            }
+        case .renewSingleApp(let app):
+            Task {
+                defer { self.certReuseRetrySuppressed = false }
+                _ = await renewSingleApp(app)
+            }
+        case .installExternalIPA(let url, let targetBundleIDOverride, let keepExtensionsOverride):
+            Task {
+                defer { self.certReuseRetrySuppressed = false }
+                _ = await installExternalIPA(url: url, targetBundleIDOverride: targetBundleIDOverride, keepExtensionsOverride: keepExtensionsOverride)
+            }
+        }
+    }
+
+    /// 决策页「取消」：收起决策页并给出状态文案，不重试
+    public func cancelCertReuseDecision() {
+        pendingCertReuseContext = nil
+        pendingCertReuseInfo = nil
+        showingCertReuseDecision = false
+        statusMessage = "已取消证书处理：云端已有开发证书但本机缺少对应私钥，本次操作未完成。可稍后重试，并在弹窗中导入备份 P12 或吊销云端旧证书。"
+    }
 
     @MainActor
     public func presentCloudCertificatesFor7460(reason: String? = nil) {
@@ -91,6 +171,105 @@ public final class AutoSignManager: ObservableObject {
     /// 续签前检查：免费个人账号模式下，已登录但缺少新版长效续签票据
     public var shouldPromptReLoginForGrandSlamTicket: Bool {
         !hasCustomCertificate && isLoggedInApple && !AppleAuthService.shared.hasPersistedGrandSlamTicket
+    }
+    
+    // MARK: - 签名 Team 选择（记忆读写 + 恰时询问）
+    
+    /// 当前账号记忆分键（与 AppleAuthService 的 resolver 同口径：appleID 去空白后转小写）
+    public var teamMemoryAccountKey: String {
+        config.appleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+    
+    /// 当前账号记忆的签名 Team ID（AutoSignConfig.selectedTeamIDByAppleID）；从未选过返回 nil
+    public var rememberedTeamIDForCurrentAccount: String? {
+        let key = teamMemoryAccountKey
+        guard !key.isEmpty else { return nil }
+        let saved = config.selectedTeamIDByAppleID[key]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (saved?.isEmpty == false) ? saved : nil
+    }
+    
+    /// 写入当前账号的签名 Team 记忆（设置页改选与恰时询问共用同一入口）。
+    /// 同时把该 Team 同步为槽（gnoix_apple_team_id）与 certInfo 展示状态，与 resolver 解析成功后的写回保持一致。
+    public func rememberTeamSelection(_ team: ALTTeam) {
+        let key = teamMemoryAccountKey
+        let teamID = team.identifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty, !teamID.isEmpty else { return }
+        config.selectedTeamIDByAppleID[key] = teamID
+        saveConfig()
+        SecureStore.set(teamID, for: "gnoix_apple_team_id")
+        UserDefaults.standard.set(teamID, forKey: "gnoix_apple_team_id")
+        certInfo.teamID = teamID
+        if !team.name.isEmpty {
+            certInfo.teamName = team.name
+        }
+    }
+    
+    /// 上次实际使用的 Team ID 槽（gnoix_apple_team_id）；读法与 AppleAuthService 的 resolver 一致：Keychain → UserDefaults
+    /// internal 而非 private：后台续签的前置检查（AutoSignManager+Signing）需复用同一套读法，避免各文件各写一份。
+    var lastUsedTeamIDFromSlot: String? {
+        let saved = SecureStore.value(for: "gnoix_apple_team_id")
+            ?? UserDefaults.standard.string(forKey: "gnoix_apple_team_id")
+        let trimmed = saved?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (trimmed?.isEmpty == false) ? trimmed : nil
+    }
+    
+    /// 前台手动签名 / 续签 / 安装开工前的 Team 选择检查（恰时询问）。
+    /// 放行（返回 true）：自定义证书模式或未登录（不走 Apple ID Team，后续流程自有提示）、已有记忆、
+    /// Team 列表拉取失败或不足 2 个、上次实际使用的 Team 仍在列表中（不打扰用户）。
+    /// 需要选择时：置位 showingTeamPicker 等待用户在选择器中选定（选定即写入记忆后放行）；
+    /// 用户取消返回 false，调用方应终止本次操作。
+    /// ⚠️ 仅限前台交互入口调用：后台续签链路（AutoRenewAppsIntent / renewAllManagedAppsInBackground）禁止调用，
+    /// 后台无法弹窗，等待选择会永久挂起。
+    public func ensureTeamSelectionForInteractiveUse() async -> Bool {
+        guard isLoggedInApple, !hasCustomCertificate else { return true }
+        guard rememberedTeamIDForCurrentAccount == nil else { return true }
+        
+        let fetchResult: Result<[ALTTeam], Error> = await withCheckedContinuation { continuation in
+            AppleAuthService.shared.fetchAvailableTeams { result in
+                continuation.resume(returning: result)
+            }
+        }
+        guard case .success(let teams) = fetchResult, teams.count > 1 else {
+            // 拉取失败 / 无 Team / 单 Team：不阻断，交给后续签名流程与 resolver 处理（单 Team 时 resolver 会自动记入记忆）
+            return true
+        }
+        if let lastUsed = lastUsedTeamIDFromSlot,
+           teams.contains(where: { $0.identifier.trimmingCharacters(in: .whitespacesAndNewlines) == lastUsed }) {
+            // 上次实际使用的 Team 仍可用：那正是已签应用所属的 Team，静默沿用不打扰
+            return true
+        }
+        
+        // 防并发重入覆盖未完成的 continuation 导致永久挂起
+        guard pendingTeamSelectionCompletion == nil else { return false }
+        return await withCheckedContinuation { continuation in
+            pendingTeamSelectionCompletion = { allowed in
+                continuation.resume(returning: allowed)
+            }
+            pendingTeamChoices = teams
+            showingTeamPicker = true
+        }
+    }
+    
+    /// 恰时询问中用户已选定 Team：写入记忆并放行等待中的操作
+    public func completeTeamSelection(_ team: ALTTeam) {
+        rememberTeamSelection(team)
+        showingTeamPicker = false
+        pendingTeamChoices = []
+        let completion = pendingTeamSelectionCompletion
+        pendingTeamSelectionCompletion = nil
+        completion?(true)
+    }
+    
+    /// 恰时询问中用户取消：终止等待中的操作（取消提示由各调用方通过返回值文案呈现）
+    public func cancelTeamSelection() {
+        showingTeamPicker = false
+        pendingTeamChoices = []
+        let completion = pendingTeamSelectionCompletion
+        pendingTeamSelectionCompletion = nil
+        if completion != nil {
+            statusMessage = "已取消签名 Team 选择，本次操作未执行"
+        }
+        completion?(false)
     }
 
     /// 确认重登获取长效票据：自动重置 Anisette 指纹 + 静默退出账号（保留邮箱便于一键重登）

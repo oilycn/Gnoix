@@ -909,6 +909,7 @@ int main(int argc, char *argv[]) {
                 // installs the guest hooks. Resolve the real host group below;
                 // Documents remains the fallback for builds without one.
                 __block NSString *gnoixAppGroupPath = docs;
+                __block NSString *realSystemAppGroupID = nil;
                 NSError *appGroupDirectoryError = nil;
                 NSString *guestAppGroupsPath = [docs stringByAppendingPathComponent:@"LiveContainer/Data/AppGroup"];
                 [[NSFileManager defaultManager] createDirectoryAtPath:guestAppGroupsPath
@@ -980,6 +981,7 @@ int main(int argc, char *argv[]) {
                             @selector(containerURLForSecurityApplicationGroupIdentifier:), entitledGroup);
                         if (candidate && candidate.path.length > 0 && [[NSFileManager defaultManager] fileExistsAtPath:candidate.path]) {
                             realSystemAppGroupURL = candidate;
+                            realSystemAppGroupID = [entitledGroup copy];
                             writeBootLog(@"✅ 解析到宿主真实系统 App Group 容器: %@ -> %@", entitledGroup, candidate.path);
                             break;
                         }
@@ -1045,11 +1047,16 @@ int main(int argc, char *argv[]) {
                         }
                     }
                     
-                    // Use a synthetic group ID whose container is redirected above.
+                    // 优先返回宿主真实已授权的系统 App Group ID（与 SecTaskCopyValueForEntitlement 一致），
+                    // 这样 LiveContainer 的 NSFileManager+GuestHooks 在比对
+                    // [groupIdentifier isEqualToString:[LCSharedUtils appGroupID]] 时才会命中并返回真实系统容器根路径，
+                    // 而不会误重定向到 LiveContainer/Data/AppGroup/<groupID> 假子目录。
+                    // 若当前包未签出真实系统 App Group，再退回合成组 ID。
+                    NSString *effectiveLCAppGroupID = realSystemAppGroupID ?: gnoixAppGroupID;
                     Method origAppGroupId = class_getClassMethod(sharedUtilsClass, @selector(appGroupID));
                     if (origAppGroupId) {
                         method_setImplementation(origAppGroupId, imp_implementationWithBlock(^NSString *(id self) {
-                            return gnoixAppGroupID;
+                            return effectiveLCAppGroupID;
                         }));
                     }
                     

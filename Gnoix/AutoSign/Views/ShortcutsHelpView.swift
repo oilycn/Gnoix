@@ -3,7 +3,20 @@ import SwiftUI
 /// 快捷指令自动续签指引
 struct ShortcutsHelpView: View {
     @Environment(\.presentationMode) var presentationMode
-    let renewURLString = "gnoix://autosign/renew"
+    /// 备用续签 URL：已配置快捷指令安全密钥时自动带上 secret 参数，与 ShortcutsRouteHandler 的鉴权校验保持一致
+    var renewURLString: String {
+        let secret = AutoSignConfig.loadCurrent().shortcutsSecretKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !secret.isEmpty,
+              let encoded = secret.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) else {
+            return "gnoix://autosign/renew"
+        }
+        return "gnoix://autosign/renew?secret=\(encoded)"
+    }
+
+    /// 是否已启用快捷指令安全密钥（用于在备用 URL 附近展示防外传提示）
+    var shortcutsSecretEnabled: Bool {
+        !AutoSignConfig.loadCurrent().shortcutsSecretKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
     @State private var copied = false
 
     var body: some View {
@@ -112,6 +125,12 @@ struct ShortcutsHelpView: View {
                                     .foregroundColor(copied ? .green : .primary)
                                     .cornerRadius(8)
                             }
+                        }
+
+                        if shortcutsSecretEnabled {
+                            Text("已启用安全密钥：上方链接已自动带上 secret 参数，请勿将此链接外传。")
+                                .font(.system(size: 11.5))
+                                .foregroundColor(.orange)
                         }
                     }
                     .padding(14)

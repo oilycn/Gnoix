@@ -10,6 +10,13 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+/// 容器安装预检状态（针对主可执行文件）：加密与架构两类问题在安装早期明确拦截并给出人话提示
+typedef NS_ENUM(NSInteger, LCContainerPreflightStatus) {
+    LCContainerPreflightStatusOK = 0,
+    LCContainerPreflightStatusEncrypted = 1,    // FairPlay 加密 (cryptid != 0)，需脱壳 IPA
+    LCContainerPreflightStatusNoARM64Slice = 2, // 无 arm64 切片 (32 位应用)
+};
+
 @interface LCMachOHelper : NSObject
 
 /// 将外部 App 的主可执行文件从 MH_EXECUTE 转换修改为 MH_DYLIB
@@ -134,6 +141,9 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// 检测 .app 包内 Mach-O 是否硬依赖 roothide / 越狱环境专属动态库 (如 @loader_path/.jbroot/usr/lib/libroothide.dylib)
 + (NSArray<NSString *> *)unsupportedJailbreakDependenciesInBundle:(NSString *)bundlePath;
+
+/// 读取主可执行文件的切片与加密信息做容器安装预检（解析失败 / 非 Mach-O 时返回 OK，不在此拦截，交由后续环节报错）
++ (LCContainerPreflightStatus)containerPreflightStatusForExecutable:(NSString *)executablePath;
 
 /// 深度提取沙盒或外部 App 的图标 (综合 LiveContainer / IconServices / Assets.car / Info.plist 多级深度兜底)
 + (nullable UIImage *)extractAppIconForBundleURL:(NSURL *)bundleURL;

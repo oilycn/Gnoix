@@ -207,7 +207,7 @@ public final class AnisetteClient {
                       !adiPbData.isEmpty else {
                     throw NSError(domain: "AnisetteV3", code: -8, userInfo: [NSLocalizedDescriptionKey: "V3 ProvisioningSuccess 缺少有效的 adi_pb"])
                 }
-                AnisetteCredentialStore.shared.saveSharedAdiPb(identifier: identifier, adiPb: adiPbData)
+                AnisetteCredentialStore.shared.saveAdiPb(identifier: identifier, adiPb: adiPbData, forServer: baseURL)
                 NSLog("[Anisette V3] 🎉 远程 V3 硬件身份激活成功！已持久化保存共享 adi.pb (%ld 字节)", adiPbData.count)
                 return adiPbData
                 
@@ -287,7 +287,7 @@ public final class AnisetteClient {
         if let v3Info = await fetchV3ClientInfo(baseURL: baseURL) {
             let identifier: UUID
             let adiPb: Data
-            if let shared = AnisetteCredentialStore.shared.loadSharedAdiPb() {
+            if let shared = AnisetteCredentialStore.shared.loadAdiPb(forServer: baseURL) {
                 identifier = shared.identifier
                 adiPb = shared.adiPb
             } else {

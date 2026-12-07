@@ -22,6 +22,13 @@ end
 
 
 
+# App Store 商店下载与历史版本降级插件（独立动态框架；Kingfisher / ZIPFoundation 均由宿主共享提供）
+target 'AppStorePlugin' do
+  use_frameworks!
+  pod 'Kingfisher'
+  pod 'ZIPFoundation'
+end
+
 post_install do |installer|
   installer.pods_project.targets.each do |target|
     target.build_configurations.each do |config|

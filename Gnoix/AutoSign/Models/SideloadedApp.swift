@@ -39,6 +39,10 @@ public struct SideloadedApp: Identifiable, Codable, Equatable {
     /// 签名所使用的证书指纹 SHA1 (用于判定证书更换需覆盖重签)
     public var signedCertSHA1: String?
     
+    /// 本次签名实际使用的开发者 Team identifier (可选；旧版本记录无此字段，解码为 nil)
+    /// 用于续签时与当前生效 Team 比对：不同 Team 签出的应用无法直接续期描述文件，需全量重签重装
+    public var teamID: String?
+    
     /// 是否需要全量重签覆盖安装 (如证书变更、版本更新等)
     public var needsReinstall: Bool
 
@@ -50,7 +54,7 @@ public struct SideloadedApp: Identifiable, Codable, Equatable {
     
     enum CodingKeys: String, CodingKey {
         case bundleID, originalBundleID, appName, version, isHostApp, isExternal, iconBase64, installedDate, expirationDate, localIPAPath
-        case signedCertSHA1, needsReinstall, isInactive, deactivatedDate
+        case signedCertSHA1, needsReinstall, isInactive, deactivatedDate, teamID
     }
     
     public init(from decoder: Decoder) throws {
@@ -69,6 +73,7 @@ public struct SideloadedApp: Identifiable, Codable, Equatable {
         needsReinstall = try container.decodeIfPresent(Bool.self, forKey: .needsReinstall) ?? false
         isInactive = try container.decodeIfPresent(Bool.self, forKey: .isInactive) ?? false
         deactivatedDate = try container.decodeIfPresent(Date.self, forKey: .deactivatedDate)
+        teamID = try container.decodeIfPresent(String.self, forKey: .teamID)
     }
     
     /// 剩余有效天数 (向上取整：如 6天1小时 算 7天)
@@ -112,6 +117,7 @@ public struct SideloadedApp: Identifiable, Codable, Equatable {
         expirationDate: Date = Date().addingTimeInterval(7 * 86400),
         localIPAPath: String? = nil,
         signedCertSHA1: String? = nil,
+        teamID: String? = nil,
         needsReinstall: Bool = false,
         isInactive: Bool = false,
         deactivatedDate: Date? = nil
@@ -127,6 +133,7 @@ public struct SideloadedApp: Identifiable, Codable, Equatable {
         self.expirationDate = expirationDate
         self.localIPAPath = localIPAPath
         self.signedCertSHA1 = signedCertSHA1
+        self.teamID = teamID
         self.needsReinstall = needsReinstall
         self.isInactive = isInactive
         self.deactivatedDate = deactivatedDate

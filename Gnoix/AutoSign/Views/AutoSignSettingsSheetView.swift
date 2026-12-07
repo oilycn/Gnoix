@@ -81,6 +81,11 @@ struct AutoSignSettingsSheetView: View {
     /// 高危操作的二次确认
     @State private var showingLogoutConfirm: Bool = false
     @State private var showingRemoveP12Confirm: Bool = false
+    /// 签名 Team 改选：拉取到的 Team 列表 / 选择器呈现 / 拉取中 / 拉取失败提示
+    @State private var teamPickerTeams: [ALTTeam] = []
+    @State private var showingTeamPickerSheet: Bool = false
+    @State private var isLoadingTeamChoices: Bool = false
+    @State private var teamFetchErrorMessage: String? = nil
     var body: some View {
         NavigationStack {
             ScrollView {
@@ -93,6 +98,9 @@ struct AutoSignSettingsSheetView: View {
                     
                     // 3. 常用功能列表 (切换 P12 / 服务体检 / Siri 自动续签)
                     commonToolsCard
+                    
+                    // 3.5 快捷指令安全密钥 (URL Scheme 续签鉴权)
+                    shortcutsSecretCard
                     
                     // 4. 底部折叠面板：高级与极客选项 (Anisette 引擎 / 外部容器同步 / 导出 P12 / OTA 设置)
                     advancedGeekCollapsibleSection
@@ -141,6 +149,19 @@ struct AutoSignSettingsSheetView: View {
                 Button("取消", role: .cancel) { }
             } message: {
                 Text("将删除本机保存的 P12 与描述文件，并切回 Apple ID 免费自签模式。若本机是唯一副本，删除后无法恢复。")
+            }
+            .sheet(isPresented: $showingTeamPickerSheet) {
+                TeamPickerSheetView(
+                    teams: teamPickerTeams,
+                    selectedTeamID: manager.rememberedTeamIDForCurrentAccount,
+                    onSelect: { team in
+                        manager.rememberTeamSelection(team)
+                        showingTeamPickerSheet = false
+                    },
+                    onCancel: {
+                        showingTeamPickerSheet = false
+                    }
+                )
             }
         }
     }
@@ -216,6 +237,68 @@ struct AutoSignSettingsSheetView: View {
                     Text("证书有效期")
                         .font(.system(size: 10))
                         .foregroundColor(.secondary)
+                }
+            }
+            
+            // 签名 Team 行（仅 Apple ID 模式且已登录时显示；自定义证书模式不走 Team 选择）
+            if !manager.hasCustomCertificate && manager.isLoggedInApple && !manager.config.appleID.isEmpty {
+                Divider()
+                
+                Button {
+                    loadTeamChoicesForSettings()
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "person.2.circle.fill")
+                            .font(.system(size: 16))
+                            .foregroundColor(.blue)
+                        
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("签名 Team")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundColor(.primary)
+                            if let rememberedID = manager.rememberedTeamIDForCurrentAccount {
+                                let displayName: String = {
+                                    if manager.certInfo.teamID == rememberedID, let name = manager.certInfo.teamName, !name.isEmpty {
+                                        return "\(name)（\(rememberedID)）"
+                                    }
+                                    return rememberedID
+                                }()
+                                Text("已选：\(displayName)")
+                                    .font(.system(size: 11.5))
+                                    .foregroundColor(.secondary)
+                                    .lineLimit(1)
+                            } else {
+                                Text("自动（上次使用或列表首个）")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundColor(.orange)
+                                    .lineLimit(1)
+                            }
+                        }
+                        
+                        Spacer()
+                        
+                        if isLoadingTeamChoices {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Text("改选")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundColor(.blue)
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundColor(.secondary.opacity(0.6))
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(PlainButtonStyle())
+                .disabled(isLoadingTeamChoices)
+                
+                if let teamError = teamFetchErrorMessage {
+                    Text(teamError)
+                        .font(.system(size: 11))
+                        .foregroundColor(.orange)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
             
@@ -631,6 +714,122 @@ struct AutoSignSettingsSheetView: View {
                     .stroke(Color.primary.opacity(0.05), lineWidth: 0.5)
             )
         }
+    }
+    
+    // MARK: - 3.5 快捷指令安全密钥 (URL Scheme 续签鉴权)
+    
+    @ViewBuilder
+    private var shortcutsSecretCard: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            settingsRow(
+                icon: "key.fill",
+                iconColor: .orange,
+                title: "快捷指令安全密钥",
+                subtitle: "防止其他 App 通过 URL 未授权触发续签"
+            ) {
+                Text(manager.config.shortcutsSecretKey.isEmpty ? "未启用" : "已启用")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundColor(manager.config.shortcutsSecretKey.isEmpty ? .secondary : .green)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background((manager.config.shortcutsSecretKey.isEmpty ? Color.secondary : Color.green).opacity(0.12))
+                    .cornerRadius(5)
+            }
+            
+            VStack(alignment: .leading, spacing: 8) {
+                if manager.config.shortcutsSecretKey.isEmpty {
+                    Text("未启用：任何 App 都可通过 gnoix://autosign/renew 触发续签。生成密钥后，URL 续签必须带上 secret 参数；系统快捷指令（AppIntent）不受影响。")
+                        .font(.system(size: 12))
+                        .foregroundColor(.secondary)
+                    
+                    Button {
+                        manager.config.shortcutsSecretKey = makeShortcutsSecret()
+                        manager.saveConfig()
+                    } label: {
+                        Text("生成随机密钥并启用")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(.blue)
+                    }
+                    .buttonStyle(PlainButtonStyle())
+                } else {
+                    Text(manager.config.shortcutsSecretKey)
+                        .font(.system(size: 12.5, design: .monospaced))
+                        .foregroundColor(.primary)
+                        .textSelection(.enabled)
+                    
+                    Text("已启用：通过 URL（gnoix://autosign/renew）触发续签时，链接必须带上 ?secret= 参数（续签指引页的备用链接会自动带上）；系统快捷指令（AppIntent）不受影响。请勿将密钥或带密钥的链接外传。")
+                        .font(.system(size: 12))
+                        .foregroundColor(.secondary)
+                    
+                    HStack(spacing: 16) {
+                        Button {
+                            UIPasteboard.general.string = manager.config.shortcutsSecretKey
+                        } label: {
+                            Text("复制密钥")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundColor(.blue)
+                        }
+                        .buttonStyle(PlainButtonStyle())
+                        
+                        Button {
+                            manager.config.shortcutsSecretKey = makeShortcutsSecret()
+                            manager.saveConfig()
+                        } label: {
+                            Text("重新生成")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundColor(.blue)
+                        }
+                        .buttonStyle(PlainButtonStyle())
+                        
+                        Button {
+                            manager.config.shortcutsSecretKey = ""
+                            manager.saveConfig()
+                        } label: {
+                            Text("停用")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundColor(.red)
+                        }
+                        .buttonStyle(PlainButtonStyle())
+                    }
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.bottom, 12)
+        }
+        .background(Color(UIColor.secondarySystemGroupedBackground))
+        .cornerRadius(14)
+        .overlay(
+            RoundedRectangle(cornerRadius: 14)
+                .stroke(Color.primary.opacity(0.05), lineWidth: 0.5)
+        )
+    }
+    
+    /// 拉取 Team 列表供设置页改选（只取列表；选定后经 Manager 的 rememberTeamSelection 统一写入记忆）
+    private func loadTeamChoicesForSettings() {
+        guard !isLoadingTeamChoices else { return }
+        isLoadingTeamChoices = true
+        teamFetchErrorMessage = nil
+        AppleAuthService.shared.fetchAvailableTeams { result in
+            DispatchQueue.main.async {
+                isLoadingTeamChoices = false
+                switch result {
+                case .success(let teams):
+                    if teams.isEmpty {
+                        teamFetchErrorMessage = "未获取到可用的开发者 Team，请确认账号状态后重试。"
+                    } else {
+                        teamPickerTeams = teams
+                        showingTeamPickerSheet = true
+                    }
+                case .failure(let error):
+                    teamFetchErrorMessage = "获取 Team 列表失败：\(error.localizedDescription)"
+                }
+            }
+        }
+    }
+    
+    /// 生成 32 位随机十六进制密钥 (基于 UUID 随机源，无需额外依赖)
+    private func makeShortcutsSecret() -> String {
+        UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
     }
     
     // MARK: - 4. 高级选项 (默认折叠收口，减轻视觉负担)

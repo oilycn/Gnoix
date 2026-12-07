@@ -314,12 +314,156 @@ public final class GnoixContainerManager: ObservableObject {
         return LCMachOHelper.isJITEnabled()
     }
     
+    /// 内嵌的 LC universal JIT 脚本 (base64 形态)。
+    /// 来源: Vendor/LiveContainer/Resources/universal.js ("Universal JIT Script, last updated 2026-03-29",
+    /// 9828 bytes, sha256 086fe817349c526b414a9e9fb04892544f1658d77abf31524311220a40c7f021),
+    /// 与 StikDebug 现行内置脚本逐字相同: 含 brk 校验守卫 (instr & 0xFFE0001F) == 0xD4200000
+    /// 与 legacyCommands 0x68 / 0x69 / 0xf00d。
+    /// 交付形态与上游一致: LCUtils.base64EncodedUniversalJITScript 同样把该脚本 base64 后,
+    /// 由 LCUtils.askForJIT 以 &script-data= 原样拼入 stikjit://enable-jit URL。
+    /// 未走 app 资源文件: Gnoix app target 不消费文件系统同步组, 其 Resources 阶段为显式引用清单,
+    /// 新增资源文件必须改 pbxproj 才能进入 app 包, 故以内嵌常量交付; LC 核心同步刷新该脚本时需同步更新此常量。
+    private static let universalJITScriptByteCount = 9828
+    private static let universalJITScriptBase64: String =
+        "Ly8gVW5pdmVyc2FsIEpJVCBTY3JpcHQsIGxhc3QgdXBkYXRlZCAyMDI2LTAzLTI5Ci8qCiAvLyBKSVQgInN5c2NhbGxzIgogX19h" +
+        "dHRyaWJ1dGVfXygobm9pbmxpbmUsb3B0bm9uZSxuYWtlZCkpCiB2b2lkIEpJVDI2RGV0YWNoKHZvaWQpIHsKICAgICBhc20oIm1v" +
+        "diB4MTYsICMwIFxuIgogICAgICAgICAiYnJrICMweGYwMGQgXG4iCiAgICAgICAgICJyZXQiKTsKIH0KIF9fYXR0cmlidXRlX18o" +
+        "KG5vaW5saW5lLG9wdG5vbmUsbmFrZWQpKQogdm9pZCogSklUMjZQcmVwYXJlUmVnaW9uKHZvaWQgKmFkZHIsIHNpemVfdCBsZW4p" +
+        "IHsKICAgICBhc20oIm1vdiB4MTYsICMxIFxuIgogICAgICAgICAiYnJrICMweGYwMGQgXG4iCiAgICAgICAgICJyZXQiKTsKIH0K" +
+        "CiBfX2F0dHJpYnV0ZV9fKChub2lubGluZSxvcHRub25lLG5ha2VkKSkKdm9pZCBCcmVha1NlbmRKSVRTY3JpcHQoY2hhciogc2Ny" +
+        "aXB0LCBzaXplX3QgbGVuKSB7CiAgICBhc20oIm1vdiB4MTYsICMyIFxuIgogICAgICAgICJicmsgIzB4ZjAwZCBcbiIKICAgICAg" +
+        "ICAicmV0Iik7Cn0KICovCmNvbnN0IENNRF9ERVRBQ0ggPSAwOwpjb25zdCBDTURfUFJFUEFSRV9SRUdJT04gPSAxOwpjb25zdCBD" +
+        "TURfTkVXX0JSRUFLUE9JTlRTID0gMjsKY29uc3QgY29tbWFuZHMgPSB7CiAgICBbQ01EX0RFVEFDSF06IEpJVDI2RGV0YWNoLAog" +
+        "ICAgW0NNRF9QUkVQQVJFX1JFR0lPTl06IEpJVDI2UHJlcGFyZVJlZ2lvbiwKICAgIFtDTURfTkVXX0JSRUFLUE9JTlRTXTogSklU" +
+        "MjZOZXdCcmVha3BvaW50cwp9Owpjb25zdCBsZWdhY3lDb21tYW5kcyA9IHsKICAgIFsweDY4XTogSklUMjZOZXdCcmVha3BvaW50" +
+        "cywKICAgIFsweDY5XTogSklUMjZIYW5kbGVCcmsweDY5LAogICAgWzB4ZjAwZF06IEpJVDI2SGFuZGxlQnJrMHhmMDBkCn07Cgov" +
+        "LyBMb2cgbGV2ZWxzCi8vY29uc3QgTE9HX05PTkUgPSAwOwpjb25zdCBMT0dfSU5GTyA9IDE7CmNvbnN0IExPR19WRVJCT1NFID0g" +
+        "MjsKbGV0IGxvZ0xldmVsID0gTE9HX1ZFUkJPU0U7CmZ1bmN0aW9uIGxvZ192ZXJib3NlKG1zZykgewogICAgaWYgKGxvZ0xldmVs" +
+        "ID49IExPR19WRVJCT1NFKSB7CiAgICAgICAgbG9nKG1zZyk7CiAgICB9Cn0KCi8vIFRvIGF2b2lkIGhhdmluZyB0byByZS1wYXJz" +
+        "ZSB0aGVzZSBpbiBlYWNoIGZ1bmN0aW9uLCB3ZSBzYXZlIHNvbWUgcmVnaXN0ZXJzIGhlcmUKbGV0IHRpZCwgeDAsIHgxLCB4MTYs" +
+        "IHBjOwpsZXQgZGV0YWNoZWQgPSBmYWxzZTsKbGV0IGNvbnRpbnVlc1dpdGhTaWduYWwgPSB0cnVlOwpsZXQgcGlkID0gZ2V0X3Bp" +
+        "ZCgpOwpsZXQgYXR0YWNoUmVzcG9uc2UgPSBzZW5kX2NvbW1hbmQoYHZBdHRhY2g7JHtwaWQudG9TdHJpbmcoMTYpfWApOwoKbG9n" +
+        "KGBwaWQgPSAke3BpZH1gKTsKbG9nKGBhdHRhY2hfcmVzcG9uc2UgPSAke2F0dGFjaFJlc3BvbnNlfWApOwogICAgCmxldCB0b3Rh" +
+        "bEJyZWFrcG9pbnRzID0gMDsKd2hpbGUgKCFkZXRhY2hlZCkgewogICAgdG90YWxCcmVha3BvaW50cysrOwogICAgbG9nKGBIYW5k" +
+        "bGluZyBzaWduYWwgJHt0b3RhbEJyZWFrcG9pbnRzfWApOwogICAgCiAgICBsZXQgYnJrUmVzcG9uc2UgPSBzZW5kX2NvbW1hbmQo" +
+        "YGNgKTsKICAgIGxvZ192ZXJib3NlKGBicmtSZXNwb25zZSA9ICR7YnJrUmVzcG9uc2V9YCk7CiAgICAKICAgIC8vIGV4dHJhY3Qg" +
+        "dGlkLCBwYywgeDE2CiAgICBsZXQgdG1wTWF0Y2ggPSAvVFswLTlhLWZdK3RocmVhZDooPzx0aWQ+WzAtOWEtZl0rKTsvLmV4ZWMo" +
+        "YnJrUmVzcG9uc2UpOwogICAgdGlkID0gdG1wTWF0Y2ggPyB0bXBNYXRjaC5ncm91cHNbJ3RpZCddIDogbnVsbDsKICAgIHRtcE1h" +
+        "dGNoID0gLzIwOig/PHJlZz5bMC05YS1mXXsxNn0pOy8uZXhlYyhicmtSZXNwb25zZSk7CiAgICBwYyA9IHRtcE1hdGNoID8gdG1w" +
+        "TWF0Y2guZ3JvdXBzWydyZWcnXSA6IG51bGw7CiAgICB0bXBNYXRjaCA9IC8xMDooPzxyZWc+WzAtOWEtZl17MTZ9KTsvLmV4ZWMo" +
+        "YnJrUmVzcG9uc2UpOwogICAgeDE2ID0gdG1wTWF0Y2ggPyB0bXBNYXRjaC5ncm91cHNbJ3JlZyddIDogbnVsbDsKICAgIGlmICgh" +
+        "dGlkIHx8ICFwYyB8fCAheDE2KSB7CiAgICAgICAgbG9nKGBGYWlsZWQgdG8gZXh0cmFjdCByZWdpc3RlcnM6IHRpZD0ke3RpZH0s" +
+        "IHBjPSR7cGN9LCB4MTY9JHt4MTZ9YCk7CiAgICAgICAgY29udGludWU7CiAgICB9CiAgICBwYyA9IGxpdHRsZUVuZGlhbkhleFN0" +
+        "cmluZ1RvTnVtYmVyKHBjKTsKICAgIHgxNiA9IGxpdHRsZUVuZGlhbkhleFN0cmluZ1RvTnVtYmVyKHgxNik7CiAgICAKICAgIGxl" +
+        "dCBpbnN0cnVjdGlvblJlc3BvbnNlID0gc2VuZF9jb21tYW5kKGBtJHtwYy50b1N0cmluZygxNil9LDRgKTsKICAgIGxvZyhgaW5z" +
+        "dHJ1Y3Rpb24gYXQgcGM6ICR7aW5zdHJ1Y3Rpb25SZXNwb25zZX1gKTsKICAgIGxldCBpbnN0clUzMiA9IGxpdHRsZUVuZGlhbkhl" +
+        "eFRvVTMyKGluc3RydWN0aW9uUmVzcG9uc2UpOwogICAgCiAgICAvLyBjaGVjayBpZiB0aGlzIGlzIGEgYnJrCiAgICBpZiAoKGlu" +
+        "c3RyVTMyICYgMHhGRkUwMDAxRik+Pj4wICE9IDB4RDQyMDAwMDApIHsKICAgICAgICBsb2coYFNraXBwaW5nOiBpbnN0cnVjdGlv" +
+        "biB3YXMgbm90IGEgYnJrICh3YXMgMHgke2luc3RyVTMyLnRvU3RyaW5nKDE2KX0pYCk7CiAgICAgICAgaWYgKGNvbnRpbnVlc1dp" +
+        "dGhTaWduYWwpIHsKICAgICAgICAgICAgbGV0IHNpZ251bSA9IC9eVCg/PHNpZz5bYS16MC05O117Mn0pLy5leGVjKGJya1Jlc3Bv" +
+        "bnNlKTsKICAgICAgICAgICAgc2lnbnVtID0gc2lnbnVtID8gc2lnbnVtLmdyb3Vwc1snc2lnJ10gOiBudWxsOwogICAgICAgICAg" +
+        "ICBpZiAoIXNpZ251bSkgewogICAgICAgICAgICAgICAgbG9nKGBGYWlsZWQgdG8gZXh0cmFjdCBzaWduYWwgbnVtYmVyOiAke3Np" +
+        "Z251bX1gKTsKICAgICAgICAgICAgICAgIGNvbnRpbnVlOwogICAgICAgICAgICB9CiAgICAgICAgICAgIGxvZyhgQ29udGludWlu" +
+        "ZyB3aXRoIHNpZ25hbCAweCR7c2lnbnVtfWApOwogICAgICAgICAgICBzZW5kX2NvbW1hbmQoYHZDb250O1Mke3NpZ251bX06JHt0" +
+        "aWR9YCk7CiAgICAgICAgfQogICAgICAgIGNvbnRpbnVlOwogICAgfQogICAgCiAgICBsZXQgYnJrSW1tZWRpYXRlID0gZXh0cmFj" +
+        "dEJya0ltbWVkaWF0ZShpbnN0clUzMik7CiAgICBsb2coYEJSSyBpbW1lZGlhdGU6IDB4JHticmtJbW1lZGlhdGUudG9TdHJpbmco" +
+        "MTYpfSAoJHticmtJbW1lZGlhdGV9KWApOwogICAgaWYgKGxlZ2FjeUNvbW1hbmRzW2Jya0ltbWVkaWF0ZV0gIT0gdW5kZWZpbmVk" +
+        "KSB7CiAgICAgICAgLy8gd2hlbiB3ZSBmaW5kIGEgdmFsaWQgYnJrIGltbWVkaWF0ZSBjb21tYW5kLCBwYXJzZSB4MCBhbmQgeDEK" +
+        "ICAgICAgICB0bXBNYXRjaCA9IC8wMDooPzxyZWc+WzAtOWEtZl17MTZ9KTsvLmV4ZWMoYnJrUmVzcG9uc2UpOwogICAgICAgIHgw" +
+        "ID0gdG1wTWF0Y2ggPyB0bXBNYXRjaC5ncm91cHNbJ3JlZyddIDogbnVsbDsKICAgICAgICB0bXBNYXRjaCA9IC8wMTooPzxyZWc+" +
+        "WzAtOWEtZl17MTZ9KTsvLmV4ZWMoYnJrUmVzcG9uc2UpOwogICAgICAgIHgxID0gdG1wTWF0Y2ggPyB0bXBNYXRjaC5ncm91cHNb" +
+        "J3JlZyddIDogbnVsbDsKICAgICAgICBpZiAoIXgwIHx8ICF4MSkgewogICAgICAgICAgICBsb2coYEZhaWxlZCB0byBleHRyYWN0" +
+        "IHJlZ2lzdGVyczogeDA9JHt4MH0sIHgxPSR7eDF9YCk7CiAgICAgICAgICAgIGNvbnRpbnVlOwogICAgICAgIH0KICAgICAgICB4" +
+        "MCA9IGxpdHRsZUVuZGlhbkhleFN0cmluZ1RvTnVtYmVyKHgwKTsKICAgICAgICB4MSA9IGxpdHRsZUVuZGlhbkhleFN0cmluZ1Rv" +
+        "TnVtYmVyKHgxKTsKICAgICAgICAKICAgICAgICAvLyBqdW1wIG92ZXIgYnJrCiAgICAgICAgbGV0IHBjUGx1czQgPSBudW1iZXJU" +
+        "b0xpdHRsZUVuZGlhbkhleFN0cmluZyhwYyArIDRuKTsKICAgICAgICBsZXQgcGNQbHVzNFJlc3BvbnNlID0gc2VuZF9jb21tYW5k" +
+        "KGBQMjA9JHtwY1BsdXM0fTt0aHJlYWQ6JHt0aWR9O2ApOwogICAgICAgIGxvZyhgcGNQbHVzNFJlc3BvbnNlID0gJHtwY1BsdXM0" +
+        "UmVzcG9uc2V9YCk7CiAgICAgICAgCiAgICAgICAgLy8gZGlzcGF0Y2ggYnJrLWltbWVkaWF0ZSBjb21tYW5kCiAgICAgICAgY29u" +
+        "c3QgY29tbWFuZCA9IGxlZ2FjeUNvbW1hbmRzW2Jya0ltbWVkaWF0ZV07CiAgICAgICAgY29tbWFuZChicmtSZXNwb25zZSk7CiAg" +
+        "ICB9IGVsc2UgewogICAgICAgIGxvZyhgU2tpcHBpbmcgYnJlYWtwb2ludDogYnJrIGltbWVkaWF0ZSAweCR7YnJrSW1tZWRpYXRl" +
+        "LnRvU3RyaW5nKDE2KX0gd2FzIG5vdCBoYW5kbGVkIGJ5IHRoaXMgc2NyaXB0LiBZb3UgY291bGQgYWRkIGl0IGJ5IGV2YWx1YXRp" +
+        "bmcgbGVnYWN5Q29tbWFuZHNbMHgke2Jya0ltbWVkaWF0ZS50b1N0cmluZygxNil9XSA9IHlvdXJGdW5jdGlvbjtgKTsKICAgICAg" +
+        "ICBjb250aW51ZTsKICAgIH0KfQoKZnVuY3Rpb24gSklUMjZEZXRhY2goKSB7CiAgICBsZXQgZGV0YWNoUmVzcG9uc2UgPSBzZW5k" +
+        "X2NvbW1hbmQoYERgKTsKICAgIGxvZ192ZXJib3NlKGBkZXRhY2hSZXNwb25zZSA9ICR7ZGV0YWNoUmVzcG9uc2V9YCk7CiAgICBk" +
+        "ZXRhY2hlZCA9IHRydWU7Cn0KCi8vIGJyayAweDY4CmZ1bmN0aW9uIEpJVDI2TmV3QnJlYWtwb2ludHMoYnJrUmVzcG9uc2UpIHsK" +
+        "ICAgIGxldCBpbnN0cnVjdGlvblJlc3BvbnNlID0gc2VuZF9jb21tYW5kKGBtJHtwYy50b1N0cmluZygxNil9LDRgKTsKICAgIGxv" +
+        "ZyhgaW5zdHJ1Y3Rpb24gYXQgcGM6ICR7aW5zdHJ1Y3Rpb25SZXNwb25zZX1gKTsKICAgIGxldCBpbnN0clUzMiA9IGxpdHRsZUVu" +
+        "ZGlhbkhleFRvVTMyKGluc3RydWN0aW9uUmVzcG9uc2UpOwogICAgbGV0IGJya0ltbWVkaWF0ZSA9IGV4dHJhY3RCcmtJbW1lZGlh" +
+        "dGUoaW5zdHJVMzIpOwogICAgCiAgICBsZXQgbWVtUmVzcG9uc2UgPSBzZW5kX2NvbW1hbmQoYG0ke3gwLnRvU3RyaW5nKDE2KX0s" +
+        "JHt4MX1gKTsKCiAgICBsZXQgc2NyaXB0VGV4dCA9IGhleFRvQXNjaWkobWVtUmVzcG9uc2UpOwogICAgbG9nX3ZlcmJvc2UoYFNj" +
+        "cmlwdCB0ZXh0OiAke3NjcmlwdFRleHR9YCk7CgogICAgY29uc3QgcmVzID0gcnVuU2NyaXB0QW5kQ2FwdHVyZShzY3JpcHRUZXh0" +
+        "KTsKICAgIGlmIChyZXMub2spIHsKICAgICAgICBsb2coJ1NjcmlwdCBzdWNjZWVkZWQ6JywgcmVzLnZhbHVlKTsKICAgIH0gZWxz" +
+        "ZSB7CiAgICAgICAgbG9nKCdTY3JpcHQgZmFpbGVkOicsIHJlcy5uYW1lLCByZXMubWVzc2FnZSk7CiAgICAgICAgbG9nKHJlcy5z" +
+        "dGFjayk7CiAgICB9Cn0KCi8vIGJyayAweDY5CmZ1bmN0aW9uIEpJVDI2SGFuZGxlQnJrMHg2OShicmtSZXNwb25zZSkgewogICAg" +
+        "Ly8gaW4gdGhlIG9sZCBzY3JpcHQgd2UgY2hvc2UgMHg2OSwgc28gbm93IHdlIGNoZWNrIGhlcmUgYW5kIHJldHVybiBlcnJvcgog" +
+        "ICAgLy8gaWYgeW91IHdpc2ggdG8ga2VlcCB1c2luZyB0aGlzLCB5b3UgY2FuIHNldCB5b3VyIG93biBoYW5kbGVyIGxpa2UgYGxl" +
+        "Z2FjeUNvbW1hbmRzWzB4NjldID0geW91ckhhbmRsZXI7YCB1c2luZyBCcmVha1NlbmRKSVRTY3JpcHQKICAgIGxvZyhgRXJyb3I6" +
+        "IEl0IHNlZW1zIHlvdSBhcmUgdXNpbmcgbGVnYWN5IGJyZWFrcG9pbnQgMHg2OS4gUGxlYXNlIHNldCB5b3VyIGxlZ2FjeSBoYW5k" +
+        "bGVyIHVzaW5nIFxgbGVnYWN5Q29tbWFuZHNbMHg2OV0gPSB5b3VySGFuZGxlcjtcYCBvciBtaWdyYXRlIHRvIHVuaXZlcnNhbCBq" +
+        "aXRjYWxscyB0byB1c2UgdGhpcyBzY3JpcHQuIFRoZSBmdW5jdGlvbiB3aWxsIG5vdyByZXR1cm4gMHhFMDAwMDA2OS5gKTsKICAg" +
+        "IGxldCBwdXRYMFJlc3BvbnNlID0gc2VuZF9jb21tYW5kKGBQMD1FMDAwMDA2OTt0aHJlYWQ6JHt0aWR9O2ApOwogICAgbG9nKGBw" +
+        "dXRYMFJlc3BvbnNlID0gJHtwdXRYMFJlc3BvbnNlfWApOwp9CgovLyBicmsgMHhmMDBkCmZ1bmN0aW9uIEpJVDI2SGFuZGxlQnJr" +
+        "MHhmMDBkKGJya1Jlc3BvbnNlKSB7CiAgICAvLyBkaXNwYXRjaCBjb21tYW5kIHZpYSB4MTYKICAgIGNvbnN0IGNvbW1hbmQgPSBj" +
+        "b21tYW5kc1t4MTZdOwogICAgaWYgKGNvbW1hbmQgPT09IHVuZGVmaW5lZCkgewogICAgICAgIGxvZyhgVW5rbm93biBjb21tYW5k" +
+        "ICR7eDE2LnRvU3RyaW5nKDE2KX1gKTsKICAgICAgICByZXR1cm47CiAgICB9CiAgICBsb2coYEludm9raW5nIGNvbW1hbmQgJHt4" +
+        "MTYudG9TdHJpbmcoMTYpfWApOwogICAgY29tbWFuZChicmtSZXNwb25zZSk7Cn0KCmZ1bmN0aW9uIEpJVDI2UHJlcGFyZVJlZ2lv" +
+        "bihicmtSZXNwb25zZSkgewogICAgbGV0IGluc3RydWN0aW9uUmVzcG9uc2UgPSBzZW5kX2NvbW1hbmQoYG0ke3BjLnRvU3RyaW5n" +
+        "KDE2KX0sNGApOwogICAgbG9nKGBpbnN0cnVjdGlvbiBhdCBwYzogJHtpbnN0cnVjdGlvblJlc3BvbnNlfWApOwogICAgbGV0IGlu" +
+        "c3RyVTMyID0gbGl0dGxlRW5kaWFuSGV4VG9VMzIoaW5zdHJ1Y3Rpb25SZXNwb25zZSk7CiAgICBsZXQgYnJrSW1tZWRpYXRlID0g" +
+        "ZXh0cmFjdEJya0ltbWVkaWF0ZShpbnN0clUzMik7CiAgICAKICAgIGlmICh4MCA9PSAwbiAmJiB4MSA9PSAwbikgewogICAgICAg" +
+        "IHJldHVybjsKICAgIH0KCiAgICBsZXQgaml0UGFnZUFkZHJlc3MgPSB4MDsKICAgIGlmICh4MCA9PSAwbikgewogICAgICAgIGxl" +
+        "dCByZXF1ZXN0UlhSZXNwb25zZSA9IHNlbmRfY29tbWFuZChgX00ke3gxLnRvU3RyaW5nKDE2KX0scnhgKTsKICAgICAgICBsb2df" +
+        "dmVyYm9zZShgcmVxdWVzdFJYUmVzcG9uc2UgPSAke3JlcXVlc3RSWFJlc3BvbnNlfWApOwogICAgICAgIAogICAgICAgIGlmICgh" +
+        "cmVxdWVzdFJYUmVzcG9uc2UgfHwgcmVxdWVzdFJYUmVzcG9uc2UubGVuZ3RoID09PSAwKSB7CiAgICAgICAgICAgIGxvZyhgRmFp" +
+        "bGVkIHRvIGFsbG9jYXRlIFJYIG1lbW9yeWApOwogICAgICAgICAgICByZXR1cm47CiAgICAgICAgfQogICAgICAgIAogICAgICAg" +
+        "IGppdFBhZ2VBZGRyZXNzID0gQmlnSW50KGAweCR7cmVxdWVzdFJYUmVzcG9uc2V9YCk7CiAgICAgICAgbG9nKGBBbGxvY2F0ZWQg" +
+        "SklUIHBhZ2UgYXQgYWRkcmVzczogMHgke2ppdFBhZ2VBZGRyZXNzLnRvU3RyaW5nKDE2KX1gKTsKICAgIH0KCiAgICBsZXQgcHJl" +
+        "cGFyZUpJVFBhZ2VSZXNwb25zZSA9IHByZXBhcmVfbWVtb3J5X3JlZ2lvbihqaXRQYWdlQWRkcmVzcywgeDEpOwogICAgbG9nKGBw" +
+        "cmVwYXJlSklUUGFnZVJlc3BvbnNlID0gJHtwcmVwYXJlSklUUGFnZVJlc3BvbnNlfWApOwoKICAgIGxldCBwdXRYMFJlc3BvbnNl" +
+        "ID0gc2VuZF9jb21tYW5kKGBQMD0ke251bWJlclRvTGl0dGxlRW5kaWFuSGV4U3RyaW5nKGppdFBhZ2VBZGRyZXNzKX07dGhyZWFk" +
+        "OiR7dGlkfTtgKTsKICAgIGxvZyhgcHV0WDBSZXNwb25zZSA9ICR7cHV0WDBSZXNwb25zZX1gKTsKfQoKLy8gdXRpbGl0aWVzCmZ1" +
+        "bmN0aW9uIGxpdHRsZUVuZGlhbkhleFN0cmluZ1RvTnVtYmVyKGhleFN0cikgewogICAgY29uc3QgYnl0ZXMgPSBbXTsKICAgIGZv" +
+        "ciAobGV0IGkgPSAwOyBpIDwgaGV4U3RyLmxlbmd0aDsgaSArPSAyKSB7CiAgICAgICAgYnl0ZXMucHVzaChwYXJzZUludChoZXhT" +
+        "dHIuc3Vic3RyKGksIDIpLCAxNikpOwogICAgfQogICAgbGV0IG51bSA9IDBuOwogICAgZm9yIChsZXQgaSA9IDQ7IGkgPj0gMDsg" +
+        "aS0tKSB7CiAgICAgICAgbnVtID0gKG51bSA8PCA4bikgfCBCaWdJbnQoYnl0ZXNbaV0pOwogICAgfQogICAgcmV0dXJuIG51bTsK" +
+        "fQoKZnVuY3Rpb24gbnVtYmVyVG9MaXR0bGVFbmRpYW5IZXhTdHJpbmcobnVtKSB7CiAgICBjb25zdCBieXRlcyA9IFtdOwogICAg" +
+        "Zm9yIChsZXQgaSA9IDA7IGkgPCA1OyBpKyspIHsKICAgICAgICBieXRlcy5wdXNoKE51bWJlcihudW0gJiAweEZGbikpOwogICAg" +
+        "ICAgIG51bSA+Pj0gOG47CiAgICB9CiAgICB3aGlsZSAoYnl0ZXMubGVuZ3RoIDwgOCkgewogICAgICAgIGJ5dGVzLnB1c2goMCk7" +
+        "CiAgICB9CiAgICByZXR1cm4gYnl0ZXMubWFwKGIgPT4gYi50b1N0cmluZygxNikucGFkU3RhcnQoMiwgJzAnKSkuam9pbignJyk7" +
+        "Cn0KCmZ1bmN0aW9uIGxpdHRsZUVuZGlhbkhleFRvVTMyKGhleFN0cikgewogICAgcmV0dXJuIHBhcnNlSW50KGhleFN0ci5tYXRj" +
+        "aCgvLi4vZykucmV2ZXJzZSgpLmpvaW4oJycpLCAxNik7Cn0KCmZ1bmN0aW9uIGV4dHJhY3RCcmtJbW1lZGlhdGUodTMyKSB7CiAg" +
+        "ICByZXR1cm4gKHUzMiA+PiA1KSAmIDB4RkZGRjsKfQoKZnVuY3Rpb24gaGV4VG9Bc2NpaShoZXhTdHIpIHsKICAgIGxldCBzdHIg" +
+        "PSAnJzsKICAgIGZvciAobGV0IGkgPSAwOyBpIDwgaGV4U3RyLmxlbmd0aDsgaSArPSAyKSB7CiAgICAgICAgY29uc3QgYnl0ZSA9" +
+        "IHBhcnNlSW50KGhleFN0ci5zdWJzdHIoaSwgMiksIDE2KTsKICAgICAgICBpZiAoYnl0ZSA9PT0gMCkgYnJlYWs7CiAgICAgICAg" +
+        "c3RyICs9IFN0cmluZy5mcm9tQ2hhckNvZGUoYnl0ZSk7CiAgICB9CiAgICByZXR1cm4gc3RyOwp9CgpmdW5jdGlvbiBydW5TY3Jp" +
+        "cHRBbmRDYXB0dXJlKHNjcmlwdFRleHQpIHsKICAgIHRyeSB7CiAgICAgICAgY29uc3QgdmFsdWUgPSBldmFsKHNjcmlwdFRleHQp" +
+        "OwogICAgICAgIHJldHVybiB7IG9rOiB0cnVlLCB2YWx1ZSB9OwogICAgfSBjYXRjaCAoZXJyKSB7CiAgICAgICAgcmV0dXJuIHsK" +
+        "ICAgICAgICAgICAgb2s6IGZhbHNlLAogICAgICAgICAgICBuYW1lOiBlcnIgJiYgZXJyLm5hbWUsCiAgICAgICAgICAgIG1lc3Nh" +
+        "Z2U6IGVyciAmJiBlcnIubWVzc2FnZSwKICAgICAgICAgICAgc3RhY2s6IGVyciAmJiBlcnIuc3RhY2sKICAgICAgICB9OwogICAg" +
+        "fQp9CgovLyBGb3IgbWFraW5nIHlvdXIgb3duIHNjcmlwdCAvIGFkZGluZyB5b3VyIG93biBicmVha3BvaW50cy4geW91IGNhbiBz" +
+        "ZW5kIHRoaXMgc3RyaW5nIHRvIEJyZWFrU2VuZEpJVFNjcmlwdCBhbmQgaXQnbGwgYWRkIGl0IGZvciBhbnkgc3Vic2VxdWVudCBi" +
+        "cmVha3BvaW50cwovLyB4MCwgeDEsIHgxNiwgcGMgYW5kIHRpZCBhcmUgZ2xvYmFsIHZhcmlhYmxlcy4gSWYgeW91IG5lZWQgbW9y" +
+        "ZSByZWdpc3RlcnMsIHBhcnNlIHRoZW0gbGlrZToKLy8gdG1wTWF0Y2ggPSAvMDI6KD88cmVnPlswLTlhLWZdezE2fSk7Ly5leGVj" +
+        "KGJya1Jlc3BvbnNlKTsgLy8geDIKLy8gbGV0IHgyID0gdG1wTWF0Y2ggPyB0bXBNYXRjaC5ncm91cHNbJ3JlZyddIDogbnVsbDsK" +
+        "Ly8gaWYgKCF4MikgewovLyAgICAgbG9nKGBGYWlsZWQgdG8gZXh0cmFjdCByZWdpc3RlcnM6IHgyPSR7eDJ9YCk7Ci8vICAgICBy" +
+        "ZXR1cm47Ci8vIH0KLy8geDIgPSBsaXR0bGVFbmRpYW5IZXhTdHJpbmdUb051bWJlcih4Mik7Ci8vCi8qCmNvbW1hbmRzWzNdID0g" +
+        "d293QnJlYWtQb2ludDsKCmZ1bmN0aW9uIHdvd0JyZWFrUG9pbnQoYnJla3BvaW50KSB7CiAgICBsZXQgaW5zdHJ1Y3Rpb25SZXNw" +
+        "b25zZSA9IHNlbmRfY29tbWFuZChgbSR7cGMudG9TdHJpbmcoMTYpfSw0YCk7CiAgICBsb2coYGluc3RydWN0aW9uIGF0IHBjOiAk" +
+        "e2luc3RydWN0aW9uUmVzcG9uc2V9YCk7CiAgICBsZXQgaW5zdHJVMzIgPSBsaXR0bGVFbmRpYW5IZXhUb1UzMihpbnN0cnVjdGlv" +
+        "blJlc3BvbnNlKTsKICAgIGxldCBicmtJbW1lZGlhdGUgPSBleHRyYWN0QnJrSW1tZWRpYXRlKGluc3RyVTMyKTsKICAgIAogICAg" +
+        "aWYgKHgwID09IDBuICYmIHgxID09IDBuKSB7CiAgICAgICAgcmV0dXJuOwogICAgfQoKICAgIGxldCBqaXRQYWdlQWRkcmVzcyA9" +
+        "IHgwOwogICAgbGV0IHByZXBhcmVKSVRQYWdlUmVzcG9uc2UgPSBwcmVwYXJlX21lbW9yeV9yZWdpb24oaml0UGFnZUFkZHJlc3Ms" +
+        "IHgxKTsKICAgIGxvZyhgcHJlcGFyZUpJVFBhZ2VSZXNwb25zZSA9ICR7cHJlcGFyZUpJVFBhZ2VSZXNwb25zZX1gKTsKCiAgICBs" +
+        "ZXQgcHV0WDBSZXNwb25zZSA9IHNlbmRfY29tbWFuZChgUDA9JHtudW1iZXJUb0xpdHRsZUVuZGlhbkhleFN0cmluZyhqaXRQYWdl" +
+        "QWRkcmVzcyl9O3RocmVhZDoke3RpZH07YCk7CiAgICBsb2coYHB1dFgwUmVzcG9uc2UgPSAke3B1dFgwUmVzcG9uc2V9YCk7Cn0K" +
+        "Ki8K"
+
     /// 唤起外部 JIT 激活器 (StikDebug)
     public static func openJITEnabler(type: String = "stikjit", completion: ((Bool) -> Void)? = nil) {
         let hostBundleId = Bundle.main.bundleIdentifier ?? "cn.oily.Gnoix"
         let isTXM = ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 26
         let txmScriptQuery = isTXM ? "&script-name=universal.js" : ""
-        let candidates: [String] = [
+        var candidates: [String] = [
             "stikdebug://enable-jit?bundle-id=\(hostBundleId)\(txmScriptQuery)",
             "stikjit://enable-jit?bundle-id=\(hostBundleId)\(txmScriptQuery)",
             "stikdebug://enable-jit?bundle-id=\(hostBundleId)",
@@ -327,8 +471,23 @@ public final class GnoixContainerManager: ObservableObject {
             "stikdebug://",
             "stikjit://"
         ]
+        if isTXM {
+            // 对齐上游 LCUtils.askForJIT: iOS 26+ 优先以 script-data 直接交付脚本内容
+            // (内嵌 universal.js 的 base64, 与 LCUtils.base64EncodedUniversalJITScript 同形态),
+            // 避免 script-name 按名解析命中 StikDebug scripts 目录中残留的旧版同名脚本
+            // (旧版无 brk 校验守卫, 会把信号停机误判为断点, 导致 guest 卡死在 starting)。
+            // 原有 script-name 等候选保留在后作兜底, 顺序不变; iOS<26 路径原样不动。
+            candidates.insert("stikjit://enable-jit?bundle-id=\(hostBundleId)&script-data=\(universalJITScriptBase64)", at: 0)
+            NSLog("[JIT] 移交形态: script-data (内嵌 LC universal.js, 脚本 %d bytes)", universalJITScriptByteCount)
+        }
         
         tryOpenNext(candidates: candidates, index: 0, completion: completion)
+    }
+    
+    /// 日志脱敏: script-data 候选 URL 内嵌整份脚本的 base64, 打印时截断以免日志爆炸
+    private static func redactedCandidateForLog(_ candidate: String) -> String {
+        guard let range = candidate.range(of: "&script-data=") else { return candidate }
+        return String(candidate[..<range.lowerBound]) + "&script-data=<redacted>"
     }
     
     private static func tryOpenNext(candidates: [String], index: Int, completion: ((Bool) -> Void)?) {
@@ -343,16 +502,17 @@ public final class GnoixContainerManager: ObservableObject {
             tryOpenNext(candidates: candidates, index: index + 1, completion: completion)
             return
         }
+        let displayCandidate = redactedCandidateForLog(candidates[index])
         
-        NSLog("[JIT] 正在尝试唤起目标激活器: %@", url.absoluteString)
+        NSLog("[JIT] 正在尝试唤起目标激活器: %@", displayCandidate)
         UIApplication.shared.open(url, options: [:]) { success in
             if success {
-                NSLog("[JIT] ✅ 成功调起 JIT 激活器: %@", url.absoluteString)
+                NSLog("[JIT] ✅ 成功调起 JIT 激活器: %@", displayCandidate)
                 DispatchQueue.main.async {
                     completion?(true)
                 }
             } else {
-                NSLog("[JIT] 无法调起 %@，尝试下一个备选...", url.absoluteString)
+                NSLog("[JIT] 无法调起 %@，尝试下一个备选...", displayCandidate)
                 tryOpenNext(candidates: candidates, index: index + 1, completion: completion)
             }
         }
@@ -404,11 +564,14 @@ public final class GnoixContainerManager: ObservableObject {
     }
     
     public var hasJITLessCertificate: Bool {
+        // 读取主存储前先自愈（证书专题第 4 步）：UD 被清但 Keychain 镜像还在时先恢复，避免误判「无证书」
+        Self.ensureMainCertificateStoreHealed()
         if let data = UserDefaults.standard.data(forKey: UDKey.Container.certificateData) {
             // 严格验证：P12 必须大于 500 字节且以 ASN.1 0x30 头部起始，避免坏数据或误选文本文件污染
             if data.count >= 500 && data.first == 0x30 {
                 return true
             } else {
+                Self.backupCurrentCertificateToPrevSlot()
                 UserDefaults.standard.removeObject(forKey: UDKey.Container.certificateData)
                 UserDefaults.standard.removeObject(forKey: UDKey.Container.certificatePassword)
             }
@@ -1049,6 +1212,7 @@ public final class GnoixContainerManager: ObservableObject {
         // 若用户主动触发强制刷新 (forceRefresh)，先清空旧缓存与所有容器应用的旧签名标签，防止死锁复用旧错误凭据
         if forceRefresh {
             Self.invalidateDiagnosisCache()
+            Self.backupCurrentCertificateToPrevSlot()
             UserDefaults.standard.removeObject(forKey: UDKey.Container.certificateData)
             UserDefaults.standard.removeObject(forKey: UDKey.Container.certificatePassword)
             let docsDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
@@ -1189,7 +1353,13 @@ public final class GnoixContainerManager: ObservableObject {
         return (false, "本地未检测到匹配当前宿主的免 JIT 开发者证书 (\(hostInfo))。\n\n💡 推荐获取方式：\n1. 在【自签】页面登录 Apple ID，系统将自动生成并同源对齐证书；\n2. 或点击【导入 P12 证书】选取您的开发证书文件 (.p12)。")
     }
     
-    private static let jitLessCertPasswordKeychainKey = "gnoix_jitless_cert_password"
+    nonisolated private static let jitLessCertPasswordKeychainKey = "gnoix_jitless_cert_password"
+
+    /// 免 JIT 证书 P12 本体的 Keychain 镜像键（证书专题第 4 步）：存 P12 的 Base64 字符串。
+    /// SecureStore 只提供 String 存取、代码层无条目大小上限（底层为 kSecClassGenericPassword），
+    /// P12 本体通常数 KB、Base64 后约 +33%，可整存。密码不另存镜像——密码已有 Keychain 主副本
+    /// （jitLessCertPasswordKeychainKey），按 loadJITLessCertificatePassword 的既有口径即可解镜像。
+    nonisolated private static let jitLessCertP12MirrorKeychainKey = "gnoix_jitless_cert_p12_mirror"
 
     /// 优先从 Keychain (SecureStore) 读取免 JIT 证书密码；若仅存于旧版 UserDefaults 则自动迁移入 Keychain。
     nonisolated public static func loadJITLessCertificatePassword() -> String {
@@ -1221,11 +1391,97 @@ public final class GnoixContainerManager: ObservableObject {
         return generated
     }
 
+    /// 删证 / 覆写主存储前的安全网（证书专题第 2 步）：把当前主存储的免 JIT 证书与密码原样转存到 .prev 备份槽。
+    /// 纪律：.prev 只进不出——任何路径都不得主动删除它；新证落盘成功后也不清理，
+    /// 它会在下一次备份时被自然覆盖，永远保留「上一张证书」的最后一份本地副本，
+    /// 供云端预检（precheckCloudCertificateReuse）在主存储丢失 / 被覆写时按 SHA1 找回复用。
+    /// 主存储为空或数据不合法时什么都不做，绝不拿空值覆盖已有的 .prev。
+    nonisolated public static func backupCurrentCertificateToPrevSlot() {
+        guard let data = UserDefaults.standard.data(forKey: UDKey.Container.certificateData),
+              data.count >= 500 && data.first == 0x30 else { return }
+        UserDefaults.standard.set(data, forKey: UDKey.Container.certificateDataPrev)
+        let pass = UserDefaults.standard.string(forKey: UDKey.Container.certificatePassword) ?? loadJITLessCertificatePassword()
+        if !pass.isEmpty {
+            UserDefaults.standard.set(pass, forKey: UDKey.Container.certificatePasswordPrev)
+        }
+        NSLog("[GnoixContainer] 💾 已将当前免 JIT 证书转存到 .prev 备份槽 (字节数: %ld)", data.count)
+    }
+
+    /// 将当前免 JIT 证书密码同步写入 Keychain（供外部复用/恢复路径在更新 LCCertificatePassword 时保持 Keychain 一致）
+    nonisolated public static func syncJITLessCertificatePasswordToKeychain(_ password: String) {
+        SecureStore.set(password, for: jitLessCertPasswordKeychainKey)
+    }
+
+    /// 把 P12 本体镜像写入 Keychain（证书专题第 4 步：主存储的跨域副本）。
+    /// 定位是【多副本自愈】而非迁移：UserDefaults 主存储仍是内核 / LiveContainer 直读的权威副本
+    /// （UD 双写本身是为免疫重签后 Keychain 断层而刻意保留的），Keychain 只存一份镜像，
+    /// 供 UD 被清（重装 / 清缓存 / 系统回收）时由 ensureMainCertificateStoreHealed 恢复。
+    /// 纪律：镜像写一律静默失败——SecureStore.set 不抛错、失败仅其内部打日志，绝不影响调用方主流程。
+    /// 与 .prev 的分工：.prev 是同一 UD 域内「上一张证」的备份；本镜像是另一存储域内「当前证」的副本，两者互不替代。
+    nonisolated public static func updateJITLessCertificateKeychainMirror(p12Data: Data) {
+        guard p12Data.count >= 500 && p12Data.first == 0x30 else { return }
+        SecureStore.set(p12Data.base64EncodedString(), for: jitLessCertP12MirrorKeychainKey)
+    }
+
+    /// 读取 Keychain 镜像并校验合法性（密码按 loadJITLessCertificatePassword 的既有口径取），合法返回 (数据, SHA1)，否则 nil。
+    nonisolated private static func validKeychainMirrorCertificate() -> (p12Data: Data, sha1: String)? {
+        guard let b64 = SecureStore.value(for: jitLessCertP12MirrorKeychainKey), !b64.isEmpty,
+              let data = Data(base64Encoded: b64),
+              data.count >= 500 && data.first == 0x30 else { return nil }
+        let pass = loadJITLessCertificatePassword()
+        guard let sha1 = getP12CertificateInfo(p12Data: data, password: pass).certSHA1, !sha1.isEmpty else { return nil }
+        return (data, sha1.lowercased())
+    }
+
+    /// 主存储自愈（证书专题第 4 步）：只在读取主存储的入口处调用，判定方向写死——UD 永远权威，镜像只是恢复源。
+    /// 1. UD 合法（≥500B、0x30 头且能解出 SHA1）→ 以 UD 为准；镜像缺失或 SHA1 与 UD 不一致时才刷新镜像，结束。
+    /// 2. UD 缺失 / 不合法但镜像合法 → 先走 .prev 安全网备份，再用镜像恢复 UD 主存储
+    ///    （密码键按 loadJITLessCertificatePassword 口径补写），记 ♻️ 自愈日志。
+    /// 3. 两者皆无 → 什么都不做，交给后续云端预检 / 新申请流程接管。
+    /// 全程无网络请求；健康路径开销仅两次 P12 解析（UD 与镜像各一）。
+    nonisolated public static func ensureMainCertificateStoreHealed() {
+        let kcPassword = loadJITLessCertificatePassword()
+        if let udData = UserDefaults.standard.data(forKey: UDKey.Container.certificateData),
+           udData.count >= 500 && udData.first == 0x30 {
+            // UD 权威：优先用 Keychain 密码验证，若失步则兜底尝试 UD 密码（含空密码）
+            var candidatePasswords: [String] = [kcPassword]
+            if let udPass = UserDefaults.standard.string(forKey: UDKey.Container.certificatePassword),
+               !candidatePasswords.contains(udPass) {
+                candidatePasswords.append(udPass)
+            }
+            if !candidatePasswords.contains("") {
+                candidatePasswords.append("")
+            }
+            for pass in candidatePasswords {
+                if let udSHA1 = getP12CertificateInfo(p12Data: udData, password: pass).certSHA1, !udSHA1.isEmpty {
+                    if pass != kcPassword {
+                        syncJITLessCertificatePasswordToKeychain(pass)
+                    }
+                    // 仅在镜像缺失 / 已过期（与 UD 不是同一张证）时刷新镜像
+                    if validKeychainMirrorCertificate()?.sha1 != udSHA1.lowercased() {
+                        updateJITLessCertificateKeychainMirror(p12Data: udData)
+                    }
+                    return
+                }
+            }
+        }
+        guard let mirror = validKeychainMirrorCertificate() else { return }
+        backupCurrentCertificateToPrevSlot()
+        UserDefaults.standard.set(mirror.p12Data, forKey: UDKey.Container.certificateData)
+        if !kcPassword.isEmpty {
+            UserDefaults.standard.set(kcPassword, forKey: UDKey.Container.certificatePassword)
+        }
+        UserDefaults.standard.synchronize()
+        NSLog("[GnoixContainer] ♻️ 主存储免 JIT 证书缺失/损坏，已从 Keychain 镜像自愈恢复 (SHA1: %@，字节数: %ld)", mirror.sha1, mirror.p12Data.count)
+    }
+
     public func saveJITLessCertificate(p12Data: Data, password: String) {
         guard p12Data.count >= 500 && p12Data.first == 0x30 else {
             NSLog("[GnoixContainer] ⚠️ 传入的证书数据不是合法的 PKCS#12 二进制，忽略写入")
             return
         }
+        // 覆写主存储前先把旧证书转存备份槽（安全网纪律见 backupCurrentCertificateToPrevSlot）
+        Self.backupCurrentCertificateToPrevSlot()
         
         var effectiveData = p12Data
         // 自动兼容现代 OpenSSL 3 (AES-256-CBC) 格式
@@ -1242,6 +1498,8 @@ public final class GnoixContainerManager: ObservableObject {
         SecureStore.set(password, for: Self.jitLessCertPasswordKeychainKey)
         UserDefaults.standard.set(effectiveData, forKey: UDKey.Container.certificateData)
         UserDefaults.standard.set(password, forKey: UDKey.Container.certificatePassword)
+        // 证书专题第 4 步：把同一份 P12 镜像写入 Keychain，作为 UD 主存储的跨域副本（静默失败，绝不影响主流程）
+        Self.updateJITLessCertificateKeychainMirror(p12Data: effectiveData)
         
         // 深度提取 Team ID 并持久化，供全系统严格比对
         let (extractedTeam, _, _) = Self.getP12CertificateInfo(p12Data: effectiveData, password: password)
@@ -1430,6 +1688,7 @@ public final class GnoixContainerManager: ObservableObject {
             
             if data.count < 500 || data.first != 0x30 || isStaleTeam || isPasswordInvalid {
                 NSLog("[GnoixContainer] ⚠️ 检测到本地免 JIT 证书失效或密码错误 (mac verify failure)，自动彻底清理旧坏缓存...")
+                Self.backupCurrentCertificateToPrevSlot()
                 UserDefaults.standard.removeObject(forKey: UDKey.Container.certificateData)
                 UserDefaults.standard.removeObject(forKey: UDKey.Container.certificatePassword)
                 let docsDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
@@ -2141,6 +2400,7 @@ public final class GnoixContainerManager: ObservableObject {
         var p12Password = Self.loadJITLessCertificatePassword()
         var p12Data: Data? = UserDefaults.standard.data(forKey: UDKey.Container.certificateData)
         if let data = p12Data, (data.count < 500 || data.first != 0x30 || !ZSignBridge.verifyP12Data(data, password: p12Password)) {
+            Self.backupCurrentCertificateToPrevSlot()
             UserDefaults.standard.removeObject(forKey: UDKey.Container.certificateData)
             UserDefaults.standard.removeObject(forKey: UDKey.Container.certificatePassword)
             p12Data = nil
@@ -2182,6 +2442,63 @@ public final class GnoixContainerManager: ObservableObject {
            cData.count >= 500 && cData.first == 0x30 {
             p12Data = cData
             p12Password = creds.password
+        }
+        
+        // 6. 五路皆空时的宿主证书自动捕获回退（对齐上游 LiveContainer 的宿主证书思路）：
+        //    vendored 核心 LCSharedUtils 只暴露 certificatePassword / teamIdentifier，且宿主二进制的
+        //    代码签名中只有证书、没有私钥，无法反推 P12；因此捕获面落在宿主证书的本地留存副本上——
+        //    依次尝试 Keychain 镜像自愈 → .prev 备份槽 → Documents/cert.p12 + pass.txt (LC 标准文件)，
+        //    任一命中并通过密码校验即经 saveJITLessCertificate 写入容器证书槽并作为本次凭证；
+        //    全部落空才返回空，交由安装侧的装签解耦 (待签名标记) 承接，不再直接拒装。
+        if p12Data == nil {
+            Self.ensureMainCertificateStoreHealed()
+            if let healed = UserDefaults.standard.data(forKey: UDKey.Container.certificateData),
+               healed.count >= 500 && healed.first == 0x30 {
+                let healedPass = Self.loadJITLessCertificatePassword()
+                if ZSignBridge.verifyP12Data(healed, password: healedPass) {
+                    p12Data = healed
+                    p12Password = healedPass
+                    NSLog("[GnoixContainer] 🔏 证书兜底命中: Keychain 镜像自愈恢复的免 JIT 证书")
+                }
+            }
+        }
+        
+        if p12Data == nil,
+           let prevData = UserDefaults.standard.data(forKey: UDKey.Container.certificateDataPrev),
+           prevData.count >= 500 && prevData.first == 0x30 {
+            var prevPassCandidates: [String] = []
+            if let prevPass = UserDefaults.standard.string(forKey: UDKey.Container.certificatePasswordPrev), !prevPass.isEmpty {
+                prevPassCandidates.append(prevPass)
+            }
+            let kcPass = Self.loadJITLessCertificatePassword()
+            if !kcPass.isEmpty && !prevPassCandidates.contains(kcPass) {
+                prevPassCandidates.append(kcPass)
+            }
+            if !prevPassCandidates.contains("password") {
+                prevPassCandidates.append("password")
+            }
+            for cand in prevPassCandidates where ZSignBridge.verifyP12Data(prevData, password: cand) {
+                p12Data = prevData
+                p12Password = cand
+                saveJITLessCertificate(p12Data: prevData, password: cand)
+                NSLog("[GnoixContainer] 🔏 证书兜底命中: .prev 备份槽证书已恢复到容器证书槽")
+                break
+            }
+        }
+        
+        if p12Data == nil {
+            let docsDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+            let diskCertURL = docsDir.appendingPathComponent("cert.p12")
+            let diskPassURL = docsDir.appendingPathComponent("pass.txt")
+            if let diskData = try? Data(contentsOf: diskCertURL), diskData.count >= 500 && diskData.first == 0x30 {
+                let diskPass = (try? String(contentsOf: diskPassURL, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if ZSignBridge.verifyP12Data(diskData, password: diskPass) {
+                    p12Data = diskData
+                    p12Password = diskPass
+                    saveJITLessCertificate(p12Data: diskData, password: diskPass)
+                    NSLog("[GnoixContainer] 🔏 证书兜底命中: Documents/cert.p12 标准文件已同步到容器证书槽")
+                }
+            }
         }
         
         return (p12Data, p12Password, tempP12URL)
@@ -2249,6 +2566,11 @@ public final class GnoixContainerManager: ObservableObject {
             
             do {
                 try fm.createDirectory(at: tempExtractDir, withIntermediateDirectories: true)
+                
+                // 非致命问题统一收集为警告，随安装结果消息一并提示（不新造 UI 通道）
+                var installWarnings: [String] = []
+                // 装签解耦标记：签名未完成时应用照常安装，LCAppInfo 写 GnoixPendingSign，首次启动补签
+                var pendingSign = false
                 
                 await MainActor.run {
                     self?.progressText = "正在后台解压应用安装包..."
@@ -2356,17 +2678,33 @@ public final class GnoixContainerManager: ObservableObject {
                     return (false, msg)
                 }
                 
-                // 2.0 在搬迁覆盖现有应用前，先在唯一临时目录检测越狱专属强依赖（避免命中旧路径缓存，且拦截时不触碰原应用）
+                // 2.-1 加密 / 架构预检（在 Mach-O 动态库化之前）：提前给出明确人话错误，
+                // 避免加密包在转换 / 签名阶段模糊失败、32 位包出现"装上即崩"
+                let preflightStatus = LCMachOHelper.containerPreflightStatus(forExecutable: executableURL.path)
+                if preflightStatus == .encrypted {
+                    throw NSError(
+                        domain: "GnoixContainer",
+                        code: -103,
+                        userInfo: [NSLocalizedDescriptionKey: "该应用已加密（FairPlay），需要脱壳后的 IPA 才能安装到沙盒"]
+                    )
+                }
+                if preflightStatus == .noARM64Slice {
+                    throw NSError(
+                        domain: "GnoixContainer",
+                        code: -104,
+                        userInfo: [NSLocalizedDescriptionKey: "该应用为 32 位应用（无 arm64 切片），当前沙盒容器不支持运行 32 位应用"]
+                    )
+                }
+                
+                // 2.0 在搬迁覆盖现有应用前，先在唯一临时目录检测越狱专属强依赖（避免命中旧路径缓存）
+                // 对齐上游 LiveContainer 并与启动侧统一口径：越狱专属依赖不再硬拒装——依赖缺失属于
+                // 启动 / 运行期问题，此处仅记录警告并随安装结果提示，安装照常继续。
                 let unsupportedDeps = LCMachOHelper.unsupportedJailbreakDependencies(inBundle: appFolder.path)
                 if !unsupportedDeps.isEmpty {
                     let previewDeps = unsupportedDeps.prefix(3).joined(separator: "\n• ")
-                    throw NSError(
-                        domain: "GnoixContainer",
-                        code: -102,
-                        userInfo: [
-                            NSLocalizedDescriptionKey: "无法导入此 IPA：检测到越狱环境专属依赖库（常见于 roothide / 越狱注入包），当前沙盒不提供对应运行环境，应用可能无法启动或相关功能不可用：\n• \(previewDeps)\n\n请尝试使用原版或通用版 IPA。"
-                        ]
-                    )
+                    NSLog("[GnoixContainer] ⚠️ 检测到越狱专属依赖（已降级为警告，继续安装）: %@", unsupportedDeps.joined(separator: ", "))
+                    GnoixWriteContainerBootLog("⚠️ 容器安装警告: 《\(appName)》包含越狱专属依赖（继续安装）: \(unsupportedDeps.joined(separator: ", "))")
+                    installWarnings.append("该应用包含越狱专属依赖库，沙盒内可能无法启动或相关功能不可用：\n• \(previewDeps)")
                 }
 
                 // 2. 准备目标安装目录：导入 IPA 时若检测到同 Bundle ID 或同名已安装应用，自动执行原位覆盖升级（100% 保留原有 dataUUID 和沙盒数据存档），绝不额外多开（多开分身统一由详情页「创建多开分身」负责）
@@ -2473,11 +2811,37 @@ public final class GnoixContainerManager: ObservableObject {
                     return (false, "Mach-O 动态库化转换失败: \(error.localizedDescription)")
                 }
                 
-                // 4. 清理旧签名与不兼容插件
+                // 4. 清理旧签名；PlugIns 改为逐个 appex 处理（对齐上游 patchGuestExtensions）：
+                //    每个扩展的可执行文件单独走预检 + patchExecutable 动态库化，成功的保留
+                //    (后续整包签名会一并覆盖 PlugIns 内的 Mach-O)，失败的只剔除该扩展并警告。
+                //    注：fixupAppBundleSlices 是 vendored 核心的整包原语，无法确认其对 appex 子束的安全性，
+                //    故 appex 只走路径级的 patchExecutable，不单独调用 fixup。
                 let codeSig = destinationAppURL!.appendingPathComponent("_CodeSignature")
                 try? fm.removeItem(at: codeSig)
                 let plugIns = destinationAppURL!.appendingPathComponent("PlugIns")
-                try? fm.removeItem(at: plugIns)
+                if fm.fileExists(atPath: plugIns.path) {
+                    let appexURLs = (try? fm.contentsOfDirectory(at: plugIns, includingPropertiesForKeys: nil))?.filter { $0.pathExtension.lowercased() == "appex" } ?? []
+                    for appexURL in appexURLs {
+                        var keepAppex = false
+                        let appexInfoURL = appexURL.appendingPathComponent("Info.plist")
+                        if let aData = try? Data(contentsOf: appexInfoURL),
+                           let aPlist = (try? PropertyListSerialization.propertyList(from: aData, options: [], format: nil)) as? [String: Any],
+                           let aExecName = aPlist["CFBundleExecutable"] as? String {
+                            let aExecURL = appexURL.appendingPathComponent(aExecName)
+                            if fm.fileExists(atPath: aExecURL.path),
+                               LCMachOHelper.containerPreflightStatus(forExecutable: aExecURL.path) == .OK {
+                                keepAppex = (try? LCMachOHelper.patchExecutable(forContainer: aExecURL.path)) != nil
+                            }
+                        }
+                        if keepAppex {
+                            NSLog("[GnoixContainer] 🧩 已保留并完成扩展动态库化: %@", appexURL.lastPathComponent)
+                        } else {
+                            try? fm.removeItem(at: appexURL)
+                            NSLog("[GnoixContainer] ⚠️ 扩展 %@ 无法动态库化（加密 / 无 arm64 / 结构异常），已单独剔除，主应用继续安装", appexURL.lastPathComponent)
+                            installWarnings.append("扩展 \(appexURL.lastPathComponent) 与沙盒不兼容，已跳过该扩展（主应用不受影响）")
+                        }
+                    }
+                }
                 
                 // 5. 本地实时代码重签
                 await MainActor.run {
@@ -2497,8 +2861,14 @@ public final class GnoixContainerManager: ObservableObject {
                     let signatureTag = self?.generateContainerSignatureTag(p12Data: p12Data, provisionPath: provisionPath) ?? "\(hostBundleId)|zsign-v9"
                     try? signatureTag.data(using: .utf8)?.write(to: destinationAppURL!.appendingPathComponent(".gnoix_signed_tag"))
                 } catch {
-                    GnoixWriteContainerBootLog("容器安装签名失败 app=\(bundleFolderName): \(error.localizedDescription)")
-                    throw error
+                    // 装签解耦（对齐上游 LiveContainer 的"签名失败保留应用"策略）：签名失败不再回滚删除应用。
+                    // 应用照常完成安装并在 LCAppInfo 中标记 GnoixPendingSign，启动路径会据此先补签再启动，
+                    // 补签成功后清除标记；无证书 (ZSign code 1) 同样走此路径，不再等于"所有 IPA 都装不上"。
+                    pendingSign = true
+                    installWarnings.append("签名尚未完成（\(error.localizedDescription)），将在首次启动时自动补签；如启动失败，请先同步或导入证书")
+                    GnoixWriteContainerBootLog("⚠️ 容器安装签名未完成（应用已保留，待启动补签）app=\(bundleFolderName): \(error.localizedDescription)")
+                    NSLog("[GnoixContainer] ⚠️ 安装签名未完成，应用保留待补签: %@ (%@)", bundleFolderName, error.localizedDescription)
+                    try? fm.removeItem(at: destinationAppURL!.appendingPathComponent(".gnoix_signed_tag"))
                 }
                 
                 // 6. 写入 LCAppInfo.plist 配置
@@ -2514,6 +2884,12 @@ public final class GnoixContainerManager: ObservableObject {
                 lcAppInfo["bundlePath"] = bundleFolderName
                 lcAppInfo["isSharedApp"] = false
                 lcAppInfo["doUseLCBundleId"] = false
+                // 待签名标记：本次安装签名未完成时写入；启动路径据此 (连同签名标签不匹配) 先补签，补签成功后清除
+                if pendingSign {
+                    lcAppInfo["GnoixPendingSign"] = true
+                } else {
+                    lcAppInfo.removeValue(forKey: "GnoixPendingSign")
+                }
                 // 对齐官方 LC：免静态 Mach-O 注入架构下，dontInjectTweakLoader 设为 true 指示 LCBootstrap 动态加载 TweakLoader
                 lcAppInfo["dontInjectTweakLoader"] = true
                 lcAppInfo["dontLoadTweakLoader"] = false
@@ -2545,14 +2921,15 @@ public final class GnoixContainerManager: ObservableObject {
                 installCompleted = true
                 Self.invalidateIconCache(for: appDestination)
                 
+                let warningSuffix = installWarnings.isEmpty ? "" : "\n\n⚠️ 注意事项：\n• " + installWarnings.joined(separator: "\n• ")
                 if isOverwritingExisting {
                     NSLog("[GnoixContainer] ✅ 沙盒覆盖升级完成: %@ (dataUUID=%@)", finalDisplayName, folderUUID)
                     GnoixWriteContainerBootLog("✅ 沙盒覆盖升级完成: app=\(bundleFolderName), dataUUID=\(folderUUID)")
-                    return (true, "🎉 《\(finalDisplayName)》已成功覆盖升级，并沿用原沙盒数据目录。请启动应用确认存档和聊天记录正常。")
+                    return (true, "🎉 《\(finalDisplayName)》已成功覆盖升级，并沿用原沙盒数据目录。请启动应用确认存档和聊天记录正常。\(warningSuffix)")
                 }
                 NSLog("[GnoixContainer] ✅ 沙盒安装完成: %@ (dataUUID=%@)", finalDisplayName, folderUUID)
                 GnoixWriteContainerBootLog("✅ 沙盒安装完成: app=\(bundleFolderName), dataUUID=\(folderUUID)")
-                return (true, "🎉 《\(finalDisplayName)》已成功安装到沙盒！随时可直接运行。")
+                return (true, "🎉 《\(finalDisplayName)》已成功安装到沙盒！随时可直接运行。\(warningSuffix)")
             } catch {
                 NSLog("[GnoixContainer] ❌ 容器安装失败 (%@): %@", ipaURL.lastPathComponent, error.localizedDescription)
                 GnoixWriteContainerBootLog("❌ 容器安装失败 (\(ipaURL.lastPathComponent)): \(error.localizedDescription)")
@@ -3170,9 +3547,11 @@ public final class GnoixContainerManager: ObservableObject {
         
         _ = try? Self.createContainerDataDirectory(uuid: diskUUID, bundleId: app.bundleId, baseDirectory: dataDirectory, fileManager: fm)
         
-        // 标记应用配置为 JIT 极速模式
-        lcInfo["isJITNeeded"] = true
-        lcInfo["isJITEnabled"] = true
+        // 去自锁存：此处不得再把 isJITNeeded/isJITEnabled 强写为 true 落盘。
+        // 这两个键是用户在详情页显式设置的默认 JIT 偏好（唯一合法写入口是 setJITEnabled），
+        // 一次性外部 JIT 启动若在此落盘，偏好会被永久锁存为 JIT，此后每次普通启动都被送去 StikDebug。
+        // 本次启动的 JIT 语义由下方 writeLaunchHandoff(needInternalJIT: false, ignoreJIT: false) 交接传递；
+        // 客态 main.m 与 LC 核心均不读取 LCAppInfo 的这两个键（已全仓核查），移除强写不影响本次启动。
         // TweakLoader 的加载方式必须与二进制实际状态一致：
         // 已注入 LC_LOAD_DYLIB 时交给 dyld 早期加载，否则保留运行时兜底加载。
         let guestExecName = (NSDictionary(contentsOf: appBundleURL.appendingPathComponent("Info.plist"))?["CFBundleExecutable"] as? String)
@@ -3236,6 +3615,13 @@ public final class GnoixContainerManager: ObservableObject {
                         bundleId: hostBundleId
                     )) != nil {
                         try? expectedTag.data(using: .utf8)?.write(to: signTagURL, options: .atomic)
+                        // 补签成功：清除安装时写入的待签名标记
+                        if (lcInfo["GnoixPendingSign"] as? Bool) == true {
+                            lcInfo.removeValue(forKey: "GnoixPendingSign")
+                            if let outData = try? PropertyListSerialization.data(fromPropertyList: lcInfo, format: .xml, options: 0) {
+                                try? outData.write(to: lcAppInfoURL, options: .atomic)
+                            }
+                        }
                         UserDefaults.standard.removeObject(forKey: "error")
                         UserDefaults.standard.removeObject(forKey: UDKey.Container.lastReportedError)
                         GnoixWriteContainerBootLog("🔏 [直达模式] 启动前已完成同源切片重签: \(app.folderName)")
@@ -3354,16 +3740,12 @@ public final class GnoixContainerManager: ObservableObject {
         let fastPathEligible = isTagExactMatch && !hadCrashLastError
 
         if !fastPathEligible {
-            // 仅在首次启动或重签路径扫描 roothide / 越狱专属强依赖应用，日常极速启动 0 毫秒跳过
+            // 仅在首次启动或重签路径扫描 roothide / 越狱专属强依赖，日常极速启动 0 毫秒跳过
+            // 与安装侧统一口径：越狱专属依赖不再硬拦截启动——依赖缺失是运行期问题，仅记录警告并继续尝试启动
             let unsupportedDeps = LCMachOHelper.unsupportedJailbreakDependencies(inBundle: appBundleURL.path)
             if !unsupportedDeps.isEmpty {
-                let previewDeps = unsupportedDeps.prefix(3).joined(separator: "\n• ")
-                GnoixWriteContainerBootLog("⛔️ 拦截启动：检测到越狱专属依赖库 -> \(unsupportedDeps.joined(separator: ", "))")
-                self.launchingAppId = nil
-                alertMessage = "⚠️ 当前沙盒不提供该应用需要的 roothide/越狱运行环境，相关依赖可能无法加载：\n• \(previewDeps)\n\n请尝试原版或通用版 IPA。"
-                showingAlert = true
-                isProcessing = false
-                return
+                GnoixWriteContainerBootLog("⚠️ 启动警告：检测到越狱专属依赖库（继续启动，相关功能可能不可用）-> \(unsupportedDeps.joined(separator: ", "))")
+                NSLog("[GnoixContainer] ⚠️ 《%@》包含越狱专属依赖，已降级为警告继续启动: %@", app.name, unsupportedDeps.joined(separator: ", "))
             }
         }
         guard let infoData = try? Data(contentsOf: infoPlistURL),
@@ -3525,8 +3907,12 @@ public final class GnoixContainerManager: ObservableObject {
         lcDict["fixFilePicker"] = userFixPicker
         lcDict["fixFilePickerNew"] = userFixPicker
         lcDict["doSymlinkInbox"] = true
-        lcDict["isJITNeeded"] = withJIT
-        lcDict["isJITEnabled"] = withJIT
+        // 去自锁存：此处不得按 withJIT 回写 isJITNeeded/isJITEnabled。
+        // 这两个键是用户在详情页显式设置的默认 JIT 偏好（唯一合法写入口是 setJITEnabled）；
+        // withJIT 是一次性启动参数，回写会把一次性选择固化为默认偏好，或反过来抹掉用户偏好。
+        // 本次启动的 JIT 语义已由参数本身经 writeLaunchHandoff(needInternalJIT:ignoreJIT:) 与
+        // 多任务分支的 ignoreJITOnLaunch 传递；多任务子进程的 JIT 判定读 LCAppInfo 持久偏好，
+        // 而所有现行多任务调用流中 withJIT 恒等于该偏好，移除回写行为不变。
         if lcDict["LCOrignalBundleIdentifier"] == nil || (lcDict["LCOrignalBundleIdentifier"] as? String)?.isEmpty == true {
             lcDict["LCOrignalBundleIdentifier"] = app.bundleId
         }
@@ -3577,7 +3963,9 @@ public final class GnoixContainerManager: ObservableObject {
             UserDefaults.standard.removeObject(forKey: "GnoixContainer_PendingCodeSignInvalidation")
         }
 
-        let needsSign = hadCrashLastError || wasPatchedInThisLaunch || !isTagExactMatch || tweakLoaderInjectChanged
+        // 待签名标记（安装时签名未完成写入 LCAppInfo）：与签名标签不匹配一样强制本次先补签
+        let pendingSign = (lcInfo["GnoixPendingSign"] as? Bool) == true
+        let needsSign = hadCrashLastError || wasPatchedInThisLaunch || !isTagExactMatch || tweakLoaderInjectChanged || pendingSign
         GnoixWriteContainerBootLog("启动准备 app=\(app.folderName), 极速通道=\(fastPathEligible), 需要重签=\(needsSign)")
 
         if needsSign {
@@ -3619,6 +4007,16 @@ public final class GnoixContainerManager: ObservableObject {
                 LCMachOHelper.ensureExecutablePermissions(forBundle: appBundleURL)
                 
                 try signatureTag.data(using: .utf8)?.write(to: signTagURL, options: .atomic)
+                // 补签成功：清除安装时写入的待签名标记
+                if pendingSign,
+                   let curData = try? Data(contentsOf: lcAppInfoURL),
+                   var curInfo = (try? PropertyListSerialization.propertyList(from: curData, options: [], format: nil)) as? [String: Any],
+                   curInfo["GnoixPendingSign"] != nil {
+                    curInfo.removeValue(forKey: "GnoixPendingSign")
+                    if let outData = try? PropertyListSerialization.data(fromPropertyList: curInfo, format: .xml, options: 0) {
+                        try? outData.write(to: lcAppInfoURL, options: .atomic)
+                    }
+                }
                 GnoixWriteContainerBootLog("启动前签名完成 app=\(app.folderName)")
                 NSLog("[GnoixContainer] ✅ 切片签名完成并已写入当前证书加速缓存标签 (zsign-v9)")
                 self.isProcessing = false
@@ -3817,6 +4215,16 @@ public final class GnoixContainerManager: ObservableObject {
             LCMachOHelper.ensureExecutablePermissions(forBundle: appFolderURL)
             let signatureTag = self.generateContainerSignatureTag(p12Data: p12Data, provisionPath: provisionPath)
             try? signatureTag.data(using: .utf8)?.write(to: appFolderURL.appendingPathComponent(".gnoix_signed_tag"))
+            // 手动重签成功：清除安装时写入的待签名标记
+            let resignLCInfoURL = appFolderURL.appendingPathComponent("LCAppInfo.plist")
+            if let curData = try? Data(contentsOf: resignLCInfoURL),
+               var curInfo = (try? PropertyListSerialization.propertyList(from: curData, options: [], format: nil)) as? [String: Any],
+               curInfo["GnoixPendingSign"] != nil {
+                curInfo.removeValue(forKey: "GnoixPendingSign")
+                if let outData = try? PropertyListSerialization.data(fromPropertyList: curInfo, format: .xml, options: 0) {
+                    try? outData.write(to: resignLCInfoURL, options: .atomic)
+                }
+            }
             return (true, "🎉 成功为《\(app.name)》刷新并写入独立代码签名与全新 UUID！")
         } catch {
             return (false, "重签名失败: \(error.localizedDescription)")

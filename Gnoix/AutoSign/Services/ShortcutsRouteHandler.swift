@@ -17,6 +17,7 @@ public final class ShortcutsRouteHandler {
     /// 支持格式:
     /// - wftv://autosign/renew?force=false
     /// - wftv://autosign/renew?force=true
+    /// - gnoix://autosign/renew?secret=<shortcutsSecretKey>（配置了快捷指令安全密钥时必填）
     /// - wftv://autosign/status
     public func parse(url: URL) -> Action? {
         guard let scheme = url.scheme?.lowercased(), scheme == "gnoix" || scheme == "wftv" else { return nil }
@@ -27,6 +28,19 @@ public final class ShortcutsRouteHandler {
         
         if fullRoute.contains("autosign/renew") || host == "renew" {
             let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+            // URL Scheme 鉴权：config 配置了 shortcutsSecretKey 时，续签请求必须携带一致的 secret 参数，
+            // 防止任意 App / 网页通过 gnoix://autosign/renew 未授权触发续签；
+            // 未配置（默认空）时保持旧行为放行，避免存量快捷指令失效，仅打一条提示日志。
+            let expectedSecret = AutoSignConfig.loadCurrent().shortcutsSecretKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            if expectedSecret.isEmpty {
+                NSLog("[ShortcutsRoute] ⚠️ 未配置快捷指令安全密钥（shortcutsSecretKey），URL 续签未启用鉴权")
+            } else {
+                let providedSecret = components?.queryItems?.first(where: { $0.name.lowercased() == "secret" })?.value ?? ""
+                guard providedSecret == expectedSecret else {
+                    NSLog("[ShortcutsRoute] ⛔ URL 续签被拒绝：secret 参数缺失或不匹配")
+                    return nil
+                }
+            }
             let forceParam = components?.queryItems?.first(where: { $0.name.lowercased() == "force" })?.value
             let force = (forceParam?.lowercased() == "true" || forceParam == "1")
             return .renew(force: force)

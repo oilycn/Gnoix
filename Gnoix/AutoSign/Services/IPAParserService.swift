@@ -251,6 +251,112 @@ public final class IPAParserService {
             .filter { !$0.isEmpty && seen.insert($0).inserted }
     }
     
+    /// P1-A: 提取原应用的完整 entitlements 字典（键为 entitlements key 原始字符串），供签发后差异比对。
+    /// 来源取并集：主程序 Mach-O 内嵌签名 entitlements（应用声明申请的）+ 内嵌 embedded.mobileprovision
+    /// 的 entitlements（应用实际被授予的，同键以后者为准）。未签名/无 entitlements 时返回空字典。
+    public func extractEntitlements(fromIPA ipaURL: URL) -> [String: Any] {
+        guard let archive = Archive(url: ipaURL, accessMode: .read) else { return [:] }
+        
+        var plistEntry: Entry?
+        var appPrefix = ""
+        for entry in archive {
+            let parts = entry.path.split(separator: "/")
+            if parts.count == 3 && parts[0] == "Payload" && parts[1].hasSuffix(".app") && parts[2] == "Info.plist" {
+                plistEntry = entry
+                appPrefix = "\(parts[0])/\(parts[1])/"
+                break
+            }
+        }
+        guard let infoEntry = plistEntry else { return [:] }
+        
+        var infoData = Data()
+        _ = try? archive.extract(infoEntry, bufferSize: 64 * 1024) { chunk in
+            infoData.append(chunk)
+        }
+        guard let plist = (try? PropertyListSerialization.propertyList(from: infoData, options: [], format: nil)) as? [String: Any] else {
+            return [:]
+        }
+        
+        var result: [String: Any] = [:]
+        
+        // 1. 主二进制 Mach-O 内嵌签名 entitlements（声明集）：
+        // 采用流式滑动窗口扫描（峰值内存 ~320 KiB），避免将 150–400 MB 大型主二进制整文件读入内存导致真机 Jetsam OOM。
+        if let execName = plist["CFBundleExecutable"] as? String, !execName.isEmpty,
+           let execEntry = archive["\(appPrefix)\(execName)"] {
+            let keyNeedle = Data("<key>application-identifier</key>".utf8)
+            let plistCloseNeedle = Data("</plist>".utf8)
+            let maxCarry = 64 * 1024
+            var rollingWindow = Data()
+            rollingWindow.reserveCapacity(320 * 1024)
+            var foundEntitlements: [String: Any]?
+            _ = try? archive.extract(execEntry, bufferSize: 256 * 1024) { chunk in
+                if foundEntitlements != nil { return }
+                rollingWindow.append(chunk)
+                if rollingWindow.range(of: keyNeedle) != nil,
+                   rollingWindow.range(of: plistCloseNeedle) != nil {
+                    let parsed = Self.extractEntitlementsFromExecutableData(rollingWindow)
+                    if !parsed.isEmpty {
+                        foundEntitlements = parsed
+                        rollingWindow.removeAll(keepingCapacity: false)
+                        return
+                    }
+                }
+                if rollingWindow.count > maxCarry {
+                    rollingWindow = Data(rollingWindow.suffix(maxCarry))
+                }
+            }
+            if let foundEntitlements {
+                for (key, value) in foundEntitlements {
+                    result[key] = value
+                }
+            }
+        }
+        
+        // 2. 内嵌 profile 的 entitlements（实际授予集）覆盖同键
+        if let provEntry = archive["\(appPrefix)embedded.mobileprovision"] {
+            var provData = Data()
+            _ = try? archive.extract(provEntry, bufferSize: 64 * 1024) { chunk in
+                provData.append(chunk)
+            }
+            if let profile = ALTProvisioningProfile(data: provData) {
+                for (key, value) in profile.entitlements {
+                    result[key.rawValue] = value
+                }
+            }
+        }
+        
+        return result
+    }
+    
+    /// 扫描 Mach-O 内嵌签名 entitlements XML 段，返回完整 entitlements 字典。
+    /// 以 <key>application-identifier</key> 为锚点（所有已签名应用必有），解析其所在的 <plist>…</plist> 片段。
+    public static func extractEntitlementsFromExecutableData(_ data: Data) -> [String: Any] {
+        guard !data.isEmpty else { return [:] }
+        let keyNeedle = Data("<key>application-identifier</key>".utf8)
+        let plistOpenNeedle = Data("<plist".utf8)
+        let plistCloseNeedle = Data("</plist>".utf8)
+        
+        var searchStart = data.startIndex
+        let maxWindow = 32 * 1024
+        
+        while searchStart < data.endIndex,
+              let keyRange = data.range(of: keyNeedle, options: [], in: searchStart..<data.endIndex) {
+            let backStart = data.index(keyRange.lowerBound, offsetBy: -min(maxWindow, data.distance(from: data.startIndex, to: keyRange.lowerBound)))
+            let forwardEnd = data.index(keyRange.upperBound, offsetBy: min(maxWindow, data.distance(from: keyRange.upperBound, to: data.endIndex)))
+            
+            if let openRange = data.range(of: plistOpenNeedle, options: [.backwards], in: backStart..<keyRange.lowerBound),
+               let closeRange = data.range(of: plistCloseNeedle, options: [], in: keyRange.upperBound..<forwardEnd) {
+                let slice = Data(data[openRange.lowerBound..<closeRange.upperBound])
+                if let entDict = (try? PropertyListSerialization.propertyList(from: slice, options: [], format: nil)) as? [String: Any],
+                   entDict["application-identifier"] != nil {
+                    return entDict
+                }
+            }
+            searchStart = keyRange.upperBound
+        }
+        return [:]
+    }
+    
     /// 将新的描述文件注入 IPA 并生成已重签名的 IPA 文件
     /// 毫秒级零解压扫描 IPA 内部包含的顶层 App Extension（Payload/*.app/PlugIns/*.appex 或 Extensions/*.appex）
     public func inspectExtensionsInIPA(at url: URL) -> [String] {

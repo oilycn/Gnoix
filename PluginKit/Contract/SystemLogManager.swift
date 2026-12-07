@@ -292,7 +292,7 @@ public final class SystemLogManager: NSObject, ObservableObject {
                 "SideFFI", "ContainerCertDiagnosis", "GnoixContainer", "LCMachOHelper",
                 "OTAInstaller", "AppUpdateService", "AppleAuthService", "LocalNetworkAuthorizer",
                 "JITLess", "Badge", "System", "Spider", "ZSign", "DocumentPicker",
-                "TXMDebugger", "SideRemoteInstaller", "Multitask", "ALTAppleAPI", "LiveProcess"
+                "TXMDebugger", "SideRemoteInstaller", "Multitask", "MultitaskKeepAlive", "ALTAppleAPI", "LiveProcess"
             ]
 
             let isHighValue = highValueTags.contains(where: { tag.contains($0) || cleanMsg.contains("[\($0)]") }) ||

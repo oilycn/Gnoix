@@ -552,10 +552,21 @@ NS_ASSUME_NONNULL_END
 
     // 若本次请求的是 EXTENDED_VIRTUAL_ADDRESSING，同时保留 INCREASED_MEMORY_LIMIT，防止二次 PATCH 覆盖前一次能力列表
     NSMutableArray<NSString *> *capIds = [NSMutableArray array];
-    if ([capabilityType isEqualToString:@"EXTENDED_VIRTUAL_ADDRESSING"]) {
+    if ([capabilityType containsString:@","]) {
+        // P1-B 合并补注册：capabilityType 为逗号分隔的多个能力 ID 时，按给定全集一次写入。
+        // v1 PATCH 是整表替换语义，逐个 PATCH 会互相覆盖，故多能力必须合并为一次请求。
+        for (NSString *part in [capabilityType componentsSeparatedByString:@","]) {
+            NSString *trimmedPart = [part stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+            if (trimmedPart.length > 0 && ![capIds containsObject:trimmedPart]) {
+                [capIds addObject:trimmedPart];
+            }
+        }
+    } else if ([capabilityType isEqualToString:@"EXTENDED_VIRTUAL_ADDRESSING"]) {
         [capIds addObject:@"INCREASED_MEMORY_LIMIT"];
+        [capIds addObject:capabilityType];
+    } else {
+        [capIds addObject:capabilityType];
     }
-    [capIds addObject:capabilityType];
 
     NSMutableArray<NSDictionary *> *capabilitiesPayload = [NSMutableArray arrayWithCapacity:capIds.count];
     for (NSString *capId in capIds) {

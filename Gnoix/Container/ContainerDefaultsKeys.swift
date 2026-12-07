@@ -16,6 +16,9 @@ enum UDKey {
         static let certificatePassword = "LCCertificatePassword"
         static let certificateData = "LCCertificateData"
         static let certificateTeamID = "LCCertificateTeamID"
+        // 上一张证书的备份槽（证书专题第 2 步）：删证/覆写主存储前由 backupCurrentCertificateToPrevSlot 转存，只进不出
+        static let certificateDataPrev = "LCCertificateData.prev"
+        static let certificatePasswordPrev = "LCCertificatePassword.prev"
         static let ignoreJITOnLaunch = "LCIgnoreJITOnLaunch"
 
         // 客态启动请求

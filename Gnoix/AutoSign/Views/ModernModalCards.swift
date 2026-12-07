@@ -530,6 +530,9 @@ public struct EditServerURLCard: View {
             // 下拉选择节点
             serverDropdownPickerView
             
+            // 节点健康与切换建议（P2-3）
+            serverHealthSection
+            
             // URL 输入框
             serverURLInputField
             
@@ -635,6 +638,110 @@ public struct EditServerURLCard: View {
             RoundedRectangle(cornerRadius: 13)
                 .stroke(Color.primary.opacity(0.06), lineWidth: 0.5)
         )
+    }
+    
+    // MARK: - P2-3 节点健康与切换建议
+    
+    @ViewBuilder
+    private var serverHealthSection: some View {
+        let currentHealth = AnisetteServerListManager.healthRecord(forServerURL: initialURL)
+        let candidates = serverListManager.servers.map { $0.address }
+        let suggestion = AnisetteServerListManager.suggestedHealthyServer(excluding: initialURL, candidates: candidates)
+        let suggestedItem = suggestion.flatMap { addr in serverListManager.servers.first { $0.address == addr } }
+        
+        VStack(alignment: .leading, spacing: 8) {
+            if let health = currentHealth {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(health.consecutiveFailures > 0 ? Color.orange : Color.green)
+                        .frame(width: 7, height: 7)
+                    Text(healthSummaryText(health))
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary)
+                    Spacer(minLength: 0)
+                }
+            }
+            
+            if let suggestion = suggestion {
+                HStack(spacing: 8) {
+                    Image(systemName: "lightbulb.fill")
+                        .font(.system(size: 13))
+                        .foregroundColor(.orange)
+                    Text("当前节点已连续失败 \(currentHealth?.consecutiveFailures ?? 0) 次，建议切换到 \(suggestedItem?.name ?? suggestion)")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    Button("一键切换") {
+                        applySuggestedServer(address: suggestion, item: suggestedItem)
+                    }
+                    .font(.system(size: 12, weight: .semibold))
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+                .padding(10)
+                .background(Color.orange.opacity(0.10))
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+        }
+    }
+    
+    private static let healthDateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "MM-dd HH:mm"
+        return formatter
+    }()
+    
+    private func healthSummaryText(_ health: AnisetteServerListManager.ServerHealth) -> String {
+        let formatter = Self.healthDateFormatter
+        if health.consecutiveFailures > 0 {
+            var text = "当前配置节点连续失败 \(health.consecutiveFailures) 次"
+            if let failureAt = health.lastFailureAt {
+                text += "（最近失败 \(formatter.string(from: failureAt))）"
+            }
+            return text
+        }
+        if let successAt = health.lastSuccessAt {
+            var text = "当前配置节点最近成功 \(formatter.string(from: successAt))"
+            if let latency = health.lastLatencyMs {
+                text += " · 延迟 \(latency) ms"
+            }
+            return text
+        }
+        return "当前配置节点暂无健康记录"
+    }
+    
+    /// P2-3 一键切换：仅在用户点按时触发；对齐所选节点的指纹特征后走现有 onSave 保存路径，绝不自动切换。
+    private func applySuggestedServer(address: String, item: AnisetteServerItem?) {
+        serverURL = address
+        var cInfo = clientInfo.trimmingCharacters(in: .whitespacesAndNewlines)
+        var uAgent = userAgent.trimmingCharacters(in: .whitespacesAndNewlines)
+        if mode == .remoteOnly, let item = item {
+            if item.kind == 2 {
+                clientInfo = AutoSignConfig.defaultMacClientInfo
+                userAgent = AutoSignConfig.defaultMacUserAgent
+                cInfo = clientInfo
+                uAgent = userAgent
+            } else if item.kind == 1 {
+                clientInfo = AutoSignConfig.defaultWindowsClientInfo
+                userAgent = AutoSignConfig.defaultWindowsUserAgent
+                cInfo = clientInfo
+                uAgent = userAgent
+            }
+        }
+        onSave(cleanURL(address), cInfo.isEmpty ? AutoSignConfig.defaultClientInfo : cInfo, uAgent.isEmpty ? AutoSignConfig.defaultUserAgent : uAgent, mode, true)
+    }
+    
+    /// P2-3: 节点健康后缀（下拉菜单展示用）：连续失败时提示次数，有成功记录时标注最近可用。
+    private static func serverHealthSuffix(for address: String) -> String {
+        guard let health = AnisetteServerListManager.healthRecord(forServerURL: address) else { return "" }
+        if health.consecutiveFailures > 0 {
+            return " · 连续失败\(health.consecutiveFailures)次"
+        }
+        if health.lastSuccessAt != nil {
+            return " · 最近可用"
+        }
+        return ""
     }
     
     // MARK: - 节点下拉选单
@@ -799,7 +906,7 @@ public struct EditServerURLCard: View {
                 if isSelected {
                     Image(systemName: "checkmark")
                 }
-                Text("\(item.name) (\(item.kindTitle))")
+                Text("\(item.name) (\(item.kindTitle))\(Self.serverHealthSuffix(for: item.address))")
             }
         }
     }

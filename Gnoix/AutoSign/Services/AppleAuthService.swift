@@ -4,6 +4,35 @@ import UIKit
 import CommonCrypto
 import CryptoKit
 
+/// ALTTeam 的类型分类（AltSign 解析层已按 memberships 算好 type，这里只做 Swift 侧映射，不重写判定逻辑）
+public enum GnoixTeamKind {
+    case free
+    case paidIndividual
+    case organization
+    case unknown
+}
+
+extension ALTTeam {
+    /// Team 类型分类：免费 / 付费个人 / 组织 / 未知（未知不猜）
+    public var gnoixKind: GnoixTeamKind {
+        switch type {
+        case .free: return .free
+        case .individual: return .paidIndividual
+        case .organization: return .organization
+        default: return .unknown
+        }
+    }
+    
+    /// 该类型 Team 签出的描述文件大致有效期（仅作选型提示，实际到期以描述文件为准）
+    public var gnoixProfileValidityHint: String {
+        switch gnoixKind {
+        case .free: return "约 7 天"
+        case .paidIndividual, .organization: return "约 1 年"
+        case .unknown: return "以描述文件实际到期为准"
+        }
+    }
+}
+
 /// Apple 开发者认证与证书真实交互服务
 /// 遵循 SideStore 架构：基于苹果官方 GrandSlam (SRP-6a) 协议与远程 Anisette 设备指纹
 /// 独立一次性登录，长期持久化 Session Token，后续全自动无感续签
@@ -278,6 +307,15 @@ public final class AppleAuthService {
         SecureStore.removeValue(for: idmsTokenKey)
         SecureStore.removeValue(for: sessionKeyB64Key)
         SecureStore.removeValue(for: identityCookieB64Key)
+        // 退出登录须同时清 UserDefaults 副本，否则 getStoredSessionToken/getStoredDSID 的回退读取会让会话复活
+        UserDefaults.standard.removeObject(forKey: sessionTokenKey)
+        UserDefaults.standard.removeObject(forKey: dsidKey)
+        UserDefaults.standard.removeObject(forKey: appleIDKey)
+        UserDefaults.standard.removeObject(forKey: accountIDKey)
+        UserDefaults.standard.removeObject(forKey: accountNameKey)
+        UserDefaults.standard.removeObject(forKey: idmsTokenKey)
+        UserDefaults.standard.removeObject(forKey: sessionKeyB64Key)
+        UserDefaults.standard.removeObject(forKey: identityCookieB64Key)
         removeGrandSlamTicketFromDisk()
         UserDefaults.standard.removeObject(forKey: savedSessionAnisetteKey)
         
@@ -286,6 +324,12 @@ public final class AppleAuthService {
         SecureStore.removeValue(for: legacyAppleIDKey)
         SecureStore.removeValue(for: legacyAccountIDKey)
         SecureStore.removeValue(for: legacyAccountNameKey)
+        // legacy 副本同理：Keychain 与 UserDefaults 两处都要清干净
+        UserDefaults.standard.removeObject(forKey: legacySessionTokenKey)
+        UserDefaults.standard.removeObject(forKey: legacyDsidKey)
+        UserDefaults.standard.removeObject(forKey: legacyAppleIDKey)
+        UserDefaults.standard.removeObject(forKey: legacyAccountIDKey)
+        UserDefaults.standard.removeObject(forKey: legacyAccountNameKey)
         UserDefaults.standard.removeObject(forKey: legacySavedSessionAnisetteKey)
         pendingTwoFactorCompletion = nil
         pendingAuthContinuation = nil
@@ -302,6 +346,9 @@ public final class AppleAuthService {
         case networkError(String)
         case noActiveTeams
         case apiError(String)
+        /// 云端预检拦截：选定 Team 下已有活跃开发证书，但本地没有任何一份 P12 副本能与之匹配（私钥不在本机）。
+        /// 此时静默新申请只会烧掉证书额度（免费账号撞 7460），故停下来让用户决策（导入备份或吊销旧证），绝不自动 addCertificate。
+        case cloudCertificatesExistNoLocalKey(count: Int, nearestExpiration: String?)
         
         public var errorDescription: String? {
             switch self {
@@ -323,6 +370,13 @@ public final class AppleAuthService {
                 return "该 Apple ID 下未找到有效的开发者 Team"
             case .apiError(let reason):
                 return "Apple Developer API 错误: \(reason)"
+            case .cloudCertificatesExistNoLocalKey(let count, let nearestExpiration):
+                var message = "当前签名 Team 下已有 \(count) 张活跃开发证书，但本机没有与之匹配的证书私钥（本地证书副本均已丢失或属于其它证书），系统已停止自动申请新证书以免浪费证书额度。"
+                if let nearestExpiration = nearestExpiration {
+                    message += "云端最近一张证书到期日：\(nearestExpiration)。"
+                }
+                message += "请导入该证书的备份 P12，或在证书管理中吊销旧证书后重试。"
+                return message
             }
         }
     }
@@ -453,15 +507,46 @@ public final class AppleAuthService {
             currentConfig.anisetteServerURL = explicitURL
         }
 
+        let attemptStart = Date()
         do {
             let (headers, engineName) = try await anisetteClient.resolveAnisetteHeaders(config: currentConfig)
+            // P2-1: 记录节点健康（成功/延迟），供设置页展示与切换建议使用；仅记录，不影响选路与重试策略
+            AnisetteServerListManager.recordAnisetteSuccess(serverURL: currentConfig.anisetteServerURL, latencyMs: Int(Date().timeIntervalSince(attemptStart) * 1000))
             NSLog("[AppleAuthService] 🔑 已通过 [%@] 成功获取 Anisette 设备指纹", engineName)
             return makeAnisetteData(from: headers)
         } catch {
             // 专用服务器模式：用户明确配置了节点时忠实使用该节点，不自动污染为公共节点
+            AnisetteServerListManager.recordAnisetteFailure(serverURL: currentConfig.anisetteServerURL)
             NSLog("[AppleAuthService] ❌ Anisette 服务器 (%@) 请求失败: %@", currentConfig.anisetteServerURL, error.localizedDescription)
+            // P2-3: 失败文案附带当前节点与切换建议（仅文案：不自动重试、不自动切换）。
+            // 包装时保持原 NSError 的 domain/code 与原描述前缀不变，下游按 code 或文案 contains 匹配的逻辑不受影响；
+            // AuthError（本服务自有错误类型）不包装，避免丢失类型信息。
+            if !(error is AuthError), let advisory = Self.anisetteFailureAdvisory(for: currentConfig.anisetteServerURL) {
+                let nsError = error as NSError
+                var userInfo = nsError.userInfo
+                let baseDescription = userInfo[NSLocalizedDescriptionKey] as? String ?? nsError.localizedDescription
+                if !baseDescription.contains("建议切换") {
+                    userInfo[NSLocalizedDescriptionKey] = baseDescription + advisory
+                    throw NSError(domain: nsError.domain, code: nsError.code, userInfo: userInfo)
+                }
+            }
             throw error
         }
+    }
+    
+    /// P2-3: 配置节点连续失败 ≥3 次且存在健康节点时，生成错误文案后缀（含当前节点与建议节点）。无建议返回 nil。
+    private static func anisetteFailureAdvisory(for serverURL: String) -> String? {
+        guard let health = AnisetteServerListManager.healthRecord(forServerURL: serverURL),
+              health.consecutiveFailures >= 3 else { return nil }
+        var candidates = AnisetteServerListManager.cachedServerAddresses()
+        candidates.append(contentsOf: AnisetteServerListManager.fallbackServers.map { $0.address })
+        if let lastGood = AnisetteServerListManager.lastGoodServer(), !lastGood.isEmpty {
+            candidates.append(lastGood)
+        }
+        guard let suggestion = AnisetteServerListManager.suggestedHealthyServer(excluding: serverURL, candidates: candidates) else { return nil }
+        let currentHost = URL(string: AnisetteServerListManager.normalizedServerKey(serverURL))?.host ?? serverURL
+        let suggestedHost = URL(string: AnisetteServerListManager.normalizedServerKey(suggestion))?.host ?? suggestion
+        return "（当前 Anisette 节点 \(currentHost) 已连续失败 \(health.consecutiveFailures) 次，建议切换到 \(suggestedHost)，可在 Anisette 服务器设置中一键切换）"
     }
     
     // MARK: - 会话级 Anisette 凭证短效缓存 (对齐 SideStore remoteCacheDuration: 30.0s)
@@ -875,6 +960,179 @@ public final class AppleAuthService {
         NSLog("[AppleAuthService] 🎉 成功向苹果开发者中心注册真机设备: %@ (UDID: %@)！", deviceName, cleanUDID)
     }
     
+    // MARK: - Team 选择收敛（TeamResolver）
+    
+    /// 当前登录 Apple ID 的记忆分键（小写）；读取顺序沿用本服务既有存取：Keychain → UserDefaults → 配置
+    private func teamMemoryAccountKey() -> String {
+        let raw = SecureStore.value(for: appleIDKey)
+            ?? UserDefaults.standard.string(forKey: appleIDKey)
+            ?? AutoSignConfig.loadCurrent().appleID
+        return raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+    
+    /// 读取当前账号记忆的签名 Team ID（AutoSignConfig.selectedTeamIDByAppleID）；从未选过返回 nil
+    private func rememberedTeamID() -> String? {
+        let key = teamMemoryAccountKey()
+        guard !key.isEmpty else { return nil }
+        let saved = AutoSignConfig.loadCurrent().selectedTeamIDByAppleID[key]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return (saved?.isEmpty == false) ? saved : nil
+    }
+    
+    /// 写入/清除当前账号的签名 Team 记忆。持久化统一走 AutoSignManager.saveConfig() 单一入口
+    /// （避免服务层直写 UserDefaults 与管理器内存副本互相覆盖），写法与本文件既有的 certInfo 同步一致；
+    /// 值未变化时不落盘。
+    private func updateRememberedTeamID(_ teamID: String?) {
+        let key = teamMemoryAccountKey()
+        guard !key.isEmpty else { return }
+        let normalized = teamID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let newValue = (normalized?.isEmpty == false) ? normalized : nil
+        Task { @MainActor in
+            if AutoSignManager.shared.config.selectedTeamIDByAppleID[key] == newValue { return }
+            if let newValue = newValue {
+                AutoSignManager.shared.config.selectedTeamIDByAppleID[key] = newValue
+            } else {
+                AutoSignManager.shared.config.selectedTeamIDByAppleID.removeValue(forKey: key)
+            }
+            AutoSignManager.shared.saveConfig()
+        }
+    }
+    
+    /// 读取上次实际使用的 Team ID 槽（gnoix_apple_team_id）；顺序沿用本文件既有读法：Keychain → UserDefaults
+    private func lastUsedTeamID() -> String? {
+        let saved = SecureStore.value(for: "gnoix_apple_team_id")
+            ?? UserDefaults.standard.string(forKey: "gnoix_apple_team_id")
+        let trimmed = saved?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (trimmed?.isEmpty == false) ? trimmed : nil
+    }
+    
+    /// 把解析出的 Team ID 统一写回槽并同步 certInfo（取代各调用点原先散装的覆写写法）
+    private func persistResolvedTeamID(_ realTeamID: String) {
+        guard !realTeamID.isEmpty else { return }
+        SecureStore.set(realTeamID, for: "gnoix_apple_team_id")
+        SecureStore.removeValue(for: "wftv_apple_team_id")
+        UserDefaults.standard.set(realTeamID, forKey: "gnoix_apple_team_id")
+        Task { @MainActor in
+            AutoSignManager.shared.certInfo.teamID = realTeamID
+        }
+    }
+    
+    /// Team 选择的统一决策点：从 fetchTeams 的结果中选出本次操作应使用的 Team。
+    /// 顺序：单 Team 直达（并记入记忆）→ 用户记忆 → 上次实际使用的 Team（槽，命中且无有效记忆时追认为正式记忆）→ 兜底首个（打 warn 日志）。
+    /// 解析成功后统一写回槽。前台询问由 Manager 层 pre-flight 负责；后台收紧由 renewAllManagedAppsInBackground 的前置检查负责，本函数只做选择。
+    private func resolveTeam(from teams: [ALTTeam]) -> ALTTeam? {
+        guard let first = teams.first else { return nil }
+        
+        let resolved: ALTTeam
+        if teams.count == 1 {
+            resolved = first
+            // 单 Team 时把选择记入记忆：将来该账号新增 Team 时已有明确选择，不必重新决策
+            updateRememberedTeamID(first.identifier)
+        } else {
+            let remembered = rememberedTeamID()
+            if let remembered = remembered,
+               let matched = teams.first(where: { $0.identifier.trimmingCharacters(in: .whitespacesAndNewlines) == remembered }) {
+                resolved = matched
+            } else {
+                if remembered != nil {
+                    // 记忆指向的 Team 已不在列表（被移出/已解散），清除失效记忆后继续走槽/兜底
+                    updateRememberedTeamID(nil)
+                }
+                if let lastUsed = lastUsedTeamID(),
+                   let matched = teams.first(where: { $0.identifier.trimmingCharacters(in: .whitespacesAndNewlines) == lastUsed }) {
+                    resolved = matched
+                    // 追认：走到此分支说明当前无有效记忆（从未选过，或旧记忆已失效并在上方清除），
+                    // 而槽里是该账号过去实际签出成功所用的 Team——把它落盘为正式记忆，
+                    // 存量用户自此走「记忆」分支，后台续签的前置检查也不再依赖槽兜底。
+                    // updateRememberedTeamID 内部对未变化的值不重复落盘。
+                    updateRememberedTeamID(matched.identifier)
+                } else {
+                    NSLog("[AppleAuthService] ⚠️ 当前账号有 %d 个开发者 Team 且无已保存选择，暂用列表首个 (%@)；后续版本将引导用户选择签名 Team", teams.count, first.identifier)
+                    resolved = first
+                }
+            }
+        }
+        
+        persistResolvedTeamID(resolved.identifier.trimmingCharacters(in: .whitespacesAndNewlines))
+        return resolved
+    }
+    
+    /// 仅供 UI 展示与用户选择：拉取当前账号的全部开发者 Team 列表。
+    /// 只取列表——不做任何选择、不写槽（gnoix_apple_team_id）、不改记忆；选择权留给用户与 resolveTeam。
+    /// 会话取法与 revokeSingleDevelopmentCertificate 等站点一致：直读已存 Session Token，不新开会话路径。
+    public func fetchAvailableTeams(completion: @escaping (Result<[ALTTeam], Error>) -> Void) {
+        Task {
+            do {
+                completion(.success(try await loadAvailableTeams()))
+            } catch {
+                completion(.failure(error))
+            }
+        }
+    }
+    
+    private func loadAvailableTeams() async throws -> [ALTTeam] {
+        guard let token = getStoredSessionToken(), !token.isEmpty else {
+            throw AuthError.notLoggedIn
+        }
+        let dsid = SecureStore.value(for: dsidKey) ?? ""
+        let appleID = SecureStore.value(for: appleIDKey) ?? SigningBackendRegistry.shared.current.getSavedAppleID() ?? ""
+        let accountID = SecureStore.value(for: accountIDKey) ?? ""
+        let anisetteData = try await getSessionAnisetteData(fallbackServerURL: AutoSignConfig.loadCurrent().anisetteServerURL)
+        let session = ALTAppleAPISession(dsid: dsid, authToken: token, anisetteData: anisetteData)
+        let account = ALTAccount()
+        account.appleID = appleID
+        account.identifier = accountID
+        
+        return try await withCheckedThrowingContinuation { continuation in
+            ALTAppleAPI.shared.fetchTeams(for: account, session: session) { teams, error in
+                if let error = error {
+                    continuation.resume(throwing: AuthError.apiError("获取开发者 Team 失败: \(error.localizedDescription)"))
+                } else if let teams = teams, !teams.isEmpty {
+                    continuation.resume(returning: teams)
+                } else {
+                    continuation.resume(throwing: AuthError.noActiveTeams)
+                }
+            }
+        }
+    }
+    
+    /// 清洗提交给苹果的 App ID 注册名（GitHub issue #10）：苹果 addAppId 只接受 ASCII 字母/数字/空格/连字符/句点。
+    /// ObjC 层 AltSign 自带的清洗用 alphanumericCharacterSet，会放行中文等 Unicode 字母，仍被苹果以
+    /// ALTAppleAPIErrorInvalidAppIDName 拒绝，故在 Swift 层按 ASCII 白名单再清洗一遍。
+    /// 台账按 Bundle ID 匹配（与名称无关），清洗注册名不会导致重复注册；合规名称清洗后原样不变。
+    static func sanitizedAppIDName(_ rawName: String?, bundleID: String) -> String {
+        func clean(_ s: String) -> String {
+            var out = ""
+            var lastWasSpace = false
+            for scalar in s.unicodeScalars {
+                let v = scalar.value
+                let isAllowed = (v >= 65 && v <= 90) || (v >= 97 && v <= 122) || (v >= 48 && v <= 57) || v == 45 || v == 46
+                if isAllowed {
+                    out.unicodeScalars.append(scalar)
+                    lastWasSpace = false
+                } else if v == 32, !lastWasSpace, !out.isEmpty {
+                    out.append(" ")
+                    lastWasSpace = true
+                }
+            }
+            while out.hasSuffix(" ") { out.removeLast() }
+            if out.count > 50 {
+                out = String(out.prefix(50))
+                while out.hasSuffix(" ") { out.removeLast() }
+            }
+            return out
+        }
+        let cleaned = clean(rawName ?? "")
+        if !cleaned.isEmpty { return cleaned }
+        let lastComponent = bundleID.split(separator: ".").last.map(String.init) ?? ""
+        let cleanedComponent = clean(lastComponent)
+        if !cleanedComponent.isEmpty {
+            let candidate = "Gnoix " + cleanedComponent
+            return candidate.count > 50 ? String(candidate.prefix(50)) : candidate
+        }
+        return "Gnoix App"
+    }
+    
     // MARK: - 使用持久化 Token 与 GrandSlam 会话向苹果真实申请 7 天描述文件
     
     public func fetchLatestProfileWithStoredToken(
@@ -886,6 +1144,7 @@ public final class AppleAuthService {
         preserveExactBundleID: Bool = false,
         enableAppGroups: Bool = true,
         requestedAppGroups: [String] = [],
+        originalEntitlements: [String: Any]? = nil,
         retryOnExpired: Bool = true
     ) async throws -> (profileData: Data, actualBundleID: String) {
         let (token, validDSID, appleID) = try await ensureValidSessionAndCredentials(anisetteServerURL: anisetteServerURL)
@@ -913,20 +1172,12 @@ public final class AppleAuthService {
             }
         }
         
-        guard let team = teams.first else {
+        guard let team = resolveTeam(from: teams) else {
             throw AuthError.noActiveTeams
         }
         
-        // 🌟 记录并同步真实的开发者 Team ID 至持久化存储与 AutoSignManager
+        // Team 的选择与 gnoix_apple_team_id 槽位同步已收敛到 resolveTeam，此处只取规范化后的 Team ID 供后续链路使用
         let realTeamID = team.identifier.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !realTeamID.isEmpty {
-            SecureStore.set(realTeamID, for: "gnoix_apple_team_id")
-            SecureStore.removeValue(for: "wftv_apple_team_id")
-            UserDefaults.standard.set(realTeamID, forKey: "gnoix_apple_team_id")
-            Task { @MainActor in
-                AutoSignManager.shared.certInfo.teamID = realTeamID
-            }
-        }
         
         // 🌟 核心对齐 SideStore DeviceRegistrationFlow：自动检测并向开发者中心注册当前真机设备
         let memoryUDID = await MainActor.run { AutoSignManager.shared.pairingFile?.udid }
@@ -1328,7 +1579,11 @@ public final class AppleAuthService {
             let safeName: String = {
                 if isHostApp { return "Gnoix" }
                 if isLiveProcessExtension { return isGnoixHostExtension ? "Gnoix Process" : "LiveProcess" }
-                return appName ?? "App-\(String(baseBundleID.suffix(8)))"
+                let sanitized = Self.sanitizedAppIDName(appName, bundleID: baseBundleID)
+                if let raw = appName, sanitized != raw {
+                    NSLog("[AppleAuthService] App ID 注册名含苹果不支持的字符，已清洗: %@ -> %@", raw, sanitized)
+                }
+                return sanitized
             }()
             
             do {
@@ -1480,6 +1735,45 @@ public final class AppleAuthService {
         } catch {
             NSLog("[AppleAuthService] ℹ️ 账号暂不支持 EXTENDED_VIRTUAL_ADDRESSING（静默跳过，保留 INCREASED_MEMORY_LIMIT）: %@", error.localizedDescription)
         }
+        
+        // 2.5) P1-B 能力补注册（fail-soft）：原应用声明了 AltSign 已有能力建模的推送/关联域名时，
+        // 在签发 profile 前合并开启。v1 PATCH 是整表替换语义，必须把本次已成功开启的能力（IML/EVA）
+        // 与新增能力一次写入（逗号分隔，见 ALTAppleAPI.enableCapability），逐个 PATCH 会互相覆盖。
+        // 失败只记录并跳过：该能力会自然出现在 P1-A 的签发后差异清单里，绝不拖垮整个签名。
+        if let originalEntitlements = originalEntitlements {
+            var extraCapabilityIDs: [String] = []
+            if originalEntitlements["aps-environment"] != nil {
+                extraCapabilityIDs.append("PUSH_NOTIFICATIONS")
+            }
+            if originalEntitlements["com.apple.developer.associated-domains"] != nil {
+                extraCapabilityIDs.append("ASSOCIATED_DOMAINS")
+            }
+            if !extraCapabilityIDs.isEmpty {
+                var combinedCapabilityIDs: [String] = []
+                if didEnableIncreasedMemoryLimit { combinedCapabilityIDs.append("INCREASED_MEMORY_LIMIT") }
+                if didEnableExtendedVirtualAddressing { combinedCapabilityIDs.append("EXTENDED_VIRTUAL_ADDRESSING") }
+                combinedCapabilityIDs.append(contentsOf: extraCapabilityIDs)
+                do {
+                    let combinedType = combinedCapabilityIDs.joined(separator: ",")
+                    let ok: Bool = try await withCheckedThrowingContinuation { continuation in
+                        ALTAppleAPI.shared.enableCapability(combinedType, for: finalAppID, team: team, session: session) { success, err in
+                            if let err = err {
+                                continuation.resume(throwing: err)
+                            } else {
+                                continuation.resume(returning: success)
+                            }
+                        }
+                    }
+                    if ok {
+                        NSLog("[AppleAuthService] ✅ 已为 App ID (%@) 合并补注册能力: %@", finalAppID.bundleIdentifier, extraCapabilityIDs.joined(separator: ", "))
+                    } else {
+                        NSLog("[AppleAuthService] ℹ️ 能力补注册未成功（%@），将由签发后差异校验明示", extraCapabilityIDs.joined(separator: ", "))
+                    }
+                } catch {
+                    NSLog("[AppleAuthService] ℹ️ 能力补注册失败（fail-soft 跳过）%@: %@", extraCapabilityIDs.joined(separator: ", "), error.localizedDescription)
+                }
+            }
+        }
 
         // 3) 绑定具体 App Group 容器到 App ID
         if shouldMutateAppGroups {
@@ -1498,7 +1792,10 @@ public final class AppleAuthService {
                 
                 func sanitizedPortalGroupName(from groupID: String) -> String {
                     let scalars = groupID.unicodeScalars.map { scalar -> Character in
-                        if CharacterSet.alphanumerics.contains(scalar) || scalar == " " {
+                        // 与 sanitizedAppIDName 同一口径：仅 ASCII 字母数字通过。
+                        // CharacterSet.alphanumerics 会放行中文等 Unicode 字母，组名含此类字符仍会被苹果拒绝，故不用它。
+                        let v = scalar.value
+                        if (v >= 65 && v <= 90) || (v >= 97 && v <= 122) || (v >= 48 && v <= 57) || scalar == " " {
                             return Character(scalar)
                         }
                         return " "
@@ -1564,10 +1861,41 @@ public final class AppleAuthService {
                     }
                 }()
                 
+                let selfBaseBundleID: String = {
+                    if isGnoixHostExtension {
+                        return cleanHostBaseID.lowercased()
+                    } else if isLiveProcessExtension {
+                        return IPAParserService.parentBaseID(forExtensionBundleID: actualBundleID, specificTeamID: realTeamID).lowercased()
+                    } else {
+                        return IPAParserService.stripAllTeamIDSuffixes(from: actualBundleID, specificTeamID: realTeamID).lowercased()
+                    }
+                }()
+
+                let appGroupPriority: (String) -> Int = { gid in
+                    let lower = gid.lowercased()
+                    let ownPrefix = "group.\(selfBaseBundleID)"
+                    if lower == ownPrefix || lower.hasPrefix("\(ownPrefix).") {
+                        return 0
+                    }
+                    if lower.hasPrefix("group.com.sidestore") || lower.hasPrefix("group.com.rileytestut.altstore") {
+                        return 2
+                    }
+                    return 1
+                }
+
                 var desiredOrdered: [String] = []
                 for gid in rawDesiredGroups where !desiredOrdered.contains(where: { $0.caseInsensitiveCompare(gid) == .orderedSame }) {
                     desiredOrdered.append(gid)
                 }
+                // 稳定排序：始终将匹配当前应用自身 Bundle ID 的 App Group 排在首位，
+                // 避免第三方跨应用协作组（如 group.com.sidestore.*）占在第 0 位导致 SecTask 默认选中非自身组
+                desiredOrdered = desiredOrdered.enumerated()
+                    .sorted { lhs, rhs in
+                        let lp = appGroupPriority(lhs.element)
+                        let rp = appGroupPriority(rhs.element)
+                        return lp != rp ? lp < rp : lhs.offset < rhs.offset
+                    }
+                    .map(\.element)
                 
                 var groupsToAssign: [ALTAppGroup] = []
                 for desiredGroupID in desiredOrdered {
@@ -1606,7 +1934,8 @@ public final class AppleAuthService {
                 
                 // 关键兜底：若目标组未能创建（如团队已达到 3 个 App Group 上限或标识符全球冲突），自动复用团队已有的 App Group，
                 // 确保签发出的描述文件依然拥有合法的 com.apple.security.application-groups 权限与系统共享目录！
-                if groupsToAssign.isEmpty, let reusableGroup = existingGroups.first {
+                if groupsToAssign.isEmpty,
+                   let reusableGroup = existingGroups.min(by: { appGroupPriority($0.groupIdentifier) < appGroupPriority($1.groupIdentifier) }) {
                     groupsToAssign.append(reusableGroup)
                     NSLog("[AppleAuthService] 💡 团队已有 App Group 已满或冲突，自动复用现有应用组: %@", reusableGroup.groupIdentifier)
                 }
@@ -1778,6 +2107,16 @@ public final class AppleAuthService {
             }
         }
         
+        // P1-A 签发后 entitlements 差异校验：原应用声明/持有、最终 profile 未包含的能力，
+        // 记入旁路记录供签名入口在结果文案中明示（只提示，不阻断签名）。
+        if let originalEntitlements = originalEntitlements {
+            let losses = Self.entitlementLossDescriptions(original: originalEntitlements, profileEntitlements: profile.entitlements)
+            lastEntitlementLossReport = (bundleID: actualBundleID, losses: losses, recordedAt: Date())
+            if !losses.isEmpty {
+                NSLog("[AppleAuthService] ⚠️ [P1-A] %@ 最终 profile 缺失原应用能力 %d 项: %@", actualBundleID, losses.count, losses.joined(separator: "；"))
+            }
+        }
+        
         let profileData = profile.data
         guard !profileData.isEmpty else {
             throw AuthError.apiError("描述文件数据为空")
@@ -1801,6 +2140,7 @@ public final class AppleAuthService {
                     preserveExactBundleID: preserveExactBundleID,
                     enableAppGroups: enableAppGroups,
                     requestedAppGroups: requestedAppGroups,
+                    originalEntitlements: originalEntitlements,
                     retryOnExpired: false
                 )
             }
@@ -1848,18 +2188,8 @@ public final class AppleAuthService {
                 }
             }
             
-            guard let team = teams.first else {
+            guard let team = resolveTeam(from: teams) else {
                 throw AuthError.noActiveTeams
-            }
-            
-            let realTeamID = team.identifier.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !realTeamID.isEmpty {
-                SecureStore.set(realTeamID, for: "gnoix_apple_team_id")
-                SecureStore.removeValue(for: "wftv_apple_team_id")
-                UserDefaults.standard.set(realTeamID, forKey: "gnoix_apple_team_id")
-                Task { @MainActor in
-                    AutoSignManager.shared.certInfo.teamID = realTeamID
-                }
             }
             
             let altAppIDs: [ALTAppID] = try await withCheckedThrowingContinuation { continuation in
@@ -1917,7 +2247,7 @@ public final class AppleAuthService {
                 }
             }
         }
-        guard let team = teams.first else {
+        guard let team = resolveTeam(from: teams) else {
             throw AuthError.noActiveTeams
         }
 
@@ -2010,7 +2340,7 @@ public final class AppleAuthService {
                 }
             }
         }
-        guard let team = teams.first else { throw AuthError.noActiveTeams }
+        guard let team = resolveTeam(from: teams) else { throw AuthError.noActiveTeams }
 
         let certs: [ALTCertificate] = try await withCheckedThrowingContinuation { continuation in
             ALTAppleAPI.shared.fetchCertificates(for: team, session: session) { certs, error in
@@ -2070,18 +2400,8 @@ public final class AppleAuthService {
             }
         }
         
-        guard let team = teams.first else {
+        guard let team = resolveTeam(from: teams) else {
             throw AuthError.noActiveTeams
-        }
-        
-        let realTeamID = team.identifier.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !realTeamID.isEmpty {
-            SecureStore.set(realTeamID, for: "gnoix_apple_team_id")
-            SecureStore.removeValue(for: "wftv_apple_team_id")
-            UserDefaults.standard.set(realTeamID, forKey: "gnoix_apple_team_id")
-            Task { @MainActor in
-                AutoSignManager.shared.certInfo.teamID = realTeamID
-            }
         }
         
         let certs: [ALTCertificate] = try await withCheckedThrowingContinuation { continuation in
@@ -2139,7 +2459,7 @@ public final class AppleAuthService {
             }
         }
         
-        guard let team = teams.first else {
+        guard let team = resolveTeam(from: teams) else {
             throw AuthError.noActiveTeams
         }
         
@@ -2176,6 +2496,189 @@ public final class AppleAuthService {
         return list
     }
     
+    /// 最近一次云端预检拦截的旁路记录（证书专题第 2 步）：precheck 抛 cloudCertificatesExistNoLocalKey 时同步记下。
+    /// 预检错误在签名链路的多层 catch 中会被转成失败文案、类型信息丢失，前台交互入口无法从文案可靠识别；
+    /// 故入口在操作结束后按 recordedAt 时间窗查此记录，判定「本次失败源于预检拦截」并转入决策弹窗。
+    public private(set) var lastCloudCertReuseBlock: (count: Int, nearestExpiration: String?, recordedAt: Date)?
+    
+    /// P1-A 旁路记录：最近一次 profile 签发中「原应用有、最终 profile 无」的能力丢失清单。
+    /// fetchLatestProfileWithStoredToken 本身没有用户可见的警告通道，签名入口在操作结束后
+    /// 按 recordedAt 时间窗查此记录，把清单写进签名控制台结果文案（只提示，不阻断签名）。
+    public private(set) var lastEntitlementLossReport: (bundleID: String, losses: [String], recordedAt: Date)?
+    
+    /// P1-A: 计算「原应用声明/持有、最终 profile 未包含」的能力清单（人类可读文案）。
+    /// 只做存在性比对（key 在 profile 中出现即视为保留）；application-identifier、team-identifier、
+    /// get-task-allow、keychain-access-groups 等重签必然改写的键不参与比对，避免噪声。
+    private static func entitlementLossDescriptions(original: [String: Any], profileEntitlements: [ALTEntitlement: Any]) -> [String] {
+        var profileKeys = Set<String>()
+        for (key, _) in profileEntitlements {
+            profileKeys.insert(key.rawValue)
+        }
+        
+        // 已知能力键 → 展示名（顺序即展示顺序）
+        let knownCapabilities: [(key: String, label: String)] = [
+            ("aps-environment", "推送通知"),
+            ("com.apple.developer.associated-domains", "关联域名（通用链接）"),
+            ("com.apple.developer.icloud-container-identifiers", "iCloud 容器"),
+            ("com.apple.developer.icloud-services", "iCloud 服务"),
+            ("com.apple.developer.ubiquity-kvstore-identifier", "iCloud 键值存储"),
+            ("com.apple.developer.healthkit", "HealthKit 健康数据"),
+            ("com.apple.developer.applesignin", "Sign in with Apple"),
+            ("com.apple.developer.networking.networkextension", "网络扩展（VPN 等）"),
+            ("com.apple.developer.networking.wifi-info", "WiFi 信息"),
+            ("com.apple.developer.homekit", "HomeKit"),
+            ("com.apple.developer.siri", "Siri"),
+            ("com.apple.developer.nfc.readersession.formats", "NFC 标签读取"),
+            ("com.apple.developer.group-session", "Group Activities"),
+            ("com.apple.developer.in-app-payments", "Apple Pay"),
+            ("inter-app-audio", "Inter-App Audio")
+        ]
+        let knownKeySet = Set(knownCapabilities.map { $0.key })
+        
+        var losses: [String] = []
+        for capability in knownCapabilities where original[capability.key] != nil && !profileKeys.contains(capability.key) {
+            losses.append("\(capability.label) (\(capability.key))")
+        }
+        
+        // App Groups 特殊处理：组标识在重签时会被改写为带 Team 后缀的新组，逐组比对无意义；
+        // 仅当原应用声明了组、最终 profile 一个组都没有时才提示（组级正确性由既有专门校验覆盖）。
+        if let originalGroups = original["com.apple.security.application-groups"] as? [String], !originalGroups.isEmpty {
+            let profileGroups = profileEntitlements[.appGroups] as? [String] ?? []
+            if profileGroups.isEmpty {
+                losses.append("App Groups（最终 profile 未包含任何应用组）")
+            }
+        }
+        
+        // 兜底扫描：其余 com.apple.developer.* 键原应用有、profile 无的，一并明示（排除门户托管键）。
+        let sweepExclusions: Set<String> = [
+            "com.apple.developer.team-identifier",
+            "com.apple.developer.icloud-container-environment"
+        ]
+        for key in original.keys.sorted() where key.hasPrefix("com.apple.developer.")
+            && !knownKeySet.contains(key)
+            && !sweepExclusions.contains(key)
+            && !profileKeys.contains(key) {
+            losses.append(key)
+        }
+        
+        return losses
+    }
+
+    // MARK: - 申请新证书前的云端预检（证书专题第 1 步）
+    
+    /// 在 addCertificate 之前拦截：先看本地 P12 副本与选定 Team 的云端证书能否按证书 SHA1 对上。
+    /// - 命中（任一副本的 SHA1 存在于云端列表且未吊销）：把该副本按与新证成功写回相同的口径写回主存储，
+    ///   并返回与缓存命中相同形态的结果，调用方直接返回，全程不新申请。
+    ///   注：主存储副本若刚被判与预期 Team 不符，它属于另一个 Team，不可能命中「选定 Team 的云端列表」
+    ///   （SHA1 是按 Team 分别查的），逻辑天然自洽，无需特判。
+    /// - 未命中且云端列表非空（该 Team 已有活跃证书、本地却无一把钥匙能对上）：抛
+    ///   AuthError.cloudCertificatesExistNoLocalKey 停下来让用户决策，绝不静默 addCertificate 烧额度。
+    /// - 未命中且云端列表为空：返回 nil，调用方照原流程首次申请。
+    /// - 拉取云端列表失败：记 warn 日志并返回 nil 跳过预检，不制造新的失败模式。
+    private func precheckCloudCertificateReuse(defaultPassword: String, anisetteServerURL: String) async throws -> (p12Data: Data, password: String, p12URL: URL)? {
+        // 1. 收集本地候选 P12 副本并算 SHA1（密码口径与 GnoixContainerManager 同步流一致）
+        var candidates: [(source: String, p12Data: Data, password: String, sha1: String)] = []
+        if let mainStored = UserDefaults.standard.data(forKey: "LCCertificateData"),
+           mainStored.count >= 500 && mainStored.first == 0x30 {
+            let mainPass = UserDefaults.standard.string(forKey: "LCCertificatePassword") ?? defaultPassword
+            if let sha1 = GnoixContainerManager.getP12CertificateInfo(p12Data: mainStored, password: mainPass).certSHA1, !sha1.isEmpty {
+                candidates.append((source: "主存储", p12Data: mainStored, password: mainPass, sha1: sha1.lowercased()))
+            }
+        }
+        if let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
+            let certURL = docs.appendingPathComponent("cert.p12")
+            let passURL = docs.appendingPathComponent("pass.txt")
+            if let diskData = try? Data(contentsOf: certURL), diskData.count >= 500 && diskData.first == 0x30 {
+                let diskPass = (try? String(contentsOf: passURL, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? (UserDefaults.standard.string(forKey: "LCCertificatePassword") ?? "")
+                if let sha1 = GnoixContainerManager.getP12CertificateInfo(p12Data: diskData, password: diskPass).certSHA1, !sha1.isEmpty {
+                    candidates.append((source: "Documents 副本", p12Data: diskData, password: diskPass, sha1: sha1.lowercased()))
+                }
+            }
+        }
+        // 第三个候选：.prev 备份槽（证书专题第 2 步）——上一张证书被删/被覆写前的最后副本，主存储与 Documents 都丢了时靠它找回
+        if let prevStored = UserDefaults.standard.data(forKey: "LCCertificateData.prev"),
+           prevStored.count >= 500 && prevStored.first == 0x30 {
+            let prevPass = UserDefaults.standard.string(forKey: "LCCertificatePassword.prev") ?? defaultPassword
+            if let sha1 = GnoixContainerManager.getP12CertificateInfo(p12Data: prevStored, password: prevPass).certSHA1, !sha1.isEmpty {
+                candidates.append((source: "备份槽 (.prev)", p12Data: prevStored, password: prevPass, sha1: sha1.lowercased()))
+            }
+        }
+        // 第四个候选：Rust (SideInstaller/isideload) 后端持有的 P12（证书专题第 3 步，证书层收敛）。
+        // Swift 与 Rust 两后端各持一把私钥、同以 machineName "Gnoix" 申请，门户上会并存两张同名证双倍占用额度；
+        // 把 Rust 那张也纳入预检候选，SHA1 命中选定 Team 云端列表时直接复用并回写主存储，门户上从此尽量只留一张。
+        // 【防环】必须直调 SideSignerService.shared，绝不能走 SigningBackendRegistry.shared.current：
+        // 注册表默认指向 OfficialSigningBackend，其 exportCertificateConfig 会反过来调用
+        // fetchOrCreateDevelopmentCertificateP12 → 再次进入本预检 → 无限递归。SideSignerService 的导出只走
+        // Rust FFI（复用其持久化会话调 accountConfig），不回调本服务的取证流程，无成环风险。
+        // 【守卫】本地不存在 Rust 的 developer_session.json 时直接跳过（没用 Rust 后端签过就没有证可导），
+        // 避免为纯 Swift 用户平白触发一次 FFI 登录尝试；守卫只是文件存在性检查，无副作用。
+        // 【失败语义】桥接的任何失败（iOS<18 FFI 不可用、Rust 会话失效、账号下无证书、Base64 解码失败、
+        // 密码解不出 SHA1）一律静默跳过，绝不阻断取证主流程；命中与否仍由下方 SHA1 ↔ 选定 Team 云端列表
+        // 且未吊销的既有校验决定，不为此候选开任何校验后门（属于其它 Team 或已被吊销的 Rust 证书不会被误复用）。
+        if SideSignerService.shared.getSessionFileURL() != nil {
+            do {
+                let rustExport = try await SideSignerService.shared.exportCertificateConfig()
+                if let rustData = Data(base64Encoded: rustExport.certBase64),
+                   rustData.count >= 500 && rustData.first == 0x30,
+                   let sha1 = GnoixContainerManager.getP12CertificateInfo(p12Data: rustData, password: rustExport.password).certSHA1, !sha1.isEmpty {
+                    candidates.append((source: "Rust 后端桥接", p12Data: rustData, password: rustExport.password, sha1: sha1.lowercased()))
+                }
+            } catch {
+                NSLog("[AppleAuthService] ℹ️ 云端预检：Rust 后端证书桥接不可用 (%@)，已跳过该候选", error.localizedDescription)
+            }
+        }
+        
+        // 2. 拉选定 Team 的云端证书列表（fetchCloudCertificates 内部已走 resolveTeam 按选定 Team 查询）
+        let cloudCerts: [CloudCertItem]
+        do {
+            cloudCerts = try await fetchCloudCertificates(anisetteServerURL: anisetteServerURL)
+        } catch {
+            NSLog("[AppleAuthService] ⚠️ 云端预检拉取证书列表失败 (%@)，跳过预检、照原流程继续", error.localizedDescription)
+            return nil
+        }
+        let now = Date()
+        let activeCerts = cloudCerts.filter { !$0.isRevoked && ($0.expirationDate ?? .distantFuture) > now }
+        
+        // 3. 命中：复用本地副本（写回口径与新证申请成功后的持久化完全一致）
+        if let matched = candidates.first(where: { candidate in activeCerts.contains(where: { $0.sha1?.lowercased() == candidate.sha1 }) }) {
+            let tempDir = FileManager.default.temporaryDirectory
+            let p12URL = tempDir.appendingPathComponent("ALTCertificate.p12")
+            try matched.p12Data.write(to: p12URL, options: .atomic)
+            // 覆写主存储前先把旧证书转存 .prev 备份槽（证书专题第 2 步安全网）
+            GnoixContainerManager.backupCurrentCertificateToPrevSlot()
+            UserDefaults.standard.set(matched.p12Data, forKey: "LCCertificateData")
+            UserDefaults.standard.set(matched.password, forKey: "LCCertificatePassword")
+            // 同步刷新 Keychain 密码与 P12 镜像，防止 Keychain 旧密码与新复用 P12 失步导致自愈误判
+            GnoixContainerManager.syncJITLessCertificatePasswordToKeychain(matched.password)
+            GnoixContainerManager.updateJITLessCertificateKeychainMirror(p12Data: matched.p12Data)
+            if let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
+                let passTxtURL = docs.appendingPathComponent("pass.txt")
+                try? matched.password.data(using: .utf8)?.write(to: passTxtURL)
+            }
+            UserDefaults.standard.synchronize()
+            NSLog("[AppleAuthService] ♻️ 云端预检命中已有证书 (SHA1: %@，来源: %@)，复用本地副本，未新申请", matched.sha1, matched.source)
+            return (p12Data: matched.p12Data, password: matched.password, p12URL: p12URL)
+        }
+        
+        // 4. 未命中但云端已有活跃证书：本地无钥匙，停下来让用户决策，绝不静默新申请
+        if !activeCerts.isEmpty {
+            let nearestExpiration = activeCerts.compactMap { $0.expirationDate }.filter { $0 > Date() }.min() ?? activeCerts.compactMap { $0.expirationDate }.max()
+            let nearestText = nearestExpiration.map { exp -> String in
+                let f = DateFormatter()
+                f.locale = Locale(identifier: "zh_CN")
+                f.dateFormat = "yyyy-MM-dd"
+                return f.string(from: exp)
+            }
+            NSLog("[AppleAuthService] ⛔ 云端预检拦截：选定 Team 下已有 %d 张活跃证书，本地 %d 份 P12 副本均无法匹配，已停止自动申请", activeCerts.count, candidates.count)
+            // 旁路记录（证书专题第 2 步）：供前台交互入口按时间窗识别本次拦截并弹出决策页
+            lastCloudCertReuseBlock = (count: activeCerts.count, nearestExpiration: nearestText, recordedAt: Date())
+            throw AuthError.cloudCertificatesExistNoLocalKey(count: activeCerts.count, nearestExpiration: nearestText)
+        }
+        
+        // 5. 云端无任何活跃证书：首次申请的正常路径
+        return nil
+    }
+    
     // MARK: - 生成并导出免 JIT 专用 PKCS#12 开发证书与私钥 (解决自建 HTTP Anisette 无法走 Rust WebSocket 导致的问题)
     
     public func fetchOrCreateDevelopmentCertificateP12(
@@ -2184,27 +2687,42 @@ public final class AppleAuthService {
         forceRefresh: Bool = false,
         retryOnExpired: Bool = true
     ) async throws -> (p12Data: Data, password: String, p12URL: URL) {
-        // 1. 若本地沙盒已持久化有合规的免 JIT 证书，且未要求强制刷新，优先检查是否匹配宿主再复用
+        // 0. 取证前先自愈主存储（证书专题第 4 步）：UD 被清但 Keychain 镜像还在时先恢复当前证，
+        // 避免下方缓存段误判未命中、白白走预检 / 新申请。UD 权威方向见 CM 的 ensureMainCertificateStoreHealed。
+        GnoixContainerManager.ensureMainCertificateStoreHealed()
+        
+        // 1. 若本地沙盒已持久化有合规的免 JIT 证书，且未要求强制刷新，优先校验后秒级复用。
+        // 校验判据（证书专题第 1 步）：与「预期 Team」比对——预期 = 当前账号记忆的签名 Team，
+        // 取不到记忆时用上次实际使用的 Team 槽；两者都取不到视为无预期、接受缓存（存量快路径不变）。
+        // 不再与宿主 Team 比对：宿主由哪个 Team 签名与本证书归属是两回事，误判会平白烧掉一张证书。
         if !forceRefresh,
            let cached = UserDefaults.standard.data(forKey: "LCCertificateData"),
            cached.count >= 500 && cached.first == 0x30 {
-            let (hostTeamId, _, _) = GnoixContainerManager.getHostProvisioningProfileInfo()
-            let (cachedTeamId, _, _) = GnoixContainerManager.getP12CertificateInfo(p12Data: cached, password: UserDefaults.standard.string(forKey: "LCCertificatePassword") ?? password)
+            let cachedPass = UserDefaults.standard.string(forKey: "LCCertificatePassword") ?? password
+            let (cachedTeamId, _, _) = GnoixContainerManager.getP12CertificateInfo(p12Data: cached, password: cachedPass)
             
-            let isTeamMatch = (hostTeamId != nil && cachedTeamId != nil && !hostTeamId!.isEmpty && !cachedTeamId!.isEmpty && hostTeamId == cachedTeamId)
-            
-            if isTeamMatch {
-                let cachedPass = UserDefaults.standard.string(forKey: "LCCertificatePassword") ?? password
-                let tempDir = FileManager.default.temporaryDirectory
-                let p12URL = tempDir.appendingPathComponent("ALTCertificate.p12")
-                try? cached.write(to: p12URL, options: .atomic)
-                NSLog("[AppleAuthService] 💡 检测到本地已缓存有效免 JIT 证书 (证书 Team ID: %@, 宿主 Team ID: %@)，秒级复用 (大小: %d 字节)", cachedTeamId ?? "未知", hostTeamId ?? "未知", cached.count)
-                return (p12Data: cached, password: cachedPass, p12URL: p12URL)
+            if cachedTeamId == nil {
+                // 解包/解析失败（多半是密码口径不一致或数据损坏）与 Team 不匹配必须分流：
+                // 这是本地数据问题，只记日志并继续走下方预检流程，绝不因此删证或判 mismatch。
+                NSLog("[AppleAuthService] ⚠️ 缓存免 JIT 证书无法解析出 Team ID（密码口径或数据问题），保留缓存并继续走云端预检流程")
             } else {
-                NSLog("[AppleAuthService] ⚠️ 缓存的免 JIT 证书 Team ID (%@) 与当前宿主 (%@) 不匹配，自动作废旧缓存...", cachedTeamId ?? "未知", hostTeamId ?? "未知")
-                UserDefaults.standard.removeObject(forKey: "LCCertificateData")
-                UserDefaults.standard.removeObject(forKey: "LCCertificatePassword")
-                UserDefaults.standard.synchronize()
+                let expectedTeamId = rememberedTeamID() ?? lastUsedTeamID()
+                let isTeamMatch = (expectedTeamId == nil || expectedTeamId!.isEmpty || expectedTeamId == cachedTeamId)
+                
+                if !isTeamMatch {
+                    // 与预期 Team 不符只视为未命中：缓存可能属于用户另一个 Team 的钥匙，原样保留，
+                    // 待新证申请成功后由写回自然覆盖；绝不在申请前先删（申请失败旧证就回不来了）。
+                    NSLog("[AppleAuthService] ⚠️ 缓存免 JIT 证书 Team ID (%@) 与预期签名 Team (%@) 不符，保留缓存并继续走云端预检流程", cachedTeamId ?? "未知", expectedTeamId ?? "未知")
+                } else if let expDate = ZSignBridge.getCertExpirationDate(fromP12Data: cached, password: cachedPass), expDate < Date() {
+                    // 已过期同样只视为未命中：保留缓存往下走，由预检/新申请流程处理。
+                    NSLog("[AppleAuthService] ⚠️ 缓存免 JIT 证书已过期（%@），保留缓存并继续走云端预检流程", expDate.description)
+                } else {
+                    let tempDir = FileManager.default.temporaryDirectory
+                    let p12URL = tempDir.appendingPathComponent("ALTCertificate.p12")
+                    try? cached.write(to: p12URL, options: .atomic)
+                    NSLog("[AppleAuthService] 💡 检测到本地已缓存有效免 JIT 证书 (证书 Team ID: %@)，秒级复用 (大小: %d 字节)", cachedTeamId ?? "未知", cached.count)
+                    return (p12Data: cached, password: cachedPass, p12URL: p12URL)
+                }
             }
         }
         
@@ -2231,15 +2749,14 @@ public final class AppleAuthService {
                 }
             }
             
-            guard let team = teams.first else {
+            guard let team = resolveTeam(from: teams) else {
                 throw AuthError.noActiveTeams
             }
             
-            let realTeamID = team.identifier.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !realTeamID.isEmpty {
-                SecureStore.set(realTeamID, for: "gnoix_apple_team_id")
-                SecureStore.removeValue(for: "wftv_apple_team_id")
-                UserDefaults.standard.set(realTeamID, forKey: "gnoix_apple_team_id")
+            // 申请前云端预检：本地任一 P12 副本若能与选定 Team 的云端证书按 SHA1 对上，直接复用、绝不新申请；
+            // 云端已有活跃证书而本地无钥匙时，预检会抛专用错误停下来让用户决策（详见函数注释）。
+            if let reused = try await precheckCloudCertificateReuse(defaultPassword: password, anisetteServerURL: anisetteServerURL) {
+                return reused
             }
             
             // 向苹果官方请求签署全新开发证书
@@ -2283,9 +2800,12 @@ public final class AppleAuthService {
             let p12URL = tempDir.appendingPathComponent("ALTCertificate.p12")
             try p12Data.write(to: p12URL, options: .atomic)
             
-            // 同步写入持久化存储供沙盒容器随时使用
+            // 同步写入持久化存储供沙盒容器随时使用（覆写前先把旧证书转存 .prev 备份槽，证书专题第 2 步安全网）
+            GnoixContainerManager.backupCurrentCertificateToPrevSlot()
             UserDefaults.standard.set(p12Data, forKey: "LCCertificateData")
             UserDefaults.standard.set(password, forKey: "LCCertificatePassword")
+            // 证书专题第 4 步：同步刷新 Keychain 镜像，保持跨域副本与主存储一致（静默失败）
+            GnoixContainerManager.updateJITLessCertificateKeychainMirror(p12Data: p12Data)
             if let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
                 let passTxtURL = docs.appendingPathComponent("pass.txt")
                 try? password.data(using: .utf8)?.write(to: passTxtURL)
