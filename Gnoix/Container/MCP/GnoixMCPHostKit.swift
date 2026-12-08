@@ -247,8 +247,9 @@ public final class GnoixMCPHostKit {
             let size = CGSize(width: floor(image.size.width * ratio), height: floor(image.size.height * ratio))
             let format = UIGraphicsImageRendererFormat.default()
             format.scale = image.scale
+            let base = image                      // 先取一份，避免在闭包里读写同一个变量
             image = UIGraphicsImageRenderer(size: size, format: format).image { _ in
-                image.draw(in: CGRect(origin: .zero, size: size))
+                base.draw(in: CGRect(origin: .zero, size: size))
             }
         }
         let dir = GnoixGuestClient.sharedDocumentsURL.appendingPathComponent("GnoixRemoteControl", isDirectory: true)
