@@ -17,6 +17,10 @@
 		C9B100062F80000100A1B2C3 /* main.m in Sources */ = {isa = PBXBuildFile; fileRef = C9B100022F80000100A1B2C3 /* main.m */; };
 		FA11E0002F80000100A1B2C3 /* GnoixGuestSidecar.m in Sources */ = {isa = PBXBuildFile; fileRef = FA11E0012F80000100A1B2C3 /* GnoixGuestSidecar.m */; };
 		C9B100072F80000100A1B2C3 /* LiveContainerShared.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = C9B100052F80000100A1B2C3 /* LiveContainerShared.framework */; };
+		FA11E1112F80000100A1B2C3 /* UIKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = FA11E1012F80000100A1B2C3 /* UIKit.framework */; };
+		FA11E1122F80000100A1B2C3 /* CoreGraphics.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = FA11E1022F80000100A1B2C3 /* CoreGraphics.framework */; };
+		FA11E1132F80000100A1B2C3 /* Vision.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = FA11E1032F80000100A1B2C3 /* Vision.framework */; };
+		FA11E1142F80000100A1B2C3 /* Foundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = FA11E1042F80000100A1B2C3 /* Foundation.framework */; };
 		C9B100142F80000100A1B2C3 /* LiveProcess.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = C9B100012F80000100A1B2C3 /* LiveProcess.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		D9C200022F90000100B2C3D4 /* GnoixHostMain.m in Sources */ = {isa = PBXBuildFile; fileRef = D9C200032F90000100B2C3D4 /* GnoixHostMain.m */; };
 		D9C200042F90000100B2C3D4 /* GnoixHostUI.h in Headers */ = {isa = PBXBuildFile; fileRef = D9C200052F90000100B2C3D4 /* GnoixHostUI.h */; settings = {ATTRIBUTES = (Public, ); }; };
@@ -133,6 +137,10 @@
 		4F03D960D58347A7231E67B4 /* Pods-GnoixPluginKit.debug.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = "Pods-GnoixPluginKit.debug.xcconfig"; path = "Target Support Files/Pods-GnoixPluginKit/Pods-GnoixPluginKit.debug.xcconfig"; sourceTree = "<group>"; };
 		638701013F0225946D70722E /* Pods-AppStorePlugin.release.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = "Pods-AppStorePlugin.release.xcconfig"; path = "Target Support Files/Pods-AppStorePlugin/Pods-AppStorePlugin.release.xcconfig"; sourceTree = "<group>"; };
 		86B7D4C16564E262A34D4681 /* Security.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Security.framework; path = System/Library/Frameworks/Security.framework; sourceTree = SDKROOT; };
+		FA11E1012F80000100A1B2C3 /* UIKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = UIKit.framework; path = System/Library/Frameworks/UIKit.framework; sourceTree = SDKROOT; };
+		FA11E1022F80000100A1B2C3 /* CoreGraphics.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CoreGraphics.framework; path = System/Library/Frameworks/CoreGraphics.framework; sourceTree = SDKROOT; };
+		FA11E1032F80000100A1B2C3 /* Vision.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Vision.framework; path = System/Library/Frameworks/Vision.framework; sourceTree = SDKROOT; };
+		FA11E1042F80000100A1B2C3 /* Foundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Foundation.framework; path = System/Library/Frameworks/Foundation.framework; sourceTree = SDKROOT; };
 		AF0B1B5044105237605475D2 /* Foundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Foundation.framework; path = Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.0.sdk/System/Library/Frameworks/Foundation.framework; sourceTree = DEVELOPER_DIR; };
 		B1A000000000000000000002 /* GnoixPluginKit.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = GnoixPluginKit.framework; sourceTree = BUILT_PRODUCTS_DIR; };
 		B34385777564B431A467CEC1 /* Pods-AppStorePlugin.debug.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = "Pods-AppStorePlugin.debug.xcconfig"; path = "Target Support Files/Pods-AppStorePlugin/Pods-AppStorePlugin.debug.xcconfig"; sourceTree = "<group>"; };
@@ -274,6 +282,10 @@
 			buildActionMask = 2147483647;
 			files = (
 				C9B100072F80000100A1B2C3 /* LiveContainerShared.framework in Frameworks */,
+				FA11E1112F80000100A1B2C3 /* UIKit.framework in Frameworks */,
+				FA11E1122F80000100A1B2C3 /* CoreGraphics.framework in Frameworks */,
+				FA11E1132F80000100A1B2C3 /* Vision.framework in Frameworks */,
+				FA11E1142F80000100A1B2C3 /* Foundation.framework in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
