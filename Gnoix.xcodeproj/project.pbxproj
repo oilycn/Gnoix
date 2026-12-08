@@ -15,7 +15,7 @@
 		B1A000000000000000000013 /* GnoixPluginKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = B1A000000000000000000002 /* GnoixPluginKit.framework */; };
 		B1A000000000000000000014 /* GnoixPluginKit.framework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = B1A000000000000000000002 /* GnoixPluginKit.framework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		C9B100062F80000100A1B2C3 /* main.m in Sources */ = {isa = PBXBuildFile; fileRef = C9B100022F80000100A1B2C3 /* main.m */; };
-		C9B100202F80000100A1B2C3 /* GnoixGuestSidecar.m in Sources */ = {isa = PBXBuildFile; fileRef = C9B100212F80000100A1B2C3 /* GnoixGuestSidecar.m */; };
+		FA11E0002F80000100A1B2C3 /* GnoixGuestSidecar.m in Sources */ = {isa = PBXBuildFile; fileRef = FA11E0012F80000100A1B2C3 /* GnoixGuestSidecar.m */; };
 		C9B100072F80000100A1B2C3 /* LiveContainerShared.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = C9B100052F80000100A1B2C3 /* LiveContainerShared.framework */; };
 		C9B100142F80000100A1B2C3 /* LiveProcess.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = C9B100012F80000100A1B2C3 /* LiveProcess.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		D9C200022F90000100B2C3D4 /* GnoixHostMain.m in Sources */ = {isa = PBXBuildFile; fileRef = D9C200032F90000100B2C3D4 /* GnoixHostMain.m */; };
@@ -140,7 +140,7 @@
 		C495C9F4B87F4E8C86D05393 /* Pods_Gnoix.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = Pods_Gnoix.framework; sourceTree = BUILT_PRODUCTS_DIR; };
 		C9B100012F80000100A1B2C3 /* LiveProcess.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = LiveProcess.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		C9B100022F80000100A1B2C3 /* main.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = main.m; sourceTree = "<group>"; };
-		C9B100212F80000100A1B2C3 /* GnoixGuestSidecar.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = GnoixGuestSidecar.m; sourceTree = "<group>"; };
+		FA11E0012F80000100A1B2C3 /* GnoixGuestSidecar.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = GnoixGuestSidecar.m; sourceTree = "<group>"; };
 		C9B100032F80000100A1B2C3 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		C9B100042F80000100A1B2C3 /* LiveProcess.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = LiveProcess.entitlements; sourceTree = "<group>"; };
 		C9B100052F80000100A1B2C3 /* LiveContainerShared.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = LiveContainerShared.framework; path = Frameworks/LiveContainerShared.framework; sourceTree = "<group>"; };
@@ -370,7 +370,7 @@
 			isa = PBXGroup;
 			children = (
 				C9B100022F80000100A1B2C3 /* main.m */,
-				C9B100212F80000100A1B2C3 /* GnoixGuestSidecar.m */,
+				FA11E0012F80000100A1B2C3 /* GnoixGuestSidecar.m */,
 				C9B100032F80000100A1B2C3 /* Info.plist */,
 				C9B100042F80000100A1B2C3 /* LiveProcess.entitlements */,
 			);
@@ -895,7 +895,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				C9B100062F80000100A1B2C3 /* main.m in Sources */,
-				C9B100202F80000100A1B2C3 /* GnoixGuestSidecar.m in Sources */,
+				FA11E0002F80000100A1B2C3 /* GnoixGuestSidecar.m in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
