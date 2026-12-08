@@ -194,187 +194,7 @@ public final class GnoixMCPServer: ObservableObject {
                     case .cancelled:
                         self.isRunning = false
                         NSLog("[GnoixMCP] 🛑 MCP 服务已停止")
-                    // MARK: - 客态实时控制（guest sidecar，127.0.0.1:8850）
-            // 宿主只能看到自己的窗口层级，看不到客态里真正渲染的东西（UIKit / SwiftUI / WebKit / Flutter）。
-            // 这些工具把“客态看到的、点得到的”暴露出来，配合截图与 OCR 就能无人值守地验证任意 IPA。
-            case "guest_info":
-                output = jsonText(try await GnoixGuestClient.shared.info())
-
-            case "guest_tree":
-                let tree = try await GnoixGuestClient.shared.tree()
-                output = jsonText(tree)
-
-            case "guest_activate":
-                output = jsonText(try await GnoixGuestClient.shared.activate(guestSpec(from: arguments)))
-
-            case "guest_tap":
-                guard let x = arguments["x"] as? Double, let y = arguments["y"] as? Double else {
-                    throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "缺少 x / y"])
-                }
-                output = jsonText(try await GnoixGuestClient.shared.tap(x: x, y: y))
-
-            case "guest_taps":
-                let steps = (arguments["steps"] as? [[String: Any]]) ?? []
-                guard !steps.isEmpty else {
-                    throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "steps 为空"])
-                }
-                let detect = arguments["detect_change"] as? Bool ?? true
-                output = jsonText(try await GnoixGuestClient.shared.taps(steps: steps, detectChange: detect))
-
-            case "guest_text":
-                guard let text = arguments["text"] as? String else {
-                    throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "缺少 text"])
-                }
-                let replace = arguments["replace"] as? Bool ?? false
-                output = jsonText(try await GnoixGuestClient.shared.text(text, replace: replace))
-
-            case "guest_screenshot":
-                let maxWidth = arguments["max_width"] as? Int ?? 600
-                let quality = arguments["quality"] as? Int ?? 70
-                let url = try await GnoixGuestClient.shared.saveScreenshot(maxWidth: maxWidth, quality: quality)
-                let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0
-                output = "截图已保存: \(url.path)\n大小: \(size ?? 0) 字节, 宽度 \(maxWidth) px"
-
-            case "guest_ocr":
-                output = jsonText(try await GnoixGuestClient.shared.ocr())
-
-            case "guest_ocr_history":
-                let limit = arguments["limit"] as? Int ?? 20
-                output = jsonText(try await GnoixGuestClient.shared.ocrHistory(limit: limit))
-
-            case "guest_inspect":
-                let index = arguments["index"] as? Int ?? -1
-                guard index >= 0 else {
-                    throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "缺少 index"])
-                }
-                output = jsonText(try await GnoixGuestClient.shared.inspect(index: index))
-
-            // MARK: - 宿主侧能力（窗口 / 安装 / 截图 / 宿主 UI / 运维）
-            case "windows":
-                output = jsonText(GnoixMCPHostKit.shared.windows())
-
-            case "window_action":
-                guard let winId = (arguments["id"] as? String) ?? (arguments["bundle_id"] as? String),
-                      let action = arguments["action"] as? String else {
-                    throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "需要 id（或 bundle_id）与 action"])
-                }
-                output = jsonText(try GnoixMCPHostKit.shared.windowAction(winId, action: action,
-                                                                         value: arguments["value"] as? Double))
-
-            case "app_detail":
-                guard let appId = arguments["app_id"] as? String else {
-                    throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "缺少 app_id"])
-                }
-                guard let app = GnoixMCPHostKit.shared.findApp(appId) else {
-                    throw NSError(domain: "GnoixMCP", code: 404, userInfo: [NSLocalizedDescriptionKey: "应用不存在: \(appId)"])
-                }
-                output = jsonText(GnoixMCPHostKit.shared.appDetail(app))
-
-            case "app_config":
-                guard let appId = arguments["app_id"] as? String else {
-                    throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "缺少 app_id"])
-                }
-                output = jsonText(try GnoixMCPHostKit.shared.updateAppConfig(appId, arguments: arguments))
-
-            case "install_ipa":
-                if let base64 = arguments["ipa_base64"] as? String, let data = Data(base64Encoded: base64) {
-                    let name = arguments["file_name"] as? String ?? "upload.ipa"
-                    let temp = FileManager.default.temporaryDirectory.appendingPathComponent(name)
-                    try? FileManager.default.removeItem(at: temp)
-                    try data.write(to: temp)
-                    output = jsonText(await GnoixMCPHostKit.shared.installIPA(fileURL: temp))
-                    try? FileManager.default.removeItem(at: temp)
-                } else if let path = arguments["ipa_path"] as? String {
-                    output = jsonText(await GnoixMCPHostKit.shared.installIPA(fileURL: URL(fileURLWithPath: path)))
-                } else {
-                    throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "需要 ipa_base64（+ file_name）或设备上的 ipa_path"])
-                }
-
-            case "install_from_url":
-                guard let url = arguments["url"] as? String else {
-                    throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "缺少 url"])
-                }
-                output = jsonText(GnoixMCPHostKit.shared.installFromURL(url))
-
-            case "job_status":
-                guard let jobId = arguments["job_id"] as? String else {
-                    throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "缺少 job_id"])
-                }
-                output = jsonText(GnoixMCPHostKit.shared.job(jobId))
-
-            case "uninstall_app":
-                guard let appId = arguments["app_id"] as? String else {
-                    throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "缺少 app_id"])
-                }
-                output = jsonText(try GnoixMCPHostKit.shared.uninstall(appId,
-                                                                      keepData: arguments["keep_data"] as? Bool ?? false))
-
-            case "screenshot":
-                let shot = try GnoixMCPHostKit.shared.captureWindow(arguments["window_id"] as? String,
-                                                                    maxWidth: CGFloat(arguments["max_width"] as? Int ?? 600))
-                output = "截图已保存: \(shot.path)"
-
-            case "ui_tree":
-                output = jsonText(GnoixMCPHostKit.shared.uiTree())
-
-            case "ui_activate":
-                output = jsonText(GnoixMCPHostKit.shared.uiActivate(guestSpec(from: arguments)))
-
-            case "ui_tap":
-                guard let x = arguments["x"] as? Double, let y = arguments["y"] as? Double else {
-                    throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "缺少 x / y"])
-                }
-                output = jsonText(GnoixMCPHostKit.shared.uiTap(x: x, y: y))
-
-            case "ui_text":
-                guard let text = arguments["text"] as? String else {
-                    throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "缺少 text"])
-                }
-                output = jsonText(GnoixMCPHostKit.shared.uiText(text, replace: arguments["replace"] as? Bool ?? false))
-
-            case "ui_taps":
-                let steps = (arguments["steps"] as? [[String: Any]]) ?? []
-                guard !steps.isEmpty else {
-                    throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "steps 为空"])
-                }
-                var results: [[String: Any]] = []
-                for step in steps {
-                    var item: [String: Any]
-                    if let x = step["x"] as? Double, let y = step["y"] as? Double {
-                        item = GnoixMCPHostKit.shared.uiTap(x: x, y: y)
-                    } else {
-                        item = GnoixMCPHostKit.shared.uiActivate(step)
-                    }
-                    results.append(item)
-                    let delay = step["delayMs"] as? Int ?? 400
-                    if delay > 0 { try? await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000) }
-                }
-                output = jsonText(["count": results.count, "steps": results])
-
-            case "log_push":
-                guard let message = arguments["message"] as? String else {
-                    throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "缺少 message"])
-                }
-                SystemLogManager.shared.log(message, level: .info, tag: arguments["tag"] as? String ?? "MCP")
-                output = "已写入宿主日志: \(message)"
-
-            case "keepalive":
-                guard let winId = (arguments["id"] as? String) ?? (arguments["bundle_id"] as? String) else {
-                    throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "需要 id（或 bundle_id）"])
-                }
-                output = jsonText(try GnoixMCPHostKit.shared.setKeepAlive(winId,
-                                                                          enabled: arguments["enabled"] as? Bool ?? true))
-
-            case "logs":
-                output = GnoixMCPHostKit.shared.logText(limit: arguments["limit"] as? Int ?? 200)
-
-            case "tweak_sign":
-                guard let appId = arguments["app_id"] as? String else {
-                    throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "缺少 app_id"])
-                }
-                output = jsonText(try GnoixMCPHostKit.shared.signTweaks(appId))
-
-            default:
+                    default:
                         break
                     }
                 }
@@ -1082,6 +902,186 @@ public final class GnoixMCPServer: ObservableObject {
                 GnoixMultitaskManager.shared.terminateAllSessions()
                 output = "已关闭全部多任务客态进程"
                 
+            // MARK: - 客态实时控制（guest sidecar，127.0.0.1:8850）
+            // 宿主只能看到自己的窗口层级，看不到客态里真正渲染的东西（UIKit / SwiftUI / WebKit / Flutter）。
+            // 这些工具把“客态看到的、点得到的”暴露出来，配合截图与 OCR 就能无人值守地验证任意 IPA。
+            case "guest_info":
+                output = jsonText(try await GnoixGuestClient.shared.info())
+
+            case "guest_tree":
+                let tree = try await GnoixGuestClient.shared.tree()
+                output = jsonText(tree)
+
+            case "guest_activate":
+                output = jsonText(try await GnoixGuestClient.shared.activate(guestSpec(from: arguments)))
+
+            case "guest_tap":
+                guard let x = arguments["x"] as? Double, let y = arguments["y"] as? Double else {
+                    throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "缺少 x / y"])
+                }
+                output = jsonText(try await GnoixGuestClient.shared.tap(x: x, y: y))
+
+            case "guest_taps":
+                let steps = (arguments["steps"] as? [[String: Any]]) ?? []
+                guard !steps.isEmpty else {
+                    throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "steps 为空"])
+                }
+                let detect = arguments["detect_change"] as? Bool ?? true
+                output = jsonText(try await GnoixGuestClient.shared.taps(steps: steps, detectChange: detect))
+
+            case "guest_text":
+                guard let text = arguments["text"] as? String else {
+                    throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "缺少 text"])
+                }
+                let replace = arguments["replace"] as? Bool ?? false
+                output = jsonText(try await GnoixGuestClient.shared.text(text, replace: replace))
+
+            case "guest_screenshot":
+                let maxWidth = arguments["max_width"] as? Int ?? 600
+                let quality = arguments["quality"] as? Int ?? 70
+                let url = try await GnoixGuestClient.shared.saveScreenshot(maxWidth: maxWidth, quality: quality)
+                let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0
+                output = "截图已保存: \(url.path)\n大小: \(size ?? 0) 字节, 宽度 \(maxWidth) px"
+
+            case "guest_ocr":
+                output = jsonText(try await GnoixGuestClient.shared.ocr())
+
+            case "guest_ocr_history":
+                let limit = arguments["limit"] as? Int ?? 20
+                output = jsonText(try await GnoixGuestClient.shared.ocrHistory(limit: limit))
+
+            case "guest_inspect":
+                let index = arguments["index"] as? Int ?? -1
+                guard index >= 0 else {
+                    throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "缺少 index"])
+                }
+                output = jsonText(try await GnoixGuestClient.shared.inspect(index: index))
+
+            // MARK: - 宿主侧能力（窗口 / 安装 / 截图 / 宿主 UI / 运维）
+            case "windows":
+                output = jsonText(GnoixMCPHostKit.shared.windows())
+
+            case "window_action":
+                guard let winId = (arguments["id"] as? String) ?? (arguments["bundle_id"] as? String),
+                      let action = arguments["action"] as? String else {
+                    throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "需要 id（或 bundle_id）与 action"])
+                }
+                output = jsonText(try GnoixMCPHostKit.shared.windowAction(winId, action: action,
+                                                                         value: arguments["value"] as? Double))
+
+            case "app_detail":
+                guard let appId = arguments["app_id"] as? String else {
+                    throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "缺少 app_id"])
+                }
+                guard let app = GnoixMCPHostKit.shared.findApp(appId) else {
+                    throw NSError(domain: "GnoixMCP", code: 404, userInfo: [NSLocalizedDescriptionKey: "应用不存在: \(appId)"])
+                }
+                output = jsonText(GnoixMCPHostKit.shared.appDetail(app))
+
+            case "app_config":
+                guard let appId = arguments["app_id"] as? String else {
+                    throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "缺少 app_id"])
+                }
+                output = jsonText(try GnoixMCPHostKit.shared.updateAppConfig(appId, arguments: arguments))
+
+            case "install_ipa":
+                if let base64 = arguments["ipa_base64"] as? String, let data = Data(base64Encoded: base64) {
+                    let name = arguments["file_name"] as? String ?? "upload.ipa"
+                    let temp = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+                    try? FileManager.default.removeItem(at: temp)
+                    try data.write(to: temp)
+                    output = jsonText(await GnoixMCPHostKit.shared.installIPA(fileURL: temp))
+                    try? FileManager.default.removeItem(at: temp)
+                } else if let path = arguments["ipa_path"] as? String {
+                    output = jsonText(await GnoixMCPHostKit.shared.installIPA(fileURL: URL(fileURLWithPath: path)))
+                } else {
+                    throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "需要 ipa_base64（+ file_name）或设备上的 ipa_path"])
+                }
+
+            case "install_from_url":
+                guard let url = arguments["url"] as? String else {
+                    throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "缺少 url"])
+                }
+                output = jsonText(GnoixMCPHostKit.shared.installFromURL(url))
+
+            case "job_status":
+                guard let jobId = arguments["job_id"] as? String else {
+                    throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "缺少 job_id"])
+                }
+                output = jsonText(GnoixMCPHostKit.shared.job(jobId))
+
+            case "uninstall_app":
+                guard let appId = arguments["app_id"] as? String else {
+                    throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "缺少 app_id"])
+                }
+                output = jsonText(try GnoixMCPHostKit.shared.uninstall(appId,
+                                                                      keepData: arguments["keep_data"] as? Bool ?? false))
+
+            case "screenshot":
+                let shot = try GnoixMCPHostKit.shared.captureWindow(arguments["window_id"] as? String,
+                                                                    maxWidth: CGFloat(arguments["max_width"] as? Int ?? 600))
+                output = "截图已保存: \(shot.path)"
+
+            case "ui_tree":
+                output = jsonText(GnoixMCPHostKit.shared.uiTree())
+
+            case "ui_activate":
+                output = jsonText(GnoixMCPHostKit.shared.uiActivate(guestSpec(from: arguments)))
+
+            case "ui_tap":
+                guard let x = arguments["x"] as? Double, let y = arguments["y"] as? Double else {
+                    throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "缺少 x / y"])
+                }
+                output = jsonText(GnoixMCPHostKit.shared.uiTap(x: x, y: y))
+
+            case "ui_text":
+                guard let text = arguments["text"] as? String else {
+                    throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "缺少 text"])
+                }
+                output = jsonText(GnoixMCPHostKit.shared.uiText(text, replace: arguments["replace"] as? Bool ?? false))
+
+            case "ui_taps":
+                let steps = (arguments["steps"] as? [[String: Any]]) ?? []
+                guard !steps.isEmpty else {
+                    throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "steps 为空"])
+                }
+                var results: [[String: Any]] = []
+                for step in steps {
+                    var item: [String: Any]
+                    if let x = step["x"] as? Double, let y = step["y"] as? Double {
+                        item = GnoixMCPHostKit.shared.uiTap(x: x, y: y)
+                    } else {
+                        item = GnoixMCPHostKit.shared.uiActivate(step)
+                    }
+                    results.append(item)
+                    let delay = step["delayMs"] as? Int ?? 400
+                    if delay > 0 { try? await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000) }
+                }
+                output = jsonText(["count": results.count, "steps": results])
+
+            case "log_push":
+                guard let message = arguments["message"] as? String else {
+                    throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "缺少 message"])
+                }
+                SystemLogManager.shared.log(message, level: .info, tag: arguments["tag"] as? String ?? "MCP")
+                output = "已写入宿主日志: \(message)"
+
+            case "keepalive":
+                guard let winId = (arguments["id"] as? String) ?? (arguments["bundle_id"] as? String) else {
+                    throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "需要 id（或 bundle_id）"])
+                }
+                output = jsonText(try GnoixMCPHostKit.shared.setKeepAlive(winId,
+                                                                          enabled: arguments["enabled"] as? Bool ?? true))
+
+            case "logs":
+                output = GnoixMCPHostKit.shared.logText(limit: arguments["limit"] as? Int ?? 200)
+
+            case "tweak_sign":
+                guard let appId = arguments["app_id"] as? String else {
+                    throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "缺少 app_id"])
+                }
+                output = jsonText(try GnoixMCPHostKit.shared.signTweaks(appId))
+
             default:
                 throw NSError(domain: "GnoixMCP", code: 404, userInfo: [NSLocalizedDescriptionKey: "未实现的调试工具: \(toolName)"])
             }
