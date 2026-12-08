@@ -194,7 +194,62 @@ public final class GnoixMCPServer: ObservableObject {
                     case .cancelled:
                         self.isRunning = false
                         NSLog("[GnoixMCP] 🛑 MCP 服务已停止")
-                    default:
+                    // MARK: - 客态实时控制（guest sidecar，127.0.0.1:8850）
+            // 宿主只能看到自己的窗口层级，看不到客态里真正渲染的东西（UIKit / SwiftUI / WebKit / Flutter）。
+            // 这些工具把“客态看到的、点得到的”暴露出来，配合截图与 OCR 就能无人值守地验证任意 IPA。
+            case "guest_info":
+                output = jsonText(try await GnoixGuestClient.shared.info())
+
+            case "guest_tree":
+                let tree = try await GnoixGuestClient.shared.tree()
+                output = jsonText(tree)
+
+            case "guest_activate":
+                output = jsonText(try await GnoixGuestClient.shared.activate(guestSpec(from: arguments)))
+
+            case "guest_tap":
+                guard let x = arguments["x"] as? Double, let y = arguments["y"] as? Double else {
+                    throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "缺少 x / y"])
+                }
+                output = jsonText(try await GnoixGuestClient.shared.tap(x: x, y: y))
+
+            case "guest_taps":
+                let steps = (arguments["steps"] as? [[String: Any]]) ?? []
+                guard !steps.isEmpty else {
+                    throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "steps 为空"])
+                }
+                let detect = arguments["detect_change"] as? Bool ?? true
+                output = jsonText(try await GnoixGuestClient.shared.taps(steps: steps, detectChange: detect))
+
+            case "guest_text":
+                guard let text = arguments["text"] as? String else {
+                    throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "缺少 text"])
+                }
+                let replace = arguments["replace"] as? Bool ?? false
+                output = jsonText(try await GnoixGuestClient.shared.text(text, replace: replace))
+
+            case "guest_screenshot":
+                let maxWidth = arguments["max_width"] as? Int ?? 600
+                let quality = arguments["quality"] as? Int ?? 70
+                let url = try await GnoixGuestClient.shared.saveScreenshot(maxWidth: maxWidth, quality: quality)
+                let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0
+                output = "截图已保存: \(url.path)\n大小: \(size ?? 0) 字节, 宽度 \(maxWidth) px"
+
+            case "guest_ocr":
+                output = jsonText(try await GnoixGuestClient.shared.ocr())
+
+            case "guest_ocr_history":
+                let limit = arguments["limit"] as? Int ?? 20
+                output = jsonText(try await GnoixGuestClient.shared.ocrHistory(limit: limit))
+
+            case "guest_inspect":
+                let index = arguments["index"] as? Int ?? -1
+                guard index >= 0 else {
+                    throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "缺少 index"])
+                }
+                output = jsonText(try await GnoixGuestClient.shared.inspect(index: index))
+
+            default:
                         break
                     }
                 }
@@ -1150,10 +1205,123 @@ public final class GnoixMCPServer: ObservableObject {
                     "type": "object",
                     "properties": [:]
                 ]
+            ],
+            [
+                "name": "guest_info",
+                "description": "客态应用自身信息：bundleId、pid、视口宽高，以及截图诊断（captureBlank / sceneState / webViews）。",
+                "inputSchema": ["type": "object", "properties": [:]]
+            ],
+            [
+                "name": "guest_tree",
+                "description": "读取客态应用真实的控件树（class / text / frame / index / 可激活标记），index 可直接用于 guest_activate。",
+                "inputSchema": ["type": "object", "properties": [:]]
+            ],
+            [
+                "name": "guest_activate",
+                "description": "激活客态里的一个元素：可用 index，或 label / identifier / text 模糊匹配，或 x+y 坐标。优先走控件自身的 sendActions / accessibilityActivate，不必猜坐标。",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "index": ["type": "integer", "description": "guest_tree 返回的下标"],
+                        "label": ["type": "string", "description": "控件文字/标签"],
+                        "identifier": ["type": "string", "description": "accessibilityIdentifier"],
+                        "text": ["type": "string", "description": "文字模糊匹配（含 OCR 兜底）"],
+                        "x": ["type": "number"],
+                        "y": ["type": "number"]
+                    ]
+                ]
+            ],
+            [
+                "name": "guest_tap",
+                "description": "在客态视口坐标点一下（点完建议配 guest_screenshot / guest_ocr 验证）。",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": ["x": ["type": "number"], "y": ["type": "number"]],
+                    "required": ["x", "y"]
+                ]
+            ],
+            [
+                "name": "guest_taps",
+                "description": "按顺序执行多步点击/激活，并在每步之间给出画面变化比例（changed / diff），用于无人值守验证流程。",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "steps": ["type": "array", "items": ["type": "object"],
+                                  "description": "每步同 guest_activate 的字段，可加 delayMs"],
+                        "detect_change": ["type": "boolean", "description": "是否比对每步画面变化，默认 true"]
+                    ],
+                    "required": ["steps"]
+                ]
+            ],
+            [
+                "name": "guest_text",
+                "description": "向客态当前焦点输入框输入文字；replace=true 时覆盖原有内容。",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "text": ["type": "string"],
+                        "replace": ["type": "boolean", "description": "覆盖而不是追加，默认 false"]
+                    ],
+                    "required": ["text"]
+                ]
+            ],
+            [
+                "name": "guest_screenshot",
+                "description": "截取客态应用画面（含 WebKit 真实渲染），保存到宿主 Documents/GnoixRemoteControl/ 并返回路径与大小。",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "max_width": ["type": "integer", "description": "输出像素宽度，默认 600"],
+                        "quality": ["type": "integer", "description": "JPEG 质量 1-100，默认 70"]
+                    ]
+                ]
+            ],
+            [
+                "name": "guest_ocr",
+                "description": "对客态画面做 Vision OCR（中文+英文），返回文字、置信度与视口坐标，并按屏幕指纹缓存。",
+                "inputSchema": ["type": "object", "properties": [:]]
+            ],
+            [
+                "name": "guest_ocr_history",
+                "description": "查看历史 OCR 记录（每屏一条，含 digest 与识别结果），便于回放某一页读到了什么。",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": ["limit": ["type": "integer", "description": "返回最近多少条，默认 20"]]
+                ]
+            ],
+            [
+                "name": "guest_inspect",
+                "description": "深度查看某个元素（按 guest_tree 的 index）的视图结构，用来判断文字是控件还是画上去的。",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": ["index": ["type": "integer"]],
+                    "required": ["index"]
+                ]
             ]
         ]
     }
     
+    // MARK: - 客态工具辅助
+
+    /// 把任意 JSON 对象打成便于阅读的文本（MCP content 只能是 text）。
+    private func jsonText(_ obj: Any) -> String {
+        guard JSONSerialization.isValidJSONObject(obj),
+              let data = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]),
+              let text = String(data: data, encoding: .utf8) else {
+            return String(describing: obj)
+        }
+        return text
+    }
+
+    /// guest_activate 的定位方式：index / label / identifier / text / x+y 任选其一。
+    private func guestSpec(from arguments: [String: Any]) -> [String: Any] {
+        var spec: [String: Any] = [:]
+        for key in ["index", "label", "identifier", "text", "x", "y"] {
+            if let value = arguments[key] { spec[key] = value }
+        }
+        return spec
+    }
+
     // MARK: - 网络底层辅助
     
     private func sendJSONRPCResult(_ connection: NWConnection, id: Any?, result: [String: Any]) {
