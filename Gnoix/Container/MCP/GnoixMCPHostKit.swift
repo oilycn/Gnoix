@@ -1,0 +1,431 @@
+//
+//  GnoixMCPHostKit.swift
+//  Gnoix
+//  Summary (EN): Host-side helpers behind the MCP tools: windows, app config, IPA install, screenshots, UI automation, keep-alive, logs.
+//
+//  Ported from LiveContainer's remote-control layer (AGPL-3.0). Gnoix's own MCP server only exposed
+//  app/tweak/log primitives; this adds the rest of what an agent needs to drive the container:
+//  window control, IPA install/uninstall, host screenshots, host-side UI automation, keep-alive.
+//
+//  Everything here runs on the main actor because it touches UIKit and the container manager.
+//
+
+import Foundation
+import UIKit
+import GnoixPluginKit
+
+@MainActor
+public final class GnoixMCPHostKit {
+    public static let shared = GnoixMCPHostKit()
+    private init() {}
+
+    private let container = GnoixContainerManager.shared
+    private let multitask = GnoixMultitaskManager.shared
+
+    // MARK: - Jobs (async work: URL installs)
+
+    private var jobs: [String: [String: Any]] = [:]
+
+    private func jobUpdate(_ id: String, _ patch: [String: Any]) {
+        var job = jobs[id] ?? ["id": id, "createdAt": Date().timeIntervalSince1970]
+        for (key, value) in patch { job[key] = value }
+        jobs[id] = job
+        if jobs.count > 50 {
+            let oldest = jobs.sorted { ($0.value["createdAt"] as? Double ?? 0) < ($1.value["createdAt"] as? Double ?? 0) }
+            for entry in oldest.prefix(jobs.count - 50) { jobs.removeValue(forKey: entry.key) }
+        }
+    }
+
+    public func job(_ id: String) -> [String: Any] {
+        jobs[id] ?? ["id": id, "status": "unknown", "message": "没有该任务（进程重启后任务表会清空）"]
+    }
+
+    // MARK: - App lookup
+
+    public func findApp(_ appId: String) -> ContainerAppItem? {
+        let all = container.installedApps
+        return all.first { $0.id == appId }
+            ?? all.first { $0.bundleId == appId }
+            ?? all.first { $0.name == appId }
+            ?? all.first { $0.folderName == appId }
+    }
+
+    // MARK: - App detail / config
+
+    public func appDetail(_ app: ContainerAppItem) -> [String: Any] {
+        let local = container.getTweaks(for: app).map { tweak -> [String: Any] in
+            ["name": tweak.name, "fileName": tweak.fileName, "enabled": tweak.isEnabled,
+             "size": tweak.fileSizeString, "path": tweak.fileURL.path]
+        }
+        let shared = container.enabledSharedTweakPaths(for: app).map { path -> [String: Any] in
+            ["path": path, "enabled": true]
+        }
+        return [
+            "id": app.id,
+            "name": app.name,
+            "bundleId": app.bundleId,
+            "version": app.version,
+            "folderName": app.folderName,
+            "dataUUID": app.dataUUID,
+            "appPath": app.appURL.path,
+            "size": app.sizeString,
+            "installedDate": ISO8601DateFormatter().string(from: app.installedDate),
+            "launchMode": container.launchMode(for: app).rawValue,
+            "launchModeName": container.launchMode(for: app).displayName,
+            "isPinned": container.isAppPinned(app),
+            "isJITEnabled": app.isJITEnabled,
+            "tweaksDirectory": container.getTweaksDirectory(for: app).path,
+            "localTweaks": local,
+            "sharedTweaks": shared
+        ]
+    }
+
+    /// 可写字段：launch_mode（followGlobal / multitask / multitaskFullscreen / classic）、
+    /// pin（置顶）、jit（JIT 开关）。其余字段 Gnoix 侧没有等价实现，直接忽略并在返回里说明。
+    public func updateAppConfig(_ appId: String, arguments: [String: Any]) throws -> [String: Any] {
+        guard let app = findApp(appId) else {
+            throw GnoixGuestError("应用不存在: \(appId)")
+        }
+        var applied: [String] = []
+        var ignored: [String] = []
+
+        if let raw = arguments["launch_mode"] as? String {
+            if let mode = ContainerAppLaunchMode(rawValue: raw) {
+                container.setLaunchMode(mode, for: app)
+                applied.append("launch_mode=\(mode.rawValue)")
+            } else {
+                ignored.append("launch_mode（只支持 followGlobal / multitask / multitaskFullscreen / classic）")
+            }
+        }
+        if let pin = arguments["pin"] as? Bool {
+            if container.isAppPinned(app) != pin { container.togglePinApp(app) }
+            applied.append("pin=\(pin)")
+        }
+        if let jit = arguments["jit"] as? Bool {
+            container.setJITEnabled(jit, for: app)
+            applied.append("jit=\(jit)")
+        }
+        for key in arguments.keys where !["app_id", "launch_mode", "pin", "jit"].contains(key) {
+            ignored.append(key)
+        }
+        var out = appDetail(app)
+        out["applied"] = applied
+        out["ignored"] = ignored
+        return out
+    }
+
+    // MARK: - IPA install / uninstall
+
+    public func installIPA(fileURL: URL, overwrite: Bool = true) async -> [String: Any] {
+        let target = overwrite ? findApp(fileURL.deletingPathExtension().lastPathComponent) : nil
+        let result = await container.installIPAIntoContainer(ipaURL: fileURL, overwriteTargetApp: target)
+        return ["success": result.success, "message": result.message]
+    }
+
+    /// Downloads in the background and installs; returns a job id to poll with job_status.
+    public func installFromURL(_ urlString: String) -> [String: Any] {
+        guard let url = URL(string: urlString), url.scheme?.hasPrefix("http") == true else {
+            return ["success": false, "message": "需要 http(s) 直链"]
+        }
+        let jobId = UUID().uuidString
+        jobUpdate(jobId, ["kind": "install_ipa_from_url", "status": "running", "message": "downloading \(urlString)"])
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let (temp, response) = try await URLSession.shared.download(from: url)
+                let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+                guard code == 200 || code == 206 else {
+                    self.jobUpdate(jobId, ["status": "failed", "message": "下载失败: HTTP \(code)"])
+                    return
+                }
+                let name = url.lastPathComponent.isEmpty ? "download.ipa" : url.lastPathComponent
+                let dest = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString)-\(name)")
+                try? FileManager.default.removeItem(at: dest)
+                try FileManager.default.moveItem(at: temp, to: dest)
+                self.jobUpdate(jobId, ["status": "installing", "message": "已下载 \(name)，开始安装"])
+                let result = await self.installIPA(fileURL: dest)
+                try? FileManager.default.removeItem(at: dest)
+                self.jobUpdate(jobId, ["status": result["success"] as? Bool == true ? "done" : "failed",
+                                       "message": result["message"] ?? ""])
+            } catch {
+                self.jobUpdate(jobId, ["status": "failed", "message": "下载失败: \(error.localizedDescription)"])
+            }
+        }
+        return ["jobId": jobId, "status": "running"]
+    }
+
+    public func uninstall(_ appId: String, keepData: Bool = false) throws -> [String: Any] {
+        guard let app = findApp(appId) else { throw GnoixGuestError("应用不存在: \(appId)") }
+        if !keepData, let session = multitask.activeSession(for: app) {
+            multitask.terminateSession(session.id)
+        }
+        container.deleteApp(app)
+        return ["success": true, "bundleId": app.bundleId, "keptData": keepData]
+    }
+
+    // MARK: - Windows
+
+    public func windows() -> [[String: Any]] {
+        multitask.sessions.map { session -> [String: Any] in
+            let vc = session.sceneVC
+            let frame = vc.view.window?.frame ?? vc.view.frame
+            return [
+                "id": session.id,
+                "bundleId": session.app.bundleId,
+                "appName": session.app.name,
+                "pid": Int(vc.pid),
+                "running": session.isRunning,
+                "minimized": session.isMinimized,
+                "maximized": session.isMaximized,
+                "pip": session.isInPiP,
+                "scale": Double(session.scaleRatio),
+                "keepAlive": session.keepAliveInBackground,
+                "frame": ["x": Double(frame.origin.x), "y": Double(frame.origin.y),
+                          "w": Double(frame.size.width), "h": Double(frame.size.height)]
+            ]
+        }
+    }
+
+    public func windowAction(_ rawId: String, action: String, value: Double? = nil) throws -> [String: Any] {
+        guard let session = multitask.sessions.first(where: { $0.id == rawId })
+                ?? multitask.sessions.first(where: { $0.app.bundleId == rawId })
+                ?? multitask.sessions.first(where: { $0.app.name == rawId }) else {
+            throw GnoixGuestError("没有该窗口: \(rawId)（先 launch_app 的 multitask 模式起一个）")
+        }
+        let id = session.id
+        switch action {
+        case "scale":
+            let ratio = value ?? 1.0
+            multitask.setScale(ratio, for: id)
+        case "maximize", "toggleMaximize":
+            multitask.toggleMaximize(for: id)
+        case "minimize":
+            multitask.setMinimized(true, for: id)
+        case "restore":
+            multitask.setMinimized(false, for: id)
+        case "pip":
+            multitask.togglePiP(for: id)
+        case "rotate":
+            multitask.toggleOrientation(for: id)
+        case "keepalive":
+            multitask.toggleBackgroundKeepAlive(for: id)
+        case "restart":
+            multitask.restartSession(id)
+        case "close":
+            multitask.terminateSession(id)
+        default:
+            throw GnoixGuestError("action 只能是 scale / maximize / minimize / restore / pip / rotate / keepalive / restart / close")
+        }
+        return ["ok": true, "action": action, "windows": windows()]
+    }
+
+    /// 宿主侧截图：直接渲染会话视图（客态画面由 FBScene 合成，不需要进客态进程）。
+    public func captureWindow(_ rawId: String?, maxWidth: CGFloat = 600) throws -> URL {
+        let view: UIView
+        if let rawId,
+           let session = multitask.sessions.first(where: { $0.id == rawId || $0.app.bundleId == rawId }) {
+            view = session.sceneVC.view
+        } else if let key = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene })
+            .flatMap({ $0.windows })
+            .first(where: { $0.isKeyWindow }) {
+            view = key
+        } else {
+            throw GnoixGuestError("没有可截图的窗口")
+        }
+        let bounds = view.bounds
+        guard bounds.width > 1 else { throw GnoixGuestError("窗口尺寸为 0，无法截图") }
+        let renderer = UIGraphicsImageRenderer(bounds: bounds)
+        var image = renderer.image { ctx in
+            if !view.drawHierarchy(in: bounds, afterScreenUpdates: false) {
+                view.layer.render(in: ctx.cgContext)
+            }
+        }
+        let pixelWidth = image.size.width * image.scale
+        if maxWidth > 0, pixelWidth > maxWidth {
+            let ratio = maxWidth / pixelWidth
+            let size = CGSize(width: floor(image.size.width * ratio), height: floor(image.size.height * ratio))
+            let format = UIGraphicsImageRendererFormat.default()
+            format.scale = image.scale
+            image = UIGraphicsImageRenderer(size: size, format: format).image { _ in
+                image.draw(in: CGRect(origin: .zero, size: size))
+            }
+        }
+        let dir = GnoixGuestClient.sharedDocumentsURL.appendingPathComponent("GnoixRemoteControl", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let target = dir.appendingPathComponent("host-\(Int(Date().timeIntervalSince1970)).jpg")
+        try image.jpegData(compressionQuality: 0.8)?.write(to: target)
+        return target
+    }
+
+    // MARK: - Tweaks
+
+    public func signTweaks(_ appId: String) throws -> [String: Any] {
+        guard let app = findApp(appId) else { throw GnoixGuestError("应用不存在: \(appId)") }
+        let dir = container.getTweaksDirectory(for: app)
+        let before = container.getTweaks(for: app).map { "\($0.fileName):\($0.isEnabled)" }
+        container.resignTweaksDirectory(dir, for: app)
+        let after = container.getTweaks(for: app)
+        return ["ok": true, "directory": dir.path, "count": after.count,
+                "enabled": after.filter { $0.isEnabled }.count, "before": before]
+    }
+
+    // MARK: - Keep-alive / logs
+
+    public func setKeepAlive(_ rawId: String, enabled: Bool) throws -> [String: Any] {
+        guard let session = multitask.sessions.first(where: { $0.id == rawId || $0.app.bundleId == rawId }) else {
+            throw GnoixGuestError("没有该窗口: \(rawId)")
+        }
+        if session.keepAliveInBackground != enabled {
+            multitask.toggleBackgroundKeepAlive(for: session.id)
+        }
+        return ["ok": true, "id": session.id, "keepAlive": enabled]
+    }
+
+    public func logText(limit: Int) -> String {
+        let text = SystemLogManager.shared.getExportText()
+        let lines = text.components(separatedBy: "\n")
+        return lines.suffix(max(1, limit)).joined(separator: "\n")
+    }
+
+    // MARK: - Host-side UI automation
+    //
+    // 客态还没起来时（安装对话框、容器设置页），需要点的是宿主自己的界面，所以单独一套。
+
+    private struct HostNode {
+        let view: UIView
+        let text: String
+        let identifier: String
+        let frame: CGRect
+        let activatable: Bool
+        let className: String
+    }
+
+    private func collectHostNodes() -> [HostNode] {
+        var out: [HostNode] = []
+        var queue: [UIView] = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap { $0.windows }
+            .filter { !$0.isHidden && $0.alpha > 0.01 }
+        var guardCount = 0
+        while !queue.isEmpty, guardCount < 4000 {
+            guardCount += 1
+            let view = queue.removeFirst()
+            queue.append(contentsOf: view.subviews)
+
+            let label = (view as? UILabel)?.text
+                ?? (view as? UITextField)?.text
+                ?? (view as? UITextField)?.placeholder
+                ?? (view as? UITextView)?.text
+                ?? (view as? UIButton)?.title(for: .normal)
+                ?? view.accessibilityLabel
+            let text = (label ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let identifier = view.accessibilityIdentifier ?? ""
+            guard !text.isEmpty || !identifier.isEmpty else { continue }
+
+            let frame = view.convert(view.bounds, to: nil)
+            guard frame.width > 2, frame.height > 2 else { continue }
+            let activatable = (view as? UIControl) != nil || view.isAccessibilityElement || view.accessibilityTraits.contains(.button)
+            out.append(HostNode(view: view, text: text, identifier: identifier, frame: frame,
+                                activatable: activatable, className: String(describing: type(of: view))))
+        }
+        return out
+    }
+
+    public func uiTree() -> [[String: Any]] {
+        collectHostNodes().enumerated().map { index, node in
+            ["index": index, "className": node.className, "text": node.text, "identifier": node.identifier,
+             "frame": ["x": Double(node.frame.origin.x), "y": Double(node.frame.origin.y),
+                       "w": Double(node.frame.width), "h": Double(node.frame.height)],
+             "activatable": node.activatable]
+        }
+    }
+
+    public func uiActivate(_ spec: [String: Any]) -> [String: Any] {
+        let nodes = collectHostNodes()
+        var target: HostNode?
+        if let index = spec["index"] as? Int, index >= 0, index < nodes.count {
+            target = nodes[index]
+        } else if let identifier = spec["identifier"] as? String, !identifier.isEmpty {
+            target = nodes.first { $0.identifier == identifier } ?? nodes.first { $0.identifier.contains(identifier) }
+        } else if let label = spec["label"] as? String, !label.isEmpty {
+            target = nodes.first { $0.text == label } ?? nodes.first { $0.text.contains(label) }
+        } else if let text = spec["text"] as? String, !text.isEmpty {
+            target = nodes.first { $0.text.contains(text) }
+        }
+        guard let node = target else {
+            return ["ok": false, "detail": "没有匹配的控件（先调用 ui_tree 看有哪些）"]
+        }
+        if let control = node.view as? UIControl {
+            control.sendActions(for: .touchUpInside)
+            return ["ok": true, "detail": "sendActions on \(node.className)", "text": node.text]
+        }
+        if node.view.accessibilityActivate() {
+            return ["ok": true, "detail": "accessibilityActivate on \(node.className)", "text": node.text]
+        }
+        return ["ok": false, "detail": "该控件不可激活: \(node.className)"]
+    }
+
+    public func uiTap(x: Double, y: Double) -> [String: Any] {
+        let point = CGPoint(x: x, y: y)
+        guard let window = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene })
+            .flatMap({ $0.windows })
+            .first(where: { !$0.isHidden && $0.frame.contains(point) }) else {
+            return ["ok": false, "detail": "坐标不在任何窗口内"]
+        }
+        let hit = window.hitTest(point, with: nil)
+        if let control = hit as? UIControl {
+            control.sendActions(for: .touchUpInside)
+            return ["ok": true, "detail": "hit \(type(of: control))", "text": control.accessibilityLabel ?? ""]
+        }
+        return ["ok": false, "detail": "命中的是 \(hit.map { String(describing: type(of: $0)) } ?? "nil")，不是可点控件"]
+    }
+
+    public func uiText(_ value: String, replace: Bool) -> [String: Any] {
+        let windows = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap { $0.windows }
+        func findIn(_ view: UIView) -> UIView? {
+            if view.isFirstResponder { return view }
+            for sub in view.subviews {
+                if let hit = findIn(sub) { return hit }
+            }
+            return nil
+        }
+        var target: UIView?
+        for window in windows {
+            if let hit = findIn(window) { target = hit; break }
+        }
+        if target == nil {
+            func firstInput(_ view: UIView) -> UIView? {
+                if view is UITextField || view is UITextView { return view }
+                for sub in view.subviews {
+                    if let hit = firstInput(sub) { return hit }
+                }
+                return nil
+            }
+            for window in windows {
+                if let hit = firstInput(window) { target = hit; break }
+            }
+        }
+        guard let field = target else {
+            return ["ok": false, "detail": "宿主界面里没有可输入的控件"]
+        }
+        if let textField = field as? UITextField {
+            textField.text = replace ? value : (textField.text ?? "") + value
+            textField.sendActions(for: .editingChanged)
+            return ["ok": true, "detail": "UITextField 已写入"]
+        }
+        if let textView = field as? UITextView {
+            textView.text = replace ? value : textView.text + value
+            NotificationCenter.default.post(name: UITextView.textDidChangeNotification, object: textView)
+            return ["ok": true, "detail": "UITextView 已写入"]
+        }
+        if let keyInput = field as? UIKeyInput {
+            keyInput.insertText(value)
+            return ["ok": true, "detail": "insertText 已写入"]
+        }
+        return ["ok": false, "detail": "不支持的输入控件"]
+    }
+}

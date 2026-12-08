@@ -249,6 +249,131 @@ public final class GnoixMCPServer: ObservableObject {
                 }
                 output = jsonText(try await GnoixGuestClient.shared.inspect(index: index))
 
+            // MARK: - 宿主侧能力（窗口 / 安装 / 截图 / 宿主 UI / 运维）
+            case "windows":
+                output = jsonText(GnoixMCPHostKit.shared.windows())
+
+            case "window_action":
+                guard let winId = (arguments["id"] as? String) ?? (arguments["bundle_id"] as? String),
+                      let action = arguments["action"] as? String else {
+                    throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "需要 id（或 bundle_id）与 action"])
+                }
+                output = jsonText(try GnoixMCPHostKit.shared.windowAction(winId, action: action,
+                                                                         value: arguments["value"] as? Double))
+
+            case "app_detail":
+                guard let appId = arguments["app_id"] as? String else {
+                    throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "缺少 app_id"])
+                }
+                guard let app = GnoixMCPHostKit.shared.findApp(appId) else {
+                    throw NSError(domain: "GnoixMCP", code: 404, userInfo: [NSLocalizedDescriptionKey: "应用不存在: \(appId)"])
+                }
+                output = jsonText(GnoixMCPHostKit.shared.appDetail(app))
+
+            case "app_config":
+                guard let appId = arguments["app_id"] as? String else {
+                    throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "缺少 app_id"])
+                }
+                output = jsonText(try GnoixMCPHostKit.shared.updateAppConfig(appId, arguments: arguments))
+
+            case "install_ipa":
+                if let base64 = arguments["ipa_base64"] as? String, let data = Data(base64Encoded: base64) {
+                    let name = arguments["file_name"] as? String ?? "upload.ipa"
+                    let temp = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+                    try? FileManager.default.removeItem(at: temp)
+                    try data.write(to: temp)
+                    output = jsonText(await GnoixMCPHostKit.shared.installIPA(fileURL: temp))
+                    try? FileManager.default.removeItem(at: temp)
+                } else if let path = arguments["ipa_path"] as? String {
+                    output = jsonText(await GnoixMCPHostKit.shared.installIPA(fileURL: URL(fileURLWithPath: path)))
+                } else {
+                    throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "需要 ipa_base64（+ file_name）或设备上的 ipa_path"])
+                }
+
+            case "install_from_url":
+                guard let url = arguments["url"] as? String else {
+                    throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "缺少 url"])
+                }
+                output = jsonText(GnoixMCPHostKit.shared.installFromURL(url))
+
+            case "job_status":
+                guard let jobId = arguments["job_id"] as? String else {
+                    throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "缺少 job_id"])
+                }
+                output = jsonText(GnoixMCPHostKit.shared.job(jobId))
+
+            case "uninstall_app":
+                guard let appId = arguments["app_id"] as? String else {
+                    throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "缺少 app_id"])
+                }
+                output = jsonText(try GnoixMCPHostKit.shared.uninstall(appId,
+                                                                      keepData: arguments["keep_data"] as? Bool ?? false))
+
+            case "screenshot":
+                let shot = try GnoixMCPHostKit.shared.captureWindow(arguments["window_id"] as? String,
+                                                                    maxWidth: CGFloat(arguments["max_width"] as? Int ?? 600))
+                output = "截图已保存: \(shot.path)"
+
+            case "ui_tree":
+                output = jsonText(GnoixMCPHostKit.shared.uiTree())
+
+            case "ui_activate":
+                output = jsonText(GnoixMCPHostKit.shared.uiActivate(guestSpec(from: arguments)))
+
+            case "ui_tap":
+                guard let x = arguments["x"] as? Double, let y = arguments["y"] as? Double else {
+                    throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "缺少 x / y"])
+                }
+                output = jsonText(GnoixMCPHostKit.shared.uiTap(x: x, y: y))
+
+            case "ui_text":
+                guard let text = arguments["text"] as? String else {
+                    throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "缺少 text"])
+                }
+                output = jsonText(GnoixMCPHostKit.shared.uiText(text, replace: arguments["replace"] as? Bool ?? false))
+
+            case "ui_taps":
+                let steps = (arguments["steps"] as? [[String: Any]]) ?? []
+                guard !steps.isEmpty else {
+                    throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "steps 为空"])
+                }
+                var results: [[String: Any]] = []
+                for step in steps {
+                    var item: [String: Any]
+                    if let x = step["x"] as? Double, let y = step["y"] as? Double {
+                        item = GnoixMCPHostKit.shared.uiTap(x: x, y: y)
+                    } else {
+                        item = GnoixMCPHostKit.shared.uiActivate(step)
+                    }
+                    results.append(item)
+                    let delay = step["delayMs"] as? Int ?? 400
+                    if delay > 0 { try? await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000) }
+                }
+                output = jsonText(["count": results.count, "steps": results])
+
+            case "log_push":
+                guard let message = arguments["message"] as? String else {
+                    throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "缺少 message"])
+                }
+                SystemLogManager.shared.log(message, level: .info, tag: arguments["tag"] as? String ?? "MCP")
+                output = "已写入宿主日志: \(message)"
+
+            case "keepalive":
+                guard let winId = (arguments["id"] as? String) ?? (arguments["bundle_id"] as? String) else {
+                    throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "需要 id（或 bundle_id）"])
+                }
+                output = jsonText(try GnoixMCPHostKit.shared.setKeepAlive(winId,
+                                                                          enabled: arguments["enabled"] as? Bool ?? true))
+
+            case "logs":
+                output = GnoixMCPHostKit.shared.logText(limit: arguments["limit"] as? Int ?? 200)
+
+            case "tweak_sign":
+                guard let appId = arguments["app_id"] as? String else {
+                    throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "缺少 app_id"])
+                }
+                output = jsonText(try GnoixMCPHostKit.shared.signTweaks(appId))
+
             default:
                         break
                     }
@@ -1297,6 +1422,161 @@ public final class GnoixMCPServer: ObservableObject {
                     "properties": ["index": ["type": "integer"]],
                     "required": ["index"]
                 ]
+            ],
+            [
+                "name": "windows",
+                "description": "列出当前多任务窗口：会话 id、bundleId、pid、是否运行/最小化/最大化/画中画、缩放比、后台保活、frame。",
+                "inputSchema": ["type": "object", "properties": [:]]
+            ],
+            [
+                "name": "window_action",
+                "description": "窗口操作：scale（配 value 0.3-1）、maximize、minimize、restore、pip、rotate、keepalive、restart、close。",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "id": ["type": "string", "description": "windows 返回的会话 id，或 bundleId / 应用名"],
+                        "action": ["type": "string", "enum": ["scale", "maximize", "minimize", "restore", "pip", "rotate", "keepalive", "restart", "close"]],
+                        "value": ["type": "number", "description": "scale 时的缩放比"]
+                    ],
+                    "required": ["id", "action"]
+                ]
+            ],
+            [
+                "name": "app_detail",
+                "description": "单个应用详情：路径、dataUUID、大小、安装时间、启动模式、置顶、JIT、插件目录，以及本应用 / 公共插件清单。",
+                "inputSchema": ["type": "object", "properties": ["app_id": ["type": "string"]], "required": ["app_id"]]
+            ],
+            [
+                "name": "app_config",
+                "description": "写应用配置并落盘：launch_mode（followGlobal/multitask/multitaskFullscreen/classic）、pin、jit。返回改动项与被忽略的字段。",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "app_id": ["type": "string"],
+                        "launch_mode": ["type": "string", "enum": ["followGlobal", "multitask", "multitaskFullscreen", "classic"]],
+                        "pin": ["type": "boolean"],
+                        "jit": ["type": "boolean"]
+                    ],
+                    "required": ["app_id"]
+                ]
+            ],
+            [
+                "name": "install_ipa",
+                "description": "安装 IPA：传 ipa_base64（配 file_name）或设备上的 ipa_path，走容器原生导入与签名流程。",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "ipa_base64": ["type": "string"],
+                        "file_name": ["type": "string"],
+                        "ipa_path": ["type": "string", "description": "设备上的绝对路径（与 ipa_base64 二选一）"]
+                    ]
+                ]
+            ],
+            [
+                "name": "install_from_url",
+                "description": "让设备自己下载并安装 IPA，返回 job_id，用 job_status 轮询进度。",
+                "inputSchema": ["type": "object", "properties": ["url": ["type": "string"]], "required": ["url"]]
+            ],
+            [
+                "name": "job_status",
+                "description": "查询 install_from_url 这类异步任务的状态（running / installing / done / failed）。",
+                "inputSchema": ["type": "object", "properties": ["job_id": ["type": "string"]], "required": ["job_id"]]
+            ],
+            [
+                "name": "uninstall_app",
+                "description": "卸载应用；keep_data=true 时保留数据容器。",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": ["app_id": ["type": "string"], "keep_data": ["type": "boolean"]],
+                    "required": ["app_id"]
+                ]
+            ],
+            [
+                "name": "screenshot",
+                "description": "宿主侧截图：直接渲染容器窗口（含客态画面），保存到 Documents/GnoixRemoteControl/ 并返回路径。",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "window_id": ["type": "string", "description": "留空则截宿主当前窗口"],
+                        "max_width": ["type": "integer", "description": "输出像素宽度，默认 600"]
+                    ]
+                ]
+            ],
+            [
+                "name": "ui_tree",
+                "description": "宿主界面的控件树（安装对话框、容器设置页等）：class / text / identifier / frame / 是否可激活。",
+                "inputSchema": ["type": "object", "properties": [:]]
+            ],
+            [
+                "name": "ui_activate",
+                "description": "激活宿主界面里的控件：index / identifier / label / text 任选其一，优先 sendActions / accessibilityActivate。",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "index": ["type": "integer"],
+                        "identifier": ["type": "string"],
+                        "label": ["type": "string"],
+                        "text": ["type": "string"]
+                    ]
+                ]
+            ],
+            [
+                "name": "ui_tap",
+                "description": "按坐标点击宿主界面（命中可点控件时才生效）。",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": ["x": ["type": "number"], "y": ["type": "number"]],
+                    "required": ["x", "y"]
+                ]
+            ],
+            [
+                "name": "ui_text",
+                "description": "向宿主界面当前焦点输入框写文字，replace=true 覆盖。",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": ["text": ["type": "string"], "replace": ["type": "boolean"]],
+                    "required": ["text"]
+                ]
+            ],
+            [
+                "name": "ui_taps",
+                "description": "宿主界面多步操作：按顺序执行 ui_activate / ui_tap 的字段，步间可给 delayMs，最后返回每步结果。",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "steps": ["type": "array", "items": ["type": "object"],
+                                  "description": "每步同 ui_activate 字段，或 x+y 坐标，可带 delayMs"]
+                    ],
+                    "required": ["steps"]
+                ]
+            ],
+            [
+                "name": "log_push",
+                "description": "往宿主系统日志里写一行（便于把外部脚本的动作和 MCP 调用对在一条时间线上）。",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": ["message": ["type": "string"], "tag": ["type": "string"]],
+                    "required": ["message"]
+                ]
+            ],
+            [
+                "name": "keepalive",
+                "description": "开关某个多任务会话的后台保活（切到后台仍保持客态运行）。",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": ["id": ["type": "string"], "enabled": ["type": "boolean"]],
+                    "required": ["id"]
+                ]
+            ],
+            [
+                "name": "logs",
+                "description": "读取宿主系统日志尾部（含客态启动黑匣子、MCP 审计），用于排查。",
+                "inputSchema": ["type": "object", "properties": ["limit": ["type": "integer", "description": "末尾行数，默认 200"]]]
+            ],
+            [
+                "name": "tweak_sign",
+                "description": "对某应用的全部插件重新签名并校准权限，返回插件目录、数量与启用数。",
+                "inputSchema": ["type": "object", "properties": ["app_id": ["type": "string"]], "required": ["app_id"]]
             ]
         ]
     }
