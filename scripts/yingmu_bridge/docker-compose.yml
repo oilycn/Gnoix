@@ -1,0 +1,18 @@
+services:
+  yingmu-bridge:
+    build:
+      context: ../..
+      dockerfile: scripts/yingmu_bridge/Dockerfile
+    container_name: yingmu-bridge
+    restart: unless-stopped
+    ports:
+      - "9980:9980"
+    environment:
+      # 公网部署务必改成自己的长随机串，并在影幕里填同一个 Token。
+      YINGMU_BRIDGE_TOKEN: "yingmu-bridge-7f3c9a1e2b6d4c80"
+      YINGMU_BRIDGE_XMX: "1g"
+    volumes:
+      - yingmu-bridge-cache:/opt/yingmu-bridge/cache
+
+volumes:
+  yingmu-bridge-cache:
