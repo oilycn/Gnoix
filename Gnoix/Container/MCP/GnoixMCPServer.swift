@@ -955,7 +955,8 @@ public final class GnoixMCPServer: ObservableObject {
                     name: arguments["name"] as? String,
                     offset: arguments["offset"] as? Int ?? 0,
                     limit: arguments["limit"] as? Int ?? 20000,
-                    list: arguments["list"] as? Bool ?? false))
+                    list: arguments["list"] as? Bool ?? false,
+                    match: arguments["match"] as? String))
 
             case "guest_inspect":
                 let index = arguments["index"] as? Int ?? -1
@@ -1081,6 +1082,11 @@ public final class GnoixMCPServer: ObservableObject {
                 }
                 output = jsonText(try GnoixMCPHostKit.shared.setKeepAlive(winId,
                                                                           enabled: arguments["enabled"] as? Bool ?? true))
+
+            case "crash_report":
+                output = jsonText(GnoixMCPHostKit.shared.crashReport(
+                    kind: arguments["kind"] as? String ?? "all",
+                    limit: arguments["limit"] as? Int ?? 200))
 
             case "logs":
                 output = GnoixMCPHostKit.shared.logText(limit: arguments["limit"] as? Int ?? 200)
@@ -1432,7 +1438,8 @@ public final class GnoixMCPServer: ObservableObject {
                         "name": ["type": "string", "description": "guest-<pid>.log；留空=当前进程"],
                         "offset": ["type": "integer", "description": "字节偏移，默认 0"],
                         "limit": ["type": "integer", "description": "最多读多少字节，默认 20000"],
-                        "list": ["type": "boolean", "description": "只列文件不读内容"]
+                        "list": ["type": "boolean", "description": "只列文件不读内容"],
+                        "match": ["type": "string", "description": "只保留包含该关键字的行（大小写不敏感，用来抓某个插件的输出）"]
                     ]
                 ]
             ],
@@ -1596,6 +1603,17 @@ public final class GnoixMCPServer: ObservableObject {
                     "type": "object",
                     "properties": ["id": ["type": "string"], "enabled": ["type": "boolean"]],
                     "required": ["id"]
+                ]
+            ],
+            [
+                "name": "crash_report",
+                "description": "读崩溃现场：guest（宿主信号钩子写 GnoixGuestCrash.txt）、process（客态/场景侧写 GnoixLiveProcessCrash.txt）、all（两者 + 上次闪退标记）。kind 与 limit 可选。",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "kind": ["type": "string", "enum": ["all", "guest", "process"]],
+                        "limit": ["type": "integer", "description": "每个文件取末尾多少行，默认 200"]
+                    ]
                 ]
             ],
             [

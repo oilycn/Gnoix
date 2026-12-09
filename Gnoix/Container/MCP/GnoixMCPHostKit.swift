@@ -336,6 +336,45 @@ public final class GnoixMCPHostKit {
         return ["ok": true, "id": session.id, "keepAlive": enabled]
     }
 
+    /// 崩溃现场：Gnoix 有两条独立捕获链——宿主信号钩子写 GnoixGuestCrash.txt，
+    /// 客态/场景侧写 GnoixLiveProcessCrash.txt；再叠加 SystemLogManager 的"上次闪退"标记。
+    public func crashReport(kind: String = "all", limit: Int = 200) -> [String: Any] {
+        let docs = GnoixGuestClient.sharedDocumentsURL
+        var wanted: [(String, URL)] = []
+        switch kind {
+        case "guest":  wanted = [("GnoixGuestCrash.txt", docs.appendingPathComponent("GnoixGuestCrash.txt"))]
+        case "process":wanted = [("GnoixLiveProcessCrash.txt", docs.appendingPathComponent("GnoixLiveProcessCrash.txt"))]
+        case "host":   wanted = []
+        default:
+            wanted = [("GnoixGuestCrash.txt", docs.appendingPathComponent("GnoixGuestCrash.txt")),
+                      ("GnoixLiveProcessCrash.txt", docs.appendingPathComponent("GnoixLiveProcessCrash.txt"))]
+        }
+
+        var files: [[String: Any]] = []
+        for (name, url) in wanted {
+            guard let data = try? Data(contentsOf: url), !data.isEmpty else { continue }
+            let text = String(data: data, encoding: .utf8) ?? ""
+            let lines = text.components(separatedBy: "\n")
+            files.append([
+                "name": name,
+                "path": url.path,
+                "bytes": data.count,
+                "lines": lines.count,
+                "tail": lines.suffix(max(1, limit)).joined(separator: "\n")
+            ])
+        }
+
+        var lastCrash = ""
+        if let details = SystemLogManager.shared.lastCrashDetails { lastCrash = details }
+
+        var out: [String: Any] = ["ok": true, "files": files, "found": files.count]
+        if !lastCrash.isEmpty {
+            let lines = lastCrash.components(separatedBy: "\n")
+            out["lastCrash"] = lines.suffix(max(1, limit)).joined(separator: "\n")
+        }
+        return out
+    }
+
     public func logText(limit: Int) -> String {
         let text = SystemLogManager.shared.getExportText()
         let lines = text.components(separatedBy: "\n")

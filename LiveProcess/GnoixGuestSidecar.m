@@ -869,6 +869,17 @@ static NSData *LCHandleRequest(NSString *method, NSString *path, NSDictionary *h
                     NSInteger len = MIN(limit, total - start);
                     NSString *text = [[NSString alloc] initWithData:[data subdataWithRange:NSMakeRange(start, len)]
                                                            encoding:NSUTF8StringEncoding] ?: @"";
+                    // 插件日志常常混在一堆系统输出里，允许按关键字过滤（大小写不敏感）
+                    NSString *match = query[@"match"];
+                    if (match.length) {
+                        NSMutableArray<NSString *> *kept = [NSMutableArray array];
+                        for (NSString *line in [text componentsSeparatedByString:@"\n"]) {
+                            if ([line rangeOfString:match options:NSCaseInsensitiveSearch].location != NSNotFound) {
+                                [kept addObject:line];
+                            }
+                        }
+                        text = [kept componentsJoinedByString:@"\n"];
+                    }
                     result = LCJSON(@{@"ok": @YES,
                                       @"name": name.length ? name : path.lastPathComponent,
                                       @"size": @(total), @"offset": @(start),

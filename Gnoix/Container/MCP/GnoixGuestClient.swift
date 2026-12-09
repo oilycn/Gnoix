@@ -145,8 +145,12 @@ public final class GnoixGuestClient {
     }
 
     /// 客态日志：不传 name 时读当前 pid 的文件；list=true 时列出可读的日志文件。
-    public func guestLogs(name: String? = nil, offset: Int = 0, limit: Int = 20000, list: Bool = false) async throws -> [String: Any] {
+    public func guestLogs(name: String? = nil, offset: Int = 0, limit: Int = 20000,
+                          list: Bool = false, match: String? = nil) async throws -> [String: Any] {
         var query = "offset=\(offset)&limit=\(limit)"
+        if let match, !match.isEmpty {
+            query += "&match=" + (match.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? match)
+        }
         if let name, !name.isEmpty {
             query += "&name=" + (name.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? name)
         }
