@@ -902,8 +902,9 @@ public enum GnoixMCPVersion {
                     // Warm the guest-log cache right after launch: if the app dies before anyone calls
                     // a guest_* tool, /guest/logs still needs to know where its log file lives.
                     Task {
+                        // 先把目标客态指到刚启动的这个窗口，否则 input_status/record_start 会报 no target guest
+                        _ = GnoixMCPHostKit.shared.windows()
                         try? await Task.sleep(nanoseconds: 2_000_000_000)
-                        // 只预热一次 info()：让 /guest/logs 记住日志目录，不跑任何后台定时任务
                         _ = try? await GnoixGuestClient.shared.info()
                     }
                     output = "已在多任务浮窗中启动应用「\(app.name)」"
@@ -922,6 +923,21 @@ public enum GnoixMCPVersion {
             // MARK: - guest实时控制（guest sidecar，127.0.0.1:8850）
             // 宿主只能看到自己的窗口层级，看不到guest里真正渲染的东西（UIKit / SwiftUI / WebKit / Flutter）。
             // 这些工具把“guest看到的、点得到的”暴露出来，配合截图与 OCR 就能无人值守地验证任意 IPA。
+            case "install_replay_agent":
+                output = jsonText(GnoixMCPHostKit.shared.installReplayAgent())
+
+            case "agent_events":
+                output = jsonText(GnoixMCPHostKit.shared.agentEvents(limit: arguments["limit"] as? Int ?? 50))
+
+            case "agent_status":
+                output = jsonText(await GnoixMCPHostKit.shared.agentStatus())
+
+            case "agent_command":
+                var extra = arguments
+                extra.removeValue(forKey: "cmd")
+                output = jsonText(GnoixMCPHostKit.shared.agentCommand(
+                    cmd: arguments["cmd"] as? String ?? "status", args: extra))
+
             case "input_status":
                 output = jsonText(GnoixMCPHostKit.shared.inputStatus())
 
@@ -1420,6 +1436,32 @@ public enum GnoixMCPVersion {
                     "type": "object",
                     "properties": [:]
                 ]
+            ],
+            [
+                "name": "install_replay_agent",
+                "description": "把随包附带的 GnoixReplayAgent.dylib 复制到共享插件目录（Documents/SharedTweaks），之后用 toggle_tweak 给目标 App 打开即可获得 agent 模式（真触摸/滑动/录制回放）。",
+                "inputSchema": [ "type": "object", "properties": [:] as [String: Any] ]
+            ],
+            [
+                "name": "agent_events",
+                "description": "读配套 dylib 主动推上来的数据：录制步骤、它内部的事件/日志、统计快照。需要 dylib 模式。",
+                "inputSchema": [ "type": "object", "properties": [
+                    "limit": ["type": "integer", "description": "最多返回多少条，默认 50"]
+                ] ]
+            ],
+            [
+                "name": "agent_status",
+                "description": "向 dylib 要一份状态/统计快照（录制开关、已发送事件数、命中规则数等），返回它推回来的最新一份。",
+                "inputSchema": [ "type": "object", "properties": [:] as [String: Any] ]
+            ],
+            [
+                "name": "agent_command",
+                "description": "透传命令给 dylib，用于控制它：tap/swipe/text/key/record_start/record_stop，或它自己实现的数据接口（如 rules_get / rules_set / stats）。参数直接放进 arguments，cmd 为命令名。",
+                "inputSchema": [ "type": "object", "properties": [
+                    "cmd": ["type": "string", "description": "命令名，例如 tap / record_start / rules_get"],
+                    "x": ["type": "number"], "y": ["type": "number"],
+                    "text": ["type": "string"]
+                ], "required": ["cmd"] as [Any] ]
             ],
             [
                 "name": "input_status",

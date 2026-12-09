@@ -202,6 +202,61 @@ public final class GnoixMCPHostKit {
         }
     }
 
+    /// 把随包附带的 GnoixReplayAgent.dylib 装进共享插件目录，之后用 toggle_tweak 给某个 App 打开即可。
+    public func installReplayAgent() -> [String: Any] {
+        let fm = FileManager.default
+        guard let src = Bundle.main.path(forResource: "GnoixReplayAgent", ofType: "dylib") else {
+            return ["ok": false, "error": "GnoixReplayAgent.dylib is not bundled in this build"]
+        }
+        let dir = GnoixGuestClient.sharedDocumentsURL.appendingPathComponent("SharedTweaks", isDirectory: true)
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let dst = dir.appendingPathComponent("GnoixReplayAgent.dylib")
+        try? fm.removeItem(at: dst)
+        do {
+            try fm.copyItem(atPath: src, toPath: dst.path)
+        } catch {
+            return ["ok": false, "error": "copy failed: \(error.localizedDescription)"]
+        }
+        let size = (try? fm.attributesOfItem(atPath: dst.path)[.size] as? Int) ?? 0
+        return ["ok": true, "path": dst.path, "bytes": size,
+                "next": "call toggle_tweak {app_id, tweak_id:\"GnoixReplayAgent.dylib\", is_shared:true, enabled:true} then relaunch the app"]
+    }
+
+    /// dylib 主动推上来的数据（录制步骤、日志、统计）
+    public func agentEvents(limit: Int) -> [String: Any] {
+        guard let pid = GnoixGuestClient.shared.pidHint else {
+            return ["ok": false, "error": "no target guest (launch an app or call guest_target first)"]
+        }
+        let list = GnoixGuestClient.AgentBridge.shared.events(pid: pid, limit: limit)
+        return ["ok": true, "pid": pid, "count": list.count, "events": list]
+    }
+
+    /// 要一份 agent 的状态/统计（它会异步推回来，这里等 0.4s 取最新快照）
+    public func agentStatus() async -> [String: Any] {
+        guard let pid = GnoixGuestClient.shared.pidHint,
+              GnoixGuestClient.AgentBridge.shared.agent(pid: pid) != nil else {
+            return ["ok": false, "mode": "sidecar",
+                    "reason": "no companion dylib connected on 127.0.0.1:\(GnoixGuestClient.AgentBridge.port)"]
+        }
+        GnoixGuestClient.AgentBridge.shared.send(pid: pid, payload: ["cmd": "status"])
+        try? await Task.sleep(nanoseconds: 400_000_000)
+        let snap = GnoixGuestClient.AgentBridge.shared.status(pid: pid) ?? [:]
+        return ["ok": true, "pid": pid, "snapshot": snap]
+    }
+
+    /// 透传任意命令给 dylib（tap/swipe/text/key/record_start/record_stop/rules_get/...）
+    public func agentCommand(cmd: String, args: [String: Any]) -> [String: Any] {
+        guard let pid = GnoixGuestClient.shared.pidHint else {
+            return ["ok": false, "error": "no target guest (launch an app or call guest_target first)"]
+        }
+        var payload = args
+        payload["cmd"] = cmd
+        let sent = GnoixGuestClient.AgentBridge.shared.send(pid: pid, payload: payload)
+        return ["ok": sent, "pid": pid, "cmd": cmd,
+                "note": sent ? "delivered; read replies with agent_events / agent_status"
+                             : "no companion dylib connected"]
+    }
+
     // MARK: - unified input (works with and without the companion dylib)
 
     private var scriptsDirectory: URL {

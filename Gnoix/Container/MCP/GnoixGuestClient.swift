@@ -224,6 +224,8 @@ public final class GnoixGuestClient {
 
         private let lock = NSLock()
         private var agents: [Int: Agent] = [:]
+        private var events: [Int: [[String: Any]]] = [:]      // pid -> 最近推送的事件
+        private var snapshot: [Int: [String: Any]] = [:]      // pid -> 最近一次 status/stats 回复
         private var started = false
         public private(set) var lastError: String?
 
@@ -285,6 +287,17 @@ public final class GnoixGuestClient {
                     let line = buffer[..<nl]
                     buffer = buffer[buffer.index(after: nl)...]
                     guard let obj = (try? JSONSerialization.jsonObject(with: Data(line))) as? [String: Any] else { continue }
+                    if let kind = obj["event"] as? String, kind != "hello" {
+                        // 除 hello 外的都是 agent 主动推上来的数据（录制步骤 / 日志 / 统计）
+                        lock.lock()
+                        var list = events[agent.pid] ?? []
+                        list.append(obj)
+                        if list.count > 500 { list.removeFirst(list.count - 500) }
+                        events[agent.pid] = list
+                        if kind == "status" || kind == "stats" { snapshot[agent.pid] = obj }
+                        lock.unlock()
+                        continue
+                    }
                     if (obj["event"] as? String) == "hello" {
                         agent.pid = obj["pid"] as? Int ?? 0
                         agent.bundle = obj["bundle"] as? String ?? ""
@@ -299,6 +312,21 @@ public final class GnoixGuestClient {
             lock.lock()
             if agent.pid > 0, agents[agent.pid]?.fd == fd { agents.removeValue(forKey: agent.pid) }
             lock.unlock()
+        }
+
+        public func events(pid: Int, limit: Int) -> [[String: Any]] {
+            lock.lock(); defer { lock.unlock() }
+            let list = events[pid] ?? []
+            return Array(list.suffix(max(1, limit)))
+        }
+
+        public func status(pid: Int) -> [String: Any]? {
+            lock.lock(); defer { lock.unlock() }
+            return snapshot[pid]
+        }
+
+        public func clearEvents(pid: Int) {
+            lock.lock(); events.removeValue(forKey: pid); lock.unlock()
         }
 
         /// Fire-and-forget command; the agent answers asynchronously on the event stream.
