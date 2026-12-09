@@ -152,6 +152,104 @@ public final class GnoixGuestClient {
     }
 
     /// 客态日志：不传 name 时读当前 pid 的文件；list=true 时列出可读的日志文件。
+    // MARK: - host-side log mirror
+    //
+    // A guest's PluginKit container can disappear with the process, so reading its log off disk after
+    // a crash is not dependable (verified on device: the file is there while the app runs, gone after).
+    // We therefore pull the tail while the guest is alive and keep our own copy in the host Documents,
+    // which always outlives the child.
+    public final class LogMirror {
+        public static let shared = LogMirror()
+        private var timers: [Int: Timer] = [:]
+        private var offsets: [Int: Int] = [:]
+        private let lock = NSLock()
+
+        public static var directory: URL {
+            let dir = GnoixGuestClient.sharedDocumentsURL.appendingPathComponent("GnoixRemoteControl", isDirectory: true)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            return dir
+        }
+
+        public static func path(pid: Int) -> URL {
+            directory.appendingPathComponent("mirror-\(pid).log")
+        }
+
+        public func start(pid: Int) {
+            guard pid > 0 else { return }
+            lock.lock()
+            let already = timers[pid] != nil
+            lock.unlock()
+            if already { return }
+            let timer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { _ in
+                Task { await self.pull(pid: pid) }
+            }
+            lock.lock()
+            timers[pid] = timer
+            offsets[pid] = 0
+            lock.unlock()
+        }
+
+        public func stop(pid: Int) {
+            lock.lock()
+            timers.removeValue(forKey: pid)?.invalidate()
+            lock.unlock()
+        }
+
+        public func stopAll() {
+            lock.lock()
+            timers.values.forEach { $0.invalidate() }
+            timers.removeAll()
+            lock.unlock()
+        }
+
+        /// 读回镜像内容（进程已死时用它兜底）
+        public static func text(pid: Int) -> String? {
+            try? String(contentsOf: path(pid: pid), encoding: .utf8)
+        }
+
+        public static func latestPid() -> Int? {
+            guard let files = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.contentModificationDateKey]) else { return nil }
+            let mirrors = files.filter { $0.lastPathComponent.hasPrefix("mirror-") }
+                .compactMap { url -> (Int, Date)? in
+                    let name = url.deletingPathExtension().lastPathComponent.replacingOccurrences(of: "mirror-", with: "")
+                    guard let pid = Int(name) else { return nil }
+                    let date = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                    return (pid, date)
+                }
+                .sorted { $0.1 > $1.1 }
+            return mirrors.first?.0
+        }
+
+        private func pull(pid: Int) async {
+            lock.lock()
+            let offset = offsets[pid] ?? 0
+            lock.unlock()
+            do {
+                let result = try await GnoixGuestClient.shared.guestLogs(name: "guest-\(pid).log",
+                                                                        offset: offset, limit: 200_000)
+                let text = result["text"] as? String ?? ""
+                let size = result["size"] as? Int ?? 0
+                if !text.isEmpty {
+                    let url = LogMirror.path(pid: pid)
+                    if let handle = try? FileHandle(forWritingTo: url) {
+                        handle.seekToEndOfFile()
+                        handle.write(Data(text.utf8))
+                        try? handle.close()
+                    } else {
+                        try? Data(text.utf8).write(to: url)
+                    }
+                }
+                lock.lock()
+                offsets[pid] = offset + Int(text.utf8.count)
+                if result["eof"] as? Bool == false && text.isEmpty { /* nothing new yet */ }
+                lock.unlock()
+                _ = size
+            } catch {
+                stop(pid: pid)
+            }
+        }
+    }
+
     // MARK: - guest log mirror cache
     //
     // A crashed guest takes its log file with it: the sidecar that served /guest/logs is gone and
@@ -226,6 +324,27 @@ public final class GnoixGuestClient {
                         "logs": found.map { ["name": $0.name, "dir": $0.dir,
                                              "modified": ISO8601DateFormatter().string(from: $0.modified)] },
                         "hint": "客态已不在运行，以下是磁盘上找到的日志文件（按修改时间倒序）"]
+            }
+            // 1) 宿主镜像最可靠：它一直活到客态死后
+            if let pid = GnoixGuestClient.LogMirror.latestPid(),
+               let mirrored = GnoixGuestClient.LogMirror.text(pid: pid), !mirrored.isEmpty {
+                let data = Data(mirrored.utf8)
+                let total = data.count
+                let start = max(0, min(offset, total))
+                let len = max(0, min(limit, total - start))
+                var text = String(data: data.subdata(in: start..<(start + len)), encoding: .utf8) ?? ""
+                if let match, !match.isEmpty {
+                    text = text.components(separatedBy: "\n")
+                        .filter { $0.range(of: match, options: .caseInsensitive) != nil }
+                        .joined(separator: "\n")
+                }
+                if !text.isEmpty {
+                    return ["ok": true, "name": "mirror-\(pid).log",
+                            "dir": GnoixGuestClient.LogMirror.directory.path,
+                            "size": total, "offset": start, "text": text,
+                            "eof": start + len >= total,
+                            "source": "host-mirror (pulled while the guest was alive)"]
+                }
             }
             let discovered = GnoixGuestClient.discoverLogFiles()
             var fileName = name ?? ""

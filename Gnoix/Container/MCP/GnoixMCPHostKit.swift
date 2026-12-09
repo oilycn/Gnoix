@@ -393,6 +393,13 @@ public final class GnoixMCPHostKit {
                 }
                 out["bootLog"] = ["path": bootURL.path, "bytes": data.count, "lines": all.count]
             }
+            // 宿主镜像：客态容器可能随进程消失，这份拷贝一定还在
+            if let pid = GnoixGuestClient.LogMirror.latestPid(),
+               let mirrored = GnoixGuestClient.LogMirror.text(pid: pid), !mirrored.isEmpty {
+                let lines = mirrored.components(separatedBy: "\n")
+                out["mirrorLog"] = ["pid": pid, "lines": lines.count,
+                                    "tail": lines.suffix(max(1, limit)).joined(separator: "\n")]
+            }
         }
         return out
     }

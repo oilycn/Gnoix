@@ -893,7 +893,12 @@ public final class GnoixMCPServer: ObservableObject {
                     // a guest_* tool, /guest/logs still needs to know where its log file lives.
                     Task {
                         try? await Task.sleep(nanoseconds: 2_000_000_000)
-                        _ = try? await GnoixGuestClient.shared.info()
+                        if let info = try? await GnoixGuestClient.shared.info(),
+                           let pid = info["pid"] as? Int {
+                            // Keep a copy of the guest log in the host container: the guest's own
+                            // container can vanish with the process, taking the crash log with it.
+                            GnoixGuestClient.LogMirror.shared.start(pid: pid)
+                        }
                     }
                     output = "已在多任务浮窗中启动应用「\(app.name)」"
                 } else if mode == "classic" {
