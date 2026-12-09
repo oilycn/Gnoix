@@ -48,6 +48,7 @@ static NSString *LCGuestLogPathForPid(void);
 static void LCGuestLogBeginCapture(void);
 static NSArray<NSString *> *LCGuestLogCandidates(void);
 static NSString *gLCLogDir;
+static char gLCLogCStr[PATH_MAX];
 static int gLCLogFD;
 static int gLCLogErrno;
 static BOOL gLCLogActive;
@@ -1087,7 +1088,6 @@ static void LCGuestLogBeginCapture(void) {
 // 崩溃处理器把日志尾部直接发给宿主（127.0.0.1:8950），宿主落盘，不需要任何常驻定时器。
 
 static const int kLCGuestCrashDumpPort = 8950;
-static char gLCLogCStr[PATH_MAX];
 
 static void LCGuestCrashDump(const char *reason) {
     if (gLCLogCStr[0] == 0) return;
