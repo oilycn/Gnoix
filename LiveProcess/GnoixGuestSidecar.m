@@ -1023,7 +1023,7 @@ static NSString *LCGuestLogDirectory(void) {
     dispatch_once(&once, ^{
         NSArray<NSString *> *candidates = @[
             [[LCGroupURL() URLByAppendingPathComponent:@"GnoixRemoteControl"] path],
-            [[NSHomeDirectory() stringByAppendingPathComponent:@"Documents/GnoixRemoteControl"] path],
+            [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/GnoixRemoteControl"],
             [NSTemporaryDirectory() stringByAppendingPathComponent:@"GnoixRemoteControl"]
         ];
         for (NSString *dir in candidates) {
