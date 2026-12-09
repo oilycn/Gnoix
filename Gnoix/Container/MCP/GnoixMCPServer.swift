@@ -950,6 +950,13 @@ public final class GnoixMCPServer: ObservableObject {
                 let limit = arguments["limit"] as? Int ?? 20
                 output = jsonText(try await GnoixGuestClient.shared.ocrHistory(limit: limit))
 
+            case "guest_logs":
+                output = jsonText(try await GnoixGuestClient.shared.guestLogs(
+                    name: arguments["name"] as? String,
+                    offset: arguments["offset"] as? Int ?? 0,
+                    limit: arguments["limit"] as? Int ?? 20000,
+                    list: arguments["list"] as? Bool ?? false))
+
             case "guest_inspect":
                 let index = arguments["index"] as? Int ?? -1
                 guard index >= 0 else {
@@ -1412,6 +1419,19 @@ public final class GnoixMCPServer: ObservableObject {
                 "inputSchema": [
                     "type": "object",
                     "properties": ["limit": ["type": "integer", "description": "返回最近多少条，默认 20"]]
+                ]
+            ],
+            [
+                "name": "guest_logs",
+                "description": "读客态自己的日志（stdout/stderr）：不传 name 读当前进程，list=true 列出文件，offset/limit 分页。",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "name": ["type": "string", "description": "guest-<pid>.log；留空=当前进程"],
+                        "offset": ["type": "integer", "description": "字节偏移，默认 0"],
+                        "limit": ["type": "integer", "description": "最多读多少字节，默认 20000"],
+                        "list": ["type": "boolean", "description": "只列文件不读内容"]
+                    ]
                 ]
             ],
             [

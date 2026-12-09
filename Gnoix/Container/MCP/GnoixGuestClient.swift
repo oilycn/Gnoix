@@ -144,6 +144,16 @@ public final class GnoixGuestClient {
         try await json("/guest/ocr/history?limit=\(limit)")
     }
 
+    /// 客态日志：不传 name 时读当前 pid 的文件；list=true 时列出可读的日志文件。
+    public func guestLogs(name: String? = nil, offset: Int = 0, limit: Int = 20000, list: Bool = false) async throws -> [String: Any] {
+        var query = "offset=\(offset)&limit=\(limit)"
+        if let name, !name.isEmpty {
+            query += "&name=" + (name.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? name)
+        }
+        if list { query += "&list=1" }
+        return try await json("/guest/logs?" + query)
+    }
+
     public func inspect(index: Int) async throws -> [String: Any] {
         try await json("/guest/inspect?index=\(index)")
     }

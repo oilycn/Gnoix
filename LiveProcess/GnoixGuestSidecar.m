@@ -24,6 +24,7 @@
 #import <netinet/in.h>
 #import <arpa/inet.h>
 #import <unistd.h>
+#import <fcntl.h>
 #import <CommonCrypto/CommonDigest.h>
 #import <objc/message.h>
 #import <Vision/Vision.h>
@@ -837,6 +838,40 @@ static NSData *LCHandleRequest(NSString *method, NSString *path, NSDictionary *h
                               @"captureBlank": @(LCIsBlankImage(probe)),
                               @"windows": windowInfo,
                               @"webViews": webInfo}, 200, nil);
+        } else if ([purePath isEqualToString:@"/guest/logs"]) {
+            NSString *dir = LCGuestLogDirectory();
+            if (query[@"list"]) {
+                NSArray<NSString *> *files = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:dir error:nil];
+                NSMutableArray *items = [NSMutableArray array];
+                for (NSString *file in files) {
+                    if (![file.pathExtension isEqualToString:@"log"]) continue;
+                    NSDictionary *attr = [[NSFileManager defaultManager] attributesOfItemAtPath:
+                                          [dir stringByAppendingPathComponent:file] error:nil];
+                    [items addObject:@{@"name": file, @"size": @([attr[NSFileSize] longLongValue])}];
+                }
+                result = LCJSON(@{@"ok": @YES, @"count": @(items.count), @"logs": items}, 200, nil);
+            } else {
+                NSString *name = query[@"name"];
+                NSString *path = name.length ? [dir stringByAppendingPathComponent:name] : LCGuestLogPathForPid();
+                if (![path hasPrefix:dir]) {
+                    result = LCJSON(@{@"ok": @NO, @"error": @"name 必须是本目录下的日志文件"}, 400, nil);
+                } else {
+                    NSData *data = [NSData dataWithContentsOfFile:path] ?: [NSData data];
+                    NSInteger offset = query[@"offset"] ? [query[@"offset"] integerValue] : 0;
+                    NSInteger limit = query[@"limit"] ? [query[@"limit"] integerValue] : 20000;
+                    if (offset < 0) offset = 0;
+                    if (limit <= 0) limit = 20000;
+                    NSInteger total = (NSInteger)data.length;
+                    NSInteger start = MIN(offset, total);
+                    NSInteger len = MIN(limit, total - start);
+                    NSString *text = [[NSString alloc] initWithData:[data subdataWithRange:NSMakeRange(start, len)]
+                                                           encoding:NSUTF8StringEncoding] ?: @"";
+                    result = LCJSON(@{@"ok": @YES,
+                                      @"name": name.length ? name : path.lastPathComponent,
+                                      @"size": @(total), @"offset": @(start),
+                                      @"text": text, @"eof": @(start + len >= total)}, 200, nil);
+                }
+            }
         } else if ([purePath isEqualToString:@"/guest/ocr"]) {
             NSString *want = query[@"text"];
             asyncPending = YES;
@@ -940,6 +975,36 @@ static NSData *LCHandleRequest(NSString *method, NSString *path, NSDictionary *h
     return result ?: LCJSON(@{@"ok": @NO, @"error": @"timeout"}, 500, nil);
 }
 
+// -- guest log capture -----------------------------------------------------
+// 客态里 NSLog / fprintf(stderr) 都是排查注入与白屏的第一手材料，但之前只能靠宿主侧的
+// container_boot.log。这里把侧车自己的 stderr 重定向到共享目录，并提供分页读取。
+
+static NSString *LCGuestLogDirectory(void) {
+    return [[LCGroupURL() URLByAppendingPathComponent:@"GnoixRemoteControl"] path];
+}
+
+static NSString *LCGuestLogPathForPid(void) {
+    return [LCGuestLogDirectory() stringByAppendingPathComponent:
+            [NSString stringWithFormat:@"guest-%d.log", getpid()]];
+}
+
+static void LCGuestLogBeginCapture(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString *dir = LCGuestLogDirectory();
+        [[NSFileManager defaultManager] createDirectoryAtPath:dir
+                                  withIntermediateDirectories:YES attributes:nil error:nil];
+        NSString *path = LCGuestLogPathForPid();
+        int fd = open(path.fileSystemRepresentation, O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (fd < 0) return;
+        // 之后的 NSLog / fprintf(stderr) 全部落盘；文件保留给宿主的 /api 侧读取
+        dup2(fd, STDERR_FILENO);
+        if (fd != STDERR_FILENO) close(fd);
+        fprintf(stderr, "\n===== guest log capture start pid=%d %s =====\n",
+                getpid(), [[[NSDate date] description] UTF8String]);
+    });
+}
+
 // -- socket server ---------------------------------------------------------
 
 static void LCServeConnection(int fd) {  // needs #include <sys/time.h>
@@ -1015,6 +1080,7 @@ void GnoixGuestStartSidecar(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         signal(SIGPIPE, SIG_IGN);
+        LCGuestLogBeginCapture();
         int fd = socket(AF_INET, SOCK_STREAM, 0);
         if (fd < 0) return;
         int yes = 1;
