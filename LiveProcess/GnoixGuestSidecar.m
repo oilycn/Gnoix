@@ -137,7 +137,10 @@ static NSDictionary *LCGuestEnvDiagnostics(void) {
         @"logBytes": attrs ? @([attrs[NSFileSize] longLongValue]) : @0,
         @"tokenLength": @(token.length),
         @"tokenPathReadable": @(token.length > 0),
-        @"sharedDocsWritable": @(access(LCGroupURL().path.fileSystemRepresentation, W_OK) == 0)
+        @"sharedDocsWritable": @(access(LCGroupURL().path.fileSystemRepresentation, W_OK) == 0),
+        @"captureActive": @(gLCLogFD >= 0),
+        @"captureErrno": @(gLCLogErrno),
+        @"logCandidates": LCGuestLogCandidates()
     };
 }
 
@@ -878,6 +881,13 @@ static NSData *LCHandleRequest(NSString *method, NSString *path, NSDictionary *h
             } else {
                 NSString *name = query[@"name"];
                 NSString *path = name.length ? [dir stringByAppendingPathComponent:name] : LCGuestLogPathForPid();
+                // 捕获可能落在别的候选目录（或日志文件被挪走），这里按名字在所有候选里再找一遍
+                if (![NSFileManager.defaultManager fileExistsAtPath:path] && name.length) {
+                    for (NSString *cand in LCGuestLogCandidates()) {
+                        NSString *tryPath = [cand stringByAppendingPathComponent:name];
+                        if ([NSFileManager.defaultManager fileExistsAtPath:tryPath]) { path = tryPath; dir = cand; break; }
+                    }
+                }
                 if (![path hasPrefix:dir]) {
                     result = LCJSON(@{@"ok": @NO, @"error": @"name 必须是本目录下的日志文件"}, 400, nil);
                 } else {
@@ -1016,25 +1026,24 @@ static NSData *LCHandleRequest(NSString *method, NSString *path, NSDictionary *h
 // 客态里 NSLog / fprintf(stderr) 都是排查注入与白屏的第一手材料，但之前只能靠宿主侧的
 // container_boot.log。这里把侧车自己的 stderr 重定向到共享目录，并提供分页读取。
 
-// 客态是独立的 appex 沙盒，写宿主 Documents 会被拒（EACCES）——那就退到自己的容器里，
-// 反正日志是通过 HTTP 交给宿主的，宿主根本不需要直接读这个文件。
+// 客态是独立的 appex 沙盒：宿主 Documents 通常可读但不可写，PluginKit 容器才是自己的。
+// 这里不再"先挑目录再 open"，而是逐个候选直接试 open，谁成功用谁，并留下失败的 errno，
+// 这样 /guest/info 能直接看出卡在哪一步（上一轮只能看到 logBytes=0，查不出原因）。
+static NSString *gLCLogDir = nil;
+static int gLCLogFD = -1;
+static int gLCLogErrno = 0;
+
+static NSArray<NSString *> *LCGuestLogCandidates(void) {
+    NSMutableArray<NSString *> *list = [NSMutableArray array];
+    NSURL *shared = [LCGroupURL() URLByAppendingPathComponent:@"GnoixRemoteControl"];
+    if (shared.path.length) [list addObject:shared.path];
+    [list addObject:[NSHomeDirectory() stringByAppendingPathComponent:@"Documents/GnoixRemoteControl"]];
+    [list addObject:[NSTemporaryDirectory() stringByAppendingPathComponent:@"GnoixRemoteControl"]];
+    return list;
+}
+
 static NSString *LCGuestLogDirectory(void) {
-    static NSString *chosen = nil;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        NSArray<NSString *> *candidates = @[
-            [[LCGroupURL() URLByAppendingPathComponent:@"GnoixRemoteControl"] path],
-            [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/GnoixRemoteControl"],
-            [NSTemporaryDirectory() stringByAppendingPathComponent:@"GnoixRemoteControl"]
-        ];
-        for (NSString *dir in candidates) {
-            [[NSFileManager defaultManager] createDirectoryAtPath:dir
-                                      withIntermediateDirectories:YES attributes:nil error:nil];
-            if (access(dir.fileSystemRepresentation, W_OK) == 0) { chosen = dir; break; }
-        }
-        if (!chosen) chosen = candidates.firstObject;
-    });
-    return chosen;
+    return gLCLogDir ?: LCGuestLogCandidates().firstObject;
 }
 
 static NSString *LCGuestLogPathForPid(void) {
@@ -1045,17 +1054,21 @@ static NSString *LCGuestLogPathForPid(void) {
 static void LCGuestLogBeginCapture(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        NSString *dir = LCGuestLogDirectory();
-        [[NSFileManager defaultManager] createDirectoryAtPath:dir
-                                  withIntermediateDirectories:YES attributes:nil error:nil];
-        NSString *path = LCGuestLogPathForPid();
-        int fd = open(path.fileSystemRepresentation, O_WRONLY | O_CREAT | O_APPEND, 0644);
-        if (fd < 0) return;
-        // 之后的 NSLog / fprintf(stderr) 全部落盘；文件保留给宿主的 /api 侧读取
-        dup2(fd, STDERR_FILENO);
-        if (fd != STDERR_FILENO) close(fd);
-        fprintf(stderr, "\n===== guest log capture start pid=%d %s =====\n",
-                getpid(), [[[NSDate date] description] UTF8String]);
+        for (NSString *dir in LCGuestLogCandidates()) {
+            [NSFileManager.defaultManager createDirectoryAtPath:dir
+                                    withIntermediateDirectories:YES attributes:nil error:nil];
+            NSString *path = [dir stringByAppendingPathComponent:
+                              [NSString stringWithFormat:@"guest-%d.log", getpid()]];
+            int fd = open(path.fileSystemRepresentation, O_WRONLY | O_CREAT | O_APPEND, 0644);
+            if (fd < 0) { gLCLogErrno = errno; continue; }
+            gLCLogDir = dir;
+            gLCLogFD = fd;
+            dup2(fd, STDERR_FILENO);
+            if (fd != STDERR_FILENO) close(fd);
+            fprintf(stderr, "\n===== guest log capture start pid=%d %s =====\n",
+                    getpid(), [[[NSDate date] description] UTF8String]);
+            return;
+        }
     });
 }
 
