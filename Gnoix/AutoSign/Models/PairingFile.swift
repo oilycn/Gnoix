@@ -2,6 +2,12 @@ import Foundation
 import GnoixPluginKit
 import Security
 
+/// iOS 11.2+ Security.framework 私有符号；Swift SDK 不导出，按 C 符号名直接绑定。
+@_silgen_name("SecIdentityCreate")
+private func GnoixSecIdentityCreate(_ allocator: CFAllocator?,
+                                    _ certificate: SecCertificate,
+                                    _ privateKey: SecKey) -> SecIdentity?
+
 /// 设备配对文件模型 (.mobiledevicepairing / .plist)
 public struct PairingFile: Codable, Equatable {
     /// 目标设备 UDID
@@ -404,7 +410,9 @@ public struct PairingFile: Codable, Equatable {
         }
         
         // 5. 优先使用 iOS 11.2+ 原生 SecIdentityCreate 直接生成内存 SecIdentity
-        if let identity = SecIdentityCreate(kCFAllocatorDefault, cert, secKey) {
+        //    SecIdentityCreate 是 Security.framework 的私有符号，Swift SDK 不导出，
+        //    Xcode 16.x 起直接写会报 "cannot find 'SecIdentityCreate' in scope"，这里按符号名绑定。
+        if let identity = GnoixSecIdentityCreate(kCFAllocatorDefault, cert, secKey) {
             return identity
         }
         
