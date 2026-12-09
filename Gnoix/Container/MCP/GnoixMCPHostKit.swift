@@ -386,7 +386,15 @@ public final class GnoixMCPHostKit {
                     lastIndex = i
                 }
                 if lastIndex >= 0 {
-                    let lower = max(0, lastIndex - 80)
+                    // 往前翻到上一次"子进程已退出"为止，避免把上一轮崩溃的堆栈也带进来
+                    var lower = max(0, lastIndex - 80)
+                    if lastIndex > 5 {
+                        for i in stride(from: lastIndex - 1, through: max(0, lastIndex - 80), by: -1)
+                        where all[i].contains("子进程已退出") {
+                            lower = i + 1
+                            break
+                        }
+                    }
                     let slice = all[lower...min(all.count - 1, lastIndex + 3)]
                     out["bootCrash"] = slice.joined(separator: "\n")
                     out["bootCrashLine"] = lastIndex + 1
