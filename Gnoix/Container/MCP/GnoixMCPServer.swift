@@ -29,7 +29,7 @@ public final class GnoixMCPServer: ObservableObject {
 /// 客户端 initialize 时就能看到，便于区分"装的是哪个包"。
 public enum GnoixMCPVersion {
     public static let upstream = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "unknown"
-    public static let layer = "1.9.0"
+    public static let layer = "1.9.1"
     public static var full: String { "\(upstream)+mcp\(layer)" }
 }
     public static let shared = GnoixMCPServer()

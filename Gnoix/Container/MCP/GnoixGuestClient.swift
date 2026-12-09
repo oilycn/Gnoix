@@ -295,6 +295,12 @@ public final class GnoixGuestClient {
                         if list.count > 500 { list.removeFirst(list.count - 500) }
                         events[agent.pid] = list
                         if kind == "status" || kind == "stats" { snapshot[agent.pid] = obj }
+                        if kind == "params" {
+                            // params_get 回的是 event:"params"，也要并进快照，否则 agent_params 读出来是空
+                            var snap = snapshot[agent.pid] ?? [:]
+                            snap["params"] = obj["params"] ?? [:]
+                            snapshot[agent.pid] = snap
+                        }
                         lock.unlock()
                         continue
                     }

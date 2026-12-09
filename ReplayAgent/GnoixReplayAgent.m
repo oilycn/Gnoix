@@ -139,10 +139,14 @@ static NSDictionary *GXStep(UIView *hit, CGPoint p, NSString *op) {
 @end
 
 @implementation GXOverlayWindow
+// 关键：悬浮窗的 rootViewController.view 是全屏的，如果它参与 hit-test，整个 App 都会点不动。
+// 这里让 root view 完全不接事件，并且只对"可交互的自身子视图"（REC 按钮）返回 YES，
+// 涟漪这种装饰视图 userInteractionEnabled = NO，自然被跳过。
 - (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
-    // 只有按钮/角标区域接事件，其余穿透给下层 App
     for (UIView *v in self.subviews) {
-        if (!v.hidden && CGRectContainsPoint(v.frame, point)) return YES;
+        if (v.hidden || !v.userInteractionEnabled) continue;
+        if (self.rootViewController && v == self.rootViewController.view) continue;
+        if (CGRectContainsPoint(v.frame, point)) return YES;
     }
     return NO;
 }
@@ -171,6 +175,9 @@ static NSDictionary *GXStep(UIView *hit, CGPoint p, NSString *op) {
         w.windowLevel = UIWindowLevelAlert + 1;
         w.backgroundColor = UIColor.clearColor;
         w.rootViewController = [UIViewController new];
+        // 全屏容器必须彻底不接事件，否则会把 App 的点击全吃掉
+        w.rootViewController.view.userInteractionEnabled = NO;
+        w.rootViewController.view.backgroundColor = UIColor.clearColor;
         w.hidden = YES;
         self.window = w;
 
@@ -230,7 +237,8 @@ static NSDictionary *GXStep(UIView *hit, CGPoint p, NSString *op) {
     dot.backgroundColor = [UIColor colorWithRed:1 green:0.3 blue:0.3 alpha:0.35];
     dot.layer.cornerRadius = 14;
     dot.userInteractionEnabled = NO;
-    [self.window addSubview:dot];
+    dot.userInteractionEnabled = NO;
+    [self.window insertSubview:dot belowSubview:self.recButton];
     [UIView animateWithDuration:0.45 animations:^{
         dot.transform = CGAffineTransformMakeScale(2.2, 2.2);
         dot.alpha = 0;
