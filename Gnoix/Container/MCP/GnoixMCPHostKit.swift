@@ -314,21 +314,34 @@ public final class GnoixMCPHostKit {
             let view = queue.removeFirst()
             queue.append(contentsOf: view.subviews)
 
-            let label = (view as? UILabel)?.text
-                ?? (view as? UITextField)?.text
-                ?? (view as? UITextField)?.placeholder
-                ?? (view as? UITextView)?.text
-                ?? (view as? UIButton)?.title(for: .normal)
-                ?? view.accessibilityLabel
-            let text = (label ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            let identifier = view.accessibilityIdentifier ?? ""
+            // 拆成多条语句：一次性写成 ?? 链会让类型检查器超时（真机 CI 上就是这样挂的）
+            var rawLabel: String?
+            if let value = (view as? UILabel)?.text {
+                rawLabel = value
+            } else if let value = (view as? UITextField)?.text {
+                rawLabel = value
+            } else if let value = (view as? UITextField)?.placeholder {
+                rawLabel = value
+            } else if let value = (view as? UITextView)?.text {
+                rawLabel = value
+            } else if let value = (view as? UIButton)?.title(for: .normal) {
+                rawLabel = value
+            } else {
+                rawLabel = view.accessibilityLabel
+            }
+
+            let text: String = (rawLabel ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let identifier: String = view.accessibilityIdentifier ?? ""
             guard !text.isEmpty || !identifier.isEmpty else { continue }
 
-            let frame = view.convert(view.bounds, to: nil)
+            let frame: CGRect = view.convert(view.bounds, to: nil)
             guard frame.width > 2, frame.height > 2 else { continue }
-            let activatable = (view as? UIControl) != nil || view.isAccessibilityElement || view.accessibilityTraits.contains(.button)
+
+            let isControl: Bool = (view as? UIControl) != nil
+            let activatable: Bool = isControl || view.isAccessibilityElement || view.accessibilityTraits.contains(.button)
+            let className: String = String(describing: type(of: view))
             out.append(HostNode(view: view, text: text, identifier: identifier, frame: frame,
-                                activatable: activatable, className: String(describing: type(of: view))))
+                                activatable: activatable, className: className))
         }
         return out
     }
