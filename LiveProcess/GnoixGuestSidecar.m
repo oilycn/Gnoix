@@ -30,6 +30,7 @@
 #import <fcntl.h>
 #import <CommonCrypto/CommonDigest.h>
 #import <objc/message.h>
+#import <objc/runtime.h>
 #import <Vision/Vision.h>
 
 // One fixed port cannot work: every guest app is its own LiveProcess child, so only the first one
@@ -48,6 +49,10 @@ static NSString *LCGuestLogPathForPid(void);
 static void LCGuestLogBeginCapture(void);
 static void LCGuestCrashDump(const char *reason);
 static NSArray<NSString *> *LCGuestLogCandidates(void);
+static void LCGuestRecordSetActive(BOOL on);
+static NSMutableArray *gLCSteps;
+static CFAbsoluteTime gLCStepT0;
+static IMP gLCOrigSendEvent;
 static NSString *gLCLogDir;
 static char gLCLogCStr[PATH_MAX];
 static int gLCLogFD;
@@ -1106,10 +1111,6 @@ static void LCGuestLogBeginCapture(void) {
 //
 // 只有 record_start 之后才挂钩，平时零开销。采集的是真实 UIEvent 坐标 + 命中控件的语义标签，
 // 回放时既能按坐标重放，也能在布局变化后按标签重新定位。
-
-static NSMutableArray *gLCSteps = nil;
-static CFAbsoluteTime gLCStepT0 = 0;
-static IMP gLCOrigSendEvent = NULL;
 
 static void LCGuestRecordTick(UIView *hit, CGPoint p, NSString *phase) {
     if (!gLCSteps) return;
