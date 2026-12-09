@@ -174,6 +174,28 @@ public final class GnoixGuestClient {
         (UserDefaults.standard.dictionary(forKey: logDirCacheKey) as? [String: String])?[fileName]
     }
 
+    /// 没有缓存时（比如客态 2 秒内就崩了、还没来得及调 /guest/info）直接扫盘找日志文件。
+    /// 宿主对 PluginKitPlugin 容器有读权限，所以客态死了日志依然在。
+    static func discoverLogFiles() -> [(name: String, dir: String, modified: Date)] {
+        let fm = FileManager.default
+        var roots: [URL] = [sharedDocumentsURL.appendingPathComponent("GnoixRemoteControl", isDirectory: true)]
+        if let pluginRoot = URL(string: "file:///var/mobile/Containers/Data/PluginKitPlugin/"),
+           let dirs = try? fm.contentsOfDirectory(at: pluginRoot, includingPropertiesForKeys: nil) {
+            for d in dirs {
+                roots.append(d.appendingPathComponent("Documents/GnoixRemoteControl", isDirectory: true))
+            }
+        }
+        var out: [(String, String, Date)] = []
+        for root in roots {
+            guard let files = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.contentModificationDateKey]) else { continue }
+            for f in files where f.pathExtension == "log" {
+                let modified = (try? f.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                out.append((f.lastPathComponent, root.path, modified))
+            }
+        }
+        return out.sorted { $0.2 > $1.2 }
+    }
+
     static func cachedLogNames() -> [String] {
         let cache = UserDefaults.standard.dictionary(forKey: logDirCacheKey) as? [String: String] ?? [:]
         return cache.keys.sorted()
@@ -199,13 +221,24 @@ public final class GnoixGuestClient {
         } catch {
             // Guest is gone (crash, user close, or iOS killed it) - fall back to the last known path.
             if list {
-                let names = GnoixGuestClient.cachedLogNames()
-                return ["ok": true, "count": names.count, "offline": true,
-                        "logs": names.map { ["name": $0, "dir": GnoixGuestClient.cachedLogDir(for: $0) ?? ""] },
-                        "hint": "客态已不在运行，以下是退出前记录过的日志文件"]
+                let found = GnoixGuestClient.discoverLogFiles()
+                return ["ok": true, "count": found.count, "offline": true,
+                        "logs": found.map { ["name": $0.name, "dir": $0.dir,
+                                             "modified": ISO8601DateFormatter().string(from: $0.modified)] },
+                        "hint": "客态已不在运行，以下是磁盘上找到的日志文件（按修改时间倒序）"]
             }
-            let fileName = (name?.isEmpty == false ? name! : GnoixGuestClient.cachedLogNames().last) ?? ""
-            guard !fileName.isEmpty, let dir = GnoixGuestClient.cachedLogDir(for: fileName) else { throw error }
+            let discovered = GnoixGuestClient.discoverLogFiles()
+            var fileName = name ?? ""
+            var dir = fileName.isEmpty ? nil : GnoixGuestClient.cachedLogDir(for: fileName)
+            if fileName.isEmpty || dir == nil {
+                if !fileName.isEmpty, let hit = discovered.first(where: { $0.name == fileName }) {
+                    dir = hit.dir
+                } else if let newest = discovered.first {
+                    fileName = newest.name
+                    dir = newest.dir
+                }
+            }
+            guard !fileName.isEmpty, let dir else { throw error }
             let url = URL(fileURLWithPath: dir, isDirectory: true).appendingPathComponent(fileName)
             guard let data = try? Data(contentsOf: url) else { throw error }
             let total = data.count

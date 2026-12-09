@@ -889,6 +889,12 @@ public final class GnoixMCPServer: ObservableObject {
                     output = "已触发应用「\(app.name)」JIT 模式启动"
                 } else if mode == "multitask" {
                     cm.launchAppInMultitask(app)
+                    // Warm the guest-log cache right after launch: if the app dies before anyone calls
+                    // a guest_* tool, /guest/logs still needs to know where its log file lives.
+                    Task {
+                        try? await Task.sleep(nanoseconds: 2_000_000_000)
+                        _ = try? await GnoixGuestClient.shared.info()
+                    }
                     output = "已在多任务浮窗中启动应用「\(app.name)」"
                 } else if mode == "classic" {
                     cm.launchApp(app, withJIT: false, forceClassic: true)
