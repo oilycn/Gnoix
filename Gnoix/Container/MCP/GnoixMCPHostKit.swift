@@ -372,6 +372,28 @@ public final class GnoixMCPHostKit {
             let lines = lastCrash.components(separatedBy: "\n")
             out["lastCrash"] = lines.suffix(max(1, limit)).joined(separator: "\n")
         }
+
+        // The two *.txt black boxes only fire when a child dies within two seconds of launch.
+        // Anything that crashes later leaves its stack in container_boot.log instead, which is where
+        // a normal "app worked for 20s then died" case ends up - so mine that file too.
+        if kind == "all" || kind == "boot" {
+            let bootURL = docs.appendingPathComponent("container_boot.log")
+            if let data = try? Data(contentsOf: bootURL), !data.isEmpty {
+                let all = (String(data: data, encoding: .utf8) ?? "").components(separatedBy: "\n")
+                let markers = ["未捕获异常", "Exception", "崩溃", "子进程已退出", "秒退", "SIGSEGV", "SIGABRT"]
+                var lastIndex = -1
+                for (i, line) in all.enumerated() where markers.contains(where: { line.contains($0) }) {
+                    lastIndex = i
+                }
+                if lastIndex >= 0 {
+                    let lower = max(0, lastIndex - 80)
+                    let slice = all[lower...min(all.count - 1, lastIndex + 3)]
+                    out["bootCrash"] = slice.joined(separator: "\n")
+                    out["bootCrashLine"] = lastIndex + 1
+                }
+                out["bootLog"] = ["path": bootURL.path, "bytes": data.count, "lines": all.count]
+            }
+        }
         return out
     }
 

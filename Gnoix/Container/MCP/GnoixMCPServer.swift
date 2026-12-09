@@ -1607,11 +1607,11 @@ public final class GnoixMCPServer: ObservableObject {
             ],
             [
                 "name": "crash_report",
-                "description": "读崩溃现场：guest（宿主信号钩子写 GnoixGuestCrash.txt）、process（客态/场景侧写 GnoixLiveProcessCrash.txt）、all（两者 + 上次闪退标记）。kind 与 limit 可选。",
+                "description": "读崩溃现场：guest（宿主信号钩子写 GnoixGuestCrash.txt）、process（客态/场景侧写 GnoixLiveProcessCrash.txt）、boot（从 container_boot.log 里挖出最近一次崩溃的堆栈——存活超过 2 秒的崩溃只会落在这里）、all（全部 + 上次闪退标记）。kind 与 limit 可选。",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
-                        "kind": ["type": "string", "enum": ["all", "guest", "process"]],
+                        "kind": ["type": "string", "enum": ["all", "guest", "process", "boot"]],
                         "limit": ["type": "integer", "description": "每个文件取末尾多少行，默认 200"]
                     ]
                 ]

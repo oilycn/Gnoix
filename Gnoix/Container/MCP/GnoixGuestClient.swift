@@ -113,7 +113,14 @@ public final class GnoixGuestClient {
     // MARK: - Endpoints
 
     public func info() async throws -> [String: Any] {
-        try await json("/guest/info")
+        let result = try await json("/guest/info")
+        // Learn where this guest keeps its log before it dies, so /guest/logs still works afterwards.
+        if let env = result["env"] as? [String: Any],
+           let dir = env["logDir"] as? String,
+           let path = env["logPath"] as? String, !dir.isEmpty {
+            GnoixGuestClient.cacheLogDir(dir, fileName: (path as NSString).lastPathComponent)
+        }
+        return result
     }
 
     public func tree() async throws -> [String: Any] {
@@ -145,6 +152,33 @@ public final class GnoixGuestClient {
     }
 
     /// 客态日志：不传 name 时读当前 pid 的文件；list=true 时列出可读的日志文件。
+    // MARK: - guest log mirror cache
+    //
+    // A crashed guest takes its log file with it: the sidecar that served /guest/logs is gone and
+    // the host cannot list the guest container. Remembering where that file lives (reported as "dir"
+    // by the sidecar) lets us read it straight off disk after the process dies, which is exactly the
+    // moment the log matters.
+    private static let logDirCacheKey = "gnoix.guest.logDirCache"
+
+    static func cacheLogDir(_ dir: String, fileName: String) {
+        guard !dir.isEmpty, !fileName.isEmpty else { return }
+        var cache = UserDefaults.standard.dictionary(forKey: logDirCacheKey) as? [String: String] ?? [:]
+        cache[fileName] = dir
+        if cache.count > 40 {
+            cache = Dictionary(uniqueKeysWithValues: Array(cache).suffix(40))
+        }
+        UserDefaults.standard.set(cache, forKey: logDirCacheKey)
+    }
+
+    static func cachedLogDir(for fileName: String) -> String? {
+        (UserDefaults.standard.dictionary(forKey: logDirCacheKey) as? [String: String])?[fileName]
+    }
+
+    static func cachedLogNames() -> [String] {
+        let cache = UserDefaults.standard.dictionary(forKey: logDirCacheKey) as? [String: String] ?? [:]
+        return cache.keys.sorted()
+    }
+
     public func guestLogs(name: String? = nil, offset: Int = 0, limit: Int = 20000,
                           list: Bool = false, match: String? = nil) async throws -> [String: Any] {
         var query = "offset=\(offset)&limit=\(limit)"
@@ -155,7 +189,38 @@ public final class GnoixGuestClient {
             query += "&name=" + (name.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? name)
         }
         if list { query += "&list=1" }
-        return try await json("/guest/logs?" + query)
+
+        do {
+            let result = try await json("/guest/logs?" + query)
+            if let dir = result["dir"] as? String, let name = result["name"] as? String {
+                GnoixGuestClient.cacheLogDir(dir, fileName: name)
+            }
+            return result
+        } catch {
+            // Guest is gone (crash, user close, or iOS killed it) - fall back to the last known path.
+            if list {
+                let names = GnoixGuestClient.cachedLogNames()
+                return ["ok": true, "count": names.count, "offline": true,
+                        "logs": names.map { ["name": $0, "dir": GnoixGuestClient.cachedLogDir(for: $0) ?? ""] },
+                        "hint": "客态已不在运行，以下是退出前记录过的日志文件"]
+            }
+            let fileName = (name?.isEmpty == false ? name! : GnoixGuestClient.cachedLogNames().last) ?? ""
+            guard !fileName.isEmpty, let dir = GnoixGuestClient.cachedLogDir(for: fileName) else { throw error }
+            let url = URL(fileURLWithPath: dir, isDirectory: true).appendingPathComponent(fileName)
+            guard let data = try? Data(contentsOf: url) else { throw error }
+            let total = data.count
+            let start = max(0, min(offset, total))
+            let len = max(0, min(limit, total - start))
+            var text = String(data: data.subdata(in: start..<(start + len)), encoding: .utf8) ?? ""
+            if let match, !match.isEmpty {
+                text = text.components(separatedBy: "\n")
+                    .filter { $0.range(of: match, options: .caseInsensitive) != nil }
+                    .joined(separator: "\n")
+            }
+            return ["ok": true, "name": fileName, "dir": dir, "size": total, "offset": start,
+                    "text": text, "eof": start + len >= total,
+                    "source": "host-fallback (guest already exited)"]
+        }
     }
 
     public func inspect(index: Int) async throws -> [String: Any] {
