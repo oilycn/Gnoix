@@ -29,7 +29,7 @@ public final class GnoixMCPServer: ObservableObject {
 /// 客户端 initialize 时就能看到，便于区分"装的是哪个包"。
 public enum GnoixMCPVersion {
     public static let upstream = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "unknown"
-    public static let layer = "1.8.0"
+    public static let layer = "1.9.0"
     public static var full: String { "\(upstream)+mcp\(layer)" }
 }
     public static let shared = GnoixMCPServer()
@@ -926,6 +926,12 @@ public enum GnoixMCPVersion {
             case "install_replay_agent":
                 output = jsonText(GnoixMCPHostKit.shared.installReplayAgent())
 
+            case "agent_params":
+                output = jsonText(await GnoixMCPHostKit.shared.agentParams(arguments["params"] as? [String: Any]))
+
+            case "agent_ui":
+                output = jsonText(GnoixMCPHostKit.shared.agentUI(show: arguments["show"] as? Bool ?? true))
+
             case "agent_events":
                 output = jsonText(GnoixMCPHostKit.shared.agentEvents(limit: arguments["limit"] as? Int ?? 50))
 
@@ -1441,6 +1447,20 @@ public enum GnoixMCPVersion {
                 "name": "install_replay_agent",
                 "description": "把随包附带的 GnoixReplayAgent.dylib 复制到共享插件目录（Documents/SharedTweaks），之后用 toggle_tweak 给目标 App 打开即可获得 agent 模式（真触摸/滑动/录制回放）。",
                 "inputSchema": [ "type": "object", "properties": [:] as [String: Any] ]
+            ],
+            [
+                "name": "agent_params",
+                "description": "读/写 dylib 的录制参数：speed(倍速) / loop(重复次数) / stepDelayMs(每步间隔) / matchBy(point|label) / onError(continue|abort) / showOverlay / ripple。不传 params 就是读，传了就是写。",
+                "inputSchema": [ "type": "object", "properties": [
+                    "params": ["type": "object", "description": "要写入的参数子集，省略则只读"]
+                ] ]
+            ],
+            [
+                "name": "agent_ui",
+                "description": "显隐 dylib 的录制悬浮窗（REC 按钮 / 步骤计数 / 点击涟漪），方便人工边看边录。",
+                "inputSchema": [ "type": "object", "properties": [
+                    "show": ["type": "boolean", "description": "默认 true"]
+                ] ]
             ],
             [
                 "name": "agent_events",

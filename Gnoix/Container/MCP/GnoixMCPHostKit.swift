@@ -222,6 +222,31 @@ public final class GnoixMCPHostKit {
                 "next": "call toggle_tweak {app_id, tweak_id:\"GnoixReplayAgent.dylib\", is_shared:true, enabled:true} then relaunch the app"]
     }
 
+    /// 读写 dylib 的录制参数（speed / loop / stepDelayMs / matchBy / onError / showOverlay / ripple）
+    public func agentParams(_ params: [String: Any]?) async -> [String: Any] {
+        guard let pid = GnoixGuestClient.shared.pidHint,
+              GnoixGuestClient.AgentBridge.shared.agent(pid: pid) != nil else {
+            return ["ok": false, "mode": "sidecar", "reason": "no companion dylib connected"]
+        }
+        if let params {
+            GnoixGuestClient.AgentBridge.shared.send(pid: pid, payload: ["cmd": "params_set", "params": params])
+        } else {
+            GnoixGuestClient.AgentBridge.shared.send(pid: pid, payload: ["cmd": "params_get"])
+        }
+        try? await Task.sleep(nanoseconds: 350_000_000)
+        let snap = GnoixGuestClient.AgentBridge.shared.status(pid: pid) ?? [:]
+        return ["ok": true, "pid": pid, "params": snap["params"] ?? [:]]
+    }
+
+    /// 显隐 dylib 的录制悬浮窗
+    public func agentUI(show: Bool) -> [String: Any] {
+        guard let pid = GnoixGuestClient.shared.pidHint else {
+            return ["ok": false, "error": "no target guest"]
+        }
+        let sent = GnoixGuestClient.AgentBridge.shared.send(pid: pid, payload: ["cmd": show ? "ui_show" : "ui_hide"])
+        return ["ok": sent, "pid": pid, "overlay": show ? "shown" : "hidden"]
+    }
+
     /// dylib 主动推上来的数据（录制步骤、日志、统计）
     public func agentEvents(limit: Int) -> [String: Any] {
         guard let pid = GnoixGuestClient.shared.pidHint else {
