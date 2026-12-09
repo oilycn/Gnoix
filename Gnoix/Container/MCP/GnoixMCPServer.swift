@@ -893,12 +893,8 @@ public final class GnoixMCPServer: ObservableObject {
                     // a guest_* tool, /guest/logs still needs to know where its log file lives.
                     Task {
                         try? await Task.sleep(nanoseconds: 2_000_000_000)
-                        if let info = try? await GnoixGuestClient.shared.info(),
-                           let pid = info["pid"] as? Int {
-                            // Keep a copy of the guest log in the host container: the guest's own
-                            // container can vanish with the process, taking the crash log with it.
-                            GnoixGuestClient.LogMirror.shared.start(pid: pid)
-                        }
+                        // 只预热一次 info()：让 /guest/logs 记住日志目录，不跑任何后台定时任务
+                        _ = try? await GnoixGuestClient.shared.info()
                     }
                     output = "已在多任务浮窗中启动应用「\(app.name)」"
                 } else if mode == "classic" {
@@ -967,7 +963,8 @@ public final class GnoixMCPServer: ObservableObject {
                     offset: arguments["offset"] as? Int ?? 0,
                     limit: arguments["limit"] as? Int ?? 20000,
                     list: arguments["list"] as? Bool ?? false,
-                    match: arguments["match"] as? String))
+                    match: arguments["match"] as? String,
+                    save: arguments["save"] as? Bool ?? false))
 
             case "guest_inspect":
                 let index = arguments["index"] as? Int ?? -1
@@ -1450,7 +1447,8 @@ public final class GnoixMCPServer: ObservableObject {
                         "offset": ["type": "integer", "description": "字节偏移，默认 0"],
                         "limit": ["type": "integer", "description": "最多读多少字节，默认 20000"],
                         "list": ["type": "boolean", "description": "只列文件不读内容"],
-                        "match": ["type": "string", "description": "只保留包含该关键字的行（大小写不敏感，用来抓某个插件的输出）"]
+                        "match": ["type": "string", "description": "只保留包含该关键字的行（大小写不敏感，用来抓某个插件的输出）"],
+                        "save": ["type": "boolean", "description": "true 时把这次读到的内容再存一份到宿主 Documents/GnoixRemoteControl/snapshot-<name>，客态死后仍可查（不定时、只在调用时执行）"]
                     ]
                 ]
             ],

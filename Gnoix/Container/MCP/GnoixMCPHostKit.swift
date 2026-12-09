@@ -393,12 +393,20 @@ public final class GnoixMCPHostKit {
                 }
                 out["bootLog"] = ["path": bootURL.path, "bytes": data.count, "lines": all.count]
             }
-            // 宿主镜像：客态容器可能随进程消失，这份拷贝一定还在
-            if let pid = GnoixGuestClient.LogMirror.latestPid(),
-               let mirrored = GnoixGuestClient.LogMirror.text(pid: pid), !mirrored.isEmpty {
-                let lines = mirrored.components(separatedBy: "\n")
-                out["mirrorLog"] = ["pid": pid, "lines": lines.count,
-                                    "tail": lines.suffix(max(1, limit)).joined(separator: "\n")]
+            // 手动快照：客态容器会随进程消失，只有 guest_logs{save:true} 存下来的副本能留下
+            let snapDir = docs.appendingPathComponent("GnoixRemoteControl")
+            if let files = try? FileManager.default.contentsOfDirectory(at: snapDir, includingPropertiesForKeys: [.contentModificationDateKey]) {
+                let snaps = files.filter { $0.lastPathComponent.hasPrefix("snapshot-") }
+                    .sorted { a, b in
+                        let da = (try? a.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                        let db = (try? b.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                        return da > db
+                    }
+                if let newest = snaps.first, let text = try? String(contentsOf: newest, encoding: .utf8) {
+                    let lines = text.components(separatedBy: "\n")
+                    out["snapshotLog"] = ["path": newest.path, "lines": lines.count,
+                                          "tail": lines.suffix(max(1, limit)).joined(separator: "\n")]
+                }
             }
         }
         return out
