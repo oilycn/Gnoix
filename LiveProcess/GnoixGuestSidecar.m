@@ -879,6 +879,19 @@ static NSData *LCHandleRequest(NSString *method, NSString *path, NSDictionary *h
                               @"windows": windowInfo,
                               @"webViews": webInfo,
                               @"env": LCGuestEnvDiagnostics()}, 200, nil);
+        } else if ([purePath isEqualToString:@"/guest/record"]) {
+            NSString *action = query[@"action"] ?: @"status";
+            if ([action isEqualToString:@"start"]) {
+                LCGuestRecordSetActive(YES);
+                result = LCJSON(@{@"ok": @YES, @"recording": @YES}, 200, nil);
+            } else if ([action isEqualToString:@"stop"]) {
+                NSArray *steps = gLCSteps ? [gLCSteps copy] : @[];
+                LCGuestRecordSetActive(NO);
+                result = LCJSON(@{@"ok": @YES, @"recording": @NO, @"count": @(steps.count), @"steps": steps}, 200, nil);
+            } else {
+                result = LCJSON(@{@"ok": @YES, @"recording": @(gLCSteps != nil),
+                                  @"count": @(gLCSteps.count)}, 200, nil);
+            }
         } else if ([purePath isEqualToString:@"/guest/dump"]) {
             NSString *why = query[@"reason"] ?: @"manual";
             LCGuestCrashDump(why.UTF8String);
@@ -1087,6 +1100,59 @@ static void LCGuestLogBeginCapture(void) {
             return;
         }
     });
+}
+
+// -- input recording -------------------------------------------------------
+//
+// 只有 record_start 之后才挂钩，平时零开销。采集的是真实 UIEvent 坐标 + 命中控件的语义标签，
+// 回放时既能按坐标重放，也能在布局变化后按标签重新定位。
+
+static NSMutableArray *gLCSteps = nil;
+static CFAbsoluteTime gLCStepT0 = 0;
+static IMP gLCOrigSendEvent = NULL;
+
+static void LCGuestRecordTick(UIView *hit, CGPoint p, NSString *phase) {
+    if (!gLCSteps) return;
+    NSString *label = nil;
+    for (UIView *v = hit; v && !label; v = v.superview) {
+        if ([v isKindOfClass:[UILabel class]]) label = ((UILabel *)v).text;
+        else if ([v isKindOfClass:[UIButton class]]) label = [(UIButton *)v titleForState:UIControlStateNormal];
+        else if (v.accessibilityLabel.length) label = v.accessibilityLabel;
+        else if (v.accessibilityIdentifier.length) label = v.accessibilityIdentifier;
+    }
+    [gLCSteps addObject:@{
+        @"t": @((CFAbsoluteTimeGetCurrent() - gLCStepT0) * 1000.0),
+        @"op": phase,
+        @"x": @(round(p.x)), @"y": @(round(p.y)),
+        @"label": label ?: @"",
+        @"cls": NSStringFromClass(hit.class) ?: @""
+    }];
+}
+
+static void LCGuestSendEvent(id self, SEL _cmd, UIEvent *event) {
+    if (gLCSteps && [event isKindOfClass:[UIEvent class]]) {
+        for (UITouch *touch in event.allTouches) {
+            CGPoint p = [touch locationInView:touch.window];
+            UIView *hit = [touch.window hitTest:p withEvent:event];
+            if (touch.phase == UITouchPhaseBegan) LCGuestRecordTick(hit, p, @"began");
+            else if (touch.phase == UITouchPhaseEnded) LCGuestRecordTick(hit, p, @"ended");
+        }
+    }
+    if (gLCOrigSendEvent) ((void (*)(id, SEL, UIEvent *))gLCOrigSendEvent)(self, _cmd, event);
+}
+
+static void LCGuestRecordSetActive(BOOL on) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Method m = class_getInstanceMethod([UIWindow class], @selector(sendEvent:));
+        if (m) gLCOrigSendEvent = method_setImplementation(m, (IMP)LCGuestSendEvent);
+    });
+    if (on) {
+        gLCSteps = [NSMutableArray array];
+        gLCStepT0 = CFAbsoluteTimeGetCurrent();
+    } else {
+        gLCSteps = nil;
+    }
 }
 
 // -- crash-time flush ------------------------------------------------------

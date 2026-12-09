@@ -203,6 +203,121 @@ public final class GnoixGuestClient {
     }
 
     /// 客态日志：不传 name 时读当前 pid 的文件；list=true 时列出可读的日志文件。
+    // MARK: - external agent bridge
+    //
+    // Two modes are supported side by side:
+    //   * sidecar mode - no companion dylib: control goes through the in-process HTTP sidecar
+    //   * agent mode   - a companion dylib (GnoixReplayAgent) dials 127.0.0.1:8960 and speaks NDJSON,
+    //                    which adds recording/replay and does not depend on the sidecar port layout
+    // The tool layer asks this bridge first and falls back to the sidecar when nobody is connected.
+    public final class AgentBridge {
+        public static let shared = AgentBridge()
+        public static let port: UInt16 = 8960
+
+        final class Agent {
+            let fd: Int32
+            var pid: Int = 0
+            var bundle: String = ""
+            var caps: [String] = []
+            init(fd: Int32) { self.fd = fd }
+        }
+
+        private let lock = NSLock()
+        private var agents: [Int: Agent] = [:]
+        private var started = false
+        public private(set) var lastError: String?
+
+        public func agent(pid: Int) -> Agent? {
+            lock.lock(); defer { lock.unlock() }
+            return agents[pid]
+        }
+
+        public var connected: [(pid: Int, bundle: String, caps: [String])] {
+            lock.lock(); defer { lock.unlock() }
+            return agents.values.map { ($0.pid, $0.bundle, $0.caps) }.sorted { $0.0 < $1.0 }
+        }
+
+        public func start() {
+            lock.lock()
+            if started { lock.unlock(); return }
+            started = true
+            lock.unlock()
+            DispatchQueue.global(qos: .utility).async {
+                let fd = socket(AF_INET, SOCK_STREAM, 0)
+                guard fd >= 0 else { return }
+                var yes: Int32 = 1
+                setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+                var addr = sockaddr_in()
+                addr.sin_family = sa_family_t(AF_INET)
+                addr.sin_port = Self.port.bigEndian
+                addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+                let bound = withUnsafePointer(to: &addr) { ptr -> Int32 in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                    }
+                }
+                guard bound == 0, Darwin.listen(fd, 8) == 0 else {
+                    self.lastError = "bind/listen failed: errno \(errno)"
+                    close(fd)
+                    self.lock.lock(); self.started = false; self.lock.unlock()
+                    return
+                }
+                while true {
+                    let client = accept(fd, nil, nil)
+                    if client < 0 { continue }
+                    DispatchQueue.global(qos: .utility).async { self.serve(client) }
+                }
+            }
+        }
+
+        /// Reads NDJSON lines from one agent connection until it dies.
+        private func serve(_ fd: Int32) {
+            let agent = Agent(fd: fd)
+            var buffer = Data()
+            var chunk = [UInt8](repeating: 0, count: 4096)
+            while true {
+                let n: Int = chunk.withUnsafeMutableBytes { raw in
+                    Darwin.read(fd, raw.baseAddress, raw.count)
+                }
+                if n <= 0 { break }
+                buffer.append(contentsOf: chunk[0..<n])
+                while let nl = buffer.firstIndex(of: 0x0A) {
+                    let line = buffer[..<nl]
+                    buffer = buffer[buffer.index(after: nl)...]
+                    guard let obj = (try? JSONSerialization.jsonObject(with: Data(line))) as? [String: Any] else { continue }
+                    if (obj["event"] as? String) == "hello" {
+                        agent.pid = obj["pid"] as? Int ?? 0
+                        agent.bundle = obj["bundle"] as? String ?? ""
+                        agent.caps = obj["caps"] as? [String] ?? []
+                        lock.lock()
+                        if agent.pid > 0 { agents[agent.pid] = agent }
+                        lock.unlock()
+                    }
+                }
+            }
+            close(fd)
+            lock.lock()
+            if agent.pid > 0, agents[agent.pid]?.fd == fd { agents.removeValue(forKey: agent.pid) }
+            lock.unlock()
+        }
+
+        /// Fire-and-forget command; the agent answers asynchronously on the event stream.
+        @discardableResult
+        public func send(pid: Int, payload: [String: Any]) -> Bool {
+            guard let agent = agent(pid: pid) else { return false }
+            var line = payload
+            if line["id"] == nil { line["id"] = Int(Date().timeIntervalSince1970 * 1000) % 100000 }
+            guard let data = try? JSONSerialization.data(withJSONObject: line) else { return false }
+            var out = data
+            out.append(0x0A)
+            let ok = out.withUnsafeBytes { raw -> Bool in
+                guard let base = raw.baseAddress else { return false }
+                return Darwin.write(agent.fd, base, raw.count) == raw.count
+            }
+            return ok
+        }
+    }
+
     // MARK: - crash dump receiver
     //
     // The guest pushes its log tail here the moment it is about to die (see LCGuestCrashDump in
@@ -412,6 +527,11 @@ public final class GnoixGuestClient {
                     "text": text, "eof": start + len >= total,
                     "source": "host-fallback (guest already exited)"]
         }
+    }
+
+    /// 录制：action = start / stop / status
+    public func record(action: String) async throws -> [String: Any] {
+        try await json("/guest/record?action=" + action)
     }
 
     /// 让 guest 立刻把日志尾部推过来（验证通道 / 手动归档都用它）

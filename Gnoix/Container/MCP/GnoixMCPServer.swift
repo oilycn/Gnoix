@@ -922,6 +922,36 @@ public enum GnoixMCPVersion {
             // MARK: - guest实时控制（guest sidecar，127.0.0.1:8850）
             // 宿主只能看到自己的窗口层级，看不到guest里真正渲染的东西（UIKit / SwiftUI / WebKit / Flutter）。
             // 这些工具把“guest看到的、点得到的”暴露出来，配合截图与 OCR 就能无人值守地验证任意 IPA。
+            case "input_status":
+                output = jsonText(GnoixMCPHostKit.shared.inputStatus())
+
+            case "input_tap":
+                output = jsonText(try await GnoixMCPHostKit.shared.inputTap(
+                    x: arguments["x"] as? Double ?? 0, y: arguments["y"] as? Double ?? 0))
+
+            case "input_text":
+                output = jsonText(try await GnoixMCPHostKit.shared.inputText(arguments["text"] as? String ?? ""))
+
+            case "input_swipe":
+                output = jsonText(try await GnoixMCPHostKit.shared.inputSwipe(
+                    fromX: arguments["from_x"] as? Double ?? 0, fromY: arguments["from_y"] as? Double ?? 0,
+                    toX: arguments["to_x"] as? Double ?? 0, toY: arguments["to_y"] as? Double ?? 0,
+                    ms: arguments["ms"] as? Int ?? 300))
+
+            case "record_start":
+                output = jsonText(try await GnoixMCPHostKit.shared.recordStart())
+
+            case "record_stop":
+                output = jsonText(try await GnoixMCPHostKit.shared.recordStop(saveAs: arguments["name"] as? String))
+
+            case "script_list":
+                output = jsonText(GnoixMCPHostKit.shared.scriptList())
+
+            case "script_replay":
+                output = jsonText(try await GnoixMCPHostKit.shared.scriptReplay(
+                    name: arguments["name"] as? String ?? "",
+                    speed: arguments["speed"] as? Double ?? 1.0))
+
             case "guest_dump":
                 output = jsonText(try await GnoixMCPHostKit.shared.guestDump(
                     reason: arguments["reason"] as? String ?? "manual"))
@@ -1390,6 +1420,59 @@ public enum GnoixMCPVersion {
                     "type": "object",
                     "properties": [:]
                 ]
+            ],
+            [
+                "name": "input_status",
+                "description": "当前目标 guest 走哪条控制通道：mode=agent（装了配套 dylib，支持录制回放/滑动）或 sidecar（没装也能 tap/text/tree/screenshot/ocr）。含 capabilities 与已连入的 agent 列表。",
+                "inputSchema": [ "type": "object", "properties": [:] as [String: Any] ]
+            ],
+            [
+                "name": "input_tap",
+                "description": "点一下：优先走配套 dylib（真实 UIEvent），没有则回退 sidecar 的离散点击。参数为客态坐标。",
+                "inputSchema": [ "type": "object", "properties": [
+                    "x": ["type": "number"], "y": ["type": "number"]
+                ], "required": ["x", "y"] as [Any] ]
+            ],
+            [
+                "name": "input_text",
+                "description": "向当前焦点输入文本；同样优先 dylib、回退 sidecar。",
+                "inputSchema": [ "type": "object", "properties": [
+                    "text": ["type": "string"]
+                ], "required": ["text"] as [Any] ]
+            ],
+            [
+                "name": "input_swipe",
+                "description": "滑动/拖拽（仅 dylib 模式；sidecar 只有离散点击，会明确报错）。",
+                "inputSchema": [ "type": "object", "properties": [
+                    "from_x": ["type": "number"], "from_y": ["type": "number"],
+                    "to_x": ["type": "number"], "to_y": ["type": "number"],
+                    "ms": ["type": "integer", "description": "滑动时长，默认 300"]
+                ], "required": ["from_x", "from_y", "to_x", "to_y"] as [Any] ]
+            ],
+            [
+                "name": "record_start",
+                "description": "开始录制用户操作（真实 UIEvent：坐标 + 命中控件标签 + 时间轴）。dylib 模式或 sidecar 模式都支持。",
+                "inputSchema": [ "type": "object", "properties": [:] as [String: Any] ]
+            ],
+            [
+                "name": "record_stop",
+                "description": "停止录制并把脚本存到宿主 Documents/GnoixRemoteControl/scripts/<name>.json，返回步骤数。",
+                "inputSchema": [ "type": "object", "properties": [
+                    "name": ["type": "string", "description": "脚本名，省略则用时间戳"]
+                ] ]
+            ],
+            [
+                "name": "script_list",
+                "description": "列出已保存的录制脚本（名称/步骤数/修改时间）。",
+                "inputSchema": [ "type": "object", "properties": [:] as [String: Any] ]
+            ],
+            [
+                "name": "script_replay",
+                "description": "回放脚本：按原时间轴（可 speed 加速）逐步执行，tap/text 自动选择 agent 或 sidecar。",
+                "inputSchema": [ "type": "object", "properties": [
+                    "name": ["type": "string", "description": "script_list 里的文件名"],
+                    "speed": ["type": "number", "description": "倍速，默认 1.0"]
+                ], "required": ["name"] as [Any] ]
             ],
             [
                 "name": "guest_dump",

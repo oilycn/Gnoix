@@ -20,6 +20,8 @@ public final class GnoixMCPHostKit {
     private init() {
         // Listen for the guest's one-shot crash dump (guest pushes its log tail right before dying).
         GnoixGuestClient.CrashReceiver.shared.start()
+        // Companion dylibs dial in here; without one the tools transparently use the sidecar.
+        GnoixGuestClient.AgentBridge.shared.start()
     }
 
     private let container = GnoixContainerManager.shared
@@ -198,6 +200,134 @@ public final class GnoixMCPHostKit {
                           "w": Double(frame.size.width), "h": Double(frame.size.height)]
             ]
         }
+    }
+
+    // MARK: - unified input (works with and without the companion dylib)
+
+    private var scriptsDirectory: URL {
+        let dir = GnoixGuestClient.sharedDocumentsURL.appendingPathComponent("GnoixRemoteControl/scripts", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    /// Which control path is live for the current target guest.
+    public func inputStatus() -> [String: Any] {
+        let pid = GnoixGuestClient.shared.pidHint ?? 0
+        let agents = GnoixGuestClient.AgentBridge.shared.connected
+        let agent = pid > 0 ? GnoixGuestClient.AgentBridge.shared.agent(pid: pid) : nil
+        let mode = agent != nil ? "agent" : "sidecar"
+        var caps = ["tap", "text", "tree", "screenshot", "ocr"]
+        if agent != nil { caps += ["record", "replay", "swipe"] }
+        return ["ok": true, "mode": mode, "pid": pid,
+                "agentConnected": agent != nil,
+                "agents": agents.map { ["pid": $0.pid, "bundle": $0.bundle, "caps": $0.caps] },
+                "capabilities": caps,
+                "bridgePort": GnoixGuestClient.AgentBridge.port,
+                "bridgeError": GnoixGuestClient.AgentBridge.shared.lastError ?? NSNull(),
+                "note": agent != nil
+                    ? "companion dylib connected: recording/replay available"
+                    : "no companion dylib: falling back to the in-process sidecar (tap/text/tree/screenshot/ocr still work)"]
+    }
+
+    public func inputTap(x: Double, y: Double) async throws -> [String: Any] {
+        if let pid = GnoixGuestClient.shared.pidHint,
+           GnoixGuestClient.AgentBridge.shared.send(pid: pid, payload: ["cmd": "tap", "x": x, "y": y]) {
+            return ["ok": true, "via": "agent", "x": x, "y": y]
+        }
+        let r = try await GnoixGuestClient.shared.tap(x: x, y: y)
+        return ["ok": true, "via": "sidecar", "result": r]
+    }
+
+    public func inputText(_ text: String) async throws -> [String: Any] {
+        if let pid = GnoixGuestClient.shared.pidHint,
+           GnoixGuestClient.AgentBridge.shared.send(pid: pid, payload: ["cmd": "text", "text": text]) {
+            return ["ok": true, "via": "agent", "text": text]
+        }
+        let r = try await GnoixGuestClient.shared.text(text, replace: false)
+        return ["ok": true, "via": "sidecar", "result": r]
+    }
+
+    public func inputSwipe(fromX: Double, fromY: Double, toX: Double, toY: Double, ms: Int) async throws -> [String: Any] {
+        if let pid = GnoixGuestClient.shared.pidHint,
+           GnoixGuestClient.AgentBridge.shared.send(pid: pid, payload: ["cmd": "swipe", "x1": fromX, "y1": fromY, "x2": toX, "y2": toY, "ms": ms]) {
+            return ["ok": true, "via": "agent"]
+        }
+        throw GnoixGuestError("swipe needs the companion dylib (sidecar only exposes discrete taps)")
+    }
+
+    public func recordStart() async throws -> [String: Any] {
+        guard GnoixGuestClient.shared.pidHint != nil else {
+            throw GnoixGuestError("no target guest (launch an app or call guest_target first)")
+        }
+        if let pid = GnoixGuestClient.shared.pidHint,
+           GnoixGuestClient.AgentBridge.shared.send(pid: pid, payload: ["cmd": "record_start"]) {
+            return ["ok": true, "via": "agent", "recording": true]
+        }
+        let r = try await GnoixGuestClient.shared.record(action: "start")
+        return ["ok": true, "via": "sidecar", "recording": true, "result": r]
+    }
+
+    public func recordStop(saveAs name: String?) async throws -> [String: Any] {
+        var steps: [[String: Any]] = []
+        var via = "sidecar"
+        if let pid = GnoixGuestClient.shared.pidHint,
+           GnoixGuestClient.AgentBridge.shared.send(pid: pid, payload: ["cmd": "record_stop"]) {
+            via = "agent"
+        } else {
+            let r = try await GnoixGuestClient.shared.record(action: "stop")
+            steps = (r["steps"] as? [[String: Any]]) ?? []
+        }
+        let stamp = Int(Date().timeIntervalSince1970)
+        let scriptName = (name?.isEmpty == false ? name! : "script-\(stamp)") + ".json"
+        let url = scriptsDirectory.appendingPathComponent(scriptName)
+        var payload: [String: Any] = ["name": scriptName, "createdAt": stamp, "steps": steps]
+        if via == "agent" { payload["note"] = "steps are streamed by the dylib; check agent log for the payload" }
+        if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted]) {
+            try? data.write(to: url)
+        }
+        return ["ok": true, "via": via, "path": url.path, "count": steps.count]
+    }
+
+    public func scriptList() -> [[String: Any]] {
+        guard let files = try? FileManager.default.contentsOfDirectory(at: scriptsDirectory, includingPropertiesForKeys: [.contentModificationDateKey]) else { return [] }
+        return files.filter { $0.pathExtension == "json" }.compactMap { url -> [String: Any]? in
+            guard let data = try? Data(contentsOf: url),
+                  let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
+            let steps = obj["steps"] as? [[String: Any]] ?? []
+            return ["name": url.lastPathComponent, "count": steps.count,
+                    "modified": (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)?.description ?? ""]
+        }.sorted { ($0["modified"] as? String ?? "") > ($1["modified"] as? String ?? "") }
+    }
+
+    public func scriptReplay(name: String, speed: Double) async throws -> [String: Any] {
+        let url = scriptsDirectory.appendingPathComponent(name.hasSuffix(".json") ? name : name + ".json")
+        guard let data = try? Data(contentsOf: url),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let steps = obj["steps"] as? [[String: Any]], !steps.isEmpty else {
+            throw GnoixGuestError("script not found or empty: \(name)")
+        }
+        let factor = speed <= 0 ? 1.0 : speed
+        var lastT = 0.0
+        var performed = 0
+        for step in steps {
+            let t = (step["t"] as? Double) ?? lastT
+            var delay = (t - lastT) / 1000.0 / factor
+            if delay < 0 { delay = 0 }
+            if delay > 0 { try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) }
+            lastT = t
+            let op = (step["op"] as? String) ?? ""
+            let x = (step["x"] as? Double) ?? Double(step["x"] as? Int ?? 0)
+            let y = (step["y"] as? Double) ?? Double(step["y"] as? Int ?? 0)
+            if op == "ended" || op == "tap" {
+                _ = try? await inputTap(x: x, y: y)
+                performed += 1
+            } else if op == "text", let text = step["text"] as? String {
+                _ = try? await inputText(text)
+                performed += 1
+            }
+        }
+        return ["ok": true, "script": url.lastPathComponent, "steps": steps.count,
+                "performed": performed, "speed": factor]
     }
 
     /// 立即让 guest 上报一次日志尾部（等价于"崩溃前的快照"，但主动触发）
