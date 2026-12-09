@@ -264,6 +264,8 @@ public final class GnoixGuestClient {
         static func persist(_ data: Data) {
             guard !data.isEmpty, let nl = data.firstIndex(of: 0x0A) else { return }
             let head = String(decoding: data[..<nl], as: UTF8.self)
+            // Only accept our own protocol: stray HTTP probes also land on this port.
+            guard head.hasPrefix("GNOIXDUMP ") else { return }
             var pid = 0
             var reason = "unknown"
             for part in head.split(separator: " ") {
@@ -410,6 +412,11 @@ public final class GnoixGuestClient {
                     "text": text, "eof": start + len >= total,
                     "source": "host-fallback (guest already exited)"]
         }
+    }
+
+    /// 让 guest 立刻把日志尾部推过来（验证通道 / 手动归档都用它）
+    public func dumpLog(reason: String = "manual") async throws -> [String: Any] {
+        try await json("/guest/dump?reason=" + (reason.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? reason))
     }
 
     public func inspect(index: Int) async throws -> [String: Any] {

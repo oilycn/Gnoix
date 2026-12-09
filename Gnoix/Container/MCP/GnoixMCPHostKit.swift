@@ -200,6 +200,20 @@ public final class GnoixMCPHostKit {
         }
     }
 
+    /// 立即让 guest 上报一次日志尾部（等价于"崩溃前的快照"，但主动触发）
+    public func guestDump(reason: String) async throws -> [String: Any] {
+        let sent = try await GnoixGuestClient.shared.dumpLog(reason: reason)
+        try? await Task.sleep(nanoseconds: 400_000_000)
+        var out: [String: Any] = ["ok": true, "sent": sent]
+        if let dump = GnoixGuestClient.CrashReceiver.latest() {
+            out["dump"] = ["path": dump.path, "tail": String(dump.text.suffix(4000))]
+        } else {
+            out["dump"] = NSNull()
+            out["hint"] = "接收端没有收到数据；检查 crash_report.receiver.state 是否 listening"
+        }
+        return out
+    }
+
     /// 轮询式等待（host 侧实现，不常驻）：脚本化操作里"点了之后等结果"比 sleep 靠谱。
     /// mode=text 等控件树里出现某段文字；mode=ocr 等 OCR 出某段文字；mode=change 等界面发生变化。
     public func guestWait(mode: String, text: String?, timeout: Double) async -> [String: Any] {

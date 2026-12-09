@@ -46,6 +46,7 @@ static void LCSnapshotWithWeb(CGFloat maxWidth, void (^done)(UIImage *));
 static NSString *LCGuestLogDirectory(void);
 static NSString *LCGuestLogPathForPid(void);
 static void LCGuestLogBeginCapture(void);
+static void LCGuestCrashDump(const char *reason);
 static NSArray<NSString *> *LCGuestLogCandidates(void);
 static NSString *gLCLogDir;
 static char gLCLogCStr[PATH_MAX];
@@ -878,6 +879,12 @@ static NSData *LCHandleRequest(NSString *method, NSString *path, NSDictionary *h
                               @"windows": windowInfo,
                               @"webViews": webInfo,
                               @"env": LCGuestEnvDiagnostics()}, 200, nil);
+        } else if ([purePath isEqualToString:@"/guest/dump"]) {
+            NSString *why = query[@"reason"] ?: @"manual";
+            LCGuestCrashDump(why.UTF8String);
+            result = LCJSON(@{@"ok": @YES, @"sent": @(gLCLogActive),
+                              @"reason": why, @"pid": @(getpid()),
+                              @"path": gLCLogCStr[0] ? [NSString stringWithUTF8String:gLCLogCStr] : @""}, 200, nil);
         } else if ([purePath isEqualToString:@"/guest/logs"]) {
             NSString *dir = LCGuestLogDirectory();
             if (query[@"list"]) {
@@ -1104,7 +1111,8 @@ static void LCGuestCrashDump(const char *reason) {
         setsockopt(sk, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
         if (connect(sk, (struct sockaddr *)&a, sizeof(a)) == 0) {
             char head[256];
-            int n = snprintf(head, sizeof(head), "pid=%d reason=%s\n", getpid(), reason ?: "unknown");
+            // 带魔数的头，宿主要认这个前缀，避免把撞上来的普通 HTTP 请求当成崩溃包
+            int n = snprintf(head, sizeof(head), "GNOIXDUMP pid=%d reason=%s\n", getpid(), reason ?: "unknown");
             if (n > 0) write(sk, head, (size_t)n);
             if (lf >= 0 && size > 0) {
                 off_t want = size > 32768 ? 32768 : size;

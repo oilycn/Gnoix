@@ -922,6 +922,10 @@ public enum GnoixMCPVersion {
             // MARK: - guest实时控制（guest sidecar，127.0.0.1:8850）
             // 宿主只能看到自己的窗口层级，看不到guest里真正渲染的东西（UIKit / SwiftUI / WebKit / Flutter）。
             // 这些工具把“guest看到的、点得到的”暴露出来，配合截图与 OCR 就能无人值守地验证任意 IPA。
+            case "guest_dump":
+                output = jsonText(try await GnoixMCPHostKit.shared.guestDump(
+                    reason: arguments["reason"] as? String ?? "manual"))
+
             case "guest_wait":
                 output = jsonText(await GnoixMCPHostKit.shared.guestWait(
                     mode: arguments["mode"] as? String ?? "text",
@@ -1385,6 +1389,16 @@ public enum GnoixMCPVersion {
                 "inputSchema": [
                     "type": "object",
                     "properties": [:]
+                ]
+            ],
+            [
+                "name": "guest_dump",
+                "description": "让 guest 立刻把日志尾部（最多 32KB）推给宿主并落盘 crashdump-<pid>-<ts>.log。适合崩溃前手动归档，也用来验证 8950 上报通道是否通畅。",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "reason": ["type": "string", "description": "标记来源，默认 manual"]
+                    ]
                 ]
             ],
             [
