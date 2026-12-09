@@ -23,7 +23,6 @@ public struct GnoixGuestError: LocalizedError {
 public final class GnoixGuestClient {
     public static let shared = GnoixGuestClient()
 
-    public static let port: UInt16 = 8850
 
     private let session: URLSession
 
@@ -69,45 +68,92 @@ public final class GnoixGuestClient {
 
     // MARK: - Transport
 
-    private func url(_ path: String) -> URL {
+    /// Guest sidecars bind `8850 + pid % 100`; see LCGuestSidecarPort() on the guest side.
+    public static let basePort: UInt16 = 8850
+    public static let portSpan: UInt16 = 100
+
+    /// The guest the caller cares about. Tools set this from the window list; without it the first
+    /// live sidecar wins (single-app case).
+    public var pidHint: Int?
+
+    private var portByPid: [Int: UInt16] = [:]
+    private var pidByPort: [UInt16: Int] = [:]
+
+    private func makeURL(port: UInt16, path: String) -> URL {
         var comps = URLComponents()
         comps.scheme = "http"
         comps.host = "127.0.0.1"
-        comps.port = Int(GnoixGuestClient.port)
+        comps.port = Int(port)
         let parts = path.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)
         comps.path = String(parts[0])
         if parts.count == 2 { comps.percentEncodedQuery = String(parts[1]) }
-        return comps.url ?? URL(string: "http://127.0.0.1:\(GnoixGuestClient.port)/guest/info")!
+        return comps.url ?? URL(string: "http://127.0.0.1:\(GnoixGuestClient.basePort)/guest/info")!
     }
 
-    @discardableResult
-    public func request(_ path: String, method: String = "GET", body: [String: Any]? = nil) async throws -> Data {
-        var req = URLRequest(url: url(path))
+    private func candidatePorts() -> [UInt16] {
+        var ports: [UInt16] = []
+        if let hint = pidHint {
+            let guess = GnoixGuestClient.basePort + UInt16(abs(hint) % Int(GnoixGuestClient.portSpan))
+            ports.append(guess)
+            if let cached = portByPid[hint], !ports.contains(cached) { ports.insert(cached, at: 0) }
+        } else {
+            ports.append(GnoixGuestClient.basePort)
+        }
+        for i in 0..<Int(GnoixGuestClient.portSpan) {
+            let p = GnoixGuestClient.basePort + UInt16(i)
+            if !ports.contains(p) { ports.append(p) }
+        }
+        return ports
+    }
+
+    private func send(port: UInt16, path: String, method: String,
+                      body: [String: Any]?, timeout: TimeInterval) async throws -> Data {
+        var req = URLRequest(url: makeURL(port: port, path: path))
         req.httpMethod = method
+        req.timeoutInterval = timeout
         req.setValue("Bearer " + GnoixGuestClient.ensureToken(), forHTTPHeaderField: "Authorization")
         if let body = body {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = try JSONSerialization.data(withJSONObject: body)
         }
-        do {
-            let (data, resp) = try await session.data(for: req)
-            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-            if code == 401 { throw GnoixGuestError("客态侧车拒绝了令牌（401），请重启该应用") }
-            if code >= 400 {
-                let text = String(data: data, encoding: .utf8) ?? ""
-                throw GnoixGuestError("客态侧车返回 \(code): \(text.prefix(200))")
-            }
-            return data
-        } catch let err as GnoixGuestError {
-            throw err
-        } catch {
-            throw GnoixGuestError("连不上客态侧车 127.0.0.1:\(GnoixGuestClient.port)（应用是否在多任务窗口里运行？）: \(error.localizedDescription)")
+        let (data, resp) = try await session.data(for: req)
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        if code == 401 { throw GnoixGuestError("guest sidecar rejected the token (401) - relaunch the app to refresh it") }
+        if code >= 400 {
+            let text = String(data: data, encoding: .utf8) ?? ""
+            throw GnoixGuestError("guest sidecar returned \(code): \(text.prefix(200))")
         }
+        return data
     }
 
-    public func json(_ path: String, method: String = "GET", body: [String: Any]? = nil) async throws -> [String: Any] {
-        let data = try await request(path, method: method, body: body)
-        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? ["raw": String(data: data, encoding: .utf8) ?? ""]
+    /// Cheap "who are you" probe; nil means nothing is listening on that port.
+    private func probePid(port: UInt16) async -> Int? {
+        guard let data = try? await send(port: port, path: "/guest/info", method: "GET", body: nil, timeout: 1.2),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let pid = obj["pid"] as? Int else { return nil }
+        pidByPort[port] = pid
+        portByPid[pid] = port
+        return pid
+    }
+
+    @discardableResult
+    public func request(_ path: String, method: String = "GET", body: [String: Any]? = nil) async throws -> Data {
+        // Fast path: we already know this pid's port.
+        if let hint = pidHint, let port = portByPid[hint], let data = try? await send(port: port, path: path, method: method, body: body, timeout: 20) {
+            return data
+        }
+        var firstLive: UInt16?
+        for port in candidatePorts() {
+            guard let pid = await probePid(port: port) else { continue }
+            if firstLive == nil { firstLive = port }
+            if let hint = pidHint, pid != hint { continue }
+            return try await send(port: port, path: path, method: method, body: body, timeout: 20)
+        }
+        if let port = firstLive {
+            // Hint did not match anything (stale window list) - better to answer from the live guest.
+            return try await send(port: port, path: path, method: method, body: body, timeout: 20)
+        }
+        throw GnoixGuestError("no guest sidecar is listening (is the app running in a multitask window?)")
     }
 
     // MARK: - Endpoints
@@ -152,6 +198,85 @@ public final class GnoixGuestClient {
     }
 
     /// 客态日志：不传 name 时读当前 pid 的文件；list=true 时列出可读的日志文件。
+    // MARK: - crash dump receiver
+    //
+    // The guest pushes its log tail here the moment it is about to die (see LCGuestCrashDump in
+    // GnoixGuestSidecar.m). One message per crash, no polling: without this the log dies with the
+    // process, because the appex container is reclaimed immediately.
+    public final class CrashReceiver {
+        public static let shared = CrashReceiver()
+        public static let port: UInt16 = 8950
+        private var running = false
+
+        public func start() {
+            guard !running else { return }
+            running = true
+            DispatchQueue.global(qos: .utility).async {
+                let fd = socket(AF_INET, SOCK_STREAM, 0)
+                guard fd >= 0 else { return }
+                var yes: Int32 = 1
+                setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+                var addr = sockaddr_in()
+                addr.sin_family = sa_family_t(AF_INET)
+                addr.sin_port = Self.port.bigEndian
+                addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+                let bound = withUnsafePointer(to: &addr) { ptr -> Int32 in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                    }
+                }
+                guard bound == 0, Darwin.listen(fd, 4) == 0 else {
+                    close(fd)
+                    self.running = false
+                    return
+                }
+                while true {
+                    let client = accept(fd, nil, nil)
+                    if client < 0 { continue }
+                    var data = Data()
+                    var buf = [UInt8](repeating: 0, count: 8192)
+                    while true {
+                        let n = Darwin.read(client, &buf, buf.count)
+                        if n <= 0 || data.count > 1_048_576 { break }
+                        data.append(contentsOf: buf[0..<n])
+                    }
+                    close(client)
+                    Self.persist(data)
+                }
+            }
+        }
+
+        static func persist(_ data: Data) {
+            guard !data.isEmpty, let nl = data.firstIndex(of: 0x0A) else { return }
+            let head = String(decoding: data[..<nl], as: UTF8.self)
+            var pid = 0
+            var reason = "unknown"
+            for part in head.split(separator: " ") {
+                if part.hasPrefix("pid=") { pid = Int(part.dropFirst(4)) ?? 0 }
+                if part.hasPrefix("reason=") { reason = String(part.dropFirst(7)) }
+            }
+            let body = String(decoding: data[data.index(after: nl)...], as: UTF8.self)
+            let dir = GnoixGuestClient.sharedDocumentsURL.appendingPathComponent("GnoixRemoteControl", isDirectory: true)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let url = dir.appendingPathComponent("crashdump-\(pid)-\(Int(Date().timeIntervalSince1970)).log")
+            try? ("reason: \(reason)\n" + body).write(to: url, atomically: true, encoding: .utf8)
+        }
+
+        /// Newest dump, if any.
+        public static func latest() -> (path: String, text: String)? {
+            let dir = GnoixGuestClient.sharedDocumentsURL.appendingPathComponent("GnoixRemoteControl", isDirectory: true)
+            guard let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey]) else { return nil }
+            let dumps = files.filter { $0.lastPathComponent.hasPrefix("crashdump-") }
+                .sorted { a, b in
+                    let da = (try? a.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                    let db = (try? b.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                    return da > db
+                }
+            guard let newest = dumps.first, let text = try? String(contentsOf: newest, encoding: .utf8) else { return nil }
+            return (newest.path, text)
+        }
+    }
+
     // MARK: - guest log mirror cache
     //
     // A crashed guest takes its log file with it: the sidecar that served /guest/logs is gone and
@@ -241,7 +366,7 @@ public final class GnoixGuestClient {
                 return ["ok": true, "count": found.count, "offline": true,
                         "logs": found.map { ["name": $0.name, "dir": $0.dir,
                                              "modified": ISO8601DateFormatter().string(from: $0.modified)] },
-                        "hint": "客态已不在运行，以下是磁盘上找到的日志文件（按修改时间倒序）"]
+                        "hint": "the guest is no longer running; log files found on disk (newest first)"]
             }
             let discovered = GnoixGuestClient.discoverLogFiles()
             var fileName = name ?? ""

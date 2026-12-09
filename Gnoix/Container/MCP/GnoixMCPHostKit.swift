@@ -17,7 +17,10 @@ import GnoixPluginKit
 @MainActor
 public final class GnoixMCPHostKit {
     public static let shared = GnoixMCPHostKit()
-    private init() {}
+    private init() {
+        // Listen for the guest's one-shot crash dump (guest pushes its log tail right before dying).
+        GnoixGuestClient.CrashReceiver.shared.start()
+    }
 
     private let container = GnoixContainerManager.shared
     private let multitask = GnoixMultitaskManager.shared
@@ -166,7 +169,12 @@ public final class GnoixMCPHostKit {
     // MARK: - Windows
 
     public func windows() -> [[String: Any]] {
-        multitask.sessions.map { session -> [String: Any] in
+        // Keep the guest client pointed at a real guest: with per-pid sidecar ports a stale hint
+        // would make guest_* talk to the wrong app (or to nobody).
+        if let live = multitask.sessions.first(where: { $0.isRunning }) {
+            GnoixGuestClient.shared.pidHint = Int(live.sceneVC.pid)
+        }
+        return multitask.sessions.map { session -> [String: Any] in
             let vc = session.sceneVC
             let frame = vc.view.window?.frame ?? vc.view.frame
             return [
@@ -194,10 +202,14 @@ public final class GnoixMCPHostKit {
 
     public func windowAction(_ rawId: String, action: String, value: Double? = nil,
                              text: String? = nil, flag: Bool? = nil) throws -> [String: Any] {
+        if rawId == "*" || rawId.lowercased() == "all" {
+            multitask.terminateAllSessions()
+            return ["ok": true, "action": "closeAll", "windows": windows()]
+        }
         guard let session = multitask.sessions.first(where: { $0.id == rawId })
                 ?? multitask.sessions.first(where: { $0.app.bundleId == rawId })
                 ?? multitask.sessions.first(where: { $0.app.name == rawId }) else {
-            throw GnoixGuestError("没有该窗口: \(rawId)（先 launch_app 的 multitask 模式起一个）")
+            throw GnoixGuestError("no such window: \(rawId) (start one with launch_app mode=multitask first)")
         }
         let id = session.id
         let vc = session.sceneVC
@@ -401,7 +413,13 @@ public final class GnoixMCPHostKit {
                 }
                 out["bootLog"] = ["path": bootURL.path, "bytes": data.count, "lines": all.count]
             }
-            // 手动快照：客态容器会随进程消失，只有 guest_logs{save:true} 存下来的副本能留下
+            // 客态崩溃瞬间主动推过来的日志尾部（见 LCGuestCrashDump），比任何事后读盘都可靠
+            if let dump = GnoixGuestClient.CrashReceiver.latest() {
+                let lines = dump.text.components(separatedBy: "\n")
+                out["crashDump"] = ["path": dump.path, "lines": lines.count,
+                                    "tail": lines.suffix(max(1, limit)).joined(separator: "\n")]
+            }
+            // 手动快照：guest 容器会随进程消失，只有 guest_logs{save:true} 存下来的副本能留下
             let snapDir = docs.appendingPathComponent("GnoixRemoteControl")
             if let files = try? FileManager.default.contentsOfDirectory(at: snapDir, includingPropertiesForKeys: [.contentModificationDateKey]) {
                 let snaps = files.filter { $0.lastPathComponent.hasPrefix("snapshot-") }

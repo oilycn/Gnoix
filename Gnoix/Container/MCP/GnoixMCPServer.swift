@@ -907,11 +907,11 @@ public final class GnoixMCPServer: ObservableObject {
                 
             case "terminate_app":
                 GnoixMultitaskManager.shared.terminateAllSessions()
-                output = "已关闭全部多任务客态进程"
+                output = "已关闭全部多任务guest进程"
                 
-            // MARK: - 客态实时控制（guest sidecar，127.0.0.1:8850）
-            // 宿主只能看到自己的窗口层级，看不到客态里真正渲染的东西（UIKit / SwiftUI / WebKit / Flutter）。
-            // 这些工具把“客态看到的、点得到的”暴露出来，配合截图与 OCR 就能无人值守地验证任意 IPA。
+            // MARK: - guest实时控制（guest sidecar，127.0.0.1:8850）
+            // 宿主只能看到自己的窗口层级，看不到guest里真正渲染的东西（UIKit / SwiftUI / WebKit / Flutter）。
+            // 这些工具把“guest看到的、点得到的”暴露出来，配合截图与 OCR 就能无人值守地验证任意 IPA。
             case "guest_info":
                 output = jsonText(try await GnoixGuestClient.shared.info())
 
@@ -1252,7 +1252,7 @@ public final class GnoixMCPServer: ObservableObject {
             ],
             [
                 "name": "read_boot_log",
-                "description": "读取沙盒容器黑匣子启动与加载日志 (container_boot.log)，分析客态进程与动态库注入过程。",
+                "description": "读取沙盒容器黑匣子启动与加载日志 (container_boot.log)，分析guest进程与动态库注入过程。",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
@@ -1348,7 +1348,7 @@ public final class GnoixMCPServer: ObservableObject {
             ],
             [
                 "name": "terminate_app",
-                "description": "终止当前正在运行的多任务沙盒客态进程，释放内存与窗口。",
+                "description": "终止当前正在运行的多任务沙盒guest进程，释放内存与窗口。",
                 "inputSchema": [
                     "type": "object",
                     "properties": [:]
@@ -1356,17 +1356,17 @@ public final class GnoixMCPServer: ObservableObject {
             ],
             [
                 "name": "guest_info",
-                "description": "客态应用自身信息：bundleId、pid、视口宽高，以及截图诊断（captureBlank / sceneState / webViews）。",
+                "description": "guest应用自身信息：bundleId、pid、视口宽高，以及截图诊断（captureBlank / sceneState / webViews）。",
                 "inputSchema": ["type": "object", "properties": [:]]
             ],
             [
                 "name": "guest_tree",
-                "description": "读取客态应用真实的控件树（class / text / frame / index / 可激活标记），index 可直接用于 guest_activate。",
+                "description": "读取guest应用真实的控件树（class / text / frame / index / 可激活标记），index 可直接用于 guest_activate。",
                 "inputSchema": ["type": "object", "properties": [:]]
             ],
             [
                 "name": "guest_activate",
-                "description": "激活客态里的一个元素：可用 index，或 label / identifier / text 模糊匹配，或 x+y 坐标。优先走控件自身的 sendActions / accessibilityActivate，不必猜坐标。",
+                "description": "激活guest里的一个元素：可用 index，或 label / identifier / text 模糊匹配，或 x+y 坐标。优先走控件自身的 sendActions / accessibilityActivate，不必猜坐标。",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
@@ -1381,7 +1381,7 @@ public final class GnoixMCPServer: ObservableObject {
             ],
             [
                 "name": "guest_tap",
-                "description": "在客态视口坐标点一下（点完建议配 guest_screenshot / guest_ocr 验证）。",
+                "description": "在guest视口坐标点一下（点完建议配 guest_screenshot / guest_ocr 验证）。",
                 "inputSchema": [
                     "type": "object",
                     "properties": ["x": ["type": "number"], "y": ["type": "number"]],
@@ -1403,7 +1403,7 @@ public final class GnoixMCPServer: ObservableObject {
             ],
             [
                 "name": "guest_text",
-                "description": "向客态当前焦点输入框输入文字；replace=true 时覆盖原有内容。",
+                "description": "向guest当前焦点输入框输入文字；replace=true 时覆盖原有内容。",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
@@ -1415,7 +1415,7 @@ public final class GnoixMCPServer: ObservableObject {
             ],
             [
                 "name": "guest_screenshot",
-                "description": "截取客态应用画面（含 WebKit 真实渲染），保存到宿主 Documents/GnoixRemoteControl/ 并返回路径与大小。",
+                "description": "截取guest应用画面（含 WebKit 真实渲染），保存到宿主 Documents/GnoixRemoteControl/ 并返回路径与大小。",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
@@ -1426,7 +1426,7 @@ public final class GnoixMCPServer: ObservableObject {
             ],
             [
                 "name": "guest_ocr",
-                "description": "对客态画面做 Vision OCR（中文+英文），返回文字、置信度与视口坐标，并按屏幕指纹缓存。",
+                "description": "对guest画面做 Vision OCR（中文+英文），返回文字、置信度与视口坐标，并按屏幕指纹缓存。",
                 "inputSchema": ["type": "object", "properties": [:]]
             ],
             [
@@ -1439,7 +1439,7 @@ public final class GnoixMCPServer: ObservableObject {
             ],
             [
                 "name": "guest_logs",
-                "description": "读客态自己的日志（stdout/stderr）：不传 name 读当前进程，list=true 列出文件，offset/limit 分页。",
+                "description": "读guest自己的日志（stdout/stderr）：不传 name 读当前进程，list=true 列出文件，offset/limit 分页。",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
@@ -1448,7 +1448,7 @@ public final class GnoixMCPServer: ObservableObject {
                         "limit": ["type": "integer", "description": "最多读多少字节，默认 20000"],
                         "list": ["type": "boolean", "description": "只列文件不读内容"],
                         "match": ["type": "string", "description": "只保留包含该关键字的行（大小写不敏感，用来抓某个插件的输出）"],
-                        "save": ["type": "boolean", "description": "true 时把这次读到的内容再存一份到宿主 Documents/GnoixRemoteControl/snapshot-<name>，客态死后仍可查（不定时、只在调用时执行）"]
+                        "save": ["type": "boolean", "description": "true 时把这次读到的内容再存一份到宿主 Documents/GnoixRemoteControl/snapshot-<name>，guest死后仍可查（不定时、只在调用时执行）"]
                     ]
                 ]
             ],
@@ -1482,7 +1482,7 @@ public final class GnoixMCPServer: ObservableObject {
                         ]],
                         "value": ["type": "number", "description": "scale 时的缩放比（0.3-1）"],
                         "flag": ["type": "boolean", "description": "setMaximized / setMinimized / setPiP / keepalive / statusBar 的目标状态"],
-                        "text": ["type": "string", "description": "action=url 时要转给客态的完整 URL"]
+                        "text": ["type": "string", "description": "action=url 时要转给guest的完整 URL"]
                     ],
                     "required": ["id", "action"]
                 ]
@@ -1539,7 +1539,7 @@ public final class GnoixMCPServer: ObservableObject {
             ],
             [
                 "name": "screenshot",
-                "description": "宿主侧截图：直接渲染容器窗口（含客态画面），保存到 Documents/GnoixRemoteControl/ 并返回路径。",
+                "description": "宿主侧截图：直接渲染容器窗口（含guest画面），保存到 Documents/GnoixRemoteControl/ 并返回路径。",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
@@ -1607,7 +1607,7 @@ public final class GnoixMCPServer: ObservableObject {
             ],
             [
                 "name": "keepalive",
-                "description": "开关某个多任务会话的后台保活（切到后台仍保持客态运行）。",
+                "description": "开关某个多任务会话的后台保活（切到后台仍保持guest运行）。",
                 "inputSchema": [
                     "type": "object",
                     "properties": ["id": ["type": "string"], "enabled": ["type": "boolean"]],
@@ -1616,7 +1616,7 @@ public final class GnoixMCPServer: ObservableObject {
             ],
             [
                 "name": "crash_report",
-                "description": "读崩溃现场：guest（宿主信号钩子写 GnoixGuestCrash.txt）、process（客态/场景侧写 GnoixLiveProcessCrash.txt）、boot（从 container_boot.log 里挖出最近一次崩溃的堆栈——存活超过 2 秒的崩溃只会落在这里）、all（全部 + 上次闪退标记）。kind 与 limit 可选。",
+                "description": "读崩溃现场：guest（宿主信号钩子写 GnoixGuestCrash.txt）、process（guest/场景侧写 GnoixLiveProcessCrash.txt）、boot（从 container_boot.log 里挖出最近一次崩溃的堆栈——存活超过 2 秒的崩溃只会落在这里）、all（全部 + 上次闪退标记）。kind 与 limit 可选。",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
@@ -1627,7 +1627,7 @@ public final class GnoixMCPServer: ObservableObject {
             ],
             [
                 "name": "logs",
-                "description": "读取宿主系统日志尾部（含客态启动黑匣子、MCP 审计），用于排查。",
+                "description": "读取宿主系统日志尾部（含guest启动黑匣子、MCP 审计），用于排查。",
                 "inputSchema": ["type": "object", "properties": ["limit": ["type": "integer", "description": "末尾行数，默认 200"]]]
             ],
             [
@@ -1638,7 +1638,7 @@ public final class GnoixMCPServer: ObservableObject {
         ]
     }
     
-    // MARK: - 客态工具辅助
+    // MARK: - guest工具辅助
 
     /// 把任意 JSON 对象打成便于阅读的文本（MCP content 只能是 text）。
     private func jsonText(_ obj: Any) -> String {

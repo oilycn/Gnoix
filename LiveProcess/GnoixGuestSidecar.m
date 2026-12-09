@@ -19,6 +19,8 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #include <unistd.h>   // access(), dup2()
+#include <string.h>
+#include <limits.h>
 #import <sys/socket.h>
 #import <sys/time.h>
 #import <signal.h>
@@ -30,7 +32,11 @@
 #import <objc/message.h>
 #import <Vision/Vision.h>
 
-static const int kLCGuestSidecarPort = 8850;
+// One fixed port cannot work: every guest app is its own LiveProcess child, so only the first one
+// would win the bind and every later app would silently talk to it. Derive a per-process port from
+// the pid instead; the host resolves it by asking each candidate which pid it serves.
+static const int kLCGuestSidecarBasePort = 8850;
+static int LCGuestSidecarPort(void) { return kLCGuestSidecarBasePort + (getpid() % 100); }
 
 // Forward declarations: the snapshot/OCR helpers reference each other, and the request handler
 // below uses them before their definitions.
@@ -1065,6 +1071,7 @@ static void LCGuestLogBeginCapture(void) {
             gLCLogDir = dir;
             gLCLogFD = fd;
             gLCLogActive = YES;
+            strlcpy(gLCLogCStr, path.fileSystemRepresentation, sizeof(gLCLogCStr));
             dup2(fd, STDERR_FILENO);
             if (fd != STDERR_FILENO) close(fd);
             fprintf(stderr, "\n===== guest log capture start pid=%d %s =====\n",
@@ -1072,6 +1079,56 @@ static void LCGuestLogBeginCapture(void) {
             return;
         }
     });
+}
+
+// -- crash-time flush ------------------------------------------------------
+//
+// 进程一死，它的 appex 容器就被回收，日志也跟着消失；周期轮询又太重。折中：只在这一刻上报一次。
+// 崩溃处理器把日志尾部直接发给宿主（127.0.0.1:8950），宿主落盘，不需要任何常驻定时器。
+
+static const int kLCGuestCrashDumpPort = 8950;
+static char gLCLogCStr[PATH_MAX];
+
+static void LCGuestCrashDump(const char *reason) {
+    if (gLCLogCStr[0] == 0) return;
+    int lf = open(gLCLogCStr, O_RDONLY);
+    off_t size = 0;
+    if (lf >= 0) { size = lseek(lf, 0, SEEK_END); }
+    int sk = socket(AF_INET, SOCK_STREAM, 0);
+    if (sk >= 0) {
+        struct sockaddr_in a = {0};
+        a.sin_family = AF_INET;
+        a.sin_port = htons(kLCGuestCrashDumpPort);
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        struct timeval tv = { 2, 0 };
+        setsockopt(sk, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        if (connect(sk, (struct sockaddr *)&a, sizeof(a)) == 0) {
+            char head[256];
+            int n = snprintf(head, sizeof(head), "pid=%d reason=%s\n", getpid(), reason ?: "unknown");
+            if (n > 0) write(sk, head, (size_t)n);
+            if (lf >= 0 && size > 0) {
+                off_t want = size > 32768 ? 32768 : size;
+                if (lseek(lf, size - want, SEEK_SET) >= 0) {
+                    char buf[4096];
+                    ssize_t got = 0;
+                    while ((got = read(lf, buf, sizeof(buf))) > 0) { write(sk, buf, (size_t)got); }
+                }
+            }
+        }
+        close(sk);
+    }
+    if (lf >= 0) close(lf);
+}
+
+static void LCGuestSignalHandler(int sig) {
+    LCGuestCrashDump(strsignal(sig));
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+static void LCGuestExceptionHandler(NSException *exception) {
+    NSString *reason = [NSString stringWithFormat:@"%@: %@", exception.name ?: @"exception", exception.reason ?: @""];
+    LCGuestCrashDump(reason.UTF8String);
 }
 
 // -- socket server ---------------------------------------------------------
@@ -1150,13 +1207,19 @@ void GnoixGuestStartSidecar(void) {
     dispatch_once(&once, ^{
         signal(SIGPIPE, SIG_IGN);
         LCGuestLogBeginCapture();
+        NSSetUncaughtExceptionHandler(&LCGuestExceptionHandler);
+        signal(SIGSEGV, LCGuestSignalHandler);
+        signal(SIGBUS, LCGuestSignalHandler);
+        signal(SIGABRT, LCGuestSignalHandler);
+        signal(SIGILL, LCGuestSignalHandler);
+        signal(SIGTRAP, LCGuestSignalHandler);
         int fd = socket(AF_INET, SOCK_STREAM, 0);
         if (fd < 0) return;
         int yes = 1;
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
         struct sockaddr_in addr = {0};
         addr.sin_family = AF_INET;
-        addr.sin_port = htons(kLCGuestSidecarPort);
+        addr.sin_port = htons(LCGuestSidecarPort());
         addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
             fprintf(stderr, "[GnoixGuestSidecar] bind failed: %s\n", strerror(errno));
@@ -1174,7 +1237,7 @@ void GnoixGuestStartSidecar(void) {
         dispatch_queue_t acceptQ = dispatch_queue_create("lc.guest.sidecar.accept", DISPATCH_QUEUE_SERIAL);
         dispatch_queue_t workQ = dispatch_queue_create("lc.guest.sidecar.work", DISPATCH_QUEUE_CONCURRENT);
         dispatch_async(acceptQ, ^{
-            fprintf(stderr, "[GnoixGuestSidecar] listening on 127.0.0.1:%d\n", kLCGuestSidecarPort);
+            fprintf(stderr, "[GnoixGuestSidecar] listening on 127.0.0.1:%d (pid %d)\n", LCGuestSidecarPort(), getpid());
             while (true) {
                 int client = accept(fd, NULL, NULL);
                 if (client < 0) continue;
