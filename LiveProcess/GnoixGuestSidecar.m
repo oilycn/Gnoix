@@ -120,6 +120,26 @@ static NSString *LCReadSidecarToken(void) {
     return [t stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] ?: @"";
 }
 
+// 诊断用：宿主的 Documents 在客态沙盒里往往读不到（token 因此为空、鉴权被跳过），
+// 这些字段放进 /guest/info 便于一眼看出路径/权限到底对不对。
+static NSDictionary *LCGuestEnvDiagnostics(void) {
+    NSString *token = LCReadSidecarToken();
+    NSString *logDir = LCGuestLogDirectory();
+    NSString *logPath = LCGuestLogPathForPid();
+    NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:logPath error:nil];
+    NSString *lcHome = getenv("LC_HOME_PATH") ? [NSString stringWithUTF8String:getenv("LC_HOME_PATH")] : @"";
+    return @{
+        @"home": NSHomeDirectory(),
+        @"lcHome": lcHome,
+        @"logDir": logDir ?: @"",
+        @"logPath": logPath ?: @"",
+        @"logBytes": attrs ? @([attrs[NSFileSize] longLongValue]) : @0,
+        @"tokenLength": @(token.length),
+        @"tokenPathReadable": @(token.length > 0),
+        @"sharedDocsWritable": @(access(LCGroupURL().path.fileSystemRepresentation, W_OK) == 0)
+    };
+}
+
 // -- view traversal (same order as the host process so indexes line up) ------
 
 static BOOL LCHasLabel(NSObject *o) {
@@ -840,7 +860,8 @@ static NSData *LCHandleRequest(NSString *method, NSString *path, NSDictionary *h
                               @"screenBrightness": @(UIScreen.mainScreen.brightness),
                               @"captureBlank": @(LCIsBlankImage(probe)),
                               @"windows": windowInfo,
-                              @"webViews": webInfo}, 200, nil);
+                              @"webViews": webInfo,
+                              @"env": LCGuestEnvDiagnostics()}, 200, nil);
         } else if ([purePath isEqualToString:@"/guest/logs"]) {
             NSString *dir = LCGuestLogDirectory();
             if (query[@"list"]) {
@@ -882,6 +903,7 @@ static NSData *LCHandleRequest(NSString *method, NSString *path, NSDictionary *h
                     }
                     result = LCJSON(@{@"ok": @YES,
                                       @"name": name.length ? name : path.lastPathComponent,
+                                      @"dir": dir,
                                       @"size": @(total), @"offset": @(start),
                                       @"text": text, @"eof": @(start + len >= total)}, 200, nil);
                 }
@@ -993,8 +1015,25 @@ static NSData *LCHandleRequest(NSString *method, NSString *path, NSDictionary *h
 // 客态里 NSLog / fprintf(stderr) 都是排查注入与白屏的第一手材料，但之前只能靠宿主侧的
 // container_boot.log。这里把侧车自己的 stderr 重定向到共享目录，并提供分页读取。
 
+// 客态是独立的 appex 沙盒，写宿主 Documents 会被拒（EACCES）——那就退到自己的容器里，
+// 反正日志是通过 HTTP 交给宿主的，宿主根本不需要直接读这个文件。
 static NSString *LCGuestLogDirectory(void) {
-    return [[LCGroupURL() URLByAppendingPathComponent:@"GnoixRemoteControl"] path];
+    static NSString *chosen = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSArray<NSString *> *candidates = @[
+            [[LCGroupURL() URLByAppendingPathComponent:@"GnoixRemoteControl"] path],
+            [[NSHomeDirectory() stringByAppendingPathComponent:@"Documents/GnoixRemoteControl"] path],
+            [NSTemporaryDirectory() stringByAppendingPathComponent:@"GnoixRemoteControl"]
+        ];
+        for (NSString *dir in candidates) {
+            [[NSFileManager defaultManager] createDirectoryAtPath:dir
+                                      withIntermediateDirectories:YES attributes:nil error:nil];
+            if (access(dir.fileSystemRepresentation, W_OK) == 0) { chosen = dir; break; }
+        }
+        if (!chosen) chosen = candidates.firstObject;
+    });
+    return chosen;
 }
 
 static NSString *LCGuestLogPathForPid(void) {
