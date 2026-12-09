@@ -23,6 +23,15 @@ public struct GnoixMCPAuditLog: Identifiable, Equatable {
 /// 允许宿主机或局域网内的 AI 编码智能体 (Cursor / Claude Desktop / Antigravity / Claude Code)
 /// 直接通过标准 MCP 协议调试与管理沙盒应用及其 Dylib 插件。
 public final class GnoixMCPServer: ObservableObject {
+
+
+/// 我们的 MCP 层版本：上游 marketing version + 本分支的远程控制能力版本。
+/// 客户端 initialize 时就能看到，便于区分"装的是哪个包"。
+public enum GnoixMCPVersion {
+    public static let upstream = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "unknown"
+    public static let layer = "1.5.0"
+    public static var full: String { "\(upstream)+mcp\(layer)" }
+}
     public static let shared = GnoixMCPServer()
     
     public static let defaultPort: UInt16 = 8765
@@ -450,7 +459,8 @@ public final class GnoixMCPServer: ObservableObject {
             let sharedTweaks = GnoixContainerManager.shared.getSharedTweaks()
             let status: [String: Any] = [
                 "status": "online",
-                "version": "1.0.0",
+                "version": GnoixMCPVersion.full,
+                "mcp_layer": GnoixMCPVersion.layer,
                 "protocol": "mcp-2024-11-05",
                 "installed_apps_count": apps.count,
                 "shared_tweaks_count": sharedTweaks.count,
@@ -557,7 +567,7 @@ public final class GnoixMCPServer: ObservableObject {
                     ],
                     "serverInfo": [
                         "name": "Gnoix Sandbox Tweak Debugger",
-                        "version": "1.0.0"
+                        "version": GnoixMCPVersion.full
                     ]
                 ]
                 self.recordLog(clientIP: clientIP, method: "initialize", toolName: nil, summary: "AI 智能体初始化成功", isError: false)
@@ -912,6 +922,12 @@ public final class GnoixMCPServer: ObservableObject {
             // MARK: - guest实时控制（guest sidecar，127.0.0.1:8850）
             // 宿主只能看到自己的窗口层级，看不到guest里真正渲染的东西（UIKit / SwiftUI / WebKit / Flutter）。
             // 这些工具把“guest看到的、点得到的”暴露出来，配合截图与 OCR 就能无人值守地验证任意 IPA。
+            case "guest_wait":
+                output = jsonText(await GnoixMCPHostKit.shared.guestWait(
+                    mode: arguments["mode"] as? String ?? "text",
+                    text: arguments["text"] as? String,
+                    timeout: arguments["timeout"] as? Double ?? 10.0))
+
             case "guest_target":
                 // 多开时同一时刻只有"最近启动"的窗口是默认目标；要指向别的客态就显式指定 pid
                 if let pid = arguments["pid"] as? Int {
@@ -1369,6 +1385,19 @@ public final class GnoixMCPServer: ObservableObject {
                 "inputSchema": [
                     "type": "object",
                     "properties": [:]
+                ]
+            ],
+            [
+                "name": "guest_wait",
+                "description": "等界面出现预期结果，替代盲目 sleep：mode=text 等控件树出现文字，mode=ocr 等 OCR 出文字，mode=change 等界面发生变化。每 500ms 采一次，超时返回 ok:false。",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "mode": ["type": "string", "enum": ["text", "ocr", "change"], "description": "默认 text"],
+                        "text": ["type": "string", "description": "要等的文字（change 模式可省略）"],
+                        "timeout": ["type": "number", "description": "秒，默认 10，最大 120"]
+                    ],
+                    "required": ["mode"]
                 ]
             ],
             [

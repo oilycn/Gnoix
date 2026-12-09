@@ -200,6 +200,49 @@ public final class GnoixMCPHostKit {
         }
     }
 
+    /// 轮询式等待（host 侧实现，不常驻）：脚本化操作里"点了之后等结果"比 sleep 靠谱。
+    /// mode=text 等控件树里出现某段文字；mode=ocr 等 OCR 出某段文字；mode=change 等界面发生变化。
+    public func guestWait(mode: String, text: String?, timeout: Double) async -> [String: Any] {
+        let client = GnoixGuestClient.shared
+        let deadline = Date().addingTimeInterval(max(0.5, min(timeout, 120)))
+        var lastSignature = ""
+        var polls = 0
+        while Date() < deadline {
+            polls += 1
+            if mode == "ocr" {
+                if let result = try? await client.ocr(), let items = result["items"] as? [[String: Any]] {
+                    let texts = items.compactMap { $0["text"] as? String }
+                    if let needle = text, !needle.isEmpty {
+                        if let hit = texts.first(where: { $0.localizedCaseInsensitiveContains(needle) }) {
+                            return ["ok": true, "matched": hit, "polls": polls, "items": texts.count]
+                        }
+                    } else if !texts.isEmpty {
+                        return ["ok": true, "items": texts.count, "texts": Array(texts.prefix(10)), "polls": polls]
+                    }
+                }
+            } else if let tree = try? await client.tree(), let elements = tree["elements"] as? [[String: Any]] {
+                let texts = elements.map { ($0["text"] as? String) ?? ($0["label"] as? String) ?? "" }.filter { !$0.isEmpty }
+                let signature = texts.joined(separator: "|")
+                if mode == "change" {
+                    if !lastSignature.isEmpty && signature != lastSignature {
+                        return ["ok": true, "changed": true, "polls": polls, "elements": elements.count,
+                                "sample": Array(texts.prefix(8))]
+                    }
+                    lastSignature = signature
+                } else if let needle = text, !needle.isEmpty {
+                    if let hit = texts.first(where: { $0.localizedCaseInsensitiveContains(needle) }) {
+                        return ["ok": true, "matched": hit, "polls": polls, "elements": elements.count]
+                    }
+                } else if !elements.isEmpty {
+                    return ["ok": true, "elements": elements.count, "polls": polls]
+                }
+            }
+            try? await Task.sleep(nanoseconds: 500_000_000)
+        }
+        return ["ok": false, "timeout": true, "mode": mode, "polls": polls,
+                "hint": "条件没在超时内出现；可加大 timeout 或改用 guest_tree 看当前结构"]
+    }
+
     public func windowAction(_ rawId: String, action: String, value: Double? = nil,
                              text: String? = nil, flag: Bool? = nil) throws -> [String: Any] {
         if rawId == "*" || rawId.lowercased() == "all" {
