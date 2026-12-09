@@ -18,6 +18,7 @@
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
+#include <unistd.h>   // access(), dup2()
 #import <sys/socket.h>
 #import <sys/time.h>
 #import <signal.h>
