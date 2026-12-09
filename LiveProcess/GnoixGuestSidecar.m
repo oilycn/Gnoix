@@ -40,6 +40,11 @@ static void LCSnapshotWithWeb(CGFloat maxWidth, void (^done)(UIImage *));
 static NSString *LCGuestLogDirectory(void);
 static NSString *LCGuestLogPathForPid(void);
 static void LCGuestLogBeginCapture(void);
+static NSArray<NSString *> *LCGuestLogCandidates(void);
+static NSString *gLCLogDir;
+static int gLCLogFD;
+static int gLCLogErrno;
+static BOOL gLCLogActive;
 static NSArray<NSDictionary *> *LCRecognizeText(void);
 static NSArray<NSDictionary *> *LCRecognizeImage(UIImage *img);
 static NSDictionary *LCOCRRun(void);
@@ -138,7 +143,7 @@ static NSDictionary *LCGuestEnvDiagnostics(void) {
         @"tokenLength": @(token.length),
         @"tokenPathReadable": @(token.length > 0),
         @"sharedDocsWritable": @(access(LCGroupURL().path.fileSystemRepresentation, W_OK) == 0),
-        @"captureActive": @(gLCLogFD >= 0),
+        @"captureActive": @(gLCLogActive),
         @"captureErrno": @(gLCLogErrno),
         @"logCandidates": LCGuestLogCandidates()
     };
@@ -1029,10 +1034,6 @@ static NSData *LCHandleRequest(NSString *method, NSString *path, NSDictionary *h
 // 客态是独立的 appex 沙盒：宿主 Documents 通常可读但不可写，PluginKit 容器才是自己的。
 // 这里不再"先挑目录再 open"，而是逐个候选直接试 open，谁成功用谁，并留下失败的 errno，
 // 这样 /guest/info 能直接看出卡在哪一步（上一轮只能看到 logBytes=0，查不出原因）。
-static NSString *gLCLogDir = nil;
-static int gLCLogFD = -1;
-static int gLCLogErrno = 0;
-
 static NSArray<NSString *> *LCGuestLogCandidates(void) {
     NSMutableArray<NSString *> *list = [NSMutableArray array];
     NSURL *shared = [LCGroupURL() URLByAppendingPathComponent:@"GnoixRemoteControl"];
@@ -1063,6 +1064,7 @@ static void LCGuestLogBeginCapture(void) {
             if (fd < 0) { gLCLogErrno = errno; continue; }
             gLCLogDir = dir;
             gLCLogFD = fd;
+            gLCLogActive = YES;
             dup2(fd, STDERR_FILENO);
             if (fd != STDERR_FILENO) close(fd);
             fprintf(stderr, "\n===== guest log capture start pid=%d %s =====\n",
