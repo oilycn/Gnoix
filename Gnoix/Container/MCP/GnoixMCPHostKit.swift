@@ -180,41 +180,94 @@ public final class GnoixMCPHostKit {
                 "pip": session.isInPiP,
                 "scale": Double(session.scaleRatio),
                 "keepAlive": session.keepAliveInBackground,
+                "suspended": vc.isSuspendedToBackground,
+                "nativeWindow": vc.isNativeWindow,
+                "hostingPipeline": vc.usesHostingControllerAPI,
+                "landscapeOnly": vc.isLandscapeOnlyApp,
+                "preferredOrientation": Int(vc.guestPreferredOrientation.rawValue),
+                "lastExitReason": vc.lastExitReason ?? "",
                 "frame": ["x": Double(frame.origin.x), "y": Double(frame.origin.y),
                           "w": Double(frame.size.width), "h": Double(frame.size.height)]
             ]
         }
     }
 
-    public func windowAction(_ rawId: String, action: String, value: Double? = nil) throws -> [String: Any] {
+    public func windowAction(_ rawId: String, action: String, value: Double? = nil,
+                             text: String? = nil, flag: Bool? = nil) throws -> [String: Any] {
         guard let session = multitask.sessions.first(where: { $0.id == rawId })
                 ?? multitask.sessions.first(where: { $0.app.bundleId == rawId })
                 ?? multitask.sessions.first(where: { $0.app.name == rawId }) else {
             throw GnoixGuestError("没有该窗口: \(rawId)（先 launch_app 的 multitask 模式起一个）")
         }
         let id = session.id
+        let vc = session.sceneVC
         switch action {
         case "scale":
             let ratio = value ?? 1.0
             multitask.setScale(ratio, for: id)
+
+        // 显式设置（幂等）：toggle 版本连点两次会回到原状，自动化脚本需要确定状态
+        case "setMaximized":
+            let want = flag ?? true
+            if session.isMaximized != want { multitask.toggleMaximize(for: id) }
+        case "setMinimized":
+            multitask.setMinimized(flag ?? true, for: id)
+        case "setPiP":
+            let want = flag ?? true
+            if want { multitask.startPiP(for: id) } else { multitask.stopPiP() }
+
+        // toggle 版本（对应用户点标题栏按钮的直觉）
         case "maximize", "toggleMaximize":
             multitask.toggleMaximize(for: id)
         case "minimize":
             multitask.setMinimized(true, for: id)
         case "restore":
             multitask.setMinimized(false, for: id)
+        case "focus":
+            multitask.restoreAndFocus(sessionID: id)
         case "pip":
             multitask.togglePiP(for: id)
         case "rotate":
             multitask.toggleOrientation(for: id)
         case "keepalive":
-            multitask.toggleBackgroundKeepAlive(for: id)
+            if let flag { if session.keepAliveInBackground != flag { multitask.toggleBackgroundKeepAlive(for: id) } }
+            else { multitask.toggleBackgroundKeepAlive(for: id) }
         case "restart":
             multitask.restartSession(id)
+
+        // 把 URL scheme 转给客态：OAuth 回调、深链、分享导入都靠它
+        case "url":
+            guard let text, !text.isEmpty else { throw GnoixGuestError("action=url 需要 text 参数（完整 URL）") }
+            multitask.forwardURLScheme(text, to: id)
+
+        // 投到原生窗口（测试 _UISceneHostingController 管线）
+        case "nativeWindow":
+            multitask.openInNativeWindow(sessionID: id)
+        case "nativeAttach":
+            multitask.detachNativeWindowIfNeeded(for: id, destroyScene: false)
+
+        // 记住 / 读回窗口偏好（frame、缩放、最大化）
+        case "savePreference":
+            multitask.saveWindowPreference(for: session)
+
+        // 模拟内存告警：验证 App 在 Jetsam 前是否自己释放
+        case "memoryWarning":
+            multitask.handleMemoryPressure()
+
+        // 客态状态栏（部分应用全屏时会自己藏）
+        case "statusBar":
+            vc.guestStatusBarHidden = flag ?? false
+
         case "close":
+            // 标记为用户主动关闭，避免被当成崩溃后自动拉起
+            session.isUserClosing = true
             multitask.terminateSession(id)
+
+        case "closeAll":
+            multitask.terminateAllSessions()
+
         default:
-            throw GnoixGuestError("action 只能是 scale / maximize / minimize / restore / pip / rotate / keepalive / restart / close")
+            throw GnoixGuestError("未知 action：支持 scale / setMaximized / setMinimized / setPiP / maximize / minimize / restore / focus / pip / rotate / keepalive / restart / url / nativeWindow / savePreference / memoryWarning / statusBar / close / closeAll")
         }
         return ["ok": true, "action": action, "windows": windows()]
     }

@@ -974,7 +974,9 @@ public final class GnoixMCPServer: ObservableObject {
                     throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "需要 id（或 bundle_id）与 action"])
                 }
                 output = jsonText(try GnoixMCPHostKit.shared.windowAction(winId, action: action,
-                                                                         value: arguments["value"] as? Double))
+                                                                         value: arguments["value"] as? Double,
+                                                                         text: arguments["text"] as? String,
+                                                                         flag: arguments["flag"] as? Bool))
 
             case "app_detail":
                 guard let appId = arguments["app_id"] as? String else {
@@ -1450,13 +1452,21 @@ public final class GnoixMCPServer: ObservableObject {
             ],
             [
                 "name": "window_action",
-                "description": "窗口操作：scale（配 value 0.3-1）、maximize、minimize、restore、pip、rotate、keepalive、restart、close。",
+                "description": "窗口/会话操作。显式版（幂等，适合脚本）：setMaximized / setMinimized / setPiP / focus / restore；toggle 版（同用户点按钮）：maximize / minimize / pip / rotate / keepalive；其余：scale / restart / url / nativeWindow / nativeAttach / savePreference / memoryWarning / statusBar / close / closeAll。",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
                         "id": ["type": "string", "description": "windows 返回的会话 id，或 bundleId / 应用名"],
-                        "action": ["type": "string", "enum": ["scale", "maximize", "minimize", "restore", "pip", "rotate", "keepalive", "restart", "close"]],
-                        "value": ["type": "number", "description": "scale 时的缩放比"]
+                        "action": ["type": "string", "enum": [
+                            "scale",
+                            "setMaximized", "setMinimized", "setPiP", "focus", "restore",
+                            "maximize", "minimize", "pip", "rotate", "keepalive",
+                            "restart", "url", "nativeWindow", "nativeAttach",
+                            "savePreference", "memoryWarning", "statusBar", "close", "closeAll"
+                        ]],
+                        "value": ["type": "number", "description": "scale 时的缩放比（0.3-1）"],
+                        "flag": ["type": "boolean", "description": "setMaximized / setMinimized / setPiP / keepalive / statusBar 的目标状态"],
+                        "text": ["type": "string", "description": "action=url 时要转给客态的完整 URL"]
                     ],
                     "required": ["id", "action"]
                 ]
