@@ -171,7 +171,7 @@ public final class GnoixMCPHostKit {
     public func windows() -> [[String: Any]] {
         // Keep the guest client pointed at a real guest: with per-pid sidecar ports a stale hint
         // would make guest_* talk to the wrong app (or to nobody).
-        if let live = multitask.sessions.first(where: { $0.isRunning }) {
+        if let live = multitask.sessions.last(where: { $0.isRunning }) {
             GnoixGuestClient.shared.pidHint = Int(live.sceneVC.pid)
         }
         return multitask.sessions.map { session -> [String: Any] in
@@ -379,7 +379,9 @@ public final class GnoixMCPHostKit {
         var lastCrash = ""
         if let details = SystemLogManager.shared.lastCrashDetails { lastCrash = details }
 
-        var out: [String: Any] = ["ok": true, "files": files, "found": files.count]
+        var out: [String: Any] = ["ok": true, "files": files, "found": files.count,
+                                  "receiver": ["port": GnoixGuestClient.CrashReceiver.port,
+                                               "state": GnoixGuestClient.CrashReceiver.shared.state]]
         if !lastCrash.isEmpty {
             let lines = lastCrash.components(separatedBy: "\n")
             out["lastCrash"] = lines.suffix(max(1, limit)).joined(separator: "\n")

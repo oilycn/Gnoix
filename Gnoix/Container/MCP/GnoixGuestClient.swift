@@ -212,6 +212,8 @@ public final class GnoixGuestClient {
         public static let shared = CrashReceiver()
         public static let port: UInt16 = 8950
         private var running = false
+        public private(set) var state = "idle"
+        public private(set) var received = 0
 
         public func start() {
             guard !running else { return }
@@ -231,22 +233,30 @@ public final class GnoixGuestClient {
                     }
                 }
                 guard bound == 0, Darwin.listen(fd, 4) == 0 else {
+                    self.state = "bind failed: errno \(errno)"
                     close(fd)
                     self.running = false
                     return
                 }
+                self.state = "listening"
                 while true {
                     let client = accept(fd, nil, nil)
                     if client < 0 { continue }
                     var data = Data()
                     var buf = [UInt8](repeating: 0, count: 8192)
                     while true {
-                        let n = Darwin.read(client, &buf, buf.count)
+                        // NB: pass a raw pointer to the element storage - `&buf` would hand read() the
+                        // array header and scribble 8 KB over it.
+                        let n: Int = buf.withUnsafeMutableBytes { raw in
+                            Darwin.read(client, raw.baseAddress, raw.count)
+                        }
                         if n <= 0 || data.count > 1_048_576 { break }
                         data.append(contentsOf: buf[0..<n])
                     }
                     close(client)
                     Self.persist(data)
+                    self.received += 1
+                    self.state = "listening (received \(self.received))"
                 }
             }
         }

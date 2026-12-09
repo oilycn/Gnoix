@@ -912,6 +912,23 @@ public final class GnoixMCPServer: ObservableObject {
             // MARK: - guest实时控制（guest sidecar，127.0.0.1:8850）
             // 宿主只能看到自己的窗口层级，看不到guest里真正渲染的东西（UIKit / SwiftUI / WebKit / Flutter）。
             // 这些工具把“guest看到的、点得到的”暴露出来，配合截图与 OCR 就能无人值守地验证任意 IPA。
+            case "guest_target":
+                // 多开时同一时刻只有"最近启动"的窗口是默认目标；要指向别的客态就显式指定 pid
+                if let pid = arguments["pid"] as? Int {
+                    GnoixGuestClient.shared.pidHint = pid
+                } else if let bid = arguments["bundle_id"] as? String,
+                          let win = GnoixMCPHostKit.shared.windows().first(where: { ($0["bundleId"] as? String) == bid }) {
+                    GnoixGuestClient.shared.pidHint = win["pid"] as? Int
+                } else if let wid = arguments["id"] as? String,
+                          let win = GnoixMCPHostKit.shared.windows().first(where: { ($0["id"] as? String) == wid }) {
+                    GnoixGuestClient.shared.pidHint = win["pid"] as? Int
+                }
+                let info = try await GnoixGuestClient.shared.info()
+                output = jsonText(["ok": true, "targetPid": info["pid"] ?? NSNull(),
+                                   "bundleId": info["bundleId"] ?? NSNull(),
+                                   "width": info["width"] ?? NSNull(),
+                                   "height": info["height"] ?? NSNull()])
+
             case "guest_info":
                 output = jsonText(try await GnoixGuestClient.shared.info())
 
@@ -1352,6 +1369,18 @@ public final class GnoixMCPServer: ObservableObject {
                 "inputSchema": [
                     "type": "object",
                     "properties": [:]
+                ]
+            ],
+            [
+                "name": "guest_target",
+                "description": "指定后续 guest_* 调用作用于哪个 guest：pid / bundle_id / 窗口 id 三选一。多开时必用——每个 guest sidecar 按 pid 派生端口，宿主据此定向。",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "pid": ["type": "integer", "description": "客态进程 pid（windows 里能看到）"],
+                        "bundle_id": ["type": "string", "description": "用 bundleId 指定"],
+                        "id": ["type": "string", "description": "用 windows 返回的窗口 id 指定"]
+                    ]
                 ]
             ],
             [
