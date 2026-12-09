@@ -156,6 +156,11 @@ public final class GnoixGuestClient {
         throw GnoixGuestError("no guest sidecar is listening (is the app running in a multitask window?)")
     }
 
+    public func json(_ path: String, method: String = "GET", body: [String: Any]? = nil) async throws -> [String: Any] {
+        let data = try await request(path, method: method, body: body)
+        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? ["raw": String(data: data, encoding: .utf8) ?? ""]
+    }
+
     // MARK: - Endpoints
 
     public func info() async throws -> [String: Any] {
