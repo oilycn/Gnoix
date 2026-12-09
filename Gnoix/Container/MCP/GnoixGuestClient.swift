@@ -214,11 +214,11 @@ public final class GnoixGuestClient {
         public static let shared = AgentBridge()
         public static let port: UInt16 = 8960
 
-        final class Agent {
+        public final class Agent {
             let fd: Int32
-            var pid: Int = 0
-            var bundle: String = ""
-            var caps: [String] = []
+            public var pid: Int = 0
+            public var bundle: String = ""
+            public var caps: [String] = []
             init(fd: Int32) { self.fd = fd }
         }
 
