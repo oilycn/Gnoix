@@ -340,6 +340,7 @@ public final class GnoixMultitaskManager: NSObject, ObservableObject {
     @Published public var switcherForm: GnoixMultitaskSwitcherForm {
         didSet {
             UserDefaults.standard.set(switcherForm.rawValue, forKey: Self.switcherFormKey)
+            syncSingleTaskSwitcherConfigToDisk(overwritePluginKeys: true)
         }
     }
 
@@ -464,6 +465,10 @@ public final class GnoixMultitaskManager: NSObject, ObservableObject {
         }
 
         var lcDictChanged = !lcFileExisted
+        if overwritePluginKeys || lcDict["switcherForm"] == nil {
+            lcDict["switcherForm"] = switcherForm.rawValue
+            lcDictChanged = true
+        }
         if overwritePluginKeys || lcDict["sidebarStyle"] == nil {
             lcDict["sidebarStyle"] = sidebarStyle.rawValue
             lcDictChanged = true

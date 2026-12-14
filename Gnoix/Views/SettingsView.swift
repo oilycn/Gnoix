@@ -36,7 +36,6 @@ struct SettingsView: View {
     @State private var showingAlert = false
     @State private var alertMessage = ""
     @State private var showSourceSwitchToast = false
-    @State private var showingClearCacheAlert = false
     @State private var showingAddCustomWebPage = false
     @State private var showingConfigExporter = false
     @State private var exportConfigDocument: AppConfigBackupDocument?
@@ -76,39 +75,19 @@ struct SettingsView: View {
                 // 0.5 有插件变更且尚未重启时的全局提示（避免离开插件页后提示消失）
                 pendingRestartSection
                 
-                // 1. 内容源与扩展
+                // 1. 功能与数据
                 contentSourcesSection
                 
-                // 3. 外观与个性化
+                // 2. 外观与网络
                 themeSection
                 
-                // 4. 存储与网络
-                storageAndNetworkSection
-                
-                // 5. 更新与支持
+                // 3. 支持与关于
                 aboutSection
             }
             .listStyle(.insetGrouped)
             .gnoixSoftTopScrollEdge()
             .navigationTitle("设置")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Menu {
-                        Button {
-                            AppDelegate.clearApplicationBadge()
-                            alertMessage = "已成功清除应用桌面图标角标"
-                            showingAlert = true
-                        } label: {
-                            Label("清除应用角标", systemImage: "app.badge.checkmark")
-                        }
-                    } label: {
-                        Image(systemName: "ellipsis.circle")
-                            .font(.system(size: 17))
-                            .foregroundColor(.primary)
-                    }
-                }
-            }
         }
         .alert("提示", isPresented: $showingAlert) {
             Button("确定") { }
@@ -137,16 +116,24 @@ struct SettingsView: View {
             exportConfigDocument = nil
         }
         .gnoixConfirmationDialog(
-            "选择配置恢复方式",
+            "备份与恢复",
             isPresented: $showingRestoreActionSheet,
-            message: "支持导入 Gnoix 全量备份或已安装插件的配置 JSON",
-            headerIcon: "square.and.arrow.down.fill",
+            message: "支持导出全量配置，或从文件 / 剪贴板 / URL 恢复",
+            headerIcon: "externaldrive.fill.badge.timemachine",
             headerTint: .purple,
             cancelTitle: "取消"
         ) {
             [
                 GnoixConfirmationItem(
-                    title: "从文件选择 (本地 / iCloud)",
+                    title: "导出全量配置备份 (JSON)",
+                    subtitle: "保存当前宿主配置与已安装插件数据",
+                    icon: "square.and.arrow.up.fill",
+                    iconColor: .indigo
+                ) {
+                    exportAllConfigToFile()
+                },
+                GnoixConfirmationItem(
+                    title: "从文件选择恢复 (本地 / iCloud)",
                     subtitle: "浏览本地文件或 iCloud 云盘导入备份 JSON",
                     icon: "folder.fill",
                     iconColor: .blue
@@ -309,51 +296,84 @@ struct SettingsView: View {
         }
     }
 
-    // MARK: - 0. 顶部应用品牌卡片 (Brand Hero)
+    // MARK: - 0. 顶部应用品牌卡片 (Brand Hero · 点击检查更新)
     private var brandHeroSection: some View {
         Section {
-            HStack(spacing: 16) {
-                if let activeIconImage = GnoixAppIconOption.currentPreviewUIImage ?? UIImage(named: "AppLogo") {
-                    Image(uiImage: activeIconImage)
-                        .resizable()
-                        .aspectRatio(contentMode: .fill)
-                        .frame(width: 56, height: 56)
-                        .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
-                        .shadow(color: Color.black.opacity(0.12), radius: 6, x: 0, y: 2)
-                } else {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 13, style: .continuous)
-                            .fill(LinearGradient(colors: [.blue, .purple], startPoint: .topLeading, endPoint: .bottomTrailing))
-                            .frame(width: 56, height: 56)
-                        Image(systemName: "app.fill")
-                            .font(.system(size: 26, weight: .bold))
-                            .foregroundColor(.white)
-                    }
+            Button {
+                Task {
+                    await updateService.checkForUpdates(isManual: true)
                 }
-                
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack(spacing: 8) {
-                        Text("Gnoix")
-                            .font(.system(size: 20, weight: .bold, design: .rounded))
-                            .foregroundColor(.primary)
-                        
-                        Text("v\(updateService.currentVersion)")
-                            .font(.system(size: 11, weight: .semibold, design: .rounded))
+            } label: {
+                HStack(spacing: 16) {
+                    if let activeIconImage = GnoixAppIconOption.currentPreviewUIImage ?? UIImage(named: "AppLogo") {
+                        Image(uiImage: activeIconImage)
+                            .resizable()
+                            .aspectRatio(contentMode: .fill)
+                            .frame(width: 56, height: 56)
+                            .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+                            .shadow(color: Color.black.opacity(0.12), radius: 6, x: 0, y: 2)
+                    } else {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                                .fill(LinearGradient(colors: [.blue, .purple], startPoint: .topLeading, endPoint: .bottomTrailing))
+                                .frame(width: 56, height: 56)
+                            Image(systemName: "app.fill")
+                                .font(.system(size: 26, weight: .bold))
+                                .foregroundColor(.white)
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack(spacing: 8) {
+                            Text("Gnoix")
+                                .font(.system(size: 20, weight: .bold, design: .rounded))
+                                .foregroundColor(.primary)
+
+                            Text("v\(updateService.currentVersion)")
+                                .font(.system(size: 11, weight: .semibold, design: .rounded))
+                                .foregroundColor(.secondary)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2.5)
+                                .background(Color(UIColor.tertiarySystemFill))
+                                .clipShape(Capsule())
+                        }
+
+                        Text("多媒体聚合与沙盒自签容器")
+                            .font(.system(size: 12))
                             .foregroundColor(.secondary)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2.5)
-                            .background(Color(UIColor.tertiarySystemFill))
+                    }
+
+                    Spacer()
+
+                    if updateService.isChecking {
+                        ProgressView()
+                            .scaleEffect(0.8)
+                    } else if updateService.hasNewVersion {
+                        HStack(spacing: 5) {
+                            Circle().fill(Color.red).frame(width: 7, height: 7)
+                            Text("新版 v\(updateService.updateInfo?.version ?? "")")
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundColor(.red)
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(Color.red.opacity(0.10))
+                        .clipShape(Capsule())
+                    } else {
+                        Text(updateService.updateChannel == .beta ? "测版检查" : "检查更新")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundColor(.blue)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(Color.blue.opacity(0.10))
                             .clipShape(Capsule())
                     }
-                    
-                    Text("多媒体聚合与沙盒自签容器")
-                        .font(.system(size: 12))
-                        .foregroundColor(.secondary)
                 }
-                
-                Spacer()
+                .padding(.vertical, 4)
+                .contentShape(Rectangle())
             }
-            .padding(.vertical, 4)
+            .buttonStyle(.plain)
+            .disabled(updateService.isChecking || updateService.isDownloading)
         }
     }
 
@@ -417,38 +437,51 @@ struct SettingsView: View {
             }
 
             Button {
-                exportAllConfigToFile()
-            } label: {
-                HStack(spacing: 12) {
-                    SettingsIconBadge(icon: "square.and.arrow.up.fill", background: .indigo)
-                    Text("导出备份")
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundColor(.primary)
-                    Spacer()
-                    Text("JSON")
-                        .font(.system(size: 12, weight: .semibold, design: .rounded))
-                        .foregroundColor(.secondary)
-                }
-            }
-
-            Button {
                 showingRestoreActionSheet = true
             } label: {
                 HStack(spacing: 12) {
-                    SettingsIconBadge(icon: "square.and.arrow.down.fill", background: .purple)
-                    Text("恢复备份...")
+                    SettingsIconBadge(icon: "externaldrive.fill.badge.timemachine", background: .indigo)
+                    Text("备份与恢复")
                         .font(.system(size: 15, weight: .medium))
                         .foregroundColor(.primary)
                     Spacer()
+                    Text("导入 / 导出")
+                        .font(.system(size: 12.5))
+                        .foregroundColor(.secondary)
                     Image(systemName: "chevron.right")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundColor(Color(UIColor.tertiaryLabel))
                 }
             }
+
+            NavigationLink {
+                StorageManagementView()
+            } label: {
+                HStack(spacing: 12) {
+                    SettingsIconBadge(icon: "internaldrive.fill", background: .purple)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("存储与缓存")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundColor(.primary)
+                        Text(storageManager.overview.totalAppUsageBytes > 0 ? "已用 \(storageManager.overview.formattedAppUsage) · 含一键清理缓存" : "分析存储空间与清理临时缓存")
+                            .font(.system(size: 12))
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                    }
+
+                    Spacer()
+
+                    Text(formattedCacheSize)
+                        .font(.system(size: 13, weight: .semibold, design: .rounded))
+                        .foregroundColor(.secondary)
+                }
+                .padding(.vertical, 2)
+            }
         } header: {
-            Text("插件与配置")
+            Text("功能与数据")
         } footer: {
-            Text("此处管理宿主功能插件与全局配置备份；沙盒应用插件请在「容器 → 设置」中管理。")
+            Text("此处管理宿主功能插件、全局备份与存储清理；沙盒应用插件请在「容器 → 设置」中管理。")
                 .font(.system(size: 11.5))
                 .foregroundColor(.secondary)
         }
@@ -572,90 +605,6 @@ struct SettingsView: View {
                 }
             }
 
-            // 视频起播自动全屏开关（默认关闭 = 竖屏小窗口起播）
-            HStack(spacing: 12) {
-                SettingsIconBadge(icon: "arrow.up.left.and.arrow.down.right", background: .orange)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("视频起播自动全屏")
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundColor(.primary)
-                    Text(preferencesManager.preferences.autoFullScreenOnPlay ? "画面出画后自动切换横屏全屏" : "默认保持顶部竖屏小窗口播放")
-                        .font(.system(size: 12))
-                        .foregroundColor(.secondary)
-                }
-                Spacer()
-                Toggle("", isOn: Binding(
-                    get: { preferencesManager.preferences.autoFullScreenOnPlay },
-                    set: { preferencesManager.setAutoFullScreenOnPlay($0) }
-                ))
-                .labelsHidden()
-            }
-            .padding(.vertical, 2)
-        } header: {
-            Text("通用与外观")
-        }
-    }
-    
-    // MARK: - 4. Storage & Network Section
-    private var storageAndNetworkSection: some View {
-        Section {
-            NavigationLink {
-                StorageManagementView()
-            } label: {
-                HStack(spacing: 12) {
-                    SettingsIconBadge(icon: "internaldrive.fill", background: .purple)
-                    
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("存储空间与文件管理")
-                            .font(.system(size: 15, weight: .medium))
-                            .foregroundColor(.primary)
-                        Text(storageManager.overview.totalAppUsageBytes > 0 ? "文稿与数据已用 \(storageManager.overview.formattedAppUsage)" : "智能分析存储与沙盒文件")
-                            .font(.system(size: 12))
-                            .foregroundColor(.secondary)
-                    }
-                    
-                    Spacer()
-                    
-                    Text("管理")
-                        .font(.system(size: 14))
-                        .foregroundColor(.secondary)
-                }
-                .padding(.vertical, 2)
-            }
-            
-            Button(action: {
-                showingClearCacheAlert = true
-            }) {
-                HStack(spacing: 12) {
-                    SettingsIconBadge(icon: "sparkles", background: .green)
-                    
-                    Text("快速清理临时缓存")
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundColor(.primary)
-                    Spacer()
-                    Text(formattedCacheSize)
-                        .font(.system(size: 13, weight: .semibold, design: .rounded))
-                        .foregroundColor(.secondary)
-                }
-                .padding(.vertical, 2)
-            }
-            .buttonStyle(PlainButtonStyle())
-            .alert("清理临时缓存", isPresented: $showingClearCacheAlert) {
-                Button("取消", role: .cancel) { }
-                Button("确定", role: .destructive) {
-                    Task {
-                        _ = await storageManager.cleanSafeCaches()
-                        preferencesManager.clearCache {
-                            storageManager.refreshStorage()
-                            alertMessage = "临时缓存已成功释放"
-                            showingAlert = true
-                        }
-                    }
-                }
-            } message: {
-                Text("将安全清理临时下载、图片海报缓存与过期日志，不会删除您的书籍、账号及安装的应用。")
-            }
-
             NavigationLink {
                 GitHubAccelerationSettingsView()
             } label: {
@@ -670,46 +619,16 @@ struct SettingsView: View {
                         .foregroundColor(.secondary)
                 }
             }
-            
-            SettingsSystemLogRow()
         } header: {
-            Text("存储与网络")
+            Text("外观与网络")
         }
     }
     
-    // MARK: - 5. Compact Updates & Support Section
+    // MARK: - 3. Support & About Section
     @ViewBuilder
     private var aboutSection: some View {
         Section {
-            Button {
-                Task {
-                    await updateService.checkForUpdates(isManual: true)
-                }
-            } label: {
-                HStack(spacing: 12) {
-                    SettingsIconBadge(icon: "arrow.clockwise.circle.fill", background: .green)
-                    Text(updateService.updateChannel == .beta ? "检查测试版更新" : "检查新版本")
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundColor(.primary)
-                    Spacer()
-                    if updateService.isChecking {
-                        ProgressView()
-                            .scaleEffect(0.8)
-                    } else if updateService.hasNewVersion {
-                        HStack(spacing: 5) {
-                            Circle().fill(Color.red).frame(width: 7, height: 7)
-                            Text("新版 v\(updateService.updateInfo?.version ?? "")")
-                                .font(.system(size: 13, weight: .bold))
-                                .foregroundColor(.red)
-                        }
-                    } else {
-                        Text("v\(updateService.currentVersion)")
-                            .font(.system(size: 13, weight: .medium, design: .rounded))
-                            .foregroundColor(.secondary)
-                    }
-                }
-            }
-            .disabled(updateService.isChecking || updateService.isDownloading)
+            SettingsSystemLogRow()
 
             Button {
                 showingSponsorSheet = true
@@ -759,7 +678,7 @@ struct SettingsView: View {
                 }
             }
         } header: {
-            Text("更新与支持")
+            Text("支持与关于")
         }
     }
     

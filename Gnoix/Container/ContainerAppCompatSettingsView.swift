@@ -308,24 +308,6 @@ public struct ContainerAppCompatSettingsView: View {
                         }
                     }
 
-                    Toggle(isOn: $fixFilePicker) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("修复文件导入导出")
-                            Text("解决调用系统文件选择器时打不开或无权限读取的问题。")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                        }
-                    }
-
-                    Toggle(isOn: $fixLocalNotification) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("修复本地消息提醒")
-                            Text("修复应用定时通知与提醒在沙盒中不触发的问题。")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                        }
-                    }
-
                     Toggle(isOn: $safeModeDisableTweaks) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("安全模式：临时禁用插件")
@@ -341,6 +323,15 @@ public struct ContainerAppCompatSettingsView: View {
                 // 4. 深度修复（默认折叠）
                 Section {
                     DisclosureGroup("深度修复选项", isExpanded: $showDeepFixes) {
+                        Toggle(isOn: $fixLocalNotification) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("修复本地消息提醒")
+                                Text("修复应用定时通知与提醒在沙盒中不触发的问题。")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+
                         Toggle(isOn: $fixBackgroundTaskIdentifiers) {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("修复后台任务闪退")

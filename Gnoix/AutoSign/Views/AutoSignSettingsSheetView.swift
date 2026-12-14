@@ -1,5 +1,6 @@
 import SwiftUI
 import GnoixPluginKit
+import UniformTypeIdentifiers
 
 /// 10 槽位 App ID 周配额可视化指示条（颜色 + 高度区分已占用与可用空位）
 struct AppIDQuotaSlotBar: View {
@@ -341,10 +342,6 @@ struct AutoSignSettingsSheetView: View {
         (!manager.isLoggedInApple && !manager.hasCustomCertificate) || manager.pairingFile == nil
     }
 
-    private var renewalSummaryBadge: String {
-        manager.config.renewThresholdDays == 0 ? "每次都续" : "≤ \(manager.config.renewThresholdDays) 天"
-    }
-
     var body: some View {
         Group {
             if showsNavigationChrome {
@@ -528,18 +525,44 @@ struct AutoSignSettingsSheetView: View {
                     }
                 }
 
-                NavigationLink {
-                    AutoSignRenewalSettingsView(onOpenSubSheet: openSubSheet)
+                HStack {
+                    autoSignListRowLabel(
+                        icon: "calendar.badge.clock",
+                        iconColor: .blue,
+                        title: "自动续签阈值",
+                        subtitle: manager.config.renewThresholdDays == 0 ? "每次触发都无感刷新" : "剩余有效期 ≤ \(manager.config.renewThresholdDays) 天时续签"
+                    )
+                    Spacer()
+                    Picker("自动续签阈值", selection: Binding(
+                        get: { manager.config.renewThresholdDays },
+                        set: { newValue in
+                            manager.config.renewThresholdDays = newValue
+                            manager.saveConfig()
+                        }
+                    )) {
+                        Text("每次都续").tag(0)
+                        Text("剩余 ≤ 5 天").tag(5)
+                        Text("剩余 ≤ 3 天").tag(3)
+                        Text("剩余 ≤ 1 天").tag(1)
+                    }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                }
+
+                Button {
+                    openSubSheet(.shortcutsHelp)
                 } label: {
                     HStack {
                         autoSignListRowLabel(
                             icon: "sparkles.rectangle.stack.fill",
                             iconColor: .pink,
-                            title: "自动续签设置",
-                            subtitle: "触发阈值、快捷指令与 URL 安全密钥"
+                            title: "快捷指令自动续签指引",
+                            subtitle: "配置系统自动化，后台定时无感防掉签"
                         )
                         Spacer()
-                        autoSignCapsuleBadge(renewalSummaryBadge, color: .secondary)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(Color(UIColor.tertiaryLabel))
                     }
                 }
 
@@ -563,7 +586,7 @@ struct AutoSignSettingsSheetView: View {
                 Text("核心配置")
             }
 
-            // 3. 高级与开发者（收拢低频极客选项）
+            // 3. 开发者工具（收拢低频极客选项）
             Section {
                 NavigationLink {
                     AutoSignAdvancedSettingsView(
@@ -574,8 +597,8 @@ struct AutoSignSettingsSheetView: View {
                     autoSignListRowLabel(
                         icon: "slider.horizontal.3",
                         iconColor: .indigo,
-                        title: "高级与开发者",
-                        subtitle: "Anisette 引擎 · App Group · P12 导出 · MCP 调试"
+                        title: "开发者工具",
+                        subtitle: "Anisette · 证书导出 · JIT 脚本 · MCP · 组件替换"
                     )
                 }
             } header: {
@@ -847,129 +870,21 @@ struct AutoSignSettingsSheetView: View {
     }
 }
 
-// MARK: - 二级子页 1：自动续签设置
-
-struct AutoSignRenewalSettingsView: View {
-    @ObservedObject private var manager = AutoSignManager.shared
-    let onOpenSubSheet: (ContainerSettingsSubSheet) -> Void
-
-    var body: some View {
-        List {
-            Section {
-                HStack {
-                    autoSignListRowLabel(
-                        icon: "calendar.badge.clock",
-                        iconColor: .blue,
-                        title: "自动续签触发阈值",
-                        subtitle: manager.config.renewThresholdDays == 0 ? "每次触发都无感刷新" : "剩余有效期 ≤ \(manager.config.renewThresholdDays) 天时续签"
-                    )
-                    Spacer()
-                    Picker("自动续签触发阈值", selection: Binding(
-                        get: { manager.config.renewThresholdDays },
-                        set: { newValue in
-                            manager.config.renewThresholdDays = newValue
-                            manager.saveConfig()
-                        }
-                    )) {
-                        Text("每次都续").tag(0)
-                        Text("剩余 ≤ 5 天").tag(5)
-                        Text("剩余 ≤ 3 天").tag(3)
-                        Text("剩余 ≤ 1 天").tag(1)
-                    }
-                    .pickerStyle(.menu)
-                    .labelsHidden()
-                }
-
-                Button {
-                    onOpenSubSheet(.shortcutsHelp)
-                } label: {
-                    HStack {
-                        autoSignListRowLabel(
-                            icon: "sparkles.rectangle.stack.fill",
-                            iconColor: .pink,
-                            title: "快捷指令自动续签指引",
-                            subtitle: "配置系统自动化，后台定时无感防掉签"
-                        )
-                        Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundColor(Color(UIColor.tertiaryLabel))
-                    }
-                }
-            } header: {
-                Text("续签触发策略")
-            }
-
-            Section {
-                HStack {
-                    autoSignListRowLabel(
-                        icon: "key.fill",
-                        iconColor: .orange,
-                        title: "URL 续签安全密钥",
-                        subtitle: "防止其他 App 通过 URL 未授权触发续签"
-                    )
-                    Spacer()
-                    autoSignCapsuleBadge(
-                        manager.config.shortcutsSecretKey.isEmpty ? "未启用" : "已启用",
-                        color: manager.config.shortcutsSecretKey.isEmpty ? .secondary : .green
-                    )
-                }
-
-                if manager.config.shortcutsSecretKey.isEmpty {
-                    Button {
-                        manager.config.shortcutsSecretKey = makeShortcutsSecret()
-                        manager.saveConfig()
-                    } label: {
-                        Label("生成随机密钥并启用", systemImage: "plus.circle.fill")
-                    }
-                } else {
-                    Text(manager.config.shortcutsSecretKey)
-                        .font(.system(size: 12.5, design: .monospaced))
-                        .foregroundColor(.primary)
-                        .textSelection(.enabled)
-
-                    Button {
-                        UIPasteboard.general.string = manager.config.shortcutsSecretKey
-                    } label: {
-                        Label("复制密钥", systemImage: "doc.on.doc")
-                    }
-
-                    Button {
-                        manager.config.shortcutsSecretKey = makeShortcutsSecret()
-                        manager.saveConfig()
-                    } label: {
-                        Label("重新生成密钥", systemImage: "arrow.clockwise")
-                    }
-
-                    Button(role: .destructive) {
-                        manager.config.shortcutsSecretKey = ""
-                        manager.saveConfig()
-                    } label: {
-                        Label("停用密钥", systemImage: "xmark.circle")
-                    }
-                }
-            } header: {
-                Text("URL Scheme 安全鉴权")
-            } footer: {
-                Text("启用后通过 URL（gnoix://autosign/renew）触发续签时必须携带 ?secret= 参数；系统快捷指令（AppIntent）不受影响。")
-            }
-        }
-        .listStyle(.insetGrouped)
-        .navigationTitle("自动续签设置")
-        .navigationBarTitleDisplayMode(.inline)
-    }
-
-    private func makeShortcutsSecret() -> String {
-        UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
-    }
-}
-
-// MARK: - 二级子页 2：高级与开发者
+// MARK: - 二级子页：开发者工具（统一收口全App低频极客选项）
 
 struct AutoSignAdvancedSettingsView: View {
     @ObservedObject private var manager = AutoSignManager.shared
+    @ObservedObject private var multitaskManager = GnoixMultitaskManager.shared
+    @ObservedObject private var switcherPluginManager = GnoixSwitcherPluginManager.shared
+
     let onOpenSubSheet: (ContainerSettingsSubSheet) -> Void
     let onSyncToContainer: () -> Void
+
+    @State private var showShortcutsSecretSection = false
+    @State private var showCustomSwitcherSection = false
+    @State private var switcherStatusMessage: String? = nil
+    @State private var isImportingSwitcherPlugin = false
+    @State private var showingResetMultitaskAlert = false
 
     var body: some View {
         List {
@@ -992,22 +907,6 @@ struct AutoSignAdvancedSettingsView: View {
                     }
                 }
 
-                Toggle(isOn: Binding(
-                    get: { manager.config.enableAppGroupsOnSign },
-                    set: { newValue in
-                        manager.config.enableAppGroupsOnSign = newValue
-                        manager.saveConfig()
-                    }
-                )) {
-                    autoSignListRowLabel(
-                        icon: "square.stack.3d.up.fill",
-                        iconColor: .green,
-                        title: "自签注入 App Group 权限",
-                        subtitle: "兼容 GestaltX / WQFiles 等需要应用组的应用"
-                    )
-                }
-                .tint(.blue)
-
                 if manager.hasCustomCertificate {
                     Button {
                         onOpenSubSheet(.otaSettings)
@@ -1027,7 +926,7 @@ struct AutoSignAdvancedSettingsView: View {
                     }
                 }
             } header: {
-                Text("签名引擎与权限")
+                Text("签名引擎与分发")
             }
 
             Section {
@@ -1087,29 +986,183 @@ struct AutoSignAdvancedSettingsView: View {
                     }
                 }
 
-                Button {
-                    onOpenSubSheet(.setupWizard)
+                NavigationLink {
+                    SingleTaskJITScriptSettingsView()
                 } label: {
                     HStack {
                         autoSignListRowLabel(
-                            icon: "wand.and.stars",
-                            iconColor: .purple,
-                            title: "重新打开新手配置向导",
-                            subtitle: "查看 Apple ID 与设备配对 4 步指引"
+                            icon: "curlybraces.square.fill",
+                            iconColor: .orange,
+                            title: "单开 JIT 启动脚本",
+                            subtitle: "自定义移交 StikDebug 的 JS 调试脚本"
                         )
                         Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundColor(Color(UIColor.tertiaryLabel))
+                        autoSignCapsuleBadge(
+                            GnoixContainerManager.singleTaskJITScriptMode.shortBadge,
+                            color: GnoixContainerManager.singleTaskJITScriptMode == .builtIn ? .secondary : .orange
+                        )
                     }
                 }
+
+                DisclosureGroup(isExpanded: $showShortcutsSecretSection) {
+                    HStack {
+                        Text("状态")
+                            .font(.system(size: 14))
+                        Spacer()
+                        autoSignCapsuleBadge(
+                            manager.config.shortcutsSecretKey.isEmpty ? "未启用" : "已启用",
+                            color: manager.config.shortcutsSecretKey.isEmpty ? .secondary : .green
+                        )
+                    }
+
+                    if manager.config.shortcutsSecretKey.isEmpty {
+                        Button {
+                            manager.config.shortcutsSecretKey = makeShortcutsSecret()
+                            manager.saveConfig()
+                        } label: {
+                            Label("生成随机密钥并启用", systemImage: "plus.circle.fill")
+                        }
+                    } else {
+                        Text(manager.config.shortcutsSecretKey)
+                            .font(.system(size: 12, design: .monospaced))
+                            .foregroundColor(.primary)
+                            .textSelection(.enabled)
+
+                        Button {
+                            UIPasteboard.general.string = manager.config.shortcutsSecretKey
+                        } label: {
+                            Label("复制密钥", systemImage: "doc.on.doc")
+                        }
+
+                        Button {
+                            manager.config.shortcutsSecretKey = makeShortcutsSecret()
+                            manager.saveConfig()
+                        } label: {
+                            Label("重新生成密钥", systemImage: "arrow.clockwise")
+                        }
+
+                        Button(role: .destructive) {
+                            manager.config.shortcutsSecretKey = ""
+                            manager.saveConfig()
+                        } label: {
+                            Label("停用密钥", systemImage: "xmark.circle")
+                        }
+                    }
+
+                    Text("启用后通过 URL（gnoix://autosign/renew）触发续签时必须携带 ?secret= 参数；系统快捷指令（AppIntent）不受影响。")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(.secondary)
+                } label: {
+                    autoSignListRowLabel(
+                        icon: "key.fill",
+                        iconColor: .pink,
+                        title: "URL 续签安全密钥",
+                        subtitle: manager.config.shortcutsSecretKey.isEmpty ? "未启用（防止外部 URL 未授权触发）" : "已启用鉴权"
+                    )
+                }
+
+                DisclosureGroup(isExpanded: $showCustomSwitcherSection) {
+                    Toggle(isOn: $switcherPluginManager.usePluginSidebar) {
+                        Text("使用可替换侧边栏组件")
+                            .font(.system(size: 14.5))
+                    }
+                    .tint(.blue)
+
+                    HStack {
+                        Text("当前组件")
+                            .font(.system(size: 14))
+                        Spacer()
+                        VStack(alignment: .trailing, spacing: 2) {
+                            Text(switcherPluginManager.activePluginDisplayName)
+                                .font(.system(size: 13, weight: .semibold))
+                            Text(switcherPluginManager.pendingRestartAfterSwap ? "重启 Gnoix 后生效" : (switcherPluginManager.isPluginLoadedInHost ? "运行中" : "按需加载"))
+                                .font(.system(size: 11))
+                                .foregroundColor(switcherPluginManager.pendingRestartAfterSwap ? .orange : .green)
+                        }
+                    }
+
+                    Button {
+                        guard !isImportingSwitcherPlugin else { return }
+                        let dylibType = UTType(filenameExtension: "dylib") ?? .data
+                        DocumentPickerHelper.pickDocument(contentTypes: [dylibType, .data], asCopy: true) { url in
+                            let access = url.startAccessingSecurityScopedResource()
+                            let staged = (try? DocumentPickerHelper.stageFileToSandboxSafely(from: url, subdirectory: "PickedFiles")) ?? url
+                            if access { url.stopAccessingSecurityScopedResource() }
+                            isImportingSwitcherPlugin = true
+                            switcherStatusMessage = "正在校验并签名侧边栏组件…"
+                            Task {
+                                let res = await switcherPluginManager.importCustomPlugin(from: staged)
+                                await MainActor.run {
+                                    isImportingSwitcherPlugin = false
+                                    switcherStatusMessage = res.message
+                                }
+                            }
+                        } onCancel: {}
+                    } label: {
+                        HStack {
+                            Label(isImportingSwitcherPlugin ? "正在导入组件…" : "导入 / 替换侧边栏组件 (.dylib)", systemImage: "square.and.arrow.down.fill")
+                            Spacer()
+                            if isImportingSwitcherPlugin {
+                                ProgressView().controlSize(.small)
+                            }
+                        }
+                    }
+                    .disabled(isImportingSwitcherPlugin)
+
+                    if switcherPluginManager.isUsingCustomPlugin {
+                        Button(role: .destructive) {
+                            switcherPluginManager.resetToBuiltInPlugin()
+                            switcherStatusMessage = "已恢复默认内置 LCSwitcher 组件，完全重启 Gnoix 后生效。"
+                        } label: {
+                            Label("恢复内置 LCSwitcher 组件", systemImage: "arrow.counterclockwise")
+                        }
+                    }
+
+                    if let switcherStatusMessage {
+                        Text(switcherStatusMessage)
+                            .font(.system(size: 11.5))
+                            .foregroundColor(.secondary)
+                    }
+                } label: {
+                    autoSignListRowLabel(
+                        icon: "wrench.and.screwdriver.fill",
+                        iconColor: .gray,
+                        title: "替换宿主侧边栏组件 (.dylib)",
+                        subtitle: switcherPluginManager.activePluginDisplayName
+                    )
+                }
             } header: {
-                Text("开发者与引导")
+                Text("高阶扩展与调试")
+            }
+
+            Section {
+                Button(role: .destructive) {
+                    showingResetMultitaskAlert = true
+                } label: {
+                    HStack {
+                        Spacer()
+                        Text("恢复默认多任务设置")
+                            .font(.system(size: 15, weight: .medium))
+                        Spacer()
+                    }
+                }
             }
         }
         .listStyle(.insetGrouped)
-        .navigationTitle("高级与开发者")
+        .navigationTitle("开发者工具")
         .navigationBarTitleDisplayMode(.inline)
+        .alert("恢复默认设置", isPresented: $showingResetMultitaskAlert) {
+            Button("取消", role: .cancel) {}
+            Button("确定重置", role: .destructive) {
+                multitaskManager.resetMultitaskSettings()
+            }
+        } message: {
+            Text("将重置所有多任务窗口、后台保活与侧边栏设置。")
+        }
+    }
+
+    private func makeShortcutsSecret() -> String {
+        UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
     }
 }
 
