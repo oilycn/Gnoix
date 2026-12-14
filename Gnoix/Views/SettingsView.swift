@@ -82,21 +82,16 @@ struct SettingsView: View {
                 // 3. 外观与个性化
                 themeSection
                 
-                // 4. 存储与数据深度管理
-                storageSection
+                // 4. 存储与网络
+                storageAndNetworkSection
                 
-                // 5. 网络与系统诊断
-                networkAndDiagnosticsSection
-                
-                // 6. 支持与关于更新
+                // 5. 更新与支持
                 aboutSection
-                
-                // 7. 免责声明
-                disclaimerSection
             }
             .listStyle(.insetGrouped)
+            .gnoixSoftTopScrollEdge()
             .navigationTitle("设置")
-            .navigationBarTitleDisplayMode(.large)
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Menu {
@@ -107,7 +102,6 @@ struct SettingsView: View {
                         } label: {
                             Label("清除应用角标", systemImage: "app.badge.checkmark")
                         }
-                        
                     } label: {
                         Image(systemName: "ellipsis.circle")
                             .font(.system(size: 17))
@@ -376,7 +370,7 @@ struct SettingsView: View {
                         Text("Gnoix 插件")
                             .font(.system(size: 15, weight: .medium))
                             .foregroundColor(.primary)
-                        Text("扩展宿主自身功能 · 重启 Gnoix 生效")
+                        Text("管理插件启停、更新与各插件专属设置")
                             .font(.system(size: 12))
                             .foregroundColor(.secondary)
                             .lineLimit(1)
@@ -397,8 +391,12 @@ struct SettingsView: View {
                 }
             }
 
-            // 模块设置入口：由各已加载插件自行注册，外壳只负责渲染
-            ForEach(ModuleSettingsRegistry.shared.allEntries) { entry in
+            // 仅兜底展示未归属于已发现插件的独立模块设置；所有插件专属设置已收口至「Gnoix 插件 → 点击对应插件」
+            let installedPluginIDs = Set(pluginLoader.records.map { $0.id.lowercased() })
+            let standaloneEntries = ModuleSettingsRegistry.shared.allEntries.filter {
+                !installedPluginIDs.contains($0.moduleID.lowercased())
+            }
+            ForEach(standaloneEntries) { entry in
                 NavigationLink {
                     entry.destination()
                 } label: {
@@ -450,17 +448,10 @@ struct SettingsView: View {
         } header: {
             Text("插件与配置")
         } footer: {
-            Text("Gnoix 插件（.gnoixplugin）扩展宿主自身能力，导入后重启 Gnoix 生效。\n注入到沙盒应用的 .dylib / .deb 属于「沙盒插件」，请在「容器/自签 → 沙盒设置 → 公共沙盒插件库」或应用详情中管理。")
+            Text("此处管理宿主功能插件与全局配置备份；沙盒应用插件请在「容器 → 设置」中管理。")
                 .font(.system(size: 11.5))
                 .foregroundColor(.secondary)
         }
-    }
-
-    private func displayTitle(for page: AppLaunchPage) -> String {
-        if page == .container {
-            return AutoSignManager.shared.hasCustomCertificate ? "自签" : "容器"
-        }
-        return page.displayName
     }
 
     private var tabBarCustomizationSummary: String {
@@ -521,7 +512,7 @@ struct SettingsView: View {
                 .padding(.vertical, 2)
             }
 
-            // 底部导航栏设置
+            // 底部导航栏与启动页设置
             NavigationLink {
                 TabBarCustomizationView()
             } label: {
@@ -529,7 +520,7 @@ struct SettingsView: View {
                     SettingsIconBadge(icon: "dock.rectangle", background: .indigo)
 
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(UserPreferencesManager.isDetachedTabSupported ? "底部导航栏与独立按钮" : "底部导航栏与启动页")
+                        Text(UserPreferencesManager.isDetachedTabSupported ? "底部导航栏、启动页与独立按钮" : "底部导航栏与启动页")
                             .font(.system(size: 15, weight: .medium))
                             .foregroundColor(.primary)
                         Text(tabBarCustomizationSummary)
@@ -546,41 +537,6 @@ struct SettingsView: View {
                 }
                 .padding(.vertical, 2)
             }
-
-            // 默认启动页面 (iPad 与 iPhone 均支持)
-            HStack(spacing: 12) {
-                SettingsIconBadge(icon: "house.fill", background: .purple)
-                Text("默认启动页")
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundColor(.primary)
-                Spacer()
-                Menu {
-                    ForEach(preferencesManager.availableTabs) { page in
-                        Button {
-                            withAnimation(.easeInOut(duration: 0.2)) {
-                                preferencesManager.setDefaultLaunchPage(page)
-                            }
-                        } label: {
-                            HStack {
-                                Text(displayTitle(for: page))
-                                if preferencesManager.effectiveLaunchPage == page {
-                                    Image(systemName: "checkmark")
-                                }
-                            }
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Text(displayTitle(for: preferencesManager.effectiveLaunchPage))
-                            .font(.system(size: 14))
-                            .foregroundColor(.secondary)
-                        Image(systemName: "chevron.up.chevron.down")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundColor(Color(UIColor.tertiaryLabel))
-                    }
-                }
-            }
-            .padding(.vertical, 2)
             
             // 语言设置
             HStack(spacing: 12) {
@@ -640,8 +596,8 @@ struct SettingsView: View {
         }
     }
     
-    // MARK: - 4. Storage Section
-    private var storageSection: some View {
+    // MARK: - 4. Storage & Network Section
+    private var storageAndNetworkSection: some View {
         Section {
             NavigationLink {
                 StorageManagementView()
@@ -699,14 +655,7 @@ struct SettingsView: View {
             } message: {
                 Text("将安全清理临时下载、图片海报缓存与过期日志，不会删除您的书籍、账号及安装的应用。")
             }
-        } header: {
-            Text("存储空间")
-        }
-    }
-    
-    // MARK: - 5. Network & Diagnostics Section
-    private var networkAndDiagnosticsSection: some View {
-        Section {
+
             NavigationLink {
                 GitHubAccelerationSettingsView()
             } label: {
@@ -723,35 +672,45 @@ struct SettingsView: View {
             }
             
             SettingsSystemLogRow()
-            
-            Button {
-                GitHubIssueReporter.openNewIssue()
-            } label: {
-                HStack(spacing: 12) {
-                    SettingsIconBadge(icon: "ladybug.fill", background: .red)
-                    Text("GitHub Issue 反馈")
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundColor(.primary)
-                    Spacer()
-                    HStack(spacing: 4) {
-                        Text("在 GitHub 提交")
-                            .font(.system(size: 13))
-                            .foregroundColor(.secondary)
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundColor(.secondary.opacity(0.6))
-                    }
-                }
-            }
         } header: {
-            Text("网络与系统诊断")
+            Text("存储与网络")
         }
     }
     
-    // MARK: - 6. About & Updates Section
+    // MARK: - 5. Compact Updates & Support Section
     @ViewBuilder
     private var aboutSection: some View {
         Section {
+            Button {
+                Task {
+                    await updateService.checkForUpdates(isManual: true)
+                }
+            } label: {
+                HStack(spacing: 12) {
+                    SettingsIconBadge(icon: "arrow.clockwise.circle.fill", background: .green)
+                    Text(updateService.updateChannel == .beta ? "检查测试版更新" : "检查新版本")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundColor(.primary)
+                    Spacer()
+                    if updateService.isChecking {
+                        ProgressView()
+                            .scaleEffect(0.8)
+                    } else if updateService.hasNewVersion {
+                        HStack(spacing: 5) {
+                            Circle().fill(Color.red).frame(width: 7, height: 7)
+                            Text("新版 v\(updateService.updateInfo?.version ?? "")")
+                                .font(.system(size: 13, weight: .bold))
+                                .foregroundColor(.red)
+                        }
+                    } else {
+                        Text("v\(updateService.currentVersion)")
+                            .font(.system(size: 13, weight: .medium, design: .rounded))
+                            .foregroundColor(.secondary)
+                    }
+                }
+            }
+            .disabled(updateService.isChecking || updateService.isDownloading)
+
             Button {
                 showingSponsorSheet = true
             } label: {
@@ -781,171 +740,26 @@ struct SettingsView: View {
                         .foregroundColor(Color(UIColor.tertiaryLabel))
                 }
             }
-        } header: {
-            Text("支持开发")
-        }
-        
-        Section {
-            HStack(spacing: 12) {
-                SettingsIconBadge(icon: "info.circle.fill", background: .blue)
-                Text("当前版本")
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundColor(.primary)
-                Spacer()
-                Text("v\(updateService.currentVersion)")
-                    .font(.system(size: 14, weight: .semibold, design: .rounded))
-                    .foregroundColor(.secondary)
-            }
-            
-            // 更新通道选择
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 12) {
-                    SettingsIconBadge(icon: "arrow.triangle.branch", background: .indigo)
-                    Text("更新通道")
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundColor(.primary)
-                    Spacer()
-                    Picker("更新通道", selection: $updateService.updateChannel) {
-                        ForEach(UpdateChannel.allCases) { channel in
-                            Text(channel.title).tag(channel)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .frame(width: 160)
-                }
-                
-                Text(updateService.updateChannel == .beta ? "🧪 测试版：通过 Cloudflare 全球极速云优先检查最新测试构建。" : "☁️ 正式版：通过 Cloudflare 全球极速云直连检查稳定发布包。")
-                    .font(.system(size: 11))
-                    .foregroundColor(updateService.updateChannel == .beta ? .orange : .secondary)
-            }
-            .padding(.vertical, 2)
-            
-            Button {
-                Task {
-                    await updateService.checkForUpdates(isManual: true)
-                }
+
+            NavigationLink {
+                AboutGnoixView()
             } label: {
                 HStack(spacing: 12) {
-                    SettingsIconBadge(icon: "arrow.clockwise.circle.fill", background: .green)
-                    Text(updateService.updateChannel == .beta ? "检查测试版更新" : "检查新版本")
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundColor(.primary)
-                    Spacer()
-                    if updateService.isChecking {
-                        ProgressView()
-                            .scaleEffect(0.8)
-                    } else if updateService.hasNewVersion {
-                        HStack(spacing: 5) {
-                            Circle().fill(Color.red).frame(width: 7, height: 7)
-                            Text("新版 v\(updateService.updateInfo?.version ?? "")")
-                                .font(.system(size: 13, weight: .bold))
-                                .foregroundColor(.red)
-                        }
-                    } else {
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundColor(Color(UIColor.tertiaryLabel))
-                    }
-                }
-            }
-            .disabled(updateService.isChecking || updateService.isDownloading)
-            
-            HStack(spacing: 12) {
-                SettingsIconBadge(icon: "sparkle.magnifyingglass", background: .teal)
-                Toggle("自动检查新版本", isOn: $updateService.isAutoCheckEnabled)
-                    .font(.system(size: 15, weight: .medium))
-            }
-            
-            HStack(spacing: 12) {
-                SettingsIconBadge(icon: "person.2.fill", background: .purple)
-                Text("开发者")
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundColor(.primary)
-                Spacer()
-                Text("Gnoix 团队")
-                    .foregroundColor(.secondary)
-            }
-
-            Link(destination: GnoixGitHubLinks.repositoryURL) {
-                HStack(spacing: 12) {
-                    SettingsIconBadge(icon: "chevron.left.forwardslash.chevron.right", background: .black)
+                    SettingsIconBadge(icon: "info.circle.fill", background: .blue)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("GitHub 开源仓库")
+                        Text("关于 Gnoix 与更新设置")
                             .font(.system(size: 15, weight: .medium))
                             .foregroundColor(.primary)
-                        Text("oilycn/Gnoix · 源码、Issue 与 Release")
-                            .font(.system(size: 11))
+                        Text("更新通道、开源仓库、交流频道与免责声明")
+                            .font(.system(size: 11.5))
                             .foregroundColor(.secondary)
+                            .lineLimit(1)
                     }
                     Spacer()
-                    Image(systemName: "arrow.up.right")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                }
-            }
-
-            Link(destination: URL(string: "https://update.gnoix.com/version.json")!) {
-                HStack(spacing: 12) {
-                    SettingsIconBadge(icon: "cloud.fill", background: .orange)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("官方极速更新云")
-                            .font(.system(size: 15, weight: .medium))
-                            .foregroundColor(.primary)
-                        Text("Cloudflare R2 强力驱动，免翻墙全球秒级直连")
-                            .font(.system(size: 11))
-                            .foregroundColor(.secondary)
-                    }
-                    Spacer()
-                    Image(systemName: "arrow.up.right")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                }
-            }
-            
-            Link(destination: URL(string: AppUpdateService.telegramChannelURL)!) {
-                HStack(spacing: 12) {
-                    SettingsIconBadge(icon: "paperplane.fill", background: .blue)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Telegram 发布频道")
-                            .font(.system(size: 15, weight: .medium))
-                            .foregroundColor(.primary)
-                        Text("关注发布频道获取最新版本文字通告")
-                            .font(.system(size: 11))
-                            .foregroundColor(.secondary)
-                    }
-                    Spacer()
-                    Text("@\(updateService.telegramChannelName)")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundColor(.secondary)
-                    Image(systemName: "arrow.up.right")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
                 }
             }
         } header: {
-            Text("关于与更新")
-        }
-    }
-
-    // MARK: - Disclaimer Section
-    private var disclaimerSection: some View {
-        Section {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 6) {
-                    Image(systemName: "hand.raised.fill")
-                        .font(.system(size: 13))
-                        .foregroundColor(.orange)
-                    Text("免责声明")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundColor(.primary)
-                }
-                
-                Text("1. 本软件为开源 iOS 应用自签、沙盒容器与可扩展插件宿主工具，仅供个人技术研究与学习交流使用。\n2. 本软件宿主自身不包含也不分发任何第三方内容与商业插件，所有 IPA 安装包、签名凭证及扩展插件均由使用者自行提供与导入。\n3. 用户在使用本软件及第三方扩展插件时所产生的任何合规问题与法律责任，均由使用者自行承担，与本软件及其开发团队无关。\n4. 如涉及第三方应用或插件的权益问题，请联系对应的提供方处理。")
-                    .font(.system(size: 11.5))
-                    .foregroundColor(.secondary)
-                    .lineSpacing(3.5)
-            }
-            .padding(.vertical, 4)
+            Text("更新与支持")
         }
     }
     
@@ -1401,6 +1215,7 @@ struct TabBarCustomizationView: View {
             if !installedPluginTabs.isEmpty {
                 quickTabPresetSection
             }
+            defaultLaunchPageSection
             if UserPreferencesManager.isDetachedTabSupported {
                 detachedButtonSection
             }
@@ -1410,7 +1225,7 @@ struct TabBarCustomizationView: View {
             resetSection
         }
         .listStyle(.insetGrouped)
-        .navigationTitle(UserPreferencesManager.isDetachedTabSupported ? "底部导航栏与独立按钮" : "底部导航栏设置")
+        .navigationTitle(UserPreferencesManager.isDetachedTabSupported ? "底部导航栏、启动页与独立按钮" : "底部导航栏与启动页")
         .navigationBarTitleDisplayMode(.inline)
         .environment(\.editMode, $editMode)
         .toolbar {
@@ -1519,6 +1334,46 @@ struct TabBarCustomizationView: View {
         }
         for page in configurable where !visible.contains(page) {
             preferencesManager.setTabHidden(true, for: page)
+        }
+    }
+
+    private var defaultLaunchPageSection: some View {
+        Section {
+            HStack(spacing: 12) {
+                SettingsIconBadge(icon: "house.fill", background: .purple)
+                Text("默认启动页")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundColor(.primary)
+                Spacer()
+                Menu {
+                    ForEach(availableTabs) { page in
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                preferencesManager.setDefaultLaunchPage(page)
+                            }
+                        } label: {
+                            HStack {
+                                Text(displayTitle(for: page))
+                                if preferencesManager.effectiveLaunchPage == page {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(displayTitle(for: preferencesManager.effectiveLaunchPage))
+                            .font(.system(size: 14))
+                            .foregroundColor(.secondary)
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(Color(UIColor.tertiaryLabel))
+                    }
+                }
+            }
+            .padding(.vertical, 2)
+        } header: {
+            Text("启动页")
         }
     }
 
@@ -1923,6 +1778,199 @@ private struct SettingsSystemLogRow: View {
                 }
             }
         }
+    }
+}
+
+// MARK: - 关于 Gnoix 与更新设置二级页
+private struct AboutGnoixView: View {
+    @ObservedObject private var updateService = AppUpdateService.shared
+
+    var body: some View {
+        List {
+            Section {
+                HStack(spacing: 12) {
+                    SettingsIconBadge(icon: "info.circle.fill", background: .blue)
+                    Text("当前版本")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundColor(.primary)
+                    Spacer()
+                    Text("v\(updateService.currentVersion)")
+                        .font(.system(size: 14, weight: .semibold, design: .rounded))
+                        .foregroundColor(.secondary)
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 12) {
+                        SettingsIconBadge(icon: "arrow.triangle.branch", background: .indigo)
+                        Text("更新通道")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundColor(.primary)
+                        Spacer()
+                        Picker("更新通道", selection: $updateService.updateChannel) {
+                            ForEach(UpdateChannel.allCases) { channel in
+                                Text(channel.title).tag(channel)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .frame(width: 160)
+                    }
+
+                    Text(updateService.updateChannel == .beta ? "🧪 测试版：通过 Cloudflare 全球极速云优先检查最新测试构建。" : "☁️ 正式版：通过 Cloudflare 全球极速云直连检查稳定发布包。")
+                        .font(.system(size: 11))
+                        .foregroundColor(updateService.updateChannel == .beta ? .orange : .secondary)
+                }
+                .padding(.vertical, 2)
+
+                HStack(spacing: 12) {
+                    SettingsIconBadge(icon: "sparkle.magnifyingglass", background: .teal)
+                    Toggle("自动检查新版本", isOn: $updateService.isAutoCheckEnabled)
+                        .font(.system(size: 15, weight: .medium))
+                }
+
+                Button {
+                    Task {
+                        await updateService.checkForUpdates(isManual: true)
+                    }
+                } label: {
+                    HStack(spacing: 12) {
+                        SettingsIconBadge(icon: "arrow.clockwise.circle.fill", background: .green)
+                        Text(updateService.updateChannel == .beta ? "检查测试版更新" : "立即检查更新")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundColor(.primary)
+                        Spacer()
+                        if updateService.isChecking {
+                            ProgressView()
+                                .scaleEffect(0.8)
+                        } else if updateService.hasNewVersion {
+                            HStack(spacing: 5) {
+                                Circle().fill(Color.red).frame(width: 7, height: 7)
+                                Text("新版 v\(updateService.updateInfo?.version ?? "")")
+                                    .font(.system(size: 13, weight: .bold))
+                                    .foregroundColor(.red)
+                            }
+                        } else {
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(Color(UIColor.tertiaryLabel))
+                        }
+                    }
+                }
+                .disabled(updateService.isChecking || updateService.isDownloading)
+            } header: {
+                Text("版本与更新")
+            }
+
+            Section {
+                HStack(spacing: 12) {
+                    SettingsIconBadge(icon: "person.2.fill", background: .purple)
+                    Text("开发者")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundColor(.primary)
+                    Spacer()
+                    Text("Gnoix 团队")
+                        .foregroundColor(.secondary)
+                }
+
+                Button {
+                    GitHubIssueReporter.openNewIssue()
+                } label: {
+                    HStack(spacing: 12) {
+                        SettingsIconBadge(icon: "ladybug.fill", background: .red)
+                        Text("GitHub Issue 反馈")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundColor(.primary)
+                        Spacer()
+                        Text("提交问题")
+                            .font(.system(size: 13))
+                            .foregroundColor(.secondary)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(.secondary.opacity(0.6))
+                    }
+                }
+
+                Link(destination: GnoixGitHubLinks.repositoryURL) {
+                    HStack(spacing: 12) {
+                        SettingsIconBadge(icon: "chevron.left.forwardslash.chevron.right", background: .black)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("GitHub 开源仓库")
+                                .font(.system(size: 15, weight: .medium))
+                                .foregroundColor(.primary)
+                            Text("oilycn/Gnoix · 源码、Issue 与 Release")
+                                .font(.system(size: 11))
+                                .foregroundColor(.secondary)
+                        }
+                        Spacer()
+                        Image(systemName: "arrow.up.right")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                }
+
+                Link(destination: URL(string: "https://update.gnoix.com/version.json")!) {
+                    HStack(spacing: 12) {
+                        SettingsIconBadge(icon: "cloud.fill", background: .orange)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("官方极速更新云")
+                                .font(.system(size: 15, weight: .medium))
+                                .foregroundColor(.primary)
+                            Text("Cloudflare R2 强力驱动，免翻墙全球秒级直连")
+                                .font(.system(size: 11))
+                                .foregroundColor(.secondary)
+                        }
+                        Spacer()
+                        Image(systemName: "arrow.up.right")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                }
+
+                Link(destination: URL(string: AppUpdateService.telegramChannelURL)!) {
+                    HStack(spacing: 12) {
+                        SettingsIconBadge(icon: "paperplane.fill", background: .blue)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Telegram 发布频道")
+                                .font(.system(size: 15, weight: .medium))
+                                .foregroundColor(.primary)
+                            Text("关注发布频道获取最新版本文字通告")
+                                .font(.system(size: 11))
+                                .foregroundColor(.secondary)
+                        }
+                        Spacer()
+                        Text("@\(updateService.telegramChannelName)")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundColor(.secondary)
+                        Image(systemName: "arrow.up.right")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                }
+            } header: {
+                Text("社区与反馈")
+            }
+
+            Section {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "hand.raised.fill")
+                            .font(.system(size: 13))
+                            .foregroundColor(.orange)
+                        Text("免责声明")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(.primary)
+                    }
+
+                    Text("1. 本软件为开源 iOS 应用自签、沙盒容器与可扩展插件宿主工具，仅供个人技术研究与学习交流使用。\n2. 本软件宿主自身不包含也不分发任何第三方内容与商业插件，所有 IPA 安装包、签名凭证及扩展插件均由使用者自行提供与导入。\n3. 用户在使用本软件及第三方扩展插件时所产生的任何合规问题与法律责任，均由使用者自行承担，与本软件及其开发团队无关。\n4. 如涉及第三方应用或插件的权益问题，请联系对应的提供方处理。")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(.secondary)
+                        .lineSpacing(3.5)
+                }
+                .padding(.vertical, 4)
+            }
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle("关于 Gnoix")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 

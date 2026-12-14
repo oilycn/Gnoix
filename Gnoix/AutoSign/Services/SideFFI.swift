@@ -174,9 +174,16 @@ enum SideFFI {
         OpaquePointer                                                          // client
     ) -> UnsafeMutablePointer<IdeviceFfiError>?
 
+    typealias FnHeartbeatConnectRsd = @convention(c) (
+        OpaquePointer,                                                         // adapter
+        OpaquePointer,                                                         // handshake
+        UnsafeMutablePointer<OpaquePointer?>?                                  // out client
+    ) -> UnsafeMutablePointer<IdeviceFfiError>?
+
     typealias FnHeartbeatClientFree = @convention(c) (OpaquePointer?) -> Void
 
     static let heartbeatConnect: FnHeartbeatConnect? = loadIDevice("heartbeat_connect")
+    static let heartbeatConnectRsd: FnHeartbeatConnectRsd? = loadIDevice("heartbeat_connect_rsd")
     static let heartbeatGetMarco: FnHeartbeatGetMarco? = loadIDevice("heartbeat_get_marco")
     static let heartbeatSendPolo: FnHeartbeatSendPolo? = loadIDevice("heartbeat_send_polo")
     static let heartbeatClientFree: FnHeartbeatClientFree? = loadIDevice("heartbeat_client_free")
@@ -266,6 +273,10 @@ enum SideFFI {
         OpaquePointer,                                                         // proxy
         UnsafePointer<UInt8>?,                                                 // data
         Int                                                                    // len
+    ) -> UnsafeMutablePointer<IdeviceFfiError>?
+
+    typealias FnDebugProxySendAck = @convention(c) (
+        OpaquePointer                                                          // proxy
     ) -> UnsafeMutablePointer<IdeviceFfiError>?
 
     typealias FnDebugProxySetAckMode = @convention(c) (
@@ -378,6 +389,7 @@ enum SideFFI {
     static let debugProxyReadResponse: FnDebugProxyReadResponse? = loadIDevice("debug_proxy_read_response")
     static let debugProxyRead: FnDebugProxyRead? = loadIDevice("debug_proxy_read")
     static let debugProxySendRaw: FnDebugProxySendRaw? = loadIDevice("debug_proxy_send_raw")
+    static let debugProxySendAck: FnDebugProxySendAck? = loadIDevice("debug_proxy_send_ack")
     static let debugProxySetAckMode: FnDebugProxySetAckMode? = loadIDevice("debug_proxy_set_ack_mode")
 
     // MARK: - RemotePairing 免电脑端内配对符号

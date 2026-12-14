@@ -31,16 +31,46 @@ public final class AnisetteClient {
         public static let locale = "X-Apple-Locale"
     }
     
-    /// 获取 Anisette 凭证。端内 Anisette 已移除，统一请求远程服务器。
+    /// Anisette 凭证实际来源（用于日志展示与隔离远程节点健康度统计）
+    public enum AnisetteSource: Sendable, Equatable {
+        case onDevice
+        case remote(serverURL: String)
+    }
+
+    /// 双轨获取 Anisette 凭证：
+    /// - `.onDevice`：仅端内引擎；
+    /// - `.smartHybrid`：端内优先，失败时自动回退已配置的远程 Anisette 节点；
+    /// - `.remoteOnly`：仅远程服务器。
     public func resolveAnisetteHeaders(
         config: AutoSignConfig
-    ) async throws -> (headers: [String: String], engineName: String) {
+    ) async throws -> (headers: [String: String], engineName: String, source: AnisetteSource) {
         let trimmedRemote = config.anisetteServerURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedRemote.isEmpty else {
-            throw NSError(domain: "AnisetteError", code: 400, userInfo: [NSLocalizedDescriptionKey: "请先配置 Anisette 服务器地址"])
+
+        switch config.anisetteMode {
+        case .onDevice:
+            let localHeaders = try await OnDeviceAnisetteProvider.shared.fetchHeaders()
+            return (localHeaders, "端内 Anisette 引擎", .onDevice)
+
+        case .smartHybrid:
+            do {
+                let localHeaders = try await OnDeviceAnisetteProvider.shared.fetchHeaders()
+                return (localHeaders, "端内 Anisette 引擎", .onDevice)
+            } catch {
+                NSLog("[Anisette] ⚠️ 端内引擎获取失败（%@），准备回退远程兜底节点...", error.localizedDescription)
+                guard !trimmedRemote.isEmpty else {
+                    throw error
+                }
+                let remoteHeaders = try await fetchAnisetteHeaders(serverURLString: trimmedRemote)
+                return (remoteHeaders, "远程兜底 Anisette (\(trimmedRemote))", .remote(serverURL: trimmedRemote))
+            }
+
+        case .remoteOnly:
+            guard !trimmedRemote.isEmpty else {
+                throw NSError(domain: "AnisetteError", code: 400, userInfo: [NSLocalizedDescriptionKey: "请先配置 Anisette 服务器地址"])
+            }
+            let remoteHeaders = try await fetchAnisetteHeaders(serverURLString: trimmedRemote)
+            return (remoteHeaders, "远程 Anisette 服务器 (\(trimmedRemote))", .remote(serverURL: trimmedRemote))
         }
-        let remoteHeaders = try await fetchAnisetteHeaders(serverURLString: trimmedRemote)
-        return (remoteHeaders, "远程 Anisette 服务器 (\(trimmedRemote))")
     }
 
     /// 测试与自建 Anisette 服务器的连通性
@@ -84,7 +114,10 @@ public final class AnisetteClient {
             return nil
         }
         let uAgent = (json["user_agent"] as? String) ?? (json["User-Agent"] as? String) ?? "akd/1.0 CFNetwork/811.5.4 Darwin/16.7.0"
-        let pair = (cInfo, uAgent)
+        // 苹果 GSA 对 `<macOS;...>` 形式的新版 client-info 会返回 503；
+        // 统一成 AltStore / PR #21 使用的 `<Mac OS X;...>`，与非 V3 认证路径保持一致。
+        let normalizedClientInfo = cInfo.replacingOccurrences(of: "<macOS;", with: "<Mac OS X;")
+        let pair = (normalizedClientInfo, uAgent)
         
         cacheLock.withLock { clientInfoCache[baseURL] = pair }
         return pair
@@ -104,6 +137,8 @@ public final class AnisetteClient {
         
         let dateFormatter = ISO8601DateFormatter()
         dateFormatter.formatOptions = [.withInternetDateTime]
+        // 与 AltStore / 服务端 V1 provisioning 对齐：Apple 的 lookup/start/finish 需要 X-Apple-I-MD-LU。
+        let localUserID = AnisetteCredentialStore.computeLocalUserID(for: identifier)
         
         func makeAppleRequest(url: URL, method: String, body: Data? = nil) -> URLRequest {
             var req = URLRequest(url: url)
@@ -114,17 +149,31 @@ public final class AnisetteClient {
             req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
             req.setValue(clientInfo, forHTTPHeaderField: "X-MMe-Client-Info")
             req.setValue(deviceId, forHTTPHeaderField: "X-Mme-Device-Id")
+            req.setValue(localUserID, forHTTPHeaderField: "X-Apple-I-MD-LU")
             req.setValue(dateFormatter.string(from: Date()), forHTTPHeaderField: "X-Apple-I-Client-Time")
             req.setValue("en_US", forHTTPHeaderField: "X-Apple-Locale")
             req.setValue("UTC", forHTTPHeaderField: "X-Apple-I-TimeZone")
             return req
         }
         
+        // Apple 的 503/403 常带 HTML 正文，直接解析 plist 只会得到含糊的“未返回有效字段”，
+        // 这里先按 HTTP 状态抛出，便于区分网络、风控和协议问题。
+        func ensureAppleSuccess(_ response: URLResponse, stage: String) throws {
+            guard let http = response as? HTTPURLResponse,
+                  !(200...299).contains(http.statusCode) else { return }
+            throw NSError(
+                domain: "AnisetteV3",
+                code: http.statusCode,
+                userInfo: [NSLocalizedDescriptionKey: "Apple \(stage) 返回 HTTP \(http.statusCode)"]
+            )
+        }
+        
         // 1. 向 Apple GrandSlam lookup 获取 midStartProvisioning 和 midFinishProvisioning 地址
         guard let lookupURL = URL(string: "https://gsa.apple.com/grandslam/GsService2/lookup") else {
             throw NSError(domain: "AnisetteV3", code: -1, userInfo: [NSLocalizedDescriptionKey: "无效的 Apple lookup URL"])
         }
-        let (lookupData, _) = try await session.data(for: makeAppleRequest(url: lookupURL, method: "GET"))
+        let (lookupData, lookupResponse) = try await session.data(for: makeAppleRequest(url: lookupURL, method: "GET"))
+        try ensureAppleSuccess(lookupResponse, stage: "lookup")
         guard let lookupPlist = try PropertyListSerialization.propertyList(from: lookupData, format: nil) as? [String: Any],
               let urls = lookupPlist["urls"] as? [String: String],
               let startStr = urls["midStartProvisioning"], let startURL = URL(string: startStr),
@@ -173,7 +222,8 @@ public final class AnisetteClient {
                     format: .xml,
                     options: 0
                 )
-                let (sData, _) = try await session.data(for: makeAppleRequest(url: startURL, method: "POST", body: body))
+                let (sData, sResponse) = try await session.data(for: makeAppleRequest(url: startURL, method: "POST", body: body))
+                try ensureAppleSuccess(sResponse, stage: "midStartProvisioning")
                 guard let sPlist = try PropertyListSerialization.propertyList(from: sData, format: nil) as? [String: Any],
                       let respDict = sPlist["Response"] as? [String: Any],
                       let spim = respDict["spim"] as? String else {
@@ -191,14 +241,22 @@ public final class AnisetteClient {
                     format: .xml,
                     options: 0
                 )
-                let (fData, _) = try await session.data(for: makeAppleRequest(url: finishURL, method: "POST", body: body))
+                let (fData, fResponse) = try await session.data(for: makeAppleRequest(url: finishURL, method: "POST", body: body))
+                try ensureAppleSuccess(fResponse, stage: "midFinishProvisioning")
                 guard let fPlist = try PropertyListSerialization.propertyList(from: fData, format: nil) as? [String: Any],
                       let respDict = fPlist["Response"] as? [String: Any],
                       let ptm = respDict["ptm"] as? String,
                       let tk = respDict["tk"] as? String else {
                     throw NSError(domain: "AnisetteV3", code: -7, userInfo: [NSLocalizedDescriptionKey: "Apple midFinishProvisioning 未返回有效 ptm/tk"])
                 }
-                let payload = try JSONSerialization.data(withJSONObject: ["ptm": ptm, "tk": tk])
+                // Apple 在 finish 响应里同时返回了本次 provisioning 的 routing（X-Apple-I-MD-RINFO）。
+                // 标准 V3 客户端通常只转发 ptm/tk，导致部分后端（如 macOS adid）拿不到 routing 而激活失败；
+                // 这里一并转发：支持该扩展的服务端直接使用，不支持的服务端会忽略未知字段。
+                var finishPayload: [String: Any] = ["ptm": ptm, "tk": tk]
+                if let routingInfo = Self.routingInfo(from: respDict, response: fResponse) {
+                    finishPayload["X-Apple-I-MD-RINFO"] = routingInfo
+                }
+                let payload = try JSONSerialization.data(withJSONObject: finishPayload)
                 try await wsTask.send(.string(String(data: payload, encoding: .utf8)!))
                 
             case "ProvisioningSuccess":
@@ -216,6 +274,25 @@ public final class AnisetteClient {
                 throw NSError(domain: "AnisetteV3", code: -9, userInfo: [NSLocalizedDescriptionKey: "V3 激活失败: \(errMsg)"])
             }
         }
+    }
+    
+    /// 从 Apple midFinishProvisioning 响应中提取本次 provisioning 的 routing（X-Apple-I-MD-RINFO）。
+    /// 苹果可能以 plist 整数或字符串返回；个别链路会把它放进 HTTP 响应头。
+    private static func routingInfo(from responseDict: [String: Any], response: URLResponse) -> String? {
+        if let value = responseDict["X-Apple-I-MD-RINFO"] as? String {
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, trimmed != "0" { return trimmed }
+        }
+        if let value = responseDict["X-Apple-I-MD-RINFO"] as? NSNumber {
+            let trimmed = value.stringValue
+            if !trimmed.isEmpty, trimmed != "0" { return trimmed }
+        }
+        if let http = response as? HTTPURLResponse,
+           let value = http.value(forHTTPHeaderField: "X-Apple-I-MD-RINFO") {
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, trimmed != "0" { return trimmed }
+        }
+        return nil
     }
     
     /// 调用 POST /v3/get_headers，使用本地持久化的同一份 adi.pb 换取最新鲜的 60s OTP 与固定不变的 MachineID
@@ -256,7 +333,15 @@ public final class AnisetteClient {
             throw NSError(domain: "AnisetteV3NeedsProvision", code: 412, userInfo: [NSLocalizedDescriptionKey: "V3 get_headers 需要重新激活: \(msg)"])
         }
         
-        let rinfo = (json["X-Apple-I-MD-RINFO"] as? String) ?? "17106176"
+        let rinfo: String
+        if let value = json["X-Apple-I-MD-RINFO"] as? String {
+            rinfo = value
+        } else if let value = json["X-Apple-I-MD-RINFO"] as? NSNumber {
+            // 部分 V3 服务端会把 routing 序列化成数字，不能静默回退到 Android 的 17106176。
+            rinfo = value.stringValue
+        } else {
+            rinfo = "17106176"
+        }
         let deviceID = identifier.uuidString.uppercased()
         let localUserID = AnisetteCredentialStore.computeLocalUserID(for: identifier)
         

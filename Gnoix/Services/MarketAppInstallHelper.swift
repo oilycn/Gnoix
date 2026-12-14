@@ -192,4 +192,44 @@ public enum MarketAppInstallHelper {
             return status.hasUpdate
         }
     }
+
+    /// 一次性计算当前本地已安装应用中“有商店新版可更新”的容器 ID 集合与桌面自签 Bundle ID 集合
+    public static func updatableAppIDs(
+        from apps: [IPAMarketApp],
+        containerApps: [ContainerAppItem]? = nil,
+        sideloadedApps: [SideloadedApp]? = nil
+    ) -> (containerIDs: Set<String>, sideloadedBundleIDs: Set<String>) {
+        let cApps = containerApps ?? GnoixContainerManager.shared.installedApps
+        let sApps = sideloadedApps ?? AutoSignManager.shared.sideloadedApps
+        var containerIDs = Set<String>()
+        var sideloadedBundleIDs = Set<String>()
+
+        for app in apps {
+            let marketVersion = app.version?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !marketVersion.isEmpty else { continue }
+
+            let cleanBundleId = app.bundleID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let cleanTitle = app.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+            if let containerApp = cApps.first(where: { item in
+                if let target = cleanBundleId, !target.isEmpty, item.bundleId.lowercased() == target {
+                    return true
+                }
+                let itemName = item.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                return !cleanTitle.isEmpty && (itemName == cleanTitle || itemName.hasPrefix(cleanTitle) || cleanTitle.hasPrefix(itemName))
+            }) {
+                if isNewerVersion(market: marketVersion, local: containerApp.version) {
+                    containerIDs.insert(containerApp.id)
+                }
+                continue
+            }
+
+            if let sideloadedApp = matchSideloadedApp(for: app, sideloadedApps: sApps),
+               isNewerVersion(market: marketVersion, local: sideloadedApp.version) {
+                sideloadedBundleIDs.insert(sideloadedApp.bundleID)
+            }
+        }
+
+        return (containerIDs, sideloadedBundleIDs)
+    }
 }

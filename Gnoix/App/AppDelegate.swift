@@ -26,6 +26,22 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         _ = LanguageManager.shared
         _ = SystemLogManager.shared
         _ = UITabBarController.enableBottomTabBarOnPad
+        if #available(iOS 26.0, *) {
+            // iOS 26+ 保持原生 Liquid Glass，不覆写 UINavigationBarAppearance，配合 scrollEdgeEffectStyle(.soft) 实现柔和渐进模糊
+        } else {
+            let std = UINavigationBarAppearance()
+            std.configureWithDefaultBackground()
+            std.shadowColor = .clear
+            std.shadowImage = UIImage()
+            UINavigationBar.appearance().standardAppearance = std
+            UINavigationBar.appearance().compactAppearance = std
+
+            let edge = UINavigationBarAppearance()
+            edge.configureWithTransparentBackground()
+            edge.shadowColor = .clear
+            edge.shadowImage = UIImage()
+            UINavigationBar.appearance().scrollEdgeAppearance = edge
+        }
         UIApplication.enableMultitaskScreenInteractionTracking()
         UIApplication.setupSceneMultitaskingHooks()
         // 清理上一轮遗留的客态快照文件，并开始监听会话生命周期
@@ -68,6 +84,14 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
     func application(_ application: UIApplication, performActionFor shortcutItem: UIApplicationShortcutItem, completionHandler: @escaping (Bool) -> Void) {
         let handled = ContainerShortcutManager.shared.handleShortcutItem(shortcutItem)
         completionHandler(handled)
+    }
+
+    func application(_ application: UIApplication, handleEventsForBackgroundURLSession identifier: String, completionHandler: @escaping () -> Void) {
+        if identifier == IPAMarketDownloadManager.backgroundSessionIdentifier {
+            IPAMarketDownloadManager.shared.handleBackgroundSessionEvents(completionHandler: completionHandler)
+        } else {
+            completionHandler()
+        }
     }
 
     /// 通知权限只需申请一次；延后到首次进入前台 1.5 秒，避免启动瞬间弹窗打断首屏

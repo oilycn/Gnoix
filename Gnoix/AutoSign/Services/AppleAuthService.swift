@@ -60,6 +60,16 @@ public final class AppleAuthService {
         let sessionKeyB64: String
         let identityCookieB64: String
         let updatedAt: TimeInterval
+        let boundMachineID: String?
+        let boundAnisetteMode: String?
+    }
+
+    private enum SilentRefreshOutcome {
+        case refreshed
+        case missingTicket
+        case machineIDMismatch(expectedPrefix: String, actualPrefix: String)
+        case rejectedByApple(code: Int, message: String)
+        case transientError(String)
     }
 
     private static var ticketFileURL: URL? {
@@ -71,7 +81,16 @@ public final class AppleAuthService {
         return dir.appendingPathComponent("grandslam_ticket.json")
     }
 
-    private func saveGrandSlamTicketToDisk(appleID: String, dsid: String, authToken: String, idmsToken: String, skB64: String, cB64: String) {
+    private func saveGrandSlamTicketToDisk(
+        appleID: String,
+        dsid: String,
+        authToken: String,
+        idmsToken: String,
+        skB64: String,
+        cB64: String,
+        boundMachineID: String? = nil,
+        boundAnisetteMode: String? = nil
+    ) {
         guard let url = Self.ticketFileURL else { return }
         let ticket = PersistedGrandSlamTicket(
             appleID: appleID,
@@ -80,7 +99,9 @@ public final class AppleAuthService {
             idmsToken: idmsToken,
             sessionKeyB64: skB64,
             identityCookieB64: cB64,
-            updatedAt: Date().timeIntervalSince1970
+            updatedAt: Date().timeIntervalSince1970,
+            boundMachineID: boundMachineID,
+            boundAnisetteMode: boundAnisetteMode
         )
         if let data = try? JSONEncoder().encode(ticket) {
             try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
@@ -217,9 +238,28 @@ public final class AppleAuthService {
             && (Data(base64Encoded: cB64)?.isEmpty == false)
     }
 
+    /// 仅清理已失效或与当前设备指纹不匹配的 GrandSlam 长效票据与短效指纹缓存（保留已保存 Apple ID 邮箱）
+    public func invalidateGrandSlamTicket() {
+        SecureStore.removeValue(for: idmsTokenKey)
+        SecureStore.removeValue(for: sessionKeyB64Key)
+        SecureStore.removeValue(for: identityCookieB64Key)
+        UserDefaults.standard.removeObject(forKey: idmsTokenKey)
+        UserDefaults.standard.removeObject(forKey: sessionKeyB64Key)
+        UserDefaults.standard.removeObject(forKey: identityCookieB64Key)
+        removeGrandSlamTicketFromDisk()
+        Self.clearSessionCache()
+    }
+
     /// 优先通过持久化长效 GrandSlam 票据 (GsIdmsToken + sk + c) 免密静默刷新短效 Xcode App Token（o=apptokens）。
     /// 不走 SRP 账号密码握手、不触发 2FA、不触发登录风控（与 SideStore / SideInstaller 原理完全一致）。
     public func refreshAppTokenSilently(anisetteServerURL: String) async -> Bool {
+        if case .refreshed = await refreshAppTokenSilentlyDetailed(anisetteServerURL: anisetteServerURL) {
+            return true
+        }
+        return false
+    }
+
+    private func refreshAppTokenSilentlyDetailed(anisetteServerURL: String) async -> SilentRefreshOutcome {
         // 优先从本地沙盒持久化票据读取（免疫 Keychain 重签断层），其次回退 Keychain
         let diskTicket = loadGrandSlamTicketFromDisk()
         let dsid = (diskTicket?.dsid.isEmpty == false ? diskTicket?.dsid : nil) ?? getStoredDSID() ?? ""
@@ -233,10 +273,20 @@ public final class AppleAuthService {
               let c = Data(base64Encoded: cB64), !c.isEmpty else {
             NSLog("[AppleAuthService] ℹ️ 长效票据状态检查: dsid=%d idms=%d sk=%d c=%d (disk=%d)",
                   dsid.isEmpty ? 0 : 1, idmsToken.isEmpty ? 0 : 1, skB64.isEmpty ? 0 : 1, cB64.isEmpty ? 0 : 1, diskTicket != nil ? 1 : 0)
-            return false
+            return .missingTicket
         }
         do {
             let freshAni = try await fetchResolvedAnisetteData(serverURLString: anisetteServerURL)
+            if let expectedMID = diskTicket?.boundMachineID,
+               !expectedMID.isEmpty,
+               !freshAni.machineID.isEmpty,
+               expectedMID != freshAni.machineID {
+                let expectedPrefix = String(expectedMID.prefix(8))
+                let actualPrefix = String(freshAni.machineID.prefix(8))
+                NSLog("[AppleAuthService] ⚠️ 长效票据绑定的 MachineID (%@…) 与当前设备指纹 (%@…) 不一致，已清理失效票据以防反复 -22411", expectedPrefix, actualPrefix)
+                invalidateGrandSlamTicket()
+                return .machineIDMismatch(expectedPrefix: expectedPrefix, actualPrefix: actualPrefix)
+            }
             let newToken: String = try await withCheckedThrowingContinuation { continuation in
                 ALTAppleAPI.shared.refreshAuthToken(
                     dsid: dsid,
@@ -258,24 +308,47 @@ public final class AppleAuthService {
                 ?? SecureStore.value(for: appleIDKey)
                 ?? UserDefaults.standard.string(forKey: appleIDKey)
                 ?? ""
-            saveGrandSlamTicketToDisk(appleID: appleID, dsid: dsid, authToken: newToken, idmsToken: idmsToken, skB64: skB64, cB64: cB64)
+            let currentMode = AutoSignConfig.loadCurrent().anisetteMode
+            saveGrandSlamTicketToDisk(
+                appleID: appleID,
+                dsid: dsid,
+                authToken: newToken,
+                idmsToken: idmsToken,
+                skB64: skB64,
+                cB64: cB64,
+                boundMachineID: freshAni.machineID,
+                boundAnisetteMode: currentMode.rawValue
+            )
             Self.sessionCacheLock.withLock {
-                Self.sessionAnisetteCache = CachedSessionAnisette(data: freshAni.copy() as! ALTAnisetteData, serverURL: anisetteServerURL, timestamp: Date())
+                Self.sessionAnisetteCache = CachedSessionAnisette(data: freshAni.copy() as! ALTAnisetteData, mode: currentMode, serverURL: anisetteServerURL, timestamp: Date())
             }
             SigningBackendRegistry.shared.current.saveDeveloperSession(token: newToken, dsid: dsid, appleID: appleID)
             NSLog("[AppleAuthService] 🎫 已通过长效 GsIdmsToken 免密无感换取全新开发者 App Token（0 密码 / 0 2FA / 0 风控）！")
-            return true
+            return .refreshed
         } catch {
-            NSLog("[AppleAuthService] ⚠️ 长效票据免密刷新未成功 (%@)，将降级检查凭据自愈", error.localizedDescription)
-            return false
+            let msg = error.localizedDescription
+            if msg.contains("-22411") {
+                NSLog("[AppleAuthService] ⚠️ 长效票据被苹果拒绝 (-22411，通常因设备指纹变更或票据失效)，已清理失效票据止损: %@", msg)
+                invalidateGrandSlamTicket()
+                return .rejectedByApple(code: -22411, message: msg)
+            }
+            NSLog("[AppleAuthService] ⚠️ 长效票据免密刷新遇到临时异常 (%@)，保留票据以便稍后重试", msg)
+            return .transientError(msg)
         }
     }
 
-    /// 统一处理 1100 会话过期恢复：优先免密 apptokens 换票，仅在缺少长效票据或票据失效时才降级到密码重登
+    /// 统一处理 1100 会话过期恢复：优先免密 apptokens 换票；若 MID 失配或 -22411 拒收则立即止损提示重登；仅在本地缺票时才降级密码重登
     private func recoverExpiredSession(anisetteServerURL: String) async throws {
         Self.clearSessionCache()
-        if await refreshAppTokenSilently(anisetteServerURL: anisetteServerURL) {
+        switch await refreshAppTokenSilentlyDetailed(anisetteServerURL: anisetteServerURL) {
+        case .refreshed:
             return
+        case .machineIDMismatch, .rejectedByApple:
+            throw AuthError.apiError("长效续签票据已失效或与当前 Anisette 设备指纹不匹配（-22411），请在「签名与证书」中重新登录一次 Apple ID 以绑定当前设备指纹（无需重置端内身份）。")
+        case .transientError(let msg):
+            throw AuthError.apiError("长效票据临时刷新失败，请稍后重试：\(msg)")
+        case .missingTicket:
+            break
         }
         var password = SecureStore.value(for: "gnoix_apple_password") ?? SecureStore.value(for: "wftv_apple_password") ?? ""
         if password.isEmpty {
@@ -288,7 +361,7 @@ public final class AppleAuthService {
         guard !currentAppleID.isEmpty && !password.isEmpty else {
             throw AuthError.notLoggedIn
         }
-        NSLog("[AppleAuthService] 🔄 尚无可用长效票据，降级通过已保存凭据静默重登 Apple ID: %@", currentAppleID)
+        NSLog("[AppleAuthService] 🔄 尚无本地长效票据，降级通过已保存凭据静默重登 Apple ID: %@", currentAppleID)
         do {
             try await startLogin(appleID: currentAppleID, password: password, anisetteServerURL: anisetteServerURL, isSilentAutoRetry: true)
         } catch {
@@ -498,7 +571,7 @@ public final class AppleAuthService {
         )
     }
     
-    /// 统一获取解析后的 Anisette 数据（仅远程服务器）
+    /// 统一获取解析后的 Anisette 数据（支持端内优先+远程兜底双轨）
     public func fetchResolvedAnisetteData(
         serverURLString: String? = nil
     ) async throws -> ALTAnisetteData {
@@ -509,26 +582,34 @@ public final class AppleAuthService {
 
         let attemptStart = Date()
         do {
-            let (headers, engineName) = try await anisetteClient.resolveAnisetteHeaders(config: currentConfig)
-            // P2-1: 记录节点健康（成功/延迟），供设置页展示与切换建议使用；仅记录，不影响选路与重试策略
-            AnisetteServerListManager.recordAnisetteSuccess(serverURL: currentConfig.anisetteServerURL, latencyMs: Int(Date().timeIntervalSince(attemptStart) * 1000))
+            let (headers, engineName, source) = try await anisetteClient.resolveAnisetteHeaders(config: currentConfig)
+            // 仅在实际走了远程轨道时记录远程节点健康度，避免端内成功/延迟污染远程节点统计
+            if case .remote(let usedURL) = source {
+                AnisetteServerListManager.recordAnisetteSuccess(
+                    serverURL: usedURL,
+                    latencyMs: Int(Date().timeIntervalSince(attemptStart) * 1000)
+                )
+            }
             NSLog("[AppleAuthService] 🔑 已通过 [%@] 成功获取 Anisette 设备指纹", engineName)
             return makeAnisetteData(from: headers)
         } catch {
-            // 专用服务器模式：用户明确配置了节点时忠实使用该节点，不自动污染为公共节点
-            AnisetteServerListManager.recordAnisetteFailure(serverURL: currentConfig.anisetteServerURL)
-            NSLog("[AppleAuthService] ❌ Anisette 服务器 (%@) 请求失败: %@", currentConfig.anisetteServerURL, error.localizedDescription)
-            // P2-3: 失败文案附带当前节点与切换建议（仅文案：不自动重试、不自动切换）。
-            // 包装时保持原 NSError 的 domain/code 与原描述前缀不变，下游按 code 或文案 contains 匹配的逻辑不受影响；
-            // AuthError（本服务自有错误类型）不包装，避免丢失类型信息。
-            if !(error is AuthError), let advisory = Self.anisetteFailureAdvisory(for: currentConfig.anisetteServerURL) {
-                let nsError = error as NSError
-                var userInfo = nsError.userInfo
-                let baseDescription = userInfo[NSLocalizedDescriptionKey] as? String ?? nsError.localizedDescription
-                if !baseDescription.contains("建议切换") {
-                    userInfo[NSLocalizedDescriptionKey] = baseDescription + advisory
-                    throw NSError(domain: nsError.domain, code: nsError.code, userInfo: userInfo)
+            // 仅在远程轨道实际参与失败（remoteOnly 或 smartHybrid 回退远程也失败）时记录远程节点失败并附带切换建议
+            let remoteParticipated = (currentConfig.anisetteMode != .onDevice)
+                && !currentConfig.anisetteServerURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if remoteParticipated {
+                AnisetteServerListManager.recordAnisetteFailure(serverURL: currentConfig.anisetteServerURL)
+                NSLog("[AppleAuthService] ❌ Anisette (%@ / %@) 获取失败: %@", currentConfig.anisetteMode.rawValue, currentConfig.anisetteServerURL, error.localizedDescription)
+                if !(error is AuthError), let advisory = Self.anisetteFailureAdvisory(for: currentConfig.anisetteServerURL) {
+                    let nsError = error as NSError
+                    var userInfo = nsError.userInfo
+                    let baseDescription = userInfo[NSLocalizedDescriptionKey] as? String ?? nsError.localizedDescription
+                    if !baseDescription.contains("建议切换") {
+                        userInfo[NSLocalizedDescriptionKey] = baseDescription + advisory
+                        throw NSError(domain: nsError.domain, code: nsError.code, userInfo: userInfo)
+                    }
                 }
+            } else {
+                NSLog("[AppleAuthService] ❌ 端内 Anisette 获取失败: %@", error.localizedDescription)
             }
             throw error
         }
@@ -552,6 +633,7 @@ public final class AppleAuthService {
     // MARK: - 会话级 Anisette 凭证短效缓存 (对齐 SideStore remoteCacheDuration: 30.0s)
     private struct CachedSessionAnisette {
         let data: ALTAnisetteData
+        let mode: AnisetteMode
         let serverURL: String
         let timestamp: Date
     }
@@ -567,42 +649,50 @@ public final class AppleAuthService {
     
     /// 获取与当前持久化 Token 绑定的开发者会话 Anisette 数据 (保证 MachineID 永久恒定，且每 50s 动态刷新最新 OTP)
     public func getSessionAnisetteData(fallbackServerURL: String? = nil) async throws -> ALTAnisetteData {
-        let targetServerURL = fallbackServerURL ?? AutoSignConfig.loadCurrent().anisetteServerURL
+        let currentConfig = AutoSignConfig.loadCurrent()
+        let targetMode = currentConfig.anisetteMode
+        let targetServerURL = fallbackServerURL ?? currentConfig.anisetteServerURL
         
         // 🌟 1. 对齐 SideStore / isideload (needs_refresh < 60s)：
-        // 在 50 秒有效窗口内直接复用内存缓存的 Anisette 凭证（OTP 有效期为 60 秒）
+        // 在 50 秒有效窗口内且模式/节点未变更时，直接复用内存缓存的 Anisette 凭证
         if let cache = Self.sessionCacheLock.withLock({ Self.sessionAnisetteCache }),
+           cache.mode == targetMode,
+           cache.serverURL == targetServerURL,
            Date().timeIntervalSince(cache.timestamp) < 50.0 {
             NSLog("[AppleAuthService] ⚡️ 复用 50 秒有效窗口内的会话 Anisette 凭据 (MachineID: %@)", cache.data.machineID)
             return cache.data.copy() as! ALTAnisetteData
         }
         
-        // 🌟 2. 超过 50 秒窗口后，通过持久化的同一份 adi.pb (V3 /v3/get_headers) 刷新最新 60s 动态 OTP，同时保持 MachineID 100% 不变！
+        // 🌟 2. 超过 50 秒窗口后刷新最新 60s 动态 OTP（端内模式纯本地零延迟派生，远程模式走持久化 adi.pb）
         let freshAni = try await fetchResolvedAnisetteData(serverURLString: fallbackServerURL)
         
         if let data = UserDefaults.standard.data(forKey: savedSessionAnisetteKey),
            let json = (try? JSONSerialization.jsonObject(with: data, options: [])) as? [String: String],
-           let savedAni = ALTAnisetteData(json: json),
-           savedAni.machineID == freshAni.machineID {
-            freshAni.localUserID = savedAni.localUserID
-            freshAni.deviceUniqueIdentifier = savedAni.deviceUniqueIdentifier
-            if savedAni.deviceSerialNumber.count > 0 {
-                freshAni.deviceSerialNumber = savedAni.deviceSerialNumber
+           let savedAni = ALTAnisetteData(json: json) {
+            if savedAni.machineID == freshAni.machineID {
+                freshAni.localUserID = savedAni.localUserID
+                freshAni.deviceUniqueIdentifier = savedAni.deviceUniqueIdentifier
+                if savedAni.deviceSerialNumber.count > 0 {
+                    freshAni.deviceSerialNumber = savedAni.deviceSerialNumber
+                }
+                if savedAni.deviceDescription.count > 0 {
+                    freshAni.deviceDescription = savedAni.deviceDescription
+                }
             }
-            if savedAni.deviceDescription.count > 0 {
-                freshAni.deviceDescription = savedAni.deviceDescription
-            }
-        } else {
-            if let encoded = try? JSONSerialization.data(withJSONObject: freshAni.json(), options: []) {
-                UserDefaults.standard.set(encoded, forKey: savedSessionAnisetteKey)
-            }
+        } else if let encoded = try? JSONSerialization.data(withJSONObject: freshAni.json(), options: []) {
+            UserDefaults.standard.set(encoded, forKey: savedSessionAnisetteKey)
         }
         
         Self.sessionCacheLock.withLock {
-            Self.sessionAnisetteCache = CachedSessionAnisette(data: freshAni.copy() as! ALTAnisetteData, serverURL: targetServerURL, timestamp: Date())
+            Self.sessionAnisetteCache = CachedSessionAnisette(
+                data: freshAni.copy() as! ALTAnisetteData,
+                mode: targetMode,
+                serverURL: targetServerURL,
+                timestamp: Date()
+            )
         }
         
-        NSLog("[AppleAuthService] 🔄 已基于持久化 adi.pb 刷新 60s 动态 OTP (恒定 MachineID: %@)", freshAni.machineID)
+        NSLog("[AppleAuthService] 🔄 已刷新 60s 动态 OTP (模式: %@, 恒定 MachineID: %@)", targetMode.rawValue, freshAni.machineID)
         return freshAni
     }
     
@@ -679,7 +769,7 @@ public final class AppleAuthService {
         let effectiveServer = anisetteServerURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? currentConfig.anisetteServerURL.trimmingCharacters(in: .whitespacesAndNewlines)
             : anisetteServerURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        if effectiveServer.isEmpty {
+        if currentConfig.anisetteMode == .remoteOnly && effectiveServer.isEmpty {
             throw AuthError.anisetteError("请先配置 Anisette 服务器地址")
         }
         
@@ -833,6 +923,8 @@ public final class AppleAuthService {
                     SecureStore.set(session.dsid, for: self.dsidKey)
                     UserDefaults.standard.set(token, forKey: self.sessionTokenKey)
                     UserDefaults.standard.set(session.dsid, forKey: self.dsidKey)
+                    let currentCfg = AutoSignConfig.loadCurrent()
+                    let aniData = session.anisetteData
                     if let idms = session.idmsToken, !idms.isEmpty,
                        let sk = session.sessionKey, !sk.isEmpty,
                        let c = session.identityCookie, !c.isEmpty {
@@ -847,9 +939,11 @@ public final class AppleAuthService {
                             authToken: token,
                             idmsToken: idms,
                             skB64: skB64,
-                            cB64: cB64
+                            cB64: cB64,
+                            boundMachineID: aniData.machineID,
+                            boundAnisetteMode: currentCfg.anisetteMode.rawValue
                         )
-                        NSLog("[AppleAuthService] 🎫 已双轨持久化长效 GrandSlam 票据 (Keychain + 沙盒文件)，后续 1100 过期将自动免密无感刷新")
+                        NSLog("[AppleAuthService] 🎫 已双轨持久化长效 GrandSlam 票据 (Keychain + 沙盒文件，绑定 MID: %@…)，后续 1100 过期将自动免密无感刷新", String(aniData.machineID.prefix(8)))
                     }
                     if let acc = account {
                         SecureStore.set(acc.appleID, for: self.appleIDKey)
@@ -860,13 +954,12 @@ public final class AppleAuthService {
                     }
                     
                     // 🌟 持久化保存登录时绑定的硬件会话指纹，保证后续所有请求机器指纹绝对一致，避免 1100
-                    let aniData = session.anisetteData
                     if let encoded = try? JSONSerialization.data(withJSONObject: aniData.json(), options: []) {
                         UserDefaults.standard.set(encoded, forKey: self.savedSessionAnisetteKey)
                         NSLog("[AppleAuthService] 💾 成功持久化保存登录时绑定的硬件会话指纹 (MachineID: %@)", aniData.machineID)
                     }
                     Self.sessionCacheLock.lock()
-                    Self.sessionAnisetteCache = CachedSessionAnisette(data: aniData.copy() as! ALTAnisetteData, serverURL: "", timestamp: Date())
+                    Self.sessionAnisetteCache = CachedSessionAnisette(data: aniData.copy() as! ALTAnisetteData, mode: currentCfg.anisetteMode, serverURL: currentCfg.anisetteServerURL, timestamp: Date())
                     Self.sessionCacheLock.unlock()
                     
                     // 🌟 同步保存至 SideSigner 开发者会话目录，让二进制签名器无缝使用

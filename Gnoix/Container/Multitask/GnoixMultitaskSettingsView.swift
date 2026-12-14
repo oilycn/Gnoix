@@ -2,30 +2,86 @@
 //  GnoixMultitaskSettingsView.swift
 //  Gnoix
 //
-//  多任务与沙盒设置界面（Apple 原生精致风格，支持原生后台卡片与虚拟浮窗双模式）
+//  多任务与沙盒设置界面（分层精简版：首屏仅保留状态、启动模式与 3 个常用二级入口）
 //
 
 import SwiftUI
 import UniformTypeIdentifiers
 
+// MARK: - 共享图标与行标签组件
+
+fileprivate struct MultitaskSettingsIconBadge: View {
+    let systemName: String
+    let colors: [Color]
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(
+                    LinearGradient(
+                        colors: colors,
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+                .frame(width: 28, height: 28)
+            Image(systemName: systemName)
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundColor(.white)
+        }
+    }
+}
+
+fileprivate func multitaskRowLabel(_ title: String, systemName: String, colors: [Color]) -> some View {
+    HStack(spacing: 12) {
+        MultitaskSettingsIconBadge(systemName: systemName, colors: colors)
+        Text(title)
+            .font(.system(size: 15))
+            .foregroundColor(.primary)
+    }
+}
+
+fileprivate func multitaskSummaryRow(
+    title: String,
+    subtitle: String,
+    badge: String,
+    badgeTint: Color = .secondary,
+    systemName: String,
+    colors: [Color]
+) -> some View {
+    HStack(spacing: 12) {
+        MultitaskSettingsIconBadge(systemName: systemName, colors: colors)
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+                .font(.system(size: 15, weight: .medium))
+                .foregroundColor(.primary)
+            Text(subtitle)
+                .font(.system(size: 12))
+                .foregroundColor(.secondary)
+                .lineLimit(1)
+        }
+        Spacer(minLength: 6)
+        Text(badge)
+            .font(.system(size: 11.5, weight: .semibold))
+            .foregroundColor(badgeTint)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background((badgeTint == .secondary ? Color(UIColor.tertiarySystemFill) : badgeTint.opacity(0.12)))
+            .clipShape(Capsule())
+    }
+    .padding(.vertical, 2)
+}
+
 public struct GnoixMultitaskSettingsView: View {
     @ObservedObject private var multitaskManager = GnoixMultitaskManager.shared
     @ObservedObject private var containerManager = GnoixContainerManager.shared
     @ObservedObject private var autoSignManager = AutoSignManager.shared
-    @ObservedObject private var switcherPluginManager = GnoixSwitcherPluginManager.shared
     @Environment(\.dismiss) private var dismiss
 
     @State private var showingResetAlert = false
     @State private var showingDiagnosisDetail = false
     @State private var showingCertDiagnosis = false
-    @State private var showingMigrationGuide = false
-    @State private var showingExportNameAlert = false
-    @State private var showIdentityTechnicalDetails = false
-    @State private var exportFileNameInput = ""
-    @State private var migrationMessage: String?
-    @State private var isMigrating = false
-    @State private var pluginStatusMessage: String?
-    @State private var isImportingPlugin = false
+    @State private var singleTaskJITScriptBadge: String = GnoixContainerManager.singleTaskJITScriptMode.shortBadge
 
     private let showsDoneButton: Bool
 
@@ -47,6 +103,16 @@ public struct GnoixMultitaskSettingsView: View {
             if showsDoneButton {
                 NavigationStack {
                     settingsList
+                        .navigationTitle("沙盒与多任务")
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar {
+                            ToolbarItem(placement: .navigationBarTrailing) {
+                                Button("完成") {
+                                    dismiss()
+                                }
+                                .fontWeight(.semibold)
+                            }
+                        }
                 }
             } else {
                 settingsList
@@ -99,69 +165,15 @@ public struct GnoixMultitaskSettingsView: View {
         }
     }
 
-    // MARK: - 数据备份迁移逻辑
-
-    private func promptExportBackup() {
-        guard !isMigrating else { return }
-        exportFileNameInput = HostMigrationService.shared.generateDefaultBackupFileName()
-        showingExportNameAlert = true
-    }
-
-    private func startExportBackup(customName: String) {
-        guard !isMigrating else { return }
-        isMigrating = true
-        migrationMessage = "正在打包沙盒数据…"
-        Task.detached(priority: .userInitiated) {
-            do {
-                let url = try HostMigrationService.shared.exportBackup(customFileName: customName)
-                await MainActor.run {
-                    self.migrationMessage = "打包完成，请选择保存位置…"
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                        DocumentPickerHelper.exportDocuments(urls: [url], asCopy: true) { success in
-                            self.isMigrating = false
-                            if success {
-                                self.migrationMessage = "备份已成功导出至所选路径"
-                            } else {
-                                self.migrationMessage = "已取消保存（App Group 中已保留副本）"
-                            }
-                        }
-                    }
-                }
-            } catch {
-                await MainActor.run {
-                    self.isMigrating = false
-                    self.migrationMessage = "导出失败：\(error.localizedDescription)"
-                }
-            }
+    private var behaviorSummaryText: String {
+        if !multitaskManager.defaultKeepAliveInBackground {
+            return "已关闭保活"
         }
+        let mins = multitaskManager.keepAliveTimeoutMinutes
+        return mins == 0 ? "持续保活" : "保活 \(mins) 分钟"
     }
 
-    private func pickAndImportBackup() {
-        guard !isMigrating else { return }
-        DocumentPickerHelper.pickDocument(contentTypes: [.zip], asCopy: true) { url in
-            let access = url.startAccessingSecurityScopedResource()
-            let staged = (try? DocumentPickerHelper.stageFileToSandboxSafely(from: url, subdirectory: "PickedFiles")) ?? url
-            if access { url.stopAccessingSecurityScopedResource() }
-            isMigrating = true
-            migrationMessage = "正在导入…"
-            Task.detached(priority: .userInitiated) {
-                do {
-                    let result = try HostMigrationService.shared.importBackup(at: staged)
-                    await MainActor.run {
-                        isMigrating = false
-                        migrationMessage = "已完整恢复 \(result.restored) 项数据与存档，应用列表已自动刷新"
-                    }
-                } catch {
-                    await MainActor.run {
-                        isMigrating = false
-                        migrationMessage = "导入失败：\(error.localizedDescription)"
-                    }
-                }
-            }
-        } onCancel: {}
-    }
-
-    // MARK: - 主体列表
+    // MARK: - 精简后主体列表（4 组核心布局）
 
     private var settingsList: some View {
         List {
@@ -172,16 +184,15 @@ public struct GnoixMultitaskSettingsView: View {
                     .listRowBackground(Color.clear)
             }
 
-            // 1. 启动模式（三格视觉模式卡片）
+            // 1. 启动模式（三格视觉模式卡片 + 最核心 1~2 项）
             Section {
                 launchModeSelectorCards
                     .listRowInsets(EdgeInsets(top: 12, leading: 12, bottom: 12, trailing: 12))
 
-                // 虚拟窗口专属精调参数（原生卡片与单开模式下自动隐藏，保持界面极简）
                 if multitaskManager.preferMultitaskLaunch && !isActiveNativeCardMode {
                     if multitaskManager.supportsNativeWindowMode {
                         HStack {
-                            settingsIconBadge(systemName: "rectangle.expand.vertical", colors: [.blue, .cyan])
+                            MultitaskSettingsIconBadge(systemName: "rectangle.expand.vertical", colors: [.blue, .cyan])
                             Text("窗口初始形态")
                             Spacer()
                             Picker("", selection: $multitaskManager.defaultLaunchFullscreen) {
@@ -198,18 +209,8 @@ public struct GnoixMultitaskSettingsView: View {
                             Text(preset.title).tag(preset.value)
                         }
                     } label: {
-                        settingsRowLabel("画面缩放", systemName: "aspectratio", colors: [.purple, .indigo])
+                        multitaskRowLabel("画面缩放", systemName: "aspectratio", colors: [.purple, .indigo])
                     }
-
-                    Toggle(isOn: $multitaskManager.bottomWindowBar) {
-                        settingsRowLabel("底部窗口控制栏", systemName: "dock.rectangle", colors: [.blue, .indigo])
-                    }
-                    .tint(.blue)
-
-                    Toggle(isOn: $multitaskManager.onlyOneAppOnStage) {
-                        settingsRowLabel("台前单窗口聚焦", systemName: "rectangle.inset.filled", colors: [.teal, .blue])
-                    }
-                    .tint(.blue)
                 }
             } header: {
                 Text("启动模式")
@@ -272,7 +273,7 @@ public struct GnoixMultitaskSettingsView: View {
                         multitaskManager.terminateAllSessions()
                     } label: {
                         HStack {
-                            settingsIconBadge(systemName: "xmark.circle.fill", colors: [.red, .pink])
+                            MultitaskSettingsIconBadge(systemName: "xmark.circle.fill", colors: [.red, .pink])
                             Text("结束全部运行中进程 (\(multitaskManager.sessions.count))")
                                 .font(.system(size: 15, weight: .medium))
                         }
@@ -282,329 +283,69 @@ public struct GnoixMultitaskSettingsView: View {
                 }
             }
 
-            // 3. 公共沙盒插件库（注入到沙盒应用，宿主不加载）
+            // 3. 常用配置（3 个清晰二级入口）
             Section {
                 NavigationLink {
-                    ContainerSharedTweakManagerView()
+                    MultitaskBehaviorSettingsView()
                 } label: {
-                    HStack(spacing: 12) {
-                        settingsIconBadge(systemName: "tray.full.fill", colors: [.indigo, .purple])
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("公共沙盒插件库")
-                                .font(.system(size: 15, weight: .medium))
-                                .foregroundColor(.primary)
-                            Text("注入沙盒应用 · 按应用勾选启用")
-                                .font(.system(size: 12))
-                                .foregroundColor(.secondary)
-                                .lineLimit(1)
-                        }
-                        Spacer()
-                        let sharedCount = containerManager.getSharedTweaks().count
-                        Text(sharedCount == 0 ? "未添加" : "\(sharedCount) 个")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundColor(sharedCount == 0 ? .secondary : .orange)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background((sharedCount == 0 ? Color.secondary : Color.orange).opacity(0.12))
-                            .clipShape(Capsule())
-                    }
-                    .padding(.vertical, 2)
+                    multitaskSummaryRow(
+                        title: "后台与窗口体验",
+                        subtitle: "保活时长、自动重启、画中画与控制栏",
+                        badge: behaviorSummaryText,
+                        badgeTint: multitaskManager.defaultKeepAliveInBackground ? .green : .secondary,
+                        systemName: "bolt.fill",
+                        colors: [.green, .mint]
+                    )
+                }
+
+                NavigationLink {
+                    MultitaskSidebarSettingsView()
+                } label: {
+                    multitaskSummaryRow(
+                        title: "界面与侧边栏",
+                        subtitle: "多任务切换形式、快捷栏与组件替换",
+                        badge: multitaskManager.switcherForm.shortTitle,
+                        badgeTint: .blue,
+                        systemName: "rectangle.3.group.fill",
+                        colors: [.blue, .indigo]
+                    )
+                }
+
+                NavigationLink {
+                    MultitaskPluginAndBackupView()
+                } label: {
+                    let sharedCount = containerManager.getSharedTweaks().count
+                    multitaskSummaryRow(
+                        title: "沙盒插件与备份",
+                        subtitle: "公共沙盒插件库、数据导入导出与迁移",
+                        badge: sharedCount == 0 ? "导入与导出" : "\(sharedCount) 个插件",
+                        badgeTint: sharedCount == 0 ? .secondary : .orange,
+                        systemName: "tray.full.fill",
+                        colors: [.indigo, .purple]
+                    )
                 }
             } header: {
-                Text("扩展与插件")
-            } footer: {
-                Text("沙盒插件只注入到沙盒应用内部，重启目标应用生效。扩展 Gnoix 自身的 .gnoixplugin 属于「Gnoix 插件」，请在「设置 → Gnoix 插件」中管理。")
+                Text("常用配置")
             }
 
-            // 4. 后台与显示
+            // 4. 高级与重置
             Section {
-                Toggle(isOn: $multitaskManager.defaultKeepAliveInBackground) {
-                    settingsRowLabel("后台保活防冻结", systemName: "bolt.fill", colors: [.green, .mint])
-                }
-                .tint(.green)
-
-                if multitaskManager.defaultKeepAliveInBackground {
-                    Picker(selection: $multitaskManager.keepAliveTimeoutMinutes) {
-                        Text("15 分钟").tag(15)
-                        Text("30 分钟（推荐）").tag(30)
-                        Text("60 分钟").tag(60)
-                        Text("永久不关闭").tag(0)
-                    } label: {
-                        settingsRowLabel("保活定时关闭", systemName: "timer", colors: [.teal, .green])
-                    }
-                }
-
-                Toggle(isOn: $multitaskManager.autoRestartAfterBackgroundTermination) {
-                    settingsRowLabel("后台回收自动重启", systemName: "arrow.triangle.2.circlepath", colors: [.blue, .cyan])
-                }
-                .tint(.blue)
-
-                Toggle(isOn: $multitaskManager.hideStatusBarInFullscreen) {
-                    settingsRowLabel("全屏隐藏状态栏", systemName: "eye.slash.fill", colors: [.indigo, .blue])
-                }
-                .tint(.blue)
-
-                Toggle(isOn: $multitaskManager.autoRelaunchOnCrash) {
-                    settingsRowLabel("意外闪退自动重连", systemName: "arrow.clockwise", colors: [.orange, .yellow])
-                }
-                .tint(.orange)
-
-                if !isActiveNativeCardMode {
-                    Toggle(isOn: $multitaskManager.autoEndPiP) {
-                        settingsRowLabel("返回前台自动结束画中画", systemName: "pip.exit", colors: [.blue, .purple])
-                    }
-                    .tint(.blue)
-                }
-            } header: {
-                Text("后台与显示")
-            } footer: {
-                Text("开启「保活定时关闭」可在短时切出时保持多任务存活，超时后自动释放省电；开启「后台回收自动重启」后，即便子进程在后台被系统回收，返回前台时也会自动无感重新拉起。")
-            }
-
-            // 4.5 多任务界面形态（侧边栏 / 卡片切换器）
-            Section {
-                HStack {
-                    settingsIconBadge(systemName: "rectangle.3.group.fill", colors: [.blue, .indigo])
-                    Text("界面形态")
-                    Spacer()
-                    Picker("界面形态", selection: $multitaskManager.switcherForm) {
-                        ForEach(GnoixMultitaskSwitcherForm.allCases) { form in
-                            Text(form.shortTitle).tag(form)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .frame(width: 164)
-                    .labelsHidden()
-                }
-            } header: {
-                Text("多任务界面")
-            } footer: {
-                Text(multitaskManager.switcherForm.detail)
-            }
-
-            // 5. 侧边栏组件（宿主侧 .dylib，默认 LCSwitcher.dylib；与注入客态的沙盒插件完全不同）
-            Section {
-                Toggle(isOn: $switcherPluginManager.usePluginSidebar) {
-                    settingsRowLabel("使用可替换侧边栏组件", systemName: "sidebar.right", colors: [.teal, .blue])
-                }
-                .tint(.blue)
-
-                Toggle(isOn: $multitaskManager.enableSingleTaskQuickSwitcher) {
-                    settingsRowLabel("单任务侧边快捷切换栏", systemName: "arrow.left.arrow.right", colors: [.blue, .teal])
-                }
-                .tint(.blue)
-
-                if switcherPluginManager.usePluginSidebar || multitaskManager.enableSingleTaskQuickSwitcher {
-                    HStack {
-                        settingsRowLabel("当前侧边栏组件", systemName: "sparkle", colors: [.cyan, .blue])
-                        Spacer()
-                        VStack(alignment: .trailing, spacing: 2) {
-                            Text(switcherPluginManager.activePluginDisplayName)
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundColor(.primary)
-                                .lineLimit(1)
-                            Text(switcherPluginManager.pendingRestartAfterSwap ? "重启 Gnoix 后生效" : (switcherPluginManager.isPluginLoadedInHost ? "运行中" : "按需加载"))
-                                .font(.system(size: 11))
-                                .foregroundColor(switcherPluginManager.pendingRestartAfterSwap ? .orange : .green)
-                        }
-                    }
-
-                    Button {
-                        if !switcherPluginManager.openPluginSettingsIfSupported() {
-                            pluginStatusMessage = "当前自定义侧边栏组件未提供内置设置页，请在组件内或重启后调整。"
-                        }
-                    } label: {
-                        HStack {
-                            settingsRowLabel("液态边框与网格设置（组件内置）", systemName: "slider.horizontal.3", colors: [.purple, .indigo])
-                            Spacer()
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundColor(.secondary)
-                        }
-                    }
-
-                    Button {
-                        guard !isImportingPlugin else { return }
-                        let dylibType = UTType(filenameExtension: "dylib") ?? .data
-                        DocumentPickerHelper.pickDocument(contentTypes: [dylibType, .data], asCopy: true) { url in
-                            let access = url.startAccessingSecurityScopedResource()
-                            let staged = (try? DocumentPickerHelper.stageFileToSandboxSafely(from: url, subdirectory: "PickedFiles")) ?? url
-                            if access { url.stopAccessingSecurityScopedResource() }
-                            isImportingPlugin = true
-                            pluginStatusMessage = "正在校验并签名侧边栏组件…"
-                            Task {
-                                let res = await switcherPluginManager.importCustomPlugin(from: staged)
-                                await MainActor.run {
-                                    isImportingPlugin = false
-                                    pluginStatusMessage = res.message
-                                }
-                            }
-                        } onCancel: {}
-                    } label: {
-                        HStack {
-                            settingsRowLabel(isImportingPlugin ? "正在导入组件…" : "导入 / 替换侧边栏组件 (.dylib)", systemName: "square.and.arrow.down.fill", colors: [.blue, .indigo])
-                            Spacer()
-                            if isImportingPlugin {
-                                ProgressView().controlSize(.small)
-                            }
-                        }
-                    }
-                    .disabled(isImportingPlugin)
-
-                    if switcherPluginManager.isUsingCustomPlugin {
-                        Button(role: .destructive) {
-                            switcherPluginManager.resetToBuiltInPlugin()
-                            pluginStatusMessage = "已恢复默认内置 LCSwitcher 组件，完全重启 Gnoix 后生效。"
-                        } label: {
-                            settingsRowLabel("恢复内置 LCSwitcher 组件", systemName: "arrow.counterclockwise", colors: [.orange, .red])
-                        }
-                    }
-                }
-
-                if let pluginStatusMessage {
-                    Text(pluginStatusMessage)
-                        .font(.system(size: 12))
-                        .foregroundColor(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(.vertical, 2)
-                }
-            } header: {
-                Text("侧边栏组件（宿主 Dylib）")
-            } footer: {
-                Text("默认使用内置 LCSwitcher.dylib 接管多任务与单开侧边栏，可替换为兼容 LCSwitcher / LCOrbitMultitask 接口的 .dylib（如 LCFloatingMenu.dylib）。\n⚠️ 请勿导入为沙盒应用准备的 tweak 插件：它们会被加载进 Gnoix 宿主进程，可能导致启动异常。")
-            }
-
-            // 6. 旧版原生侧边栏设置（仅在用户关闭「插件化多任务侧边栏」回退原生 Dock 时展示）
-            if !switcherPluginManager.usePluginSidebar && !isActiveNativeCardMode {
-                Section {
-                    HStack {
-                        settingsIconBadge(systemName: "sidebar.right", colors: [.indigo, .purple])
-                        Text("唤出方式")
-                        Spacer()
-                        Picker("", selection: $multitaskManager.sidebarStyle) {
-                            ForEach(GnoixMultitaskSidebarStyle.allCases) { style in
-                                Text(style.shortTitle).tag(style)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-                        .frame(width: 164)
-                    }
-
-                    if multitaskManager.sidebarStyle == .floatingBead {
-                        HStack {
-                            settingsIconBadge(systemName: "sparkles", colors: [.cyan, .indigo])
-                            Text("液态边框质感")
-                            Spacer()
-                            Picker("液态边框质感", selection: $multitaskManager.beadStyle) {
-                                ForEach(GnoixBeadStyle.allCases) { style in
-                                    Text(style.title).tag(style)
-                                }
-                            }
-                            .pickerStyle(.menu)
-                            .labelsHidden()
-                        }
-
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack {
-                                settingsRowLabel("液态边框透明度", systemName: "circle.lefthalf.filled", colors: [.gray, .secondary])
-                                Spacer()
-                                Text("\(Int(round(multitaskManager.collapsedDockOpacity * 100)))%")
-                                    .font(.system(size: 13, weight: .semibold, design: .rounded))
-                                    .foregroundColor(.secondary)
-                            }
-                            Slider(value: $multitaskManager.collapsedDockOpacity, in: 0.4...1.0, step: 0.05)
-                                .tint(.blue)
-                        }
-                        .padding(.vertical, 2)
-                    }
-
-                    Toggle(isOn: $multitaskManager.autoCollapseDockOnFullscreen) {
-                        settingsRowLabel("全屏自动折叠侧边栏", systemName: "arrow.down.right.and.arrow.up.left", colors: [.blue, .cyan])
-                    }
-                    .tint(.blue)
-
-                    if multitaskManager.sidebarStyle == .floatingBead {
-                        Toggle(isOn: $multitaskManager.defaultDockCollapsed) {
-                            settingsRowLabel("启动默认折叠侧边栏", systemName: "rectangle.on.rectangle", colors: [.purple, .pink])
-                        }
-                        .tint(.blue)
-
-                        Toggle(isOn: $multitaskManager.rememberDockPosition) {
-                            settingsRowLabel("记住悬浮停靠位置", systemName: "pin.fill", colors: [.orange, .red])
-                        }
-                        .tint(.blue)
-                    }
-                } header: {
-                    Text("原生侧边栏（回退模式）")
-                }
-            }
-
-            // 6. 数据与迁移（收拢技术细节至折叠项）
-            Section {
-                Button {
-                    promptExportBackup()
+                NavigationLink {
+                    SingleTaskJITScriptSettingsView()
                 } label: {
-                    HStack {
-                        settingsRowLabel(isMigrating ? "正在打包备份…" : "导出当前实例备份", systemName: "square.and.arrow.up.fill", colors: [.blue, .cyan])
-                        Spacer()
-                        if isMigrating {
-                            ProgressView().controlSize(.small)
-                        }
-                    }
+                    multitaskSummaryRow(
+                        title: "单开 JIT 启动脚本",
+                        subtitle: "自定义移交 StikDebug 的 JS 调试脚本",
+                        badge: singleTaskJITScriptBadge,
+                        badgeTint: GnoixContainerManager.singleTaskJITScriptMode == .builtIn ? .secondary : .orange,
+                        systemName: "terminal.fill",
+                        colors: [.orange, .pink]
+                    )
                 }
-                .disabled(isMigrating)
-
-                Button {
-                    pickAndImportBackup()
-                } label: {
-                    settingsRowLabel("从文件导入备份 (.zip)", systemName: "tray.and.arrow.down.fill", colors: [.green, .teal])
-                }
-                .disabled(isMigrating)
-
-                Button {
-                    showingMigrationGuide = true
-                } label: {
-                    settingsRowLabel("宿主 ID 规范化迁移引导", systemName: "arrow.triangle.2.circlepath", colors: [.indigo, .purple])
+                .onAppear {
+                    singleTaskJITScriptBadge = GnoixContainerManager.singleTaskJITScriptMode.shortBadge
                 }
 
-                DisclosureGroup(isExpanded: $showIdentityTechnicalDetails) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        technicalDetailRow(title: "当前宿主 ID", value: Bundle.main.bundleIdentifier ?? "—")
-                        if let canonical = GnoixHostIdentity.canonicalBundleID {
-                            technicalDetailRow(title: "规范宿主 ID", value: canonical)
-                        }
-                        let grantedGroups = GnoixRuntimeEntitlements.grantedAppGroups
-                        technicalDetailRow(
-                            title: "App Group",
-                            value: grantedGroups.isEmpty ? "无（重签工具未保留）" : grantedGroups.joined(separator: ", "),
-                            isWarning: grantedGroups.isEmpty
-                        )
-                    }
-                    .padding(.vertical, 4)
-                } label: {
-                    settingsRowLabel("实例标识与权限详情", systemName: "info.circle.fill", colors: [.gray, .secondary])
-                }
-
-                if let migrationMessage {
-                    HStack(spacing: 8) {
-                        Image(systemName: "checkmark.circle.fill")
-                            .foregroundColor(.blue)
-                            .font(.system(size: 13))
-                        Text(migrationMessage)
-                            .font(.system(size: 12))
-                            .foregroundColor(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    .padding(.vertical, 2)
-                }
-            } header: {
-                Text("数据与备份")
-            } footer: {
-                Text("更换宿主 Bundle ID 后会形成新实例，可在此无损导出与导入沙盒应用及存档。")
-            }
-
-            // 7. 恢复默认
-            Section {
                 Button(role: .destructive) {
                     showingResetAlert = true
                 } label: {
@@ -615,21 +356,11 @@ public struct GnoixMultitaskSettingsView: View {
                         Spacer()
                     }
                 }
+            } header: {
+                Text("高级与重置")
             }
         }
         .listStyle(.insetGrouped)
-        .navigationTitle("沙盒与多任务")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            if showsDoneButton {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("完成") {
-                        dismiss()
-                    }
-                    .fontWeight(.semibold)
-                }
-            }
-        }
         .alert("恢复默认设置", isPresented: $showingResetAlert) {
             Button("取消", role: .cancel) {}
             Button("确定重置", role: .destructive) {
@@ -637,18 +368,6 @@ public struct GnoixMultitaskSettingsView: View {
             }
         } message: {
             Text("将重置所有多任务窗口、后台保活与侧边栏设置。")
-        }
-        .alert("导出当前实例备份", isPresented: $showingExportNameAlert) {
-            TextField("备份文件名", text: $exportFileNameInput)
-            Button("取消", role: .cancel) {}
-            Button("打包并选择保存位置") {
-                startExportBackup(customName: exportFileNameInput)
-            }
-        } message: {
-            Text("可自定义备份压缩包名称。打包完成后将唤起系统文件选择器供您保存。")
-        }
-        .sheet(isPresented: $showingMigrationGuide) {
-            HostIdentityMigrationView()
         }
         .sheet(isPresented: $showingDiagnosisDetail) {
             diagnosisDetailSheet
@@ -666,7 +385,6 @@ public struct GnoixMultitaskSettingsView: View {
         let showCertCard = !autoSignManager.hasCustomCertificate
 
         return HStack(spacing: 10) {
-            // 左卡：多任务引擎
             Button {
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 showingDiagnosisDetail = true
@@ -681,7 +399,6 @@ public struct GnoixMultitaskSettingsView: View {
             }
             .buttonStyle(.plain)
 
-            // 右卡：免 JIT 证书
             if showCertCard {
                 let isJITReady = certDiag.isConfigured && certDiag.isCertMatched
                 let tint: Color = isJITReady ? .green : (!certDiag.isConfigured ? .blue : .orange)
@@ -938,32 +655,487 @@ public struct GnoixMultitaskSettingsView: View {
         }
     }
 
-    // MARK: - 统一精巧组件辅助
+    private func sessionStatusLabel(_ session: GnoixMultitaskSession) -> String {
+        if session.isInPiP { return "画中画" }
+        if isActiveNativeCardMode { return "原生窗口" }
+        if session.isMinimized { return "已最小化" }
+        return session.isMaximized ? "全屏" : "浮窗"
+    }
+}
 
-    private func settingsIconBadge(systemName: String, colors: [Color]) -> some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .fill(
-                    LinearGradient(
-                        colors: colors,
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
+// MARK: - 二级子页 1：后台与窗口体验
+
+struct MultitaskBehaviorSettingsView: View {
+    @ObservedObject private var multitaskManager = GnoixMultitaskManager.shared
+
+    private var isActiveNativeCardMode: Bool {
+        multitaskManager.preferMultitaskLaunch
+            && multitaskManager.supportsNativeWindowMode
+            && multitaskManager.multitaskMode == .nativeWindow
+    }
+
+    var body: some View {
+        List {
+            Section {
+                Toggle(isOn: $multitaskManager.defaultKeepAliveInBackground) {
+                    multitaskRowLabel("后台保活防冻结", systemName: "bolt.fill", colors: [.green, .mint])
+                }
+                .tint(.green)
+
+                if multitaskManager.defaultKeepAliveInBackground {
+                    Picker(selection: $multitaskManager.keepAliveTimeoutMinutes) {
+                        Text("15 分钟").tag(15)
+                        Text("30 分钟（推荐）").tag(30)
+                        Text("60 分钟").tag(60)
+                        Text("永久不关闭").tag(0)
+                    } label: {
+                        multitaskRowLabel("保活定时关闭", systemName: "timer", colors: [.teal, .green])
+                    }
+                }
+
+                Toggle(isOn: $multitaskManager.autoRestartAfterBackgroundTermination) {
+                    multitaskRowLabel("后台回收自动重启", systemName: "arrow.triangle.2.circlepath", colors: [.blue, .cyan])
+                }
+                .tint(.blue)
+
+                Toggle(isOn: $multitaskManager.autoRelaunchOnCrash) {
+                    multitaskRowLabel("意外闪退自动重连", systemName: "arrow.clockwise", colors: [.orange, .yellow])
+                }
+                .tint(.orange)
+            } header: {
+                Text("后台运行")
+            } footer: {
+                Text("开启「保活定时关闭」可在短时切出时保持多任务存活，超时后自动释放省电；开启「后台回收自动重启」后，即便子进程在后台被系统回收，返回前台时也会自动无感重新拉起。")
+            }
+
+            Section {
+                Toggle(isOn: $multitaskManager.hideStatusBarInFullscreen) {
+                    multitaskRowLabel("全屏隐藏状态栏", systemName: "eye.slash.fill", colors: [.indigo, .blue])
+                }
+                .tint(.blue)
+
+                if !isActiveNativeCardMode {
+                    Toggle(isOn: $multitaskManager.autoEndPiP) {
+                        multitaskRowLabel("返回前台自动结束画中画", systemName: "pip.exit", colors: [.blue, .purple])
+                    }
+                    .tint(.blue)
+
+                    if multitaskManager.preferMultitaskLaunch {
+                        Toggle(isOn: $multitaskManager.bottomWindowBar) {
+                            multitaskRowLabel("底部窗口控制栏", systemName: "dock.rectangle", colors: [.blue, .indigo])
+                        }
+                        .tint(.blue)
+
+                        Toggle(isOn: $multitaskManager.onlyOneAppOnStage) {
+                            multitaskRowLabel("台前单窗口聚焦", systemName: "rectangle.inset.filled", colors: [.teal, .blue])
+                        }
+                        .tint(.blue)
+                    }
+                }
+            } header: {
+                Text("显示与窗口")
+            }
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle("后台与窗口体验")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+// MARK: - 二级子页 2：界面与侧边栏
+
+struct MultitaskSidebarSettingsView: View {
+    @ObservedObject private var multitaskManager = GnoixMultitaskManager.shared
+    @ObservedObject private var switcherPluginManager = GnoixSwitcherPluginManager.shared
+
+    @State private var showAdvancedComponent: Bool = false
+    @State private var pluginStatusMessage: String?
+    @State private var isImportingPlugin = false
+
+    private var isActiveNativeCardMode: Bool {
+        multitaskManager.preferMultitaskLaunch
+            && multitaskManager.supportsNativeWindowMode
+            && multitaskManager.multitaskMode == .nativeWindow
+    }
+
+    var body: some View {
+        List {
+            Section {
+                HStack {
+                    MultitaskSettingsIconBadge(systemName: "rectangle.3.group.fill", colors: [.blue, .indigo])
+                    Text("界面形态")
+                    Spacer()
+                    Picker("界面形态", selection: $multitaskManager.switcherForm) {
+                        ForEach(GnoixMultitaskSwitcherForm.allCases) { form in
+                            Text(form.shortTitle).tag(form)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 164)
+                    .labelsHidden()
+                }
+            } header: {
+                Text("多任务界面")
+            } footer: {
+                Text(multitaskManager.switcherForm.detail)
+            }
+
+            Section {
+                Toggle(isOn: $switcherPluginManager.usePluginSidebar) {
+                    multitaskRowLabel("使用可替换侧边栏组件", systemName: "sidebar.right", colors: [.teal, .blue])
+                }
+                .tint(.blue)
+
+                Toggle(isOn: $multitaskManager.enableSingleTaskQuickSwitcher) {
+                    multitaskRowLabel("单任务侧边快捷切换栏", systemName: "arrow.left.arrow.right", colors: [.blue, .teal])
+                }
+                .tint(.blue)
+
+                if switcherPluginManager.usePluginSidebar || multitaskManager.enableSingleTaskQuickSwitcher {
+                    Button {
+                        if !switcherPluginManager.openPluginSettingsIfSupported() {
+                            pluginStatusMessage = "当前自定义侧边栏组件未提供内置设置页，请在组件内或重启后调整。"
+                        }
+                    } label: {
+                        HStack {
+                            multitaskRowLabel("液态边框与网格设置（组件内置）", systemName: "slider.horizontal.3", colors: [.purple, .indigo])
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                }
+            } header: {
+                Text("侧边栏体验")
+            }
+
+            if !switcherPluginManager.usePluginSidebar && !isActiveNativeCardMode {
+                Section {
+                    HStack {
+                        MultitaskSettingsIconBadge(systemName: "sidebar.right", colors: [.indigo, .purple])
+                        Text("唤出方式")
+                        Spacer()
+                        Picker("", selection: $multitaskManager.sidebarStyle) {
+                            ForEach(GnoixMultitaskSidebarStyle.allCases) { style in
+                                Text(style.shortTitle).tag(style)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .frame(width: 164)
+                    }
+
+                    HStack {
+                        MultitaskSettingsIconBadge(systemName: "hand.raised.fill", colors: [.orange, .pink])
+                        Text("呼出防误触")
+                        Spacer()
+                        Picker("呼出防误触", selection: $multitaskManager.sidebarTriggerGuard) {
+                            ForEach(GnoixSidebarTriggerGuard.allCases) { mode in
+                                Text(mode.title).tag(mode)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        .labelsHidden()
+                    }
+
+                    if multitaskManager.sidebarStyle == .floatingBead {
+                        HStack {
+                            MultitaskSettingsIconBadge(systemName: "sparkles", colors: [.cyan, .indigo])
+                            Text("液态边框质感")
+                            Spacer()
+                            Picker("液态边框质感", selection: $multitaskManager.beadStyle) {
+                                ForEach(GnoixBeadStyle.allCases) { style in
+                                    Text(style.title).tag(style)
+                                }
+                            }
+                            .pickerStyle(.menu)
+                            .labelsHidden()
+                        }
+
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                multitaskRowLabel("液态边框透明度", systemName: "circle.lefthalf.filled", colors: [.gray, .secondary])
+                                Spacer()
+                                Text("\(Int(round(multitaskManager.collapsedDockOpacity * 100)))%")
+                                    .font(.system(size: 13, weight: .semibold, design: .rounded))
+                                    .foregroundColor(.secondary)
+                            }
+                            Slider(value: $multitaskManager.collapsedDockOpacity, in: 0.4...1.0, step: 0.05)
+                                .tint(.blue)
+                        }
+                        .padding(.vertical, 2)
+                    }
+
+                    Toggle(isOn: $multitaskManager.autoCollapseDockOnFullscreen) {
+                        multitaskRowLabel("全屏自动折叠侧边栏", systemName: "arrow.down.right.and.arrow.up.left", colors: [.blue, .cyan])
+                    }
+                    .tint(.blue)
+
+                    if multitaskManager.sidebarStyle == .floatingBead {
+                        Toggle(isOn: $multitaskManager.defaultDockCollapsed) {
+                            multitaskRowLabel("启动默认折叠侧边栏", systemName: "rectangle.on.rectangle", colors: [.purple, .pink])
+                        }
+                        .tint(.blue)
+
+                        Toggle(isOn: $multitaskManager.rememberDockPosition) {
+                            multitaskRowLabel("记住悬浮停靠位置", systemName: "pin.fill", colors: [.orange, .red])
+                        }
+                        .tint(.blue)
+                    }
+                } header: {
+                    Text("原生侧边栏（回退模式）")
+                } footer: {
+                    Text(multitaskManager.sidebarTriggerGuard.detail)
+                }
+            }
+
+            if switcherPluginManager.usePluginSidebar || multitaskManager.enableSingleTaskQuickSwitcher {
+                Section {
+                    DisclosureGroup(isExpanded: $showAdvancedComponent) {
+                        HStack {
+                            multitaskRowLabel("当前侧边栏组件", systemName: "sparkle", colors: [.cyan, .blue])
+                            Spacer()
+                            VStack(alignment: .trailing, spacing: 2) {
+                                Text(switcherPluginManager.activePluginDisplayName)
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundColor(.primary)
+                                    .lineLimit(1)
+                                Text(switcherPluginManager.pendingRestartAfterSwap ? "重启 Gnoix 后生效" : (switcherPluginManager.isPluginLoadedInHost ? "运行中" : "按需加载"))
+                                    .font(.system(size: 11))
+                                    .foregroundColor(switcherPluginManager.pendingRestartAfterSwap ? .orange : .green)
+                            }
+                        }
+
+                        Button {
+                            guard !isImportingPlugin else { return }
+                            let dylibType = UTType(filenameExtension: "dylib") ?? .data
+                            DocumentPickerHelper.pickDocument(contentTypes: [dylibType, .data], asCopy: true) { url in
+                                let access = url.startAccessingSecurityScopedResource()
+                                let staged = (try? DocumentPickerHelper.stageFileToSandboxSafely(from: url, subdirectory: "PickedFiles")) ?? url
+                                if access { url.stopAccessingSecurityScopedResource() }
+                                isImportingPlugin = true
+                                pluginStatusMessage = "正在校验并签名侧边栏组件…"
+                                Task {
+                                    let res = await switcherPluginManager.importCustomPlugin(from: staged)
+                                    await MainActor.run {
+                                        isImportingPlugin = false
+                                        pluginStatusMessage = res.message
+                                    }
+                                }
+                            } onCancel: {}
+                        } label: {
+                            HStack {
+                                multitaskRowLabel(isImportingPlugin ? "正在导入组件…" : "导入 / 替换侧边栏组件 (.dylib)", systemName: "square.and.arrow.down.fill", colors: [.blue, .indigo])
+                                Spacer()
+                                if isImportingPlugin {
+                                    ProgressView().controlSize(.small)
+                                }
+                            }
+                        }
+                        .disabled(isImportingPlugin)
+
+                        if switcherPluginManager.isUsingCustomPlugin {
+                            Button(role: .destructive) {
+                                switcherPluginManager.resetToBuiltInPlugin()
+                                pluginStatusMessage = "已恢复默认内置 LCSwitcher 组件，完全重启 Gnoix 后生效。"
+                            } label: {
+                                multitaskRowLabel("恢复内置 LCSwitcher 组件", systemName: "arrow.counterclockwise", colors: [.orange, .red])
+                            }
+                        }
+
+                        if let pluginStatusMessage {
+                            Text(pluginStatusMessage)
+                                .font(.system(size: 12))
+                                .foregroundColor(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .padding(.vertical, 2)
+                        }
+                    } label: {
+                        multitaskRowLabel("高级：替换宿主侧边栏组件", systemName: "wrench.and.screwdriver.fill", colors: [.gray, .secondary])
+                    }
+                } footer: {
+                    Text("默认使用内置 LCSwitcher.dylib；请勿在此导入为沙盒应用准备的 tweak 插件，否则可能影响宿主启动。")
+                }
+            }
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle("界面与侧边栏")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+// MARK: - 二级子页 3：沙盒插件与备份
+
+struct MultitaskPluginAndBackupView: View {
+    @ObservedObject private var containerManager = GnoixContainerManager.shared
+
+    @State private var showingExportNameAlert = false
+    @State private var showingMigrationGuide = false
+    @State private var showIdentityTechnicalDetails = false
+    @State private var exportFileNameInput = ""
+    @State private var migrationMessage: String?
+    @State private var isMigrating = false
+
+    var body: some View {
+        List {
+            Section {
+                NavigationLink {
+                    ContainerSharedTweakManagerView()
+                } label: {
+                    let sharedCount = containerManager.getSharedTweaks().count
+                    multitaskSummaryRow(
+                        title: "公共沙盒插件库",
+                        subtitle: "注入沙盒应用 · 按应用勾选启用",
+                        badge: sharedCount == 0 ? "未添加" : "\(sharedCount) 个",
+                        badgeTint: sharedCount == 0 ? .secondary : .orange,
+                        systemName: "tray.full.fill",
+                        colors: [.indigo, .purple]
                     )
-                )
-                .frame(width: 28, height: 28)
-            Image(systemName: systemName)
-                .font(.system(size: 13.5, weight: .semibold))
-                .foregroundColor(.white)
+                }
+            } header: {
+                Text("沙盒插件")
+            } footer: {
+                Text("沙盒插件只注入到沙盒应用内部，重启目标应用生效。扩展 Gnoix 自身的 .gnoixplugin 请在宿主「设置 → Gnoix 插件」中管理。")
+            }
+
+            Section {
+                Button {
+                    promptExportBackup()
+                } label: {
+                    HStack {
+                        multitaskRowLabel(isMigrating ? "正在打包备份…" : "导出当前实例备份", systemName: "square.and.arrow.up.fill", colors: [.blue, .cyan])
+                        Spacer()
+                        if isMigrating {
+                            ProgressView().controlSize(.small)
+                        }
+                    }
+                }
+                .disabled(isMigrating)
+
+                Button {
+                    pickAndImportBackup()
+                } label: {
+                    multitaskRowLabel("从文件导入备份 (.zip)", systemName: "tray.and.arrow.down.fill", colors: [.green, .teal])
+                }
+                .disabled(isMigrating)
+
+                Button {
+                    showingMigrationGuide = true
+                } label: {
+                    multitaskRowLabel("宿主 ID 规范化迁移引导", systemName: "arrow.triangle.2.circlepath", colors: [.indigo, .purple])
+                }
+
+                DisclosureGroup(isExpanded: $showIdentityTechnicalDetails) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        technicalDetailRow(title: "当前宿主 ID", value: Bundle.main.bundleIdentifier ?? "—")
+                        if let canonical = GnoixHostIdentity.canonicalBundleID {
+                            technicalDetailRow(title: "规范宿主 ID", value: canonical)
+                        }
+                        let grantedGroups = GnoixRuntimeEntitlements.grantedAppGroups
+                        technicalDetailRow(
+                            title: "App Group",
+                            value: grantedGroups.isEmpty ? "无（重签工具未保留）" : grantedGroups.joined(separator: ", "),
+                            isWarning: grantedGroups.isEmpty
+                        )
+                    }
+                    .padding(.vertical, 4)
+                } label: {
+                    multitaskRowLabel("实例标识与权限详情", systemName: "info.circle.fill", colors: [.gray, .secondary])
+                }
+
+                if let migrationMessage {
+                    HStack(spacing: 8) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundColor(.blue)
+                            .font(.system(size: 13))
+                        Text(migrationMessage)
+                            .font(.system(size: 12))
+                            .foregroundColor(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.vertical, 2)
+                }
+            } header: {
+                Text("数据与备份")
+            } footer: {
+                Text("更换宿主 Bundle ID 后会形成新实例，可在此无损导出与导入沙盒应用及存档。")
+            }
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle("沙盒插件与备份")
+        .navigationBarTitleDisplayMode(.inline)
+        .alert("导出当前实例备份", isPresented: $showingExportNameAlert) {
+            TextField("备份文件名", text: $exportFileNameInput)
+            Button("取消", role: .cancel) {}
+            Button("打包并选择保存位置") {
+                startExportBackup(customName: exportFileNameInput)
+            }
+        } message: {
+            Text("可自定义备份压缩包名称。打包完成后将唤起系统文件选择器供您保存。")
+        }
+        .sheet(isPresented: $showingMigrationGuide) {
+            HostIdentityMigrationView()
         }
     }
 
-    private func settingsRowLabel(_ title: String, systemName: String, colors: [Color]) -> some View {
-        HStack(spacing: 12) {
-            settingsIconBadge(systemName: systemName, colors: colors)
-            Text(title)
-                .font(.system(size: 15))
-                .foregroundColor(.primary)
+    private func promptExportBackup() {
+        guard !isMigrating else { return }
+        exportFileNameInput = HostMigrationService.shared.generateDefaultBackupFileName()
+        showingExportNameAlert = true
+    }
+
+    private func startExportBackup(customName: String) {
+        guard !isMigrating else { return }
+        isMigrating = true
+        migrationMessage = "正在打包沙盒数据…"
+        Task.detached(priority: .userInitiated) {
+            do {
+                let url = try HostMigrationService.shared.exportBackup(customFileName: customName)
+                await MainActor.run {
+                    self.migrationMessage = "打包完成，请选择保存位置…"
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                        DocumentPickerHelper.exportDocuments(urls: [url], asCopy: true) { success in
+                            self.isMigrating = false
+                            if success {
+                                self.migrationMessage = "备份已成功导出至所选路径"
+                            } else {
+                                self.migrationMessage = "已取消保存（App Group 中已保留副本）"
+                            }
+                        }
+                    }
+                }
+            } catch {
+                await MainActor.run {
+                    self.isMigrating = false
+                    self.migrationMessage = "导出失败：\(error.localizedDescription)"
+                }
+            }
         }
+    }
+
+    private func pickAndImportBackup() {
+        guard !isMigrating else { return }
+        DocumentPickerHelper.pickDocument(contentTypes: [.zip], asCopy: true) { url in
+            let access = url.startAccessingSecurityScopedResource()
+            let staged = (try? DocumentPickerHelper.stageFileToSandboxSafely(from: url, subdirectory: "PickedFiles")) ?? url
+            if access { url.stopAccessingSecurityScopedResource() }
+            isMigrating = true
+            migrationMessage = "正在导入…"
+            Task.detached(priority: .userInitiated) {
+                do {
+                    let result = try HostMigrationService.shared.importBackup(at: staged)
+                    await MainActor.run {
+                        isMigrating = false
+                        migrationMessage = "已完整恢复 \(result.restored) 项数据与存档，应用列表已自动刷新"
+                    }
+                } catch {
+                    await MainActor.run {
+                        isMigrating = false
+                        migrationMessage = "导入失败：\(error.localizedDescription)"
+                    }
+                }
+            }
+        } onCancel: {}
     }
 
     private func technicalDetailRow(title: String, value: String, isWarning: Bool = false) -> some View {
@@ -977,11 +1149,155 @@ public struct GnoixMultitaskSettingsView: View {
                 .textSelection(.enabled)
         }
     }
+}
 
-    private func sessionStatusLabel(_ session: GnoixMultitaskSession) -> String {
-        if session.isInPiP { return "画中画" }
-        if isActiveNativeCardMode { return "原生窗口" }
-        if session.isMinimized { return "已最小化" }
-        return session.isMaximized ? "全屏" : "浮窗"
+/// 沙盒设置 -> 单开 JIT 启动脚本自定义页面（用于 iOS 26+ 单开移交 StikDebug 时指定调试脚本）
+struct SingleTaskJITScriptSettingsView: View {
+    @State private var mode: GnoixContainerManager.SingleTaskJITScriptMode = GnoixContainerManager.singleTaskJITScriptMode
+    @State private var scriptName: String = GnoixContainerManager.singleTaskJITScriptName
+    @State private var customScriptText: String = GnoixContainerManager.singleTaskJITCustomScriptText
+    @State private var statusNotice: String?
+
+    var body: some View {
+        List {
+            Section {
+                Picker("脚本来源", selection: $mode) {
+                    ForEach(GnoixContainerManager.SingleTaskJITScriptMode.allCases) { item in
+                        Text(item.title).tag(item)
+                    }
+                }
+                .pickerStyle(.inline)
+                .labelsHidden()
+                .onChange(of: mode) { newMode in
+                    GnoixContainerManager.singleTaskJITScriptMode = newMode
+                    statusNotice = "已切换为「\(newMode.title)」"
+                }
+            } header: {
+                Text("脚本来源模式")
+            } footer: {
+                Text("仅在 iOS 26+ 单开模式通过 StikDebug 激活 JIT 时生效；多任务模式始终由 Gnoix 内置 TXM 调试器接管。")
+            }
+
+            if mode == .builtIn {
+                Section {
+                    HStack {
+                        Text("当前版本")
+                            .foregroundColor(.primary)
+                        Spacer()
+                        Text("优化版 universal.js（vCont 多线程透传）")
+                            .font(.system(size: 12.5))
+                            .foregroundColor(.secondary)
+                    }
+
+                    Button {
+                        customScriptText = GnoixContainerManager.builtInUniversalJITScriptText
+                        GnoixContainerManager.singleTaskJITCustomScriptText = customScriptText
+                        mode = .customContent
+                        GnoixContainerManager.singleTaskJITScriptMode = .customContent
+                        statusNotice = "已将内置脚本复制至自定义编辑器，可直接修改"
+                    } label: {
+                        Label("复制内置脚本并进入自定义编辑", systemImage: "doc.on.doc")
+                    }
+                } header: {
+                    Text("内置脚本说明")
+                } footer: {
+                    Text("内置脚本已优化多线程信号处理（使用 vCont;C<sig>:<tid>;c 直通非陷阱信号），避免 Unity / 模拟器类应用在单开 StikDebug 下卡死。")
+                }
+            }
+
+            if mode == .scriptName {
+                Section {
+                    TextField("例如：universal.js", text: $scriptName)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.system(size: 14, design: .monospaced))
+                        .onChange(of: scriptName) { newValue in
+                            GnoixContainerManager.singleTaskJITScriptName = newValue
+                        }
+                } header: {
+                    Text("StikDebug 本地脚本文件名")
+                } footer: {
+                    Text("将通过 script-name 参数通知 StikDebug 直接加载其本地 scripts 目录中对应名称的脚本，不再下发内置 script-data。")
+                }
+            }
+
+            if mode == .customContent {
+                Section {
+                    TextEditor(text: $customScriptText)
+                        .font(.system(size: 12, design: .monospaced))
+                        .frame(minHeight: 240)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .onChange(of: customScriptText) { newValue in
+                            GnoixContainerManager.singleTaskJITCustomScriptText = newValue
+                        }
+
+                    HStack {
+                        Text("脚本大小")
+                            .font(.system(size: 13))
+                            .foregroundColor(.secondary)
+                        Spacer()
+                        let byteCount = customScriptText.utf8.count
+                        Text(byteCount == 0 ? "为空（启动时自动回退内置脚本）" : "\(byteCount) 字节")
+                            .font(.system(size: 12.5, design: .monospaced))
+                            .foregroundColor(byteCount == 0 ? .orange : .secondary)
+                    }
+
+                    Button {
+                        let jsType = UTType(filenameExtension: "js") ?? .plainText
+                        DocumentPickerHelper.pickDocument(contentTypes: [jsType, .plainText, .data], asCopy: true) { url in
+                            let access = url.startAccessingSecurityScopedResource()
+                            defer { if access { url.stopAccessingSecurityScopedResource() } }
+                            if let content = try? String(contentsOf: url, encoding: .utf8), !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                customScriptText = content
+                                GnoixContainerManager.singleTaskJITCustomScriptText = content
+                                statusNotice = "✅ 已导入脚本：\(url.lastPathComponent)（\(content.utf8.count) 字节）"
+                            } else {
+                                statusNotice = "⚠️ 无法读取该文件或内容为空（请确认 UTF-8 编码的 .js 文件）"
+                            }
+                        } onCancel: {}
+                    } label: {
+                        Label("从文件导入 (.js)", systemImage: "square.and.arrow.down")
+                    }
+
+                    Button {
+                        customScriptText = GnoixContainerManager.builtInUniversalJITScriptText
+                        GnoixContainerManager.singleTaskJITCustomScriptText = customScriptText
+                        statusNotice = "已填入内置脚本作为编辑模板"
+                    } label: {
+                        Label("填入内置脚本作为模板", systemImage: "doc.text")
+                    }
+                } header: {
+                    Text("自定义 JS 脚本内容")
+                } footer: {
+                    Text("启动单开 JIT 时会自动将此处脚本进行 Base64 编码，通过 script-data 参数直接传递给 StikDebug 执行。")
+                }
+            }
+
+            if let statusNotice {
+                Section {
+                    Text(statusNotice)
+                        .font(.system(size: 12.5))
+                        .foregroundColor(.secondary)
+                }
+            }
+
+            if mode != .builtIn || !customScriptText.isEmpty || scriptName != "universal.js" {
+                Section {
+                    Button(role: .destructive) {
+                        GnoixContainerManager.resetSingleTaskJITScriptToDefault()
+                        mode = .builtIn
+                        scriptName = "universal.js"
+                        customScriptText = ""
+                        statusNotice = "已恢复为内置默认优化脚本"
+                    } label: {
+                        Label("恢复内置默认脚本", systemImage: "arrow.counterclockwise")
+                    }
+                }
+            }
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle("单开 JIT 启动脚本")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }

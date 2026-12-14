@@ -25,15 +25,19 @@ public struct ContainerAppCompatSettingsView: View {
     @State private var safeModeDisableTweaks: Bool = false
     @State private var selectedLanguage: String = ""
     @State private var tweakLoadReport: [[String: String]] = []
-    @State private var savedBanner: Bool = false
+    @State private var isLoaded: Bool = false
+    @State private var isSuppressingAutoSave: Bool = false
+    @State private var showDeepFixes: Bool = false
+    @State private var savedBannerText: String? = nil
+    @State private var bannerDismissTask: DispatchWorkItem? = nil
 
     private let languageOptions: [(code: String, title: String)] = [
         ("", "跟随系统语言"),
-        ("zh-Hans", "简体中文 (zh-Hans)"),
-        ("zh-Hant", "繁體中文 (zh-Hant)"),
-        ("en", "English (en)"),
-        ("ja", "日本語 (ja)"),
-        ("ko", "한국어 (ko)")
+        ("zh-Hans", "简体中文"),
+        ("zh-Hant", "繁體中文"),
+        ("en", "English"),
+        ("ja", "日本語"),
+        ("ko", "한국어")
     ]
 
     public init(app: ContainerAppItem) {
@@ -45,21 +49,21 @@ public struct ContainerAppCompatSettingsView: View {
     }
 
     private func loadSettings() {
-        guard let data = try? Data(contentsOf: lcAppInfoURL),
-              let dict = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] else {
-            return
+        isSuppressingAutoSave = true
+        if let data = try? Data(contentsOf: lcAppInfoURL),
+           let dict = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] {
+            hideLiveContainer = (dict["hideLiveContainer"] as? Bool) ?? false
+            doUseLCBundleId = (dict["doUseLCBundleId"] as? Bool) ?? false
+            fixFilePicker = (dict["fixFilePicker"] as? Bool) ?? true
+            fixLocalNotification = (dict["fixLocalNotification"] as? Bool) ?? false
+            fixBackgroundTaskIdentifiers = (dict["fixBackgroundTaskIdentifiers"] as? Bool) ?? false
+            let sdkVal = (dict["spoofSDKVersion"] as? NSNumber)?.uint32Value ?? 0
+            spoofSDK185 = (sdkVal != 0)
+            orientationLock = (dict["LCOrientationLock"] as? Int) ?? 0
+            bypassAssertMainThread = (dict["bypassAssertMainThread"] as? Bool) ?? false
+            safeModeDisableTweaks = (dict["GnoixUserSafeMode"] as? Bool) ?? false
+            selectedLanguage = (dict["LCSelectedLanguage"] as? String) ?? (dict["selectedLanguage"] as? String) ?? ""
         }
-        hideLiveContainer = (dict["hideLiveContainer"] as? Bool) ?? false
-        doUseLCBundleId = (dict["doUseLCBundleId"] as? Bool) ?? false
-        fixFilePicker = (dict["fixFilePicker"] as? Bool) ?? true
-        fixLocalNotification = (dict["fixLocalNotification"] as? Bool) ?? false
-        fixBackgroundTaskIdentifiers = (dict["fixBackgroundTaskIdentifiers"] as? Bool) ?? false
-        let sdkVal = (dict["spoofSDKVersion"] as? NSNumber)?.uint32Value ?? 0
-        spoofSDK185 = (sdkVal != 0)
-        orientationLock = (dict["LCOrientationLock"] as? Int) ?? 0
-        bypassAssertMainThread = (dict["bypassAssertMainThread"] as? Bool) ?? false
-        safeModeDisableTweaks = (dict["GnoixUserSafeMode"] as? Bool) ?? false
-        selectedLanguage = (dict["LCSelectedLanguage"] as? String) ?? (dict["selectedLanguage"] as? String) ?? ""
 
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let reportURL = docs
@@ -70,9 +74,14 @@ public struct ContainerAppCompatSettingsView: View {
         } else {
             tweakLoadReport = []
         }
+
+        DispatchQueue.main.async {
+            self.isLoaded = true
+            self.isSuppressingAutoSave = false
+        }
     }
 
-    private func saveSettings() {
+    private func saveSettings(banner: String = "已自动保存，下次启动生效") {
         var dict: [String: Any] = [:]
         if let data = try? Data(contentsOf: lcAppInfoURL),
            let existing = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] {
@@ -126,56 +135,165 @@ public struct ContainerAppCompatSettingsView: View {
             try? pData.write(to: globalPrefsURL, options: .atomic)
         }
 
-        withAnimation { savedBanner = true }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-            withAnimation { savedBanner = false }
+        bannerDismissTask?.cancel()
+        withAnimation(.easeInOut(duration: 0.2)) {
+            savedBannerText = banner
         }
+        let work = DispatchWorkItem {
+            withAnimation(.easeInOut(duration: 0.2)) {
+                self.savedBannerText = nil
+            }
+        }
+        bannerDismissTask = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4, execute: work)
+    }
+
+    private func triggerAutoSaveIfReady() {
+        guard isLoaded, !isSuppressingAutoSave else { return }
+        saveSettings()
+    }
+
+    private func applyScenePreset(banner: String, _ mutations: () -> Void) {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        isSuppressingAutoSave = true
+        mutations()
+        DispatchQueue.main.async {
+            self.isSuppressingAutoSave = false
+        }
+        saveSettings(banner: banner)
+    }
+
+    private func presetPill(
+        title: String,
+        icon: String,
+        tint: Color,
+        isActive: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: icon)
+                    .font(.system(size: 12, weight: .semibold))
+                Text(title)
+                    .font(.system(size: 12.5, weight: .semibold))
+            }
+            .foregroundColor(isActive ? .white : tint)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 7)
+            .background(isActive ? tint : tint.opacity(0.12))
+            .clipShape(Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var compatChangeFingerprint: String {
+        [
+            hideLiveContainer ? "1" : "0",
+            doUseLCBundleId ? "1" : "0",
+            fixFilePicker ? "1" : "0",
+            fixLocalNotification ? "1" : "0",
+            fixBackgroundTaskIdentifiers ? "1" : "0",
+            spoofSDK185 ? "1" : "0",
+            "\(orientationLock)",
+            bypassAssertMainThread ? "1" : "0",
+            safeModeDisableTweaks ? "1" : "0",
+            selectedLanguage
+        ].joined(separator: "|")
     }
 
     public var body: some View {
         NavigationStack {
             Form {
+                // 1. 场景化一键修复
+                Section {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            presetPill(
+                                title: "老应用错位/闪退",
+                                icon: "sparkles.rectangle.stack.fill",
+                                tint: .blue,
+                                isActive: spoofSDK185 && bypassAssertMainThread
+                            ) {
+                                applyScenePreset(banner: "已应用「老应用错位/闪退」修复") {
+                                    spoofSDK185 = true
+                                    bypassAssertMainThread = true
+                                }
+                            }
+
+                            presetPill(
+                                title: "防容器检测",
+                                icon: "eye.slash.fill",
+                                tint: .purple,
+                                isActive: hideLiveContainer
+                            ) {
+                                applyScenePreset(banner: "已开启「隐藏沙盒环境特征」") {
+                                    hideLiveContainer = true
+                                }
+                            }
+
+                            presetPill(
+                                title: "安全排查",
+                                icon: "shield.lefthalf.filled",
+                                tint: .orange,
+                                isActive: safeModeDisableTweaks
+                            ) {
+                                applyScenePreset(banner: "已开启安全模式，下次启动不加载插件") {
+                                    safeModeDisableTweaks = true
+                                }
+                            }
+
+                            presetPill(
+                                title: "恢复默认",
+                                icon: "arrow.counterclockwise",
+                                tint: .secondary,
+                                isActive: false
+                            ) {
+                                applyScenePreset(banner: "已恢复默认兼容设置") {
+                                    hideLiveContainer = false
+                                    doUseLCBundleId = false
+                                    fixFilePicker = true
+                                    fixLocalNotification = false
+                                    fixBackgroundTaskIdentifiers = false
+                                    spoofSDK185 = false
+                                    orientationLock = 0
+                                    bypassAssertMainThread = false
+                                    safeModeDisableTweaks = false
+                                    selectedLanguage = ""
+                                }
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                    .listRowInsets(EdgeInsets(top: 10, leading: 14, bottom: 10, trailing: 14))
+                } header: {
+                    Text("遇到问题？一键场景修复")
+                } footer: {
+                    Text("所有修改均会即时自动保存，下次启动应用时生效。")
+                }
+
+                // 2. 显示与语言
+                Section {
+                    Picker("应用独立语言", selection: $selectedLanguage) {
+                        ForEach(languageOptions, id: \.code) { opt in
+                            Text(opt.title).tag(opt.code)
+                        }
+                    }
+
+                    Picker("屏幕方向锁定", selection: $orientationLock) {
+                        Text("跟随应用默认").tag(0)
+                        Text("强制锁定竖屏").tag(1)
+                        Text("强制锁定横屏").tag(2)
+                    }
+                } header: {
+                    Text("显示与语言")
+                }
+
+                // 3. 常用兼容修复
                 Section {
                     Toggle(isOn: $hideLiveContainer) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("隐藏容器环境特征 (hideLiveContainer)")
-                            Text("防止客态应用检测到自身运行在沙盒容器内，默认推荐开启。")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                        }
-                    }
-
-                    Toggle(isOn: $doUseLCBundleId) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("使用宿主 Bundle ID (doUseLCBundleId)")
-                            Text("仅对强校验主进程标识的少数应用开启；微信等大型 App 请保持关闭。")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                        }
-                    }
-
-                    Toggle(isOn: $fixFilePicker) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("修复系统文件选择器 (fixFilePicker)")
-                            Text("修复客态调用 UIDocumentPicker 导入导出文件时的沙盒权限问题。")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                        }
-                    }
-
-                    Toggle(isOn: $fixLocalNotification) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("修复本地通知推送 (fixLocalNotification)")
-                            Text("修复客态应用发送本地定时通知与提醒在沙盒中不触发的问题。")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                        }
-                    }
-
-                    Toggle(isOn: $fixBackgroundTaskIdentifiers) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("修复后台任务标识符 (BGTask)")
-                            Text("修复应用注册未知 BGTaskScheduler 标识符导致的启动闪退。")
+                            Text("隐藏沙盒环境特征")
+                            Text("防止应用检测到自身运行在沙盒容器内，避开环境检测闪退。")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                         }
@@ -183,23 +301,26 @@ public struct ContainerAppCompatSettingsView: View {
 
                     Toggle(isOn: $spoofSDK185) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("伪装 iOS 18.5 SDK 版本 (spoofSDKVersion)")
-                            Text("解决部分老应用在 iOS 26/27 液态玻璃界面下布局错乱、闪退或按钮无法点击。")
+                            Text("兼容旧版界面布局")
+                            Text("解决部分老应用在 iOS 26/27 下界面错乱、按钮失效或闪退。")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                         }
                     }
 
-                    Picker("单应用屏幕方向锁定", selection: $orientationLock) {
-                        Text("跟随应用默认").tag(0)
-                        Text("强制锁定竖屏").tag(1)
-                        Text("强制锁定横屏").tag(2)
+                    Toggle(isOn: $fixFilePicker) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("修复文件导入导出")
+                            Text("解决调用系统文件选择器时打不开或无权限读取的问题。")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
                     }
 
-                    Toggle(isOn: $bypassAssertMainThread) {
+                    Toggle(isOn: $fixLocalNotification) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("绕过非主线程 UIKit 断言")
-                            Text("兼容部分老引擎/游戏在后台线程触碰 UI 导致的瞬退。")
+                            Text("修复本地消息提醒")
+                            Text("修复应用定时通知与提醒在沙盒中不触发的问题。")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                         }
@@ -207,28 +328,51 @@ public struct ContainerAppCompatSettingsView: View {
 
                     Toggle(isOn: $safeModeDisableTweaks) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("安全模式：禁用插件注入")
-                            Text("临时跳过 TweakLoader，用于快速排查是否由第三方插件引发闪退。")
+                            Text("安全模式：临时禁用插件")
+                            Text("临时跳过所有第三方插件，用于快速排查是否由插件引发闪退。")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                         }
                     }
                 } header: {
-                    Text("LiveContainer 兼容内核选项")
+                    Text("常用兼容修复")
                 }
 
+                // 4. 深度修复（默认折叠）
                 Section {
-                    Picker("单应用界面语言", selection: $selectedLanguage) {
-                        ForEach(languageOptions, id: \.code) { opt in
-                            Text(opt.title).tag(opt.code)
+                    DisclosureGroup("深度修复选项", isExpanded: $showDeepFixes) {
+                        Toggle(isOn: $fixBackgroundTaskIdentifiers) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("修复后台任务闪退")
+                                Text("修复应用注册未知后台刷新任务导致的启动瞬退。")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+
+                        Toggle(isOn: $bypassAssertMainThread) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("绕过后台线程 UI 闪退")
+                                Text("兼容部分老引擎或游戏在后台线程触碰界面导致的异常退出。")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+
+                        Toggle(isOn: $doUseLCBundleId) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("使用宿主应用标识")
+                                Text("仅对强校验主进程标识的少数应用开启；微信等大型 App 请保持关闭。")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
                         }
                     }
                 } header: {
-                    Text("区域与语言覆盖")
-                } footer: {
-                    Text("仅对该应用独立沙盒生效，不影响宿主 Gnoix 与系统其他应用；下次启动生效。")
+                    Text("进阶选项")
                 }
 
+                // 5. 运行诊断
                 if let activeSession = GnoixMultitaskManager.shared.activeSession(for: app), activeSession.sceneVC.pid > 0 {
                     Section {
                         Button {
@@ -237,7 +381,7 @@ public struct ContainerAppCompatSettingsView: View {
                                 UIApplication.shared.open(url)
                             }
                         } label: {
-                            Label("通过 StikDebug 一键挂载 JIT (PID: \(activeSession.sceneVC.pid))", systemImage: "bolt.circle.fill")
+                            Label("通过 StikDebug 快捷挂载 JIT (PID: \(activeSession.sceneVC.pid))", systemImage: "bolt.circle.fill")
                         }
                     } header: {
                         Text("运行中进程快捷调试")
@@ -273,20 +417,17 @@ public struct ContainerAppCompatSettingsView: View {
                     Text("最近一次插件加载诊断")
                 }
             }
-            .navigationTitle("高级兼容与诊断")
+            .navigationTitle("兼容与诊断")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .navigationBarLeading) {
-                    Button("关闭") { dismiss() }
-                }
                 ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("保存") { saveSettings() }
+                    Button("完成") { dismiss() }
                         .fontWeight(.semibold)
                 }
             }
             .overlay(alignment: .bottom) {
-                if savedBanner {
-                    Text("✅ 兼容配置已保存，下次启动生效")
+                if let banner = savedBannerText {
+                    Text("✅ \(banner)")
                         .font(.system(size: 13, weight: .semibold))
                         .padding(.horizontal, 16)
                         .padding(.vertical, 10)
@@ -298,6 +439,9 @@ public struct ContainerAppCompatSettingsView: View {
                 }
             }
             .onAppear { loadSettings() }
+            .onChange(of: compatChangeFingerprint) { _ in
+                triggerAutoSaveIfReady()
+            }
         }
     }
 }

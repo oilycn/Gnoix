@@ -68,6 +68,7 @@
 
 @interface GnoixMultitaskJITBridge : NSObject
 + (void)enableJITForPID:(pid_t)pid completion:(void (^)(BOOL success, NSString * _Nullable errorMessage))completion;
++ (void)stopTXMDebuggerForPID:(pid_t)pid;
 @end
 
 @interface GnoixPrivateFBProcessManager : NSObject
@@ -1363,11 +1364,20 @@ static BOOL LCMKeyboardArbiterUsesDeferringGraph(void) {
             if (jitBridge && [jitBridge respondsToSelector:@selector(enableJITForPID:completion:)]) {
                 pid_t targetPID = strongSelf.pid;
                 [jitBridge enableJITForPID:targetPID completion:^(BOOL success, NSString * _Nullable errorMessage) {
+                    __strong typeof(weakSelf) callbackSelf = weakSelf;
                     if (success) {
-                        NSLog(@"[Multitask] ⚡️ 已为多任务子进程 (PID: %d) 挂载端内 JIT/TXM 调试通道", targetPID);
+                        if (!callbackSelf || callbackSelf.isAppTerminationCleanUpCalled || callbackSelf.isUserClosing) {
+                            NSLog(@"[Multitask] 🧹 子进程 (PID: %d) 已退出，立即收回刚挂载的 JIT/TXM 调试会话", targetPID);
+                            if ([jitBridge respondsToSelector:@selector(stopTXMDebuggerForPID:)]) {
+                                [jitBridge stopTXMDebuggerForPID:targetPID];
+                            }
+                        } else {
+                            NSLog(@"[Multitask] ⚡️ 已为多任务子进程 (PID: %d) 挂载端内 JIT/TXM 调试通道", targetPID);
+                        }
                     } else {
                         NSLog(@"[Multitask] ⚠️ 多任务子进程 (PID: %d) 端内 JIT 挂载失败: %@", targetPID, errorMessage ?: @"unknown");
-                        [@"1" writeToURL:jitAbortURL atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                        NSString *abortContent = (errorMessage.length > 0) ? errorMessage : @"1";
+                        [abortContent writeToURL:jitAbortURL atomically:YES encoding:NSUTF8StringEncoding error:nil];
                     }
                 }];
             } else {

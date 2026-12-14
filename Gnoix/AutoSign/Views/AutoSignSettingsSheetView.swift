@@ -69,15 +69,232 @@ struct AppIDQuotaSlotBar: View {
     }
 }
 
-/// 现代化模块化自签与容器设置控制面板 (卡片式 + 胶囊状态仪表盘 + 极客选项折叠减负)
+// MARK: - 统一容器设置中心页签与子弹窗路由
+
+enum ContainerSettingsTab: String, CaseIterable, Identifiable {
+    case sandbox
+    case signing
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .sandbox: return "多任务与沙盒"
+        case .signing: return "签名与证书"
+        }
+    }
+}
+
+enum ContainerSettingsSubSheet: Identifiable {
+    case setupWizard
+    case appleLogin
+    case editUDID
+    case editAnisette
+    case importCustomCert
+    case healthCheck
+    case shortcutsHelp
+    case cloudCertificates
+    case otaSettings
+    case exportP12
+    case mcpControl
+
+    var id: String {
+        switch self {
+        case .setupWizard: return "setupWizard"
+        case .appleLogin: return "appleLogin"
+        case .editUDID: return "editUDID"
+        case .editAnisette: return "editAnisette"
+        case .importCustomCert: return "importCustomCert"
+        case .healthCheck: return "healthCheck"
+        case .shortcutsHelp: return "shortcutsHelp"
+        case .cloudCertificates: return "cloudCertificates"
+        case .otaSettings: return "otaSettings"
+        case .exportP12: return "exportP12"
+        case .mcpControl: return "mcpControl"
+        }
+    }
+}
+
+/// 统一容器设置中心：合并「多任务与沙盒」与「签名与证书」为单一双页签设置中心，
+/// 所有二级页面与子弹窗均在中心内闭环完成，不再打断操作节奏。
+struct ContainerSettingsHubView: View {
+    @ObservedObject private var manager = AutoSignManager.shared
+    @Binding var activeSheet: AutoSignActiveSheet?
+    @Binding var activeModal: CustomModalType?
+    var onTestAnisette: () -> Void = {}
+
+    @State private var selectedTab: ContainerSettingsTab
+    @State private var presentedSubSheet: ContainerSettingsSubSheet?
+    @Environment(\.dismiss) private var dismiss
+
+    init(
+        initialTab: ContainerSettingsTab = .sandbox,
+        activeSheet: Binding<AutoSignActiveSheet?>,
+        activeModal: Binding<CustomModalType?>,
+        onTestAnisette: @escaping () -> Void = {}
+    ) {
+        self._selectedTab = State(initialValue: initialTab)
+        self._activeSheet = activeSheet
+        self._activeModal = activeModal
+        self.onTestAnisette = onTestAnisette
+    }
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                switch selectedTab {
+                case .sandbox:
+                    GnoixMultitaskSettingsView(showsDoneButton: false)
+                case .signing:
+                    AutoSignSettingsSheetView(
+                        activeSheet: $activeSheet,
+                        activeModal: $activeModal,
+                        showsNavigationChrome: false,
+                        onOpenSubSheet: { sub in
+                            presentedSubSheet = sub
+                        },
+                        onCloseAndSyncContainer: {
+                            dismiss()
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                                manager.syncCertificateToLiveContainer()
+                            }
+                        }
+                    )
+                }
+            }
+            .safeAreaInset(edge: .top, spacing: 0) {
+                VStack(spacing: 0) {
+                    Picker("设置页签", selection: $selectedTab) {
+                        ForEach(ContainerSettingsTab.allCases) { tab in
+                            Text(tab.title).tag(tab)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 6)
+                    .padding(.bottom, 10)
+                    Divider()
+                }
+                .background(Color(UIColor.systemGroupedBackground))
+            }
+            .navigationTitle("容器设置")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") {
+                        dismiss()
+                    }
+                    .font(.system(size: 15, weight: .semibold))
+                }
+            }
+            .sheet(item: $presentedSubSheet) { sub in
+                switch sub {
+                case .setupWizard:
+                    GnoixSetupWizardView()
+                case .appleLogin:
+                    AppleLoginSheetView()
+                case .editUDID:
+                    EditUDIDSheetView()
+                case .editAnisette:
+                    EditServerURLCard(
+                        initialURL: manager.config.anisetteServerURL,
+                        initialClientInfo: manager.config.clientInfo,
+                        initialUserAgent: manager.config.userAgent,
+                        initialMode: manager.config.anisetteMode,
+                        onSave: { newURL, newClientInfo, newUserAgent, newMode, testNow in
+                            manager.config.anisetteServerURL = newURL
+                            manager.config.clientInfo = newClientInfo
+                            manager.config.userAgent = newUserAgent
+                            manager.config.anisetteMode = newMode
+                            manager.saveConfig()
+                            presentedSubSheet = nil
+                            if testNow {
+                                dismiss()
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                                    onTestAnisette()
+                                }
+                            }
+                        },
+                        onDismiss: {
+                            presentedSubSheet = nil
+                        }
+                    )
+                case .importCustomCert:
+                    CustomCertImportSheetView()
+                case .healthCheck:
+                    HealthCheckSheetView()
+                case .shortcutsHelp:
+                    ShortcutsHelpView()
+                case .cloudCertificates:
+                    CloudCertificatesSheetView()
+                case .otaSettings:
+                    OTASettingsSheetView()
+                case .exportP12:
+                    ExportContainerP12SheetView()
+                case .mcpControl:
+                    GnoixMCPControlView()
+                }
+            }
+        }
+    }
+}
+
+// MARK: - 共享图标行辅助
+
+fileprivate func autoSignListRowLabel(
+    icon: String,
+    iconColor: Color,
+    title: String,
+    subtitle: String? = nil
+) -> some View {
+    HStack(spacing: 12) {
+        ZStack {
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(iconColor)
+            Image(systemName: icon)
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundColor(.white)
+        }
+        .frame(width: 28, height: 28)
+
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+                .font(.system(size: 15))
+                .foregroundColor(.primary)
+            if let subtitle, !subtitle.isEmpty {
+                Text(subtitle)
+                    .font(.system(size: 11.5))
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+            }
+        }
+    }
+    .padding(.vertical, 1)
+}
+
+fileprivate func autoSignCapsuleBadge(_ text: String, color: Color) -> some View {
+    Text(text)
+        .font(.system(size: 11, weight: .semibold))
+        .foregroundColor(color)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .background(color.opacity(0.12))
+        .clipShape(Capsule())
+}
+
+/// 签名与证书设置面板（Apple 原生 insetGrouped 列表风格，高频/低频清晰分层）
 struct AutoSignSettingsSheetView: View {
     @ObservedObject var manager = AutoSignManager.shared
     @Binding var activeSheet: AutoSignActiveSheet?
     @Binding var activeModal: CustomModalType?
     @Environment(\.presentationMode) var presentationMode
-    
-    /// 低频与极客功能默认收起，保持主界面清爽
-    @State private var showAdvancedGeekOptions: Bool = false
+
+    private let showsNavigationChrome: Bool
+    private let onOpenSubSheet: ((ContainerSettingsSubSheet) -> Void)?
+    private let onCloseAndSyncContainer: (() -> Void)?
+
+    /// 仅独立展示（未嵌入 ContainerSettingsHubView）时用于本地子弹窗
+    @State private var localSubSheet: ContainerSettingsSubSheet?
     /// 高危操作的二次确认
     @State private var showingLogoutConfirm: Bool = false
     @State private var showingRemoveP12Confirm: Bool = false
@@ -86,92 +303,336 @@ struct AutoSignSettingsSheetView: View {
     @State private var showingTeamPickerSheet: Bool = false
     @State private var isLoadingTeamChoices: Bool = false
     @State private var teamFetchErrorMessage: String? = nil
-    var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(spacing: 16) {
-                    // 1. 顶部状态胶囊控制台
-                    heroDashboardCard
-                    
-                    // 2. 新手引导横幅 + 核心双卡 (签名账号/证书 + 设备配对凭证)
-                    quickActionGrid
-                    
-                    // 3. 常用功能列表 (切换 P12 / 服务体检 / Siri 自动续签)
-                    commonToolsCard
-                    
-                    // 3.5 快捷指令安全密钥 (URL Scheme 续签鉴权)
-                    shortcutsSecretCard
-                    
-                    // 4. 底部折叠面板：高级与极客选项 (Anisette 引擎 / 外部容器同步 / 导出 P12 / OTA 设置)
-                    advancedGeekCollapsibleSection
-                }
-                .padding(.horizontal, 16)
-                .padding(.top, 14)
-                .padding(.bottom, 28)
-            }
-            .background(Color(UIColor.systemGroupedBackground).ignoresSafeArea())
-            .navigationTitle("自签与容器设置")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") {
-                        presentationMode.wrappedValue.dismiss()
-                    }
-                    .font(.system(size: 15, weight: .semibold))
-                }
-            }
-            .confirmationDialog(
-                "退出 Apple ID？",
-                isPresented: $showingLogoutConfirm,
-                titleVisibility: .visible
-            ) {
-                Button("退出登录", role: .destructive) {
-                    presentationMode.wrappedValue.dismiss()
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                        manager.logoutAppleID()
-                    }
-                }
-                Button("取消", role: .cancel) { }
-            } message: {
-                Text("将清除本机保存的账号密码与登录会话；已安装的应用与证书不受影响，但自动续签会停止。")
-            }
-            .confirmationDialog(
-                "移除当前 P12 证书？",
-                isPresented: $showingRemoveP12Confirm,
-                titleVisibility: .visible
-            ) {
-                Button("移除证书", role: .destructive) {
-                    presentationMode.wrappedValue.dismiss()
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                        manager.removeCustomCertificate()
-                    }
-                }
-                Button("取消", role: .cancel) { }
-            } message: {
-                Text("将删除本机保存的 P12 与描述文件，并切回 Apple ID 免费自签模式。若本机是唯一副本，删除后无法恢复。")
-            }
-            .sheet(isPresented: $showingTeamPickerSheet) {
-                TeamPickerSheetView(
-                    teams: teamPickerTeams,
-                    selectedTeamID: manager.rememberedTeamIDForCurrentAccount,
-                    onSelect: { team in
-                        manager.rememberTeamSelection(team)
-                        showingTeamPickerSheet = false
-                    },
-                    onCancel: {
-                        showingTeamPickerSheet = false
-                    }
-                )
+
+    init(
+        activeSheet: Binding<AutoSignActiveSheet?>,
+        activeModal: Binding<CustomModalType?>,
+        showsNavigationChrome: Bool = true,
+        onOpenSubSheet: ((ContainerSettingsSubSheet) -> Void)? = nil,
+        onCloseAndSyncContainer: (() -> Void)? = nil
+    ) {
+        self._activeSheet = activeSheet
+        self._activeModal = activeModal
+        self.showsNavigationChrome = showsNavigationChrome
+        self.onOpenSubSheet = onOpenSubSheet
+        self.onCloseAndSyncContainer = onCloseAndSyncContainer
+    }
+
+    private func openSubSheet(_ sub: ContainerSettingsSubSheet) {
+        if let onOpenSubSheet {
+            onOpenSubSheet(sub)
+        } else {
+            localSubSheet = sub
+        }
+    }
+
+    private func closeAndSyncToContainer() {
+        if let onCloseAndSyncContainer {
+            onCloseAndSyncContainer()
+        } else {
+            presentationMode.wrappedValue.dismiss()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                manager.syncCertificateToLiveContainer()
             }
         }
     }
-    
-    // MARK: - 1. 顶部状态胶囊控制台 (Dashboard Hero)
-    
+
+    private var needsInitialOnboardingBanner: Bool {
+        (!manager.isLoggedInApple && !manager.hasCustomCertificate) || manager.pairingFile == nil
+    }
+
+    private var renewalSummaryBadge: String {
+        manager.config.renewThresholdDays == 0 ? "每次都续" : "≤ \(manager.config.renewThresholdDays) 天"
+    }
+
+    var body: some View {
+        Group {
+            if showsNavigationChrome {
+                NavigationStack {
+                    settingsListContent
+                        .navigationTitle("签名与证书")
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar {
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button("完成") {
+                                    presentationMode.wrappedValue.dismiss()
+                                }
+                                .font(.system(size: 15, weight: .semibold))
+                            }
+                        }
+                }
+                .sheet(item: $localSubSheet) { sub in
+                    standaloneSubSheetContent(for: sub)
+                }
+            } else {
+                settingsListContent
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func standaloneSubSheetContent(for sub: ContainerSettingsSubSheet) -> some View {
+        switch sub {
+        case .setupWizard: GnoixSetupWizardView()
+        case .appleLogin: AppleLoginSheetView()
+        case .editUDID: EditUDIDSheetView()
+        case .editAnisette:
+            EditServerURLCard(
+                initialURL: manager.config.anisetteServerURL,
+                initialClientInfo: manager.config.clientInfo,
+                initialUserAgent: manager.config.userAgent,
+                initialMode: manager.config.anisetteMode,
+                onSave: { newURL, newClientInfo, newUserAgent, newMode, _ in
+                    manager.config.anisetteServerURL = newURL
+                    manager.config.clientInfo = newClientInfo
+                    manager.config.userAgent = newUserAgent
+                    manager.config.anisetteMode = newMode
+                    manager.saveConfig()
+                    localSubSheet = nil
+                },
+                onDismiss: { localSubSheet = nil }
+            )
+        case .importCustomCert: CustomCertImportSheetView()
+        case .healthCheck: HealthCheckSheetView()
+        case .shortcutsHelp: ShortcutsHelpView()
+        case .cloudCertificates: CloudCertificatesSheetView()
+        case .otaSettings: OTASettingsSheetView()
+        case .exportP12: ExportContainerP12SheetView()
+        case .mcpControl: GnoixMCPControlView()
+        }
+    }
+
+    private var settingsListContent: some View {
+        List {
+            // 1. 顶部账号与证书状态卡
+            Section {
+                heroDashboardCard
+            }
+
+            // 1.5 未完成初始配置时才展示新手向导横幅，已配置用户免打扰
+            if needsInitialOnboardingBanner {
+                Section {
+                    Button {
+                        openSubSheet(.setupWizard)
+                    } label: {
+                        HStack(spacing: 12) {
+                            ZStack {
+                                LinearGradient(colors: [Color.blue, Color.purple], startPoint: .topLeading, endPoint: .bottomTrailing)
+                                    .frame(width: 34, height: 34)
+                                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                Image(systemName: "wand.and.stars")
+                                    .font(.system(size: 16, weight: .bold))
+                                    .foregroundColor(.white)
+                            }
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text("新手配置向导")
+                                        .font(.system(size: 14.5, weight: .semibold))
+                                        .foregroundColor(.primary)
+                                    autoSignCapsuleBadge("4 步上手", color: .purple)
+                                }
+                                Text("快速完成 Apple ID 登录与设备配对")
+                                    .font(.system(size: 11.5))
+                                    .foregroundColor(.secondary)
+                            }
+
+                            Spacer()
+
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(Color(UIColor.tertiaryLabel))
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+            }
+
+            // 2. 核心配置（4 行高频操作）
+            Section {
+                if manager.hasCustomCertificate {
+                    Button {
+                        openSubSheet(.importCustomCert)
+                    } label: {
+                        HStack {
+                            autoSignListRowLabel(
+                                icon: "key.fill",
+                                iconColor: .orange,
+                                title: "管理独立 P12 证书",
+                                subtitle: "查看或更换当前一年有效证书"
+                            )
+                            Spacer()
+                            autoSignCapsuleBadge("已导入", color: .orange)
+                        }
+                    }
+
+                    Button(role: .destructive) {
+                        showingRemoveP12Confirm = true
+                    } label: {
+                        autoSignListRowLabel(
+                            icon: "trash.fill",
+                            iconColor: .red,
+                            title: "移除当前 P12 证书",
+                            subtitle: "恢复为 Apple ID 免费自签模式"
+                        )
+                    }
+                } else if !manager.isLoggedInApple {
+                    Button {
+                        openSubSheet(.appleLogin)
+                    } label: {
+                        HStack {
+                            autoSignListRowLabel(
+                                icon: "person.badge.key.fill",
+                                iconColor: .blue,
+                                title: "登录 Apple ID",
+                                subtitle: "7 天免费自签 · 支持免 JIT 多开"
+                            )
+                            Spacer()
+                            autoSignCapsuleBadge("推荐", color: .blue)
+                        }
+                    }
+                } else {
+                    Button {
+                        openSubSheet(.importCustomCert)
+                    } label: {
+                        HStack {
+                            autoSignListRowLabel(
+                                icon: "doc.badge.plus",
+                                iconColor: .teal,
+                                title: "导入独立 P12 证书",
+                                subtitle: "切换第三方个人/企业一年有效证书"
+                            )
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(Color(UIColor.tertiaryLabel))
+                        }
+                    }
+                }
+
+                Button {
+                    openSubSheet(.editUDID)
+                } label: {
+                    HStack {
+                        autoSignListRowLabel(
+                            icon: "link.circle.fill",
+                            iconColor: .teal,
+                            title: "设备配对凭证",
+                            subtitle: "端内直装、同步与内置 JIT 必需"
+                        )
+                        Spacer()
+                        autoSignCapsuleBadge(
+                            manager.pairingFile != nil ? "已配对" : "待导入",
+                            color: manager.pairingFile != nil ? .teal : .orange
+                        )
+                    }
+                }
+
+                NavigationLink {
+                    AutoSignRenewalSettingsView(onOpenSubSheet: openSubSheet)
+                } label: {
+                    HStack {
+                        autoSignListRowLabel(
+                            icon: "sparkles.rectangle.stack.fill",
+                            iconColor: .pink,
+                            title: "自动续签设置",
+                            subtitle: "触发阈值、快捷指令与 URL 安全密钥"
+                        )
+                        Spacer()
+                        autoSignCapsuleBadge(renewalSummaryBadge, color: .secondary)
+                    }
+                }
+
+                Button {
+                    openSubSheet(.healthCheck)
+                } label: {
+                    HStack {
+                        autoSignListRowLabel(
+                            icon: "heart.text.square.fill",
+                            iconColor: .green,
+                            title: "服务链路体检",
+                            subtitle: "自检证书健康度、回环通道与配对状态"
+                        )
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(Color(UIColor.tertiaryLabel))
+                    }
+                }
+            } header: {
+                Text("核心配置")
+            }
+
+            // 3. 高级与开发者（收拢低频极客选项）
+            Section {
+                NavigationLink {
+                    AutoSignAdvancedSettingsView(
+                        onOpenSubSheet: openSubSheet,
+                        onSyncToContainer: closeAndSyncToContainer
+                    )
+                } label: {
+                    autoSignListRowLabel(
+                        icon: "slider.horizontal.3",
+                        iconColor: .indigo,
+                        title: "高级与开发者",
+                        subtitle: "Anisette 引擎 · App Group · P12 导出 · MCP 调试"
+                    )
+                }
+            } header: {
+                Text("更多工具")
+            }
+        }
+        .listStyle(.insetGrouped)
+        .confirmationDialog(
+            "退出 Apple ID？",
+            isPresented: $showingLogoutConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("退出登录", role: .destructive) {
+                presentationMode.wrappedValue.dismiss()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                    manager.logoutAppleID()
+                }
+            }
+            Button("取消", role: .cancel) { }
+        } message: {
+            Text("将清除本机保存的账号密码与登录会话；已安装的应用与证书不受影响，但自动续签会停止。")
+        }
+        .confirmationDialog(
+            "移除当前 P12 证书？",
+            isPresented: $showingRemoveP12Confirm,
+            titleVisibility: .visible
+        ) {
+            Button("移除证书", role: .destructive) {
+                presentationMode.wrappedValue.dismiss()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                    manager.removeCustomCertificate()
+                }
+            }
+            Button("取消", role: .cancel) { }
+        } message: {
+            Text("将删除本机保存的 P12 与描述文件，并切回 Apple ID 免费自签模式。若本机是唯一副本，删除后无法恢复。")
+        }
+        .sheet(isPresented: $showingTeamPickerSheet) {
+            TeamPickerSheetView(
+                teams: teamPickerTeams,
+                selectedTeamID: manager.rememberedTeamIDForCurrentAccount,
+                onSelect: { team in
+                    manager.rememberTeamSelection(team)
+                    showingTeamPickerSheet = false
+                },
+                onCancel: {
+                    showingTeamPickerSheet = false
+                }
+            )
+        }
+    }
+
+    // MARK: - 顶部账号与证书状态卡
+
     @ViewBuilder
     private var heroDashboardCard: some View {
         VStack(spacing: 12) {
-            // 顶排状态与证书标识
             HStack(spacing: 10) {
                 ZStack {
                     Circle()
@@ -181,23 +642,23 @@ struct AutoSignSettingsSheetView: View {
                         .font(.system(size: 18, weight: .semibold))
                         .foregroundColor(manager.hasCustomCertificate ? .orange : .blue)
                 }
-                
+
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
                         Text(manager.hasCustomCertificate ? "Ad-Hoc 专属证书" : (manager.isLoggedInApple ? "Apple 开发者账号" : "免费 Apple ID 签"))
                             .font(.system(size: 15, weight: .bold))
                             .foregroundColor(.primary)
-                        
+
                         Circle()
                             .fill(Color.green)
                             .frame(width: 6, height: 6)
                     }
-                    
-                    Text(manager.hasCustomCertificate ? (manager.certInfo.teamName ?? "独立分发证书") : (manager.isLoggedInApple && !manager.config.appleID.isEmpty ? manager.config.appleID : "支持任意个人账号 · 7天自动续签"))
+
+                    Text(manager.hasCustomCertificate ? (manager.certInfo.teamName ?? "独立分发证书") : (manager.isLoggedInApple && !manager.config.appleID.isEmpty ? manager.config.appleID : "支持任意个人账号 · 7 天自动续签"))
                         .font(.system(size: 11.5))
                         .foregroundColor(.secondary)
                         .lineLimit(1)
-                    
+
                     if !manager.hasCustomCertificate && manager.isLoggedInApple && !manager.config.appleID.isEmpty {
                         let health = SigningBackendRegistry.shared.current.backendSessionHealth(appleID: manager.config.appleID)
                         HStack(spacing: 4) {
@@ -217,10 +678,9 @@ struct AutoSignSettingsSheetView: View {
                         }
                     }
                 }
-                
+
                 Spacer()
-                
-                // 剩余天数大胶囊
+
                 VStack(alignment: .trailing, spacing: 2) {
                     HStack(spacing: 4) {
                         Image(systemName: "clock.arrow.circlepath")
@@ -233,17 +693,16 @@ struct AutoSignSettingsSheetView: View {
                     .padding(.vertical, 5)
                     .background((manager.certInfo.daysRemaining > 3 ? Color.green : Color.orange).opacity(0.12))
                     .clipShape(Capsule())
-                    
+
                     Text("证书有效期")
                         .font(.system(size: 10))
                         .foregroundColor(.secondary)
                 }
             }
-            
-            // 签名 Team 行（仅 Apple ID 模式且已登录时显示；自定义证书模式不走 Team 选择）
+
             if !manager.hasCustomCertificate && manager.isLoggedInApple && !manager.config.appleID.isEmpty {
                 Divider()
-                
+
                 Button {
                     loadTeamChoicesForSettings()
                 } label: {
@@ -251,7 +710,7 @@ struct AutoSignSettingsSheetView: View {
                         Image(systemName: "person.2.circle.fill")
                             .font(.system(size: 16))
                             .foregroundColor(.blue)
-                        
+
                         VStack(alignment: .leading, spacing: 2) {
                             Text("签名 Team")
                                 .font(.system(size: 13, weight: .semibold))
@@ -274,9 +733,9 @@ struct AutoSignSettingsSheetView: View {
                                     .lineLimit(1)
                             }
                         }
-                        
+
                         Spacer()
-                        
+
                         if isLoadingTeamChoices {
                             ProgressView()
                                 .controlSize(.small)
@@ -293,7 +752,7 @@ struct AutoSignSettingsSheetView: View {
                 }
                 .buttonStyle(PlainButtonStyle())
                 .disabled(isLoadingTeamChoices)
-                
+
                 if let teamError = teamFetchErrorMessage {
                     Text(teamError)
                         .font(.system(size: 11))
@@ -301,24 +760,19 @@ struct AutoSignSettingsSheetView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
-            
-            // 底排指标胶囊列 (仅在 Apple ID 登录时显示配额与快捷操作)
+
             if manager.isLoggedInApple && !manager.config.appleID.isEmpty {
                 Divider()
-                
+
                 HStack(spacing: 8) {
-                    // 周配额胶囊
-                    Button {
-                        presentationMode.wrappedValue.dismiss()
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                            activeSheet = .registeredAppIDs
-                        }
+                    NavigationLink {
+                        RegisteredAppIDsDetailView()
                     } label: {
                         HStack(spacing: 5) {
                             Image(systemName: "number.square.fill")
                                 .font(.system(size: 12))
                                 .foregroundColor(.purple)
-                            Text("周配额: \(manager.registeredAppIDs.count)/10 个")
+                            Text("周配额: \(manager.registeredAppIDs.count)/10")
                                 .font(.system(size: 11.5, weight: .medium))
                                 .foregroundColor(.primary)
                             Image(systemName: "chevron.right")
@@ -330,13 +784,10 @@ struct AutoSignSettingsSheetView: View {
                         .background(Color(UIColor.tertiarySystemGroupedBackground))
                         .clipShape(Capsule())
                     }
-                    
-                    // 云端证书清单
+                    .buttonStyle(PlainButtonStyle())
+
                     Button {
-                        presentationMode.wrappedValue.dismiss()
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                            activeSheet = .cloudCertificates
-                        }
+                        openSubSheet(.cloudCertificates)
                     } label: {
                         HStack(spacing: 4) {
                             Image(systemName: "signature")
@@ -351,10 +802,10 @@ struct AutoSignSettingsSheetView: View {
                         .background(Color(UIColor.tertiarySystemGroupedBackground))
                         .clipShape(Capsule())
                     }
-                    
+                    .buttonStyle(PlainButtonStyle())
+
                     Spacer()
-                    
-                    // 退出 Apple ID
+
                     Button(role: .destructive) {
                         showingLogoutConfirm = true
                     } label: {
@@ -366,445 +817,13 @@ struct AutoSignSettingsSheetView: View {
                             .background(Color.red.opacity(0.1))
                             .clipShape(Capsule())
                     }
-                }
-            }
-        }
-        .padding(14)
-        .background(Color(UIColor.secondarySystemGroupedBackground))
-        .cornerRadius(16)
-        .overlay(
-            RoundedRectangle(cornerRadius: 16)
-                .stroke(Color.primary.opacity(0.05), lineWidth: 0.5)
-        )
-    }
-    
-    // MARK: - 2. 新手配置向导 + 核心双卡网格 (精简减负版)
-    
-    @ViewBuilder
-    private var quickActionGrid: some View {
-        VStack(spacing: 12) {
-            // 新手配置向导引导条
-            Button {
-                presentationMode.wrappedValue.dismiss()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                    activeSheet = .setupWizard
-                }
-            } label: {
-                HStack(spacing: 12) {
-                    ZStack {
-                        LinearGradient(colors: [Color.blue, Color.purple], startPoint: .topLeading, endPoint: .bottomTrailing)
-                            .frame(width: 36, height: 36)
-                            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-                        Image(systemName: "wand.and.stars")
-                            .font(.system(size: 17, weight: .bold))
-                            .foregroundColor(.white)
-                    }
-                    
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 6) {
-                            Text("新手配置向导")
-                                .font(.system(size: 14, weight: .bold))
-                                .foregroundColor(.primary)
-                            Text("新手必看")
-                                .font(.system(size: 9.5, weight: .bold))
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1.5)
-                                .background(Color.purple.opacity(0.15))
-                                .foregroundColor(.purple)
-                                .clipShape(Capsule())
-                        }
-                        Text("Apple ID 与配对 4 步快速上手")
-                            .font(.system(size: 11.5))
-                            .foregroundColor(.secondary)
-                    }
-                    
-                    Spacer()
-                    
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(.secondary.opacity(0.6))
-                }
-                .padding(12)
-                .background(Color(UIColor.secondarySystemGroupedBackground))
-                .cornerRadius(12)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12)
-                        .stroke(Color.purple.opacity(0.25), lineWidth: 0.8)
-                )
-            }
-            .buttonStyle(PlainButtonStyle())
-            
-            // 核心双卡：左卡「账号或 Anisette 服务器」 + 右卡「设备配对凭证」
-            LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
-                // 卡片 1: 已登录 Apple ID 时直接作为 Anisette 服务器快捷入口（顶部仪表盘已有周配额入口，避免重复）
-                if manager.hasCustomCertificate {
-                    gridCard(
-                        icon: "key.fill",
-                        iconColor: .orange,
-                        title: "独立 P12 证书",
-                        subtitle: "已导入 Ad-Hoc 证书",
-                        badge: "管理",
-                        badgeColor: .orange
-                    ) {
-                        presentationMode.wrappedValue.dismiss()
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                            activeSheet = .importCustomCert
-                        }
-                    }
-                } else if manager.isLoggedInApple {
-                    gridCard(
-                        icon: "cpu.fill",
-                        iconColor: .blue,
-                        title: "Anisette 引擎",
-                        subtitle: "节点: \(URL(string: manager.config.anisetteServerURL)?.host ?? "未配置")",
-                        badge: "远程模式",
-                        badgeColor: .blue
-                    ) {
-                        presentationMode.wrappedValue.dismiss()
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                            activeSheet = .editAnisette
-                        }
-                    }
-                } else {
-                    gridCard(
-                        icon: "person.badge.key.fill",
-                        iconColor: .blue,
-                        title: "登录 Apple ID",
-                        subtitle: "7天免费续签·免JIT",
-                        badge: "推荐",
-                        badgeColor: .blue
-                    ) {
-                        presentationMode.wrappedValue.dismiss()
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                            activeSheet = .appleLogin
-                        }
-                    }
-                }
-                
-                // 卡片 2: 设备配对凭证 (统一打开设备配对与 UDID 管理面板，支持系统文件选择 + 免弹窗沙盒目录/剪贴板直读)
-                gridCard(
-                    icon: "link.circle.fill",
-                    iconColor: .teal,
-                    title: "设备配对凭证",
-                    subtitle: "直装与应用后台同步",
-                    badge: manager.pairingFile != nil ? "已配对" : "未配对",
-                    badgeColor: manager.pairingFile != nil ? .teal : .orange
-                ) {
-                    presentationMode.wrappedValue.dismiss()
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                        activeSheet = .editUDID
-                    }
-                }
-            }
-        }
-    }
-    
-    @ViewBuilder
-    private func gridCard(
-        icon: String,
-        iconColor: Color,
-        title: String,
-        subtitle: String,
-        badge: String,
-        badgeColor: Color,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(iconColor.opacity(0.14))
-                            .frame(width: 32, height: 32)
-                        Image(systemName: icon)
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundColor(iconColor)
-                    }
-                    
-                    Spacer()
-                    
-                    Text(badge)
-                        .font(.system(size: 9.5, weight: .bold))
-                        .foregroundColor(badgeColor)
-                        .padding(.horizontal, 5.5)
-                        .padding(.vertical, 2)
-                        .background(badgeColor.opacity(0.12))
-                        .clipShape(Capsule())
-                }
-                
-                VStack(alignment: .leading, spacing: 2.5) {
-                    Text(title)
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundColor(.primary)
-                        .lineLimit(1)
-                    
-                    Text(subtitle)
-                        .font(.system(size: 10.5))
-                        .foregroundColor(.secondary)
-                        .lineLimit(1)
-                }
-            }
-            .padding(12)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color(UIColor.secondarySystemGroupedBackground))
-            .cornerRadius(14)
-            .overlay(
-                RoundedRectangle(cornerRadius: 14)
-                    .stroke(Color.primary.opacity(0.05), lineWidth: 0.5)
-            )
-        }
-        .buttonStyle(PlainButtonStyle())
-    }
-    
-    // MARK: - 3. 常用功能与自动化
-    
-    @ViewBuilder
-    private var commonToolsCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("常用功能")
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundColor(.secondary)
-                .padding(.leading, 4)
-            
-            VStack(spacing: 0) {
-                // 导入外部 P12 证书入口 (若未导入)
-                if !manager.hasCustomCertificate {
-                    Button {
-                        presentationMode.wrappedValue.dismiss()
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                            activeSheet = .importCustomCert
-                        }
-                    } label: {
-                        settingsRow(
-                            icon: "doc.badge.plus",
-                            iconColor: .teal,
-                            title: "导入独立 P12 证书",
-                            subtitle: "导入第三方个人/企业一年有效证书"
-                        ) {
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundColor(.secondary)
-                        }
-                    }
-                    
-                    Divider().padding(.leading, 52)
-                } else {
-                    // 若已导入 P12，提供移除当前证书选项
-                    Button(role: .destructive) {
-                        showingRemoveP12Confirm = true
-                    } label: {
-                        settingsRow(
-                            icon: "trash.fill",
-                            iconColor: .red,
-                            title: "移除当前 P12 证书",
-                            subtitle: "恢复为 Apple ID 免费自签模式"
-                        ) {
-                            Text("移除")
-                                .font(.system(size: 12.5, weight: .medium))
-                                .foregroundColor(.red)
-                        }
-                    }
-                    
-                    Divider().padding(.leading, 52)
-                }
-                
-                if !manager.isLoggedInApple || manager.hasCustomCertificate {
-                    // 未登录 Apple ID 或处于独立 P12 模式时，在常用列表中保留 Anisette 服务器入口
-                    Button {
-                        presentationMode.wrappedValue.dismiss()
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                            activeSheet = .editAnisette
-                        }
-                    } label: {
-                        settingsRow(
-                            icon: "cpu.fill",
-                            iconColor: .blue,
-                            title: "Anisette 服务器",
-                            subtitle: "节点: \(URL(string: manager.config.anisetteServerURL)?.host ?? "未配置")"
-                        ) {
-                            HStack(spacing: 6) {
-                                Text("远程")
-                                    .font(.system(size: 10.5, weight: .semibold))
-                                    .foregroundColor(.blue)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(Color.blue.opacity(0.12))
-                                    .cornerRadius(5)
-                                Image(systemName: "chevron.right")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundColor(.secondary)
-                            }
-                        }
-                    }
-                    
-                    Divider().padding(.leading, 52)
-                }
-                
-                // 服务链路体检
-                Button {
-                    presentationMode.wrappedValue.dismiss()
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                        activeSheet = .healthCheck
-                    }
-                } label: {
-                    settingsRow(
-                        icon: "heart.text.square.fill",
-                        iconColor: .green,
-                        title: "服务链路体检",
-                        subtitle: "自检证书健康度、本地网络与守护进程状态"
-                    ) {
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundColor(.secondary)
-                    }
-                }
-                
-                Divider().padding(.leading, 52)
-                
-                // Siri 自动续签指令
-                Button {
-                    presentationMode.wrappedValue.dismiss()
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                        activeSheet = .shortcutsHelp
-                    }
-                } label: {
-                    settingsRow(
-                        icon: "sparkles.rectangle.stack.fill",
-                        iconColor: .pink,
-                        title: "快捷指令自动续签",
-                        subtitle: "到期前每日后台静默续签，防过期掉签"
-                    ) {
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundColor(.secondary)
-                    }
-                }
-                
-                Divider().padding(.leading, 52)
-                
-                // AI 插件调试 (MCP 协议)
-                NavigationLink {
-                    GnoixMCPControlView()
-                } label: {
-                    settingsRow(
-                        icon: "cpu.fill",
-                        iconColor: .teal,
-                        title: "AI 插件调试 (MCP)",
-                        subtitle: GnoixMCPServer.shared.isRunning ? "监听中 · 允许 AI 编码助手远程排查沙盒" : "支持 Claude Desktop / Cursor 远程调试协议"
-                    ) {
-                        HStack(spacing: 6) {
-                            Text(GnoixMCPServer.shared.isRunning ? "监听中" : "未启动")
-                                .font(.system(size: 10.5, weight: .semibold))
-                                .foregroundColor(GnoixMCPServer.shared.isRunning ? .green : .secondary)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background((GnoixMCPServer.shared.isRunning ? Color.green : Color.secondary).opacity(0.12))
-                                .cornerRadius(5)
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundColor(.secondary)
-                        }
-                    }
-                }
-            }
-            .background(Color(UIColor.secondarySystemGroupedBackground))
-            .cornerRadius(14)
-            .overlay(
-                RoundedRectangle(cornerRadius: 14)
-                    .stroke(Color.primary.opacity(0.05), lineWidth: 0.5)
-            )
-        }
-    }
-    
-    // MARK: - 3.5 快捷指令安全密钥 (URL Scheme 续签鉴权)
-    
-    @ViewBuilder
-    private var shortcutsSecretCard: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            settingsRow(
-                icon: "key.fill",
-                iconColor: .orange,
-                title: "快捷指令安全密钥",
-                subtitle: "防止其他 App 通过 URL 未授权触发续签"
-            ) {
-                Text(manager.config.shortcutsSecretKey.isEmpty ? "未启用" : "已启用")
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundColor(manager.config.shortcutsSecretKey.isEmpty ? .secondary : .green)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background((manager.config.shortcutsSecretKey.isEmpty ? Color.secondary : Color.green).opacity(0.12))
-                    .cornerRadius(5)
-            }
-            
-            VStack(alignment: .leading, spacing: 8) {
-                if manager.config.shortcutsSecretKey.isEmpty {
-                    Text("未启用：任何 App 都可通过 gnoix://autosign/renew 触发续签。生成密钥后，URL 续签必须带上 secret 参数；系统快捷指令（AppIntent）不受影响。")
-                        .font(.system(size: 12))
-                        .foregroundColor(.secondary)
-                    
-                    Button {
-                        manager.config.shortcutsSecretKey = makeShortcutsSecret()
-                        manager.saveConfig()
-                    } label: {
-                        Text("生成随机密钥并启用")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundColor(.blue)
-                    }
                     .buttonStyle(PlainButtonStyle())
-                } else {
-                    Text(manager.config.shortcutsSecretKey)
-                        .font(.system(size: 12.5, design: .monospaced))
-                        .foregroundColor(.primary)
-                        .textSelection(.enabled)
-                    
-                    Text("已启用：通过 URL（gnoix://autosign/renew）触发续签时，链接必须带上 ?secret= 参数（续签指引页的备用链接会自动带上）；系统快捷指令（AppIntent）不受影响。请勿将密钥或带密钥的链接外传。")
-                        .font(.system(size: 12))
-                        .foregroundColor(.secondary)
-                    
-                    HStack(spacing: 16) {
-                        Button {
-                            UIPasteboard.general.string = manager.config.shortcutsSecretKey
-                        } label: {
-                            Text("复制密钥")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundColor(.blue)
-                        }
-                        .buttonStyle(PlainButtonStyle())
-                        
-                        Button {
-                            manager.config.shortcutsSecretKey = makeShortcutsSecret()
-                            manager.saveConfig()
-                        } label: {
-                            Text("重新生成")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundColor(.blue)
-                        }
-                        .buttonStyle(PlainButtonStyle())
-                        
-                        Button {
-                            manager.config.shortcutsSecretKey = ""
-                            manager.saveConfig()
-                        } label: {
-                            Text("停用")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundColor(.red)
-                        }
-                        .buttonStyle(PlainButtonStyle())
-                    }
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.bottom, 12)
         }
-        .background(Color(UIColor.secondarySystemGroupedBackground))
-        .cornerRadius(14)
-        .overlay(
-            RoundedRectangle(cornerRadius: 14)
-                .stroke(Color.primary.opacity(0.05), lineWidth: 0.5)
-        )
+        .padding(.vertical, 4)
     }
-    
-    /// 拉取 Team 列表供设置页改选（只取列表；选定后经 Manager 的 rememberTeamSelection 统一写入记忆）
+
     private func loadTeamChoicesForSettings() {
         guard !isLoadingTeamChoices else { return }
         isLoadingTeamChoices = true
@@ -826,194 +845,271 @@ struct AutoSignSettingsSheetView: View {
             }
         }
     }
-    
-    /// 生成 32 位随机十六进制密钥 (基于 UUID 随机源，无需额外依赖)
+}
+
+// MARK: - 二级子页 1：自动续签设置
+
+struct AutoSignRenewalSettingsView: View {
+    @ObservedObject private var manager = AutoSignManager.shared
+    let onOpenSubSheet: (ContainerSettingsSubSheet) -> Void
+
+    var body: some View {
+        List {
+            Section {
+                HStack {
+                    autoSignListRowLabel(
+                        icon: "calendar.badge.clock",
+                        iconColor: .blue,
+                        title: "自动续签触发阈值",
+                        subtitle: manager.config.renewThresholdDays == 0 ? "每次触发都无感刷新" : "剩余有效期 ≤ \(manager.config.renewThresholdDays) 天时续签"
+                    )
+                    Spacer()
+                    Picker("自动续签触发阈值", selection: Binding(
+                        get: { manager.config.renewThresholdDays },
+                        set: { newValue in
+                            manager.config.renewThresholdDays = newValue
+                            manager.saveConfig()
+                        }
+                    )) {
+                        Text("每次都续").tag(0)
+                        Text("剩余 ≤ 5 天").tag(5)
+                        Text("剩余 ≤ 3 天").tag(3)
+                        Text("剩余 ≤ 1 天").tag(1)
+                    }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                }
+
+                Button {
+                    onOpenSubSheet(.shortcutsHelp)
+                } label: {
+                    HStack {
+                        autoSignListRowLabel(
+                            icon: "sparkles.rectangle.stack.fill",
+                            iconColor: .pink,
+                            title: "快捷指令自动续签指引",
+                            subtitle: "配置系统自动化，后台定时无感防掉签"
+                        )
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(Color(UIColor.tertiaryLabel))
+                    }
+                }
+            } header: {
+                Text("续签触发策略")
+            }
+
+            Section {
+                HStack {
+                    autoSignListRowLabel(
+                        icon: "key.fill",
+                        iconColor: .orange,
+                        title: "URL 续签安全密钥",
+                        subtitle: "防止其他 App 通过 URL 未授权触发续签"
+                    )
+                    Spacer()
+                    autoSignCapsuleBadge(
+                        manager.config.shortcutsSecretKey.isEmpty ? "未启用" : "已启用",
+                        color: manager.config.shortcutsSecretKey.isEmpty ? .secondary : .green
+                    )
+                }
+
+                if manager.config.shortcutsSecretKey.isEmpty {
+                    Button {
+                        manager.config.shortcutsSecretKey = makeShortcutsSecret()
+                        manager.saveConfig()
+                    } label: {
+                        Label("生成随机密钥并启用", systemImage: "plus.circle.fill")
+                    }
+                } else {
+                    Text(manager.config.shortcutsSecretKey)
+                        .font(.system(size: 12.5, design: .monospaced))
+                        .foregroundColor(.primary)
+                        .textSelection(.enabled)
+
+                    Button {
+                        UIPasteboard.general.string = manager.config.shortcutsSecretKey
+                    } label: {
+                        Label("复制密钥", systemImage: "doc.on.doc")
+                    }
+
+                    Button {
+                        manager.config.shortcutsSecretKey = makeShortcutsSecret()
+                        manager.saveConfig()
+                    } label: {
+                        Label("重新生成密钥", systemImage: "arrow.clockwise")
+                    }
+
+                    Button(role: .destructive) {
+                        manager.config.shortcutsSecretKey = ""
+                        manager.saveConfig()
+                    } label: {
+                        Label("停用密钥", systemImage: "xmark.circle")
+                    }
+                }
+            } header: {
+                Text("URL Scheme 安全鉴权")
+            } footer: {
+                Text("启用后通过 URL（gnoix://autosign/renew）触发续签时必须携带 ?secret= 参数；系统快捷指令（AppIntent）不受影响。")
+            }
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle("自动续签设置")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
     private func makeShortcutsSecret() -> String {
         UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
     }
-    
-    // MARK: - 4. 高级选项 (默认折叠收口，减轻视觉负担)
-    
-    @ViewBuilder
-    private var advancedGeekCollapsibleSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Button {
-                withAnimation(.spring(response: 0.3, dampingFraction: 0.82)) {
-                    showAdvancedGeekOptions.toggle()
+}
+
+// MARK: - 二级子页 2：高级与开发者
+
+struct AutoSignAdvancedSettingsView: View {
+    @ObservedObject private var manager = AutoSignManager.shared
+    let onOpenSubSheet: (ContainerSettingsSubSheet) -> Void
+    let onSyncToContainer: () -> Void
+
+    var body: some View {
+        List {
+            Section {
+                Button {
+                    onOpenSubSheet(.editAnisette)
+                } label: {
+                    HStack {
+                        autoSignListRowLabel(
+                            icon: "cpu.fill",
+                            iconColor: manager.config.anisetteMode == .onDevice ? .green : .blue,
+                            title: "Anisette 引擎",
+                            subtitle: manager.config.anisetteSummarySubtitle
+                        )
+                        Spacer()
+                        autoSignCapsuleBadge(
+                            manager.config.anisetteMode.shortBadge,
+                            color: manager.config.anisetteMode == .onDevice ? .green : .blue
+                        )
+                    }
                 }
-            } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: "slider.horizontal.3")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundColor(.secondary)
-                    Text("高级选项")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundColor(.secondary)
-                    Spacer()
-                    Image(systemName: showAdvancedGeekOptions ? "chevron.up" : "chevron.down")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(.secondary)
+
+                Toggle(isOn: Binding(
+                    get: { manager.config.enableAppGroupsOnSign },
+                    set: { newValue in
+                        manager.config.enableAppGroupsOnSign = newValue
+                        manager.saveConfig()
+                    }
+                )) {
+                    autoSignListRowLabel(
+                        icon: "square.stack.3d.up.fill",
+                        iconColor: .green,
+                        title: "自签注入 App Group 权限",
+                        subtitle: "兼容 GestaltX / WQFiles 等需要应用组的应用"
+                    )
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 11)
-                .background(Color(UIColor.secondarySystemGroupedBackground))
-                .cornerRadius(12)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12)
-                        .stroke(Color.primary.opacity(0.05), lineWidth: 0.5)
-                )
-            }
-            .buttonStyle(PlainButtonStyle())
-            
-            if showAdvancedGeekOptions {
-                VStack(spacing: 0) {
-                    // 0. 默认自签注入 App Group 应用组开关
-                    HStack(spacing: 12) {
-                        ZStack {
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .fill(Color.green)
-                            Image(systemName: "square.stack.3d.up.fill")
-                                .font(.system(size: 13.5, weight: .semibold))
-                                .foregroundColor(.white)
-                        }
-                        .frame(width: 28, height: 28)
-                        
-                        Toggle(isOn: Binding(
-                            get: { manager.config.enableAppGroupsOnSign },
-                            set: { newValue in
-                                manager.config.enableAppGroupsOnSign = newValue
-                                manager.saveConfig()
-                            }
-                        )) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("自签注入 App Group 权限")
-                                    .font(.system(size: 14.5))
-                                    .foregroundColor(.primary)
-                                Text("兼容 GestaltX / WQFiles 等需要应用组的应用")
-                                    .font(.system(size: 11))
-                                    .foregroundColor(.secondary)
-                                    .lineLimit(1)
-                            }
-                        }
-                        .tint(.blue)
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
-                    
-                    Divider().padding(.leading, 52)
-                    
-                    // 1. 导出容器 P12 证书
+                .tint(.blue)
+
+                if manager.hasCustomCertificate {
                     Button {
-                        presentationMode.wrappedValue.dismiss()
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                            activeSheet = .exportP12
-                        }
+                        onOpenSubSheet(.otaSettings)
                     } label: {
-                        settingsRow(
-                            icon: "arrow.up.doc.fill",
-                            iconColor: .purple,
-                            title: "导出容器 P12 证书",
-                            subtitle: "自定义密码安全导出 .p12 证书文件"
-                        ) {
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundColor(.secondary)
-                        }
-                    }
-                    
-                    Divider().padding(.leading, 52)
-                    
-                    // 3. 手动同步至容器免 JIT (含独立 LiveContainer 联动)
-                    Button {
-                        presentationMode.wrappedValue.dismiss()
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                            manager.syncCertificateToLiveContainer()
-                        }
-                    } label: {
-                        settingsRow(
-                            icon: "shippingbox.fill",
-                            iconColor: .indigo,
-                            title: "同步证书至容器",
-                            subtitle: "注入内置容器或外部 LiveContainer"
-                        ) {
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundColor(.secondary)
-                        }
-                    }
-                    
-                    // 4. 无线直装设置 (Ad-Hoc OTA)
-                    if manager.hasCustomCertificate {
-                        Divider().padding(.leading, 52)
-                        
-                        Button {
-                            presentationMode.wrappedValue.dismiss()
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                                activeSheet = .otaSettings
-                            }
-                        } label: {
-                            settingsRow(
+                        HStack {
+                            autoSignListRowLabel(
                                 icon: "antenna.radiowaves.left.and.right",
                                 iconColor: .cyan,
                                 title: "无线直装设置 (Ad-Hoc OTA)",
                                 subtitle: "配置局域网直装清单与公信分发通道"
-                            ) {
-                                Image(systemName: "chevron.right")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundColor(.secondary)
-                            }
+                            )
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(Color(UIColor.tertiaryLabel))
                         }
                     }
                 }
-                .background(Color(UIColor.secondarySystemGroupedBackground))
-                .cornerRadius(14)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 14)
-                        .stroke(Color.primary.opacity(0.05), lineWidth: 0.5)
-                )
-                .transition(.opacity.combined(with: .move(edge: .top)))
+            } header: {
+                Text("签名引擎与权限")
             }
-        }
-    }
-    
-    // MARK: - 辅助组件：系统级高质感设置行
-    
-    @ViewBuilder
-    private func settingsRow<Trailing: View>(
-        icon: String,
-        iconColor: Color,
-        title: String,
-        subtitle: String? = nil,
-        @ViewBuilder trailing: () -> Trailing
-    ) -> some View {
-        HStack(spacing: 12) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(iconColor)
-                Image(systemName: icon)
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundColor(.white)
-            }
-            .frame(width: 28, height: 28)
-            
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(.system(size: 14.5))
-                    .foregroundColor(.primary)
-                if let sub = subtitle, !sub.isEmpty {
-                    Text(sub)
-                        .font(.system(size: 11))
-                        .foregroundColor(.secondary)
-                        .lineLimit(1)
+
+            Section {
+                Button {
+                    onOpenSubSheet(.exportP12)
+                } label: {
+                    HStack {
+                        autoSignListRowLabel(
+                            icon: "arrow.up.doc.fill",
+                            iconColor: .purple,
+                            title: "导出容器 P12 证书",
+                            subtitle: "自定义密码安全导出 .p12 证书文件"
+                        )
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(Color(UIColor.tertiaryLabel))
+                    }
                 }
+
+                Button {
+                    onSyncToContainer()
+                } label: {
+                    HStack {
+                        autoSignListRowLabel(
+                            icon: "shippingbox.fill",
+                            iconColor: .indigo,
+                            title: "同步证书至容器",
+                            subtitle: "注入内置容器或外部 LiveContainer"
+                        )
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(Color(UIColor.tertiaryLabel))
+                    }
+                }
+            } header: {
+                Text("证书工具")
             }
-            
-            Spacer()
-            
-            trailing()
+
+            Section {
+                Button {
+                    onOpenSubSheet(.mcpControl)
+                } label: {
+                    HStack {
+                        autoSignListRowLabel(
+                            icon: "terminal.fill",
+                            iconColor: .teal,
+                            title: "AI 插件调试 (MCP)",
+                            subtitle: GnoixMCPServer.shared.isRunning ? "监听中 · 允许 AI 编码助手远程排查" : "支持 Claude Desktop / Cursor 远程调试"
+                        )
+                        Spacer()
+                        autoSignCapsuleBadge(
+                            GnoixMCPServer.shared.isRunning ? "监听中" : "未启动",
+                            color: GnoixMCPServer.shared.isRunning ? .green : .secondary
+                        )
+                    }
+                }
+
+                Button {
+                    onOpenSubSheet(.setupWizard)
+                } label: {
+                    HStack {
+                        autoSignListRowLabel(
+                            icon: "wand.and.stars",
+                            iconColor: .purple,
+                            title: "重新打开新手配置向导",
+                            subtitle: "查看 Apple ID 与设备配对 4 步指引"
+                        )
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(Color(UIColor.tertiaryLabel))
+                    }
+                }
+            } header: {
+                Text("开发者与引导")
+            }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
+        .listStyle(.insetGrouped)
+        .navigationTitle("高级与开发者")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 
@@ -1339,7 +1435,7 @@ struct AppleLoginSheetView: View {
                 showingAnisetteConfigModal = true
             } label: {
                 HStack(spacing: 12) {
-                    Image(systemName: "macmini.fill")
+                    Image(systemName: manager.config.anisetteMode == .remoteOnly ? "macmini.fill" : (manager.config.anisetteMode == .onDevice ? "iphone.gen3" : "bolt.shield.fill"))
                         .font(.system(size: 22))
                         .foregroundColor(.accentColor)
                     
@@ -1357,7 +1453,7 @@ struct AppleLoginSheetView: View {
                                 .cornerRadius(4)
                         }
                         
-                        Text(manager.config.anisetteServerURL.isEmpty ? "尚未配置 Anisette 服务器" : "穿透节点: \(URL(string: manager.config.anisetteServerURL)?.host ?? manager.config.anisetteServerURL)")
+                        Text(manager.config.anisetteSummarySubtitle)
                             .font(.system(size: 11.5))
                             .foregroundColor(.secondary)
                             .lineLimit(1)

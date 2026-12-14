@@ -87,8 +87,8 @@ public struct DownloadTaskItem: Identifiable, Equatable {
     }
 }
 
-// MARK: - 下载任务底层上下文 (支持基于 HTTP Range 的跨源断点续传)
-final class MarketDownloadTaskContext {
+// MARK: - 下载任务底层上下文 (支持 iOS 原生后台 URLSessionDownloadTask 与系统级断点续传)
+final class MarketDownloadTaskContext: @unchecked Sendable {
     let appId: Int
     var app: IPAMarketApp
     let dest: MarketInstallDestination
@@ -97,8 +97,8 @@ final class MarketDownloadTaskContext {
     var downloadedBytes: Int64 = 0
     var totalExpectedBytes: Int64 = 0
     
-    var fileHandle: FileHandle? = nil
-    var dataTask: URLSessionDataTask? = nil
+    var downloadTask: URLSessionDownloadTask? = nil
+    var resumeData: Data? = nil
     
     var isSwitchingNode: Bool = false
     var isPaused: Bool = false
@@ -109,7 +109,7 @@ final class MarketDownloadTaskContext {
     var speedCalcTime: TimeInterval = CACurrentMediaTime()
     var currentSpeedText: String = ""
     
-    let fileLock = NSLock()
+    let stateLock = NSLock()
     
     init(app: IPAMarketApp, dest: MarketInstallDestination, currentURL: URL) {
         self.appId = app.id
@@ -118,16 +118,17 @@ final class MarketDownloadTaskContext {
         self.currentURL = currentURL
         self.totalExpectedBytes = Int64(app.size)
     }
-    
-    func closeFileHandle() {
-        fileLock.lock()
-        defer { fileLock.unlock() }
-        if let handle = fileHandle {
-            try? handle.synchronize()
-            try? handle.close()
-            fileHandle = nil
-        }
-    }
+}
+
+/// 持久化后台下载任务元数据（用于 App 被系统挂起/杀掉后由后台 URLSession 唤醒时恢复安装上下文）
+struct PersistedMarketDownloadMeta: Codable {
+    let app: IPAMarketApp
+    let dest: MarketInstallDestination
+    let currentURLString: String
+    let targetBundleIDOverride: String?
+    let downloadedBytes: Int64
+    let totalExpectedBytes: Int64
+    let isPaused: Bool
 }
 
 // MARK: - 跨线程/非隔离任务注册表与文件管理器
@@ -161,23 +162,69 @@ final class MarketDownloadRegistry: @unchecked Sendable {
     }
     
     static func tempDirectoryURL() -> URL {
-        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("MarketDownloads", isDirectory: true)
-        try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
-        return tempDir
+        // 使用 Application Support/MarketDownloads 持久化断点与元数据，避免系统清理 /tmp 导致长耗时后台下载中断
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let dir = appSupport.appendingPathComponent("MarketDownloads", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
     }
     
     static func downloadingFileURL(for appId: Int) -> URL {
         return tempDirectoryURL().appendingPathComponent("MarketApp_\(appId).downloading")
     }
     
+    static func resumeDataURL(for appId: Int) -> URL {
+        return tempDirectoryURL().appendingPathComponent("MarketApp_\(appId).resumedata")
+    }
+    
     static func finalIPAURL(for appId: Int) -> URL {
         return tempDirectoryURL().appendingPathComponent("MarketApp_\(appId).ipa")
+    }
+    
+    static func metadataFileURL() -> URL {
+        return tempDirectoryURL().appendingPathComponent("MarketDownloadsMetadata.json")
+    }
+    
+    static func saveResumeData(_ data: Data?, for appId: Int) {
+        let url = resumeDataURL(for: appId)
+        if let data = data, !data.isEmpty {
+            try? data.write(to: url, options: .atomic)
+        } else {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+    
+    static func loadResumeData(for appId: Int) -> Data? {
+        let url = resumeDataURL(for: appId)
+        return try? Data(contentsOf: url)
+    }
+    
+    static func persistMetadata(_ metas: [Int: PersistedMarketDownloadMeta]) {
+        let url = metadataFileURL()
+        if metas.isEmpty {
+            try? FileManager.default.removeItem(at: url)
+            return
+        }
+        if let data = try? JSONEncoder().encode(metas) {
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+    
+    static func loadMetadata() -> [Int: PersistedMarketDownloadMeta] {
+        let url = metadataFileURL()
+        guard let data = try? Data(contentsOf: url),
+              let metas = try? JSONDecoder().decode([Int: PersistedMarketDownloadMeta].self, from: data) else {
+            return [:]
+        }
+        return metas
     }
 }
 
 @MainActor
 public final class IPAMarketDownloadManager: NSObject, ObservableObject {
     public static let shared = IPAMarketDownloadManager()
+    public nonisolated static let backgroundSessionIdentifier = "cn.oily.gnoix.ipa-market.background-download"
     
     @Published public var downloadStates: [Int: MarketDownloadStatus] = [:]
     @Published public var alertMessage: String? = nil
@@ -194,17 +241,155 @@ public final class IPAMarketDownloadManager: NSObject, ObservableObject {
     private var activeDownloadsMetadata: [Int: (app: IPAMarketApp, dest: MarketInstallDestination, lastBytes: Int64, lastTime: TimeInterval)] = [:]
     private var taskProgressMap: [Int: Double] = [:]
     private var installingTaskIds: Set<Int> = []
+    private var activeInstallBackgroundTasks: [Int: UIBackgroundTaskIdentifier] = [:]
+    private var backgroundCompletionHandler: (() -> Void)? = nil
     private var session: URLSession!
     
     override private init() {
         super.init()
-        let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 30
-        config.timeoutIntervalForResource = 3600 // 支持大体积 IPA 长时间流式断点续传
+        let savedMetas = preloadPersistedContexts()
+        let config = URLSessionConfiguration.background(withIdentifier: Self.backgroundSessionIdentifier)
+        config.isDiscretionary = false
+        config.sessionSendsLaunchEvents = true
+        config.timeoutIntervalForRequest = 60
+        config.timeoutIntervalForResource = 7200 // 支持大体积 IPA 在系统后台持续传输
         config.waitsForConnectivity = true
         config.httpMaximumConnectionsPerHost = 6
         config.allowsCellularAccess = true
         self.session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
+        restoreBackgroundTasksOnLaunch(savedMetas: savedMetas)
+    }
+    
+    /// AppDelegate 收到系统后台 URLSession 事件唤醒时注入 completionHandler
+    public func handleBackgroundSessionEvents(completionHandler: @escaping () -> Void) {
+        self.backgroundCompletionHandler = completionHandler
+    }
+    
+    /// 将当前活跃/暂停的任务元数据落盘，防止后台切换或挂起重建丢失目标安装方式与 Bundle ID
+    private func persistAllTaskMetadata() {
+        var metas: [Int: PersistedMarketDownloadMeta] = [:]
+        for (appId, info) in activeDownloadsMetadata {
+            let ctx = getContext(for: appId)
+            let isPaused = downloadStates[appId]?.isPaused ?? (ctx?.isPaused ?? false)
+            let downloadedBytes = ctx?.downloadedBytes ?? info.lastBytes
+            let totalExpected = ctx?.totalExpectedBytes ?? Int64(info.app.size)
+            let urlString = ctx?.currentURL.absoluteString ?? info.app.directDownloadURL.absoluteString
+            metas[appId] = PersistedMarketDownloadMeta(
+                app: info.app,
+                dest: info.dest,
+                currentURLString: urlString,
+                targetBundleIDOverride: targetBundleIDOverrides[appId],
+                downloadedBytes: downloadedBytes,
+                totalExpectedBytes: totalExpected,
+                isPaused: isPaused
+            )
+        }
+        MarketDownloadRegistry.persistMetadata(metas)
+    }
+    
+    /// 在创建后台 URLSession 之前同步预加载持久化上下文，避免后台唤醒后立即触发的代理回调丢失上下文
+    private func preloadPersistedContexts() -> [Int: PersistedMarketDownloadMeta] {
+        let savedMetas = MarketDownloadRegistry.loadMetadata()
+        guard !savedMetas.isEmpty else { return [:] }
+        
+        for (appId, meta) in savedMetas {
+            guard let url = URL(string: meta.currentURLString) else { continue }
+            let ctx = MarketDownloadTaskContext(app: meta.app, dest: meta.dest, currentURL: url)
+            ctx.downloadedBytes = meta.downloadedBytes
+            ctx.totalExpectedBytes = max(meta.totalExpectedBytes, Int64(meta.app.size))
+            ctx.isPaused = meta.isPaused
+            ctx.resumeData = MarketDownloadRegistry.loadResumeData(for: appId)
+            setContext(ctx, for: appId)
+            
+            if let override = meta.targetBundleIDOverride, !override.isEmpty {
+                targetBundleIDOverrides[appId] = override
+            }
+            activeDownloadsMetadata[appId] = (meta.app, meta.dest, meta.downloadedBytes, CACurrentMediaTime())
+        }
+        return savedMetas
+    }
+    
+    /// 启动或后台唤醒时重新绑定系统后台 session 中仍在执行的下载任务及已暂停的断点任务
+    private func restoreBackgroundTasksOnLaunch(savedMetas: [Int: PersistedMarketDownloadMeta]) {
+        guard !savedMetas.isEmpty else { return }
+        
+        session.getAllTasks { [weak self] tasks in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                var activeTaskByAppId: [Int: URLSessionDownloadTask] = [:]
+                for case let downloadTask as URLSessionDownloadTask in tasks {
+                    if let idStr = downloadTask.taskDescription, let appId = Int(idStr) {
+                        activeTaskByAppId[appId] = downloadTask
+                    }
+                }
+                
+                var changed = false
+                for (appId, meta) in savedMetas {
+                    // 若后台事件已在 getAllTasks 返回前完成下载并进入安装/终态，则不覆盖当前状态
+                    if self.installingTaskIds.contains(appId) { continue }
+                    if let currentState = self.downloadStates[appId] {
+                        switch currentState {
+                        case .installing, .installed, .failed:
+                            continue
+                        default:
+                            break
+                        }
+                    }
+                    
+                    guard let ctx = self.getContext(for: appId) else { continue }
+                    
+                    if let runningTask = activeTaskByAppId[appId], runningTask.state != .canceling {
+                        ctx.stateLock.lock()
+                        ctx.downloadTask = runningTask
+                        let received = max(runningTask.countOfBytesReceived, meta.downloadedBytes)
+                        let expected = runningTask.countOfBytesExpectedToReceive > 0
+                            ? runningTask.countOfBytesExpectedToReceive
+                            : ctx.totalExpectedBytes
+                        ctx.downloadedBytes = received
+                        ctx.totalExpectedBytes = expected
+                        ctx.isPaused = false
+                        ctx.stateLock.unlock()
+                        
+                        let prog = expected > 0 ? min(max(Double(received) / Double(expected), 0.02), 0.99) : 0.02
+                        let downloadedMB = String(format: "%.1f MB", Double(received) / 1048576.0)
+                        let totalMB = expected > 0 ? String(format: "%.1f MB", Double(expected) / 1048576.0) : meta.app.formattedSize
+                        
+                        self.activeDownloadsMetadata[appId] = (meta.app, meta.dest, received, CACurrentMediaTime())
+                        self.taskProgressMap[appId] = prog
+                        self.downloadStates[appId] = .downloading(progress: prog, speed: "", downloaded: downloadedMB, total: totalMB)
+                        changed = true
+                        NSLog("[IPAMarketDownload] 🔄 已接管系统后台下载任务《%@》(%lld/%lld 字节)", meta.app.title, received, expected)
+                    } else if meta.isPaused || MarketDownloadRegistry.loadResumeData(for: appId) != nil {
+                        let resumeData = MarketDownloadRegistry.loadResumeData(for: appId)
+                        ctx.stateLock.lock()
+                        ctx.isPaused = true
+                        ctx.resumeData = resumeData
+                        let expected = ctx.totalExpectedBytes
+                        ctx.stateLock.unlock()
+                        
+                        let prog = expected > 0 ? min(max(Double(meta.downloadedBytes) / Double(expected), 0.0), 0.99) : 0.0
+                        let downloadedMB = String(format: "%.1f MB", Double(meta.downloadedBytes) / 1048576.0)
+                        let totalMB = expected > 0 ? String(format: "%.1f MB", Double(expected) / 1048576.0) : meta.app.formattedSize
+                        
+                        self.activeDownloadsMetadata[appId] = (meta.app, meta.dest, meta.downloadedBytes, CACurrentMediaTime())
+                        self.downloadStates[appId] = .paused(progress: prog, downloaded: downloadedMB, total: totalMB)
+                        changed = true
+                    } else if !FileManager.default.fileExists(atPath: MarketDownloadRegistry.finalIPAURL(for: appId).path) {
+                        // 既无系统运行中任务、也无暂停断点与已落盘 IPA，清理过期元数据防止看板残留
+                        self.setContext(nil, for: appId)
+                        self.activeDownloadsMetadata.removeValue(forKey: appId)
+                        self.targetBundleIDOverrides.removeValue(forKey: appId)
+                        self.taskProgressMap.removeValue(forKey: appId)
+                        changed = true
+                    }
+                }
+                
+                if changed {
+                    self.refreshGlobalBanner()
+                    self.persistAllTaskMetadata()
+                }
+            }
+        }
     }
     
     nonisolated private func getContext(for appId: Int) -> MarketDownloadTaskContext? {
@@ -241,8 +426,7 @@ public final class IPAMarketDownloadManager: NSObject, ObservableObject {
         gen.impactOccurred()
         
         // 初始 UI 状态
-        let partialFile = MarketDownloadRegistry.downloadingFileURL(for: app.id)
-        let existingBytes = (try? FileManager.default.attributesOfItem(atPath: partialFile.path)[.size] as? Int64) ?? 0
+        let existingBytes: Int64 = getContext(for: app.id)?.downloadedBytes ?? 0
         let totalExpected = Int64(app.size)
         let initialProg: Double
         if totalExpected > 0 && existingBytes > 0 {
@@ -302,32 +486,42 @@ public final class IPAMarketDownloadManager: NSObject, ObservableObject {
         }
     }
     
-    /// 核心发起器：基于 Range 自动断点续传
+    /// 核心发起器：通过系统后台 URLSessionDownloadTask 发起或从 resumeData 断点恢复下载
     private func startOrResumeTask(for context: MarketDownloadTaskContext) {
-        let partialFile = MarketDownloadRegistry.downloadingFileURL(for: context.appId)
-        let existingBytes = (try? FileManager.default.attributesOfItem(atPath: partialFile.path)[.size] as? Int64) ?? 0
-        context.downloadedBytes = existingBytes
+        let existingResumeData = context.resumeData ?? MarketDownloadRegistry.loadResumeData(for: context.appId)
         
-        var request = URLRequest(url: context.currentURL)
-        request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) GnoixStore/1.0", forHTTPHeaderField: "User-Agent")
-        
-        // 关键断点续传头：如果本地已有部分数据，按字节范围请求
-        if existingBytes > 0 {
-            request.setValue("bytes=\(existingBytes)-", forHTTPHeaderField: "Range")
-            NSLog("[IPAMarketDownload] ⚡️ 准备断点续传《%@》，已就绪 %lld 字节，发送 Range: bytes=%lld-", context.app.title, existingBytes, existingBytes)
-        } else {
-            NSLog("[IPAMarketDownload] 🚀 开始极速下载《%@》(源: %@, URL: %@)...", context.app.title, context.app.sourceName, context.currentURL.absoluteString)
-        }
-        
+        context.stateLock.lock()
         context.isSwitchingNode = false
         context.isPaused = false
         context.isCancelled = false
-        context.speedCalcBytes = existingBytes
+        context.resumeData = nil
+        context.speedCalcBytes = context.downloadedBytes
         context.speedCalcTime = CACurrentMediaTime()
+        let appTitle = context.app.title
+        let sourceName = context.app.sourceName
+        let currentURL = context.currentURL
+        let downloadedBytes = context.downloadedBytes
+        context.stateLock.unlock()
         
-        let task = session.dataTask(with: request)
+        MarketDownloadRegistry.saveResumeData(nil, for: context.appId)
+        
+        let task: URLSessionDownloadTask
+        if let resumeData = existingResumeData, !resumeData.isEmpty {
+            task = session.downloadTask(withResumeData: resumeData)
+            NSLog("[IPAMarketDownload] ⚡️ 后台会话断点续传《%@》，已就绪 %lld 字节 (resumeData: %d B)", appTitle, downloadedBytes, resumeData.count)
+        } else {
+            var request = URLRequest(url: currentURL)
+            request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) GnoixStore/1.0", forHTTPHeaderField: "User-Agent")
+            task = session.downloadTask(with: request)
+            NSLog("[IPAMarketDownload] 🚀 启动后台下载《%@》(源: %@, URL: %@)...", appTitle, sourceName, currentURL.absoluteString)
+        }
+        
         task.taskDescription = "\(context.appId)"
-        context.dataTask = task
+        context.stateLock.lock()
+        context.downloadTask = task
+        context.stateLock.unlock()
+        
+        persistAllTaskMetadata()
         task.resume()
     }
     
@@ -341,26 +535,47 @@ public final class IPAMarketDownloadManager: NSObject, ObservableObject {
         }
     }
     
-    /// 暂停下载 (安全刷盘并保留已下载分块，实现毫秒级断点续传)
+    /// 暂停下载 (通过 cancel(byProducingResumeData:) 生成系统级断点数据并落盘)
     public func pauseDownload(appId: Int) {
         guard let context = getContext(for: appId) else { return }
         let gen = UIImpactFeedbackGenerator(style: .light)
         gen.prepare()
         gen.impactOccurred()
         
+        context.stateLock.lock()
         context.isPaused = true
-        context.dataTask?.cancel()
-        context.dataTask = nil
-        context.closeFileHandle()
+        let currentTask = context.downloadTask
+        context.downloadTask = nil
+        let downloadedBytes = context.downloadedBytes
+        let totalBytes = context.totalExpectedBytes > 0 ? context.totalExpectedBytes : Int64(context.app.size)
+        let appTitle = context.app.title
+        let formattedSize = context.app.formattedSize
+        context.stateLock.unlock()
+        
+        currentTask?.cancel(byProducingResumeData: { [weak self] data in
+            guard let data = data, !data.isEmpty else { return }
+            context.stateLock.lock()
+            let shouldSave = !context.isCancelled && context.isPaused
+            if shouldSave {
+                context.resumeData = data
+            }
+            context.stateLock.unlock()
+            if shouldSave {
+                MarketDownloadRegistry.saveResumeData(data, for: appId)
+                Task { @MainActor [weak self] in
+                    self?.persistAllTaskMetadata()
+                }
+            }
+        })
         
         let progress = downloadStates[appId]?.currentProgress ?? 0.0
-        let downloadedMB = String(format: "%.1f MB", Double(context.downloadedBytes) / 1048576.0)
-        let totalBytes = context.totalExpectedBytes > 0 ? context.totalExpectedBytes : Int64(context.app.size)
-        let totalMB = totalBytes > 0 ? String(format: "%.1f MB", Double(totalBytes) / 1048576.0) : context.app.formattedSize
+        let downloadedMB = String(format: "%.1f MB", Double(downloadedBytes) / 1048576.0)
+        let totalMB = totalBytes > 0 ? String(format: "%.1f MB", Double(totalBytes) / 1048576.0) : formattedSize
         downloadStates[appId] = .paused(progress: progress, downloaded: downloadedMB, total: totalMB)
         taskProgressMap.removeValue(forKey: appId)
         refreshGlobalBanner()
-        NSLog("[IPAMarketDownload] ⏸️ 已暂停《%@》(已安全保留断点 %lld 字节)", context.app.title, context.downloadedBytes)
+        persistAllTaskMetadata()
+        NSLog("[IPAMarketDownload] ⏸️ 已暂停《%@》(已保留断点 %lld 字节)", appTitle, downloadedBytes)
     }
     
     /// 恢复下载
@@ -375,18 +590,31 @@ public final class IPAMarketDownloadManager: NSObject, ObservableObject {
         gen.prepare()
         gen.impactOccurred()
         
-        let currentProgress = downloadStates[app.id]?.currentProgress ?? 0.0
-        let downloadedMB = String(format: "%.1f MB", Double(context.downloadedBytes) / 1048576.0)
+        context.stateLock.lock()
+        let downloadedBytes = context.downloadedBytes
         let totalBytes = context.totalExpectedBytes > 0 ? context.totalExpectedBytes : Int64(app.size)
+        let newURL = app.directDownloadURL
+        let urlChanged = context.currentURL != newURL
+        if urlChanged {
+            context.currentURL = newURL
+            context.resumeData = nil
+            context.downloadedBytes = 0
+        }
+        context.stateLock.unlock()
+        
+        if urlChanged {
+            MarketDownloadRegistry.saveResumeData(nil, for: app.id)
+        }
+        
+        let currentProgress = urlChanged ? 0.02 : (downloadStates[app.id]?.currentProgress ?? 0.0)
+        let downloadedMB = String(format: "%.1f MB", Double(urlChanged ? 0 : downloadedBytes) / 1048576.0)
         let totalMB = totalBytes > 0 ? String(format: "%.1f MB", Double(totalBytes) / 1048576.0) : app.formattedSize
         downloadStates[app.id] = .downloading(progress: currentProgress, speed: "", downloaded: downloadedMB, total: totalMB)
         taskProgressMap[app.id] = currentProgress
         refreshGlobalBanner()
         
-        // 使用当前节点直链发起断点续传
-        context.currentURL = app.directDownloadURL
         startOrResumeTask(for: context)
-        NSLog("[IPAMarketDownload] ▶️ 恢复断点续传《%@》(自 %@ 处继续)...", app.title, downloadedMB)
+        NSLog("[IPAMarketDownload] ▶️ 恢复后台断点续传《%@》(自 %@ 处继续)...", app.title, downloadedMB)
     }
     
     /// 取消下载并彻底重置
@@ -396,24 +624,28 @@ public final class IPAMarketDownloadManager: NSObject, ObservableObject {
         gen.impactOccurred()
         
         if let context = getContext(for: appId) {
+            context.stateLock.lock()
             context.isCancelled = true
-            context.dataTask?.cancel()
-            context.dataTask = nil
-            context.closeFileHandle()
+            let task = context.downloadTask
+            context.downloadTask = nil
+            context.resumeData = nil
+            context.stateLock.unlock()
+            task?.cancel()
         }
         
         setContext(nil, for: appId)
         activeDownloadsMetadata.removeValue(forKey: appId)
         taskProgressMap.removeValue(forKey: appId)
         installingTaskIds.remove(appId)
+        targetBundleIDOverrides.removeValue(forKey: appId)
         downloadStates[appId] = .idle
         refreshGlobalBanner()
+        persistAllTaskMetadata()
         
-        // 彻底删除本地临时下载文件与 IPA
-        let partialFile = MarketDownloadRegistry.downloadingFileURL(for: appId)
-        let savedIPA = MarketDownloadRegistry.finalIPAURL(for: appId)
-        try? FileManager.default.removeItem(at: partialFile)
-        try? FileManager.default.removeItem(at: savedIPA)
+        // 彻底删除本地断点与临时 IPA 文件
+        MarketDownloadRegistry.saveResumeData(nil, for: appId)
+        try? FileManager.default.removeItem(at: MarketDownloadRegistry.downloadingFileURL(for: appId))
+        try? FileManager.default.removeItem(at: MarketDownloadRegistry.finalIPAURL(for: appId))
         NSLog("[IPAMarketDownload] 🛑 已彻底取消下载任务《%d》并清除临时文件", appId)
     }
     
@@ -480,23 +712,39 @@ public final class IPAMarketDownloadManager: NSObject, ObservableObject {
         for context in activeContexts {
             let st = status(for: context.appId)
             if st.isDownloading {
-                // 1. 标记正在热切换节点，防止触发错误回调
+                context.stateLock.lock()
                 context.isSwitchingNode = true
-                
-                // 2. 终止当前旧线路网络传输，安全刷写并关闭文件句柄 (保留磁盘上的已下载数据)
-                context.dataTask?.cancel()
-                context.dataTask = nil
-                context.closeFileHandle()
-                
-                // 3. 解析当前最新加速节点的新直链
+                let oldTask = context.downloadTask
+                context.downloadTask = nil
+                let oldURL = context.currentURL
                 let newURL = context.app.directDownloadURL
+                let isSameURL = (oldURL == newURL)
                 context.currentURL = newURL
+                if !isSameURL {
+                    context.resumeData = nil
+                    context.downloadedBytes = 0
+                }
+                context.stateLock.unlock()
                 
-                // 4. 发起断点续传新任务，携带 Range: bytes={已下载字节}-
-                self.startOrResumeTask(for: context)
+                if isSameURL {
+                    oldTask?.cancel(byProducingResumeData: { [weak self] data in
+                        Task { @MainActor [weak self] in
+                            guard let self else { return }
+                            if let data = data, !data.isEmpty {
+                                context.stateLock.lock()
+                                context.resumeData = data
+                                context.stateLock.unlock()
+                            }
+                            self.startOrResumeTask(for: context)
+                        }
+                    })
+                } else {
+                    oldTask?.cancel()
+                    MarketDownloadRegistry.saveResumeData(nil, for: context.appId)
+                    self.startOrResumeTask(for: context)
+                }
                 
-                let downloadedMB = String(format: "%.1f MB", Double(context.downloadedBytes) / 1048576.0)
-                NSLog("[IPAMarketDownload] 🔀 《%@》已无缝热切换至新节点下载，从已有断点 [%@] 接着下载: %@", context.app.title, downloadedMB, newURL.absoluteString)
+                NSLog("[IPAMarketDownload] 🔀 《%@》正在切换下载节点: %@", context.app.title, newURL.absoluteString)
             }
         }
     }
@@ -555,20 +803,19 @@ public final class IPAMarketDownloadManager: NSObject, ObservableObject {
     
     // MARK: - 内部辅助：完成校验与安装调度
     
+    private func endInstallBackgroundTask(for appId: Int) {
+        if let bgId = activeInstallBackgroundTasks.removeValue(forKey: appId), bgId != .invalid {
+            UIApplication.shared.endBackgroundTask(bgId)
+        }
+    }
+    
     private func completeDownloadAndDispatchInstall(for context: MarketDownloadTaskContext) {
         let appId = context.appId
-        let partialFile = MarketDownloadRegistry.downloadingFileURL(for: appId)
         let finalIPA = MarketDownloadRegistry.finalIPAURL(for: appId)
         let fm = FileManager.default
         
-        context.closeFileHandle()
-        
-        // 将 .downloading 重命名为 .ipa
-        try? fm.removeItem(at: finalIPA)
-        do {
-            try fm.moveItem(at: partialFile, to: finalIPA)
-        } catch {
-            self.downloadStates[appId] = .failed(message: "安装包保存失败: \(error.localizedDescription)")
+        guard fm.fileExists(atPath: finalIPA.path) else {
+            self.downloadStates[appId] = .failed(message: "安装包保存失败: 临时文件已丢失")
             self.cleanupTask(appId: appId)
             return
         }
@@ -609,10 +856,21 @@ public final class IPAMarketDownloadManager: NSObject, ObservableObject {
             }
         }
         
-        // 3. 移交安装
+        // 3. 移交安装 (申请后台任务额度，确保后台下载完成后有充足时间完成容器安装或重签)
         self.downloadStates[appId] = .installing(destination: context.dest)
         self.installingTaskIds.insert(appId)
         self.refreshGlobalBanner()
+        self.persistAllTaskMetadata()
+        
+        endInstallBackgroundTask(for: appId)
+        let bgTaskId = UIApplication.shared.beginBackgroundTask(withName: "GnoixMarketInstall-\(appId)") { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.endInstallBackgroundTask(for: appId)
+            }
+        }
+        if bgTaskId != .invalid {
+            activeInstallBackgroundTasks[appId] = bgTaskId
+        }
         
         Task {
             switch context.dest {
@@ -675,193 +933,140 @@ public final class IPAMarketDownloadManager: NSObject, ObservableObject {
     }
     
     private func cleanupTask(appId: Int) {
+        self.endInstallBackgroundTask(for: appId)
         self.installingTaskIds.remove(appId)
         self.taskProgressMap.removeValue(forKey: appId)
         self.activeDownloadsMetadata.removeValue(forKey: appId)
         self.targetBundleIDOverrides.removeValue(forKey: appId)
         self.setContext(nil, for: appId)
+        MarketDownloadRegistry.saveResumeData(nil, for: appId)
         self.refreshGlobalBanner()
+        self.persistAllTaskMetadata()
     }
 }
 
-// MARK: - URLSessionDataDelegate (流式分块写入 + 跨源断点续传)
-extension IPAMarketDownloadManager: URLSessionDataDelegate {
+// MARK: - URLSessionDownloadDelegate (iOS 原生后台保活下载 + resumeData 断点续传)
+extension IPAMarketDownloadManager: URLSessionDownloadDelegate {
     public nonisolated func urlSession(
         _ session: URLSession,
-        dataTask: URLSessionDataTask,
-        didReceive response: URLResponse,
-        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+        downloadTask: URLSessionDownloadTask,
+        didWriteData bytesWritten: Int64,
+        totalBytesWritten: Int64,
+        totalBytesExpectedToWrite: Int64
     ) {
-        guard let idStr = dataTask.taskDescription, let appId = Int(idStr) else {
-            completionHandler(.cancel)
-            return
-        }
-        guard let context = getContext(for: appId) else {
-            completionHandler(.cancel)
-            return
-        }
-        guard let httpResponse = response as? HTTPURLResponse else {
-            completionHandler(.cancel)
-            return
+        guard let idStr = downloadTask.taskDescription, let appId = Int(idStr) else { return }
+        guard let context = getContext(for: appId) else { return }
+        
+        let now = CACurrentMediaTime()
+        var shouldUpdateUI = false
+        var currentBytes: Int64 = 0
+        var totalBytes: Int64 = 0
+        var speedText = ""
+        var newTotalToPersist: Int64? = nil
+        
+        context.stateLock.lock()
+        context.downloadedBytes = totalBytesWritten
+        if totalBytesExpectedToWrite > 0 {
+            if context.totalExpectedBytes != totalBytesExpectedToWrite {
+                context.totalExpectedBytes = totalBytesExpectedToWrite
+                context.app.size = totalBytesExpectedToWrite
+                newTotalToPersist = totalBytesExpectedToWrite
+            }
         }
         
-        let statusCode = httpResponse.statusCode
-        let partialFile = MarketDownloadRegistry.downloadingFileURL(for: appId)
+        if now - context.lastUIUpdateTime >= 0.25 {
+            context.lastUIUpdateTime = now
+            let elapsed = now - context.speedCalcTime
+            if elapsed >= 0.5 {
+                let speedBps = Double(totalBytesWritten - context.speedCalcBytes) / elapsed
+                let speedMB = speedBps / 1048576.0
+                context.currentSpeedText = String(format: "%.1f MB/s", max(speedMB, 0))
+                context.speedCalcBytes = totalBytesWritten
+                context.speedCalcTime = now
+            }
+            currentBytes = context.downloadedBytes
+            totalBytes = context.totalExpectedBytes > 0 ? context.totalExpectedBytes : Int64(context.app.size)
+            speedText = context.currentSpeedText
+            shouldUpdateUI = true
+        }
+        let formattedSize = context.app.formattedSize
+        context.stateLock.unlock()
         
-        if statusCode == 206 {
-            // 🌟 服务器完美支持断点续传 (HTTP 206 Partial Content)
-            var totalLength: Int64 = -1
-            if let contentRange = (httpResponse.allHeaderFields["Content-Range"] ?? httpResponse.allHeaderFields["content-range"]) as? String {
-                if let slashIndex = contentRange.lastIndex(of: "/") {
-                    let totalStr = contentRange[contentRange.index(after: slashIndex)...].trimmingCharacters(in: .whitespaces)
-                    if let t = Int64(totalStr) {
-                        totalLength = t
-                    }
-                }
-            }
-            if totalLength <= 0 && response.expectedContentLength > 0 {
-                totalLength = context.downloadedBytes + response.expectedContentLength
-            }
-            if totalLength <= 0 {
-                totalLength = Int64(context.app.size)
-            }
-            context.totalExpectedBytes = max(totalLength, context.downloadedBytes)
-            if context.totalExpectedBytes > 0 {
-                context.app.size = context.totalExpectedBytes
-                Task { @MainActor in
-                    MarketSourceManager.shared.updateAppSize(appId: appId, realSize: context.totalExpectedBytes)
-                    if var meta = self.activeDownloadsMetadata[appId] {
-                        meta.app.size = context.totalExpectedBytes
-                        self.activeDownloadsMetadata[appId] = meta
-                    }
-                }
-            }
-            
-            do {
-                let handle = try FileHandle(forWritingTo: partialFile)
-                try handle.seekToEnd()
-                context.fileLock.lock()
-                context.fileHandle = handle
-                context.fileLock.unlock()
-                completionHandler(.allow)
-                NSLog("[IPAMarketDownload] ✅ 断点续传握手成功 (HTTP 206)！已下载: %lld，总计: %lld 字节", context.downloadedBytes, context.totalExpectedBytes)
-            } catch {
-                NSLog("[IPAMarketDownload] ❌ 无法以追加模式打开临时下载文件: %@", error.localizedDescription)
-                completionHandler(.cancel)
-            }
-            
-        } else if statusCode == 200 {
-            // 服务器不支持 Range (或全新文件)，从头开始写入
-            context.downloadedBytes = 0
-            if response.expectedContentLength > 0 {
-                context.totalExpectedBytes = response.expectedContentLength
-            } else if context.app.size > 0 {
-                context.totalExpectedBytes = Int64(context.app.size)
-            }
-            if context.totalExpectedBytes > 0 {
-                context.app.size = context.totalExpectedBytes
-                Task { @MainActor in
-                    MarketSourceManager.shared.updateAppSize(appId: appId, realSize: context.totalExpectedBytes)
-                    if var meta = self.activeDownloadsMetadata[appId] {
-                        meta.app.size = context.totalExpectedBytes
-                        self.activeDownloadsMetadata[appId] = meta
-                    }
-                }
-            }
-            
-            context.closeFileHandle()
-            try? FileManager.default.removeItem(at: partialFile)
-            FileManager.default.createFile(atPath: partialFile.path, contents: nil)
-            
-            do {
-                let handle = try FileHandle(forWritingTo: partialFile)
-                context.fileLock.lock()
-                context.fileHandle = handle
-                context.fileLock.unlock()
-                completionHandler(.allow)
-                NSLog("[IPAMarketDownload] ℹ️ 全量传输建立 (HTTP 200)，总大小: %lld 字节", context.totalExpectedBytes)
-            } catch {
-                NSLog("[IPAMarketDownload] ❌ 无法创建本地写入文件: %@", error.localizedDescription)
-                completionHandler(.cancel)
-            }
-            
-        } else if statusCode == 416 {
-            // 416 Range Not Satisfiable: 已有缓存超出或源端变动，清空并自动重下
-            NSLog("[IPAMarketDownload] ⚠️ 收到 HTTP 416 (范围不满足)，自动重置缓存从头下载...")
-            context.closeFileHandle()
-            try? FileManager.default.removeItem(at: partialFile)
-            completionHandler(.cancel)
-            
+        if let realSize = newTotalToPersist {
             Task { @MainActor in
-                self.startOrResumeTask(for: context)
+                MarketSourceManager.shared.updateAppSize(appId: appId, realSize: realSize)
+                if var meta = self.activeDownloadsMetadata[appId] {
+                    meta.app.size = realSize
+                    self.activeDownloadsMetadata[appId] = meta
+                }
             }
-            
+        }
+        
+        guard shouldUpdateUI else { return }
+        
+        let prog: Double
+        if totalBytes > 0 {
+            prog = min(max(Double(currentBytes) / Double(totalBytes), 0.02), 0.99)
         } else {
-            // 404/502 等非正常响应
-            NSLog("[IPAMarketDownload] ❌ 节点响应异常 (HTTP %ld)", statusCode)
-            completionHandler(.cancel)
-            Task { @MainActor in
-                self.downloadStates[appId] = .failed(message: "服务器异常 (HTTP \(statusCode))")
-                self.alertMessage = "下载《\(context.app.title)》失败:\n服务器返回异常状态码 HTTP \(statusCode)。"
-                self.showAlert = true
-                self.cleanupTask(appId: appId)
-            }
+            prog = 0.5
+        }
+        let downloadedMB = String(format: "%.1f MB", Double(currentBytes) / 1048576.0)
+        let totalMB = totalBytes > 0 ? String(format: "%.1f MB", Double(totalBytes) / 1048576.0) : formattedSize
+        
+        Task { @MainActor in
+            guard self.getContext(for: appId) != nil else { return }
+            self.downloadStates[appId] = .downloading(progress: prog, speed: speedText, downloaded: downloadedMB, total: totalMB)
+            self.taskProgressMap[appId] = prog
+            self.refreshGlobalBanner()
         }
     }
     
     public nonisolated func urlSession(
         _ session: URLSession,
-        dataTask: URLSessionDataTask,
-        didReceive data: Data
+        downloadTask: URLSessionDownloadTask,
+        didFinishDownloadingTo location: URL
     ) {
-        guard let idStr = dataTask.taskDescription, let appId = Int(idStr) else { return }
+        guard let idStr = downloadTask.taskDescription, let appId = Int(idStr) else { return }
         guard let context = getContext(for: appId) else { return }
         
-        context.fileLock.lock()
-        defer { context.fileLock.unlock() }
-        
-        guard let handle = context.fileHandle else { return }
-        do {
-            try handle.write(contentsOf: data)
-            context.downloadedBytes += Int64(data.count)
-        } catch {
-            NSLog("[IPAMarketDownload] 写入磁盘异常: %@", error.localizedDescription)
+        if let httpResponse = downloadTask.response as? HTTPURLResponse, httpResponse.statusCode >= 400 {
+            let statusCode = httpResponse.statusCode
+            let title = context.app.title
+            NSLog("[IPAMarketDownload] ❌ 节点响应异常 (HTTP %ld)", statusCode)
+            Task { @MainActor in
+                self.downloadStates[appId] = .failed(message: "服务器异常 (HTTP \(statusCode))")
+                self.alertMessage = "下载《\(title)》失败:\n服务器返回异常状态码 HTTP \(statusCode)。"
+                self.showAlert = true
+                self.cleanupTask(appId: appId)
+            }
             return
         }
         
-        // 节流刷新：每 0.25 秒刷新一次 UI 与瞬时网速
-        let now = CACurrentMediaTime()
-        if now - context.lastUIUpdateTime >= 0.25 {
-            context.lastUIUpdateTime = now
-            
-            let elapsed = now - context.speedCalcTime
-            if elapsed >= 0.5 {
-                let speedBps = Double(context.downloadedBytes - context.speedCalcBytes) / elapsed
-                let speedMB = speedBps / 1048576.0
-                context.currentSpeedText = String(format: "%.1f MB/s", max(speedMB, 0))
-                context.speedCalcBytes = context.downloadedBytes
-                context.speedCalcTime = now
-            }
-            
-            let currentBytes = context.downloadedBytes
-            let totalBytes = context.totalExpectedBytes
-            
-            let prog: Double
-            if totalBytes > 0 {
-                prog = min(max(Double(currentBytes) / Double(totalBytes), 0.02), 0.99)
-            } else {
-                prog = 0.5
-            }
-            
-            let downloadedMB = String(format: "%.1f MB", Double(currentBytes) / 1048576.0)
-            let totalMB = totalBytes > 0 ? String(format: "%.1f MB", Double(totalBytes) / 1048576.0) : context.app.formattedSize
-            let speed = context.currentSpeedText
-            
+        // 必须在回调返回前同步将系统临时下载文件移出，否则系统会在返回后立即清理 location
+        let finalIPA = MarketDownloadRegistry.finalIPAURL(for: appId)
+        let fm = FileManager.default
+        try? fm.removeItem(at: finalIPA)
+        do {
+            try fm.moveItem(at: location, to: finalIPA)
+        } catch {
+            NSLog("[IPAMarketDownload] ❌ 移动后台下载文件失败: %@", error.localizedDescription)
             Task { @MainActor in
-                self.downloadStates[appId] = .downloading(progress: prog, speed: speed, downloaded: downloadedMB, total: totalMB)
-                self.taskProgressMap[appId] = prog
-                self.refreshGlobalBanner()
+                self.downloadStates[appId] = .failed(message: "安装包保存失败: \(error.localizedDescription)")
+                self.cleanupTask(appId: appId)
             }
+            return
+        }
+        
+        MarketDownloadRegistry.saveResumeData(nil, for: appId)
+        context.stateLock.lock()
+        let title = context.app.title
+        let downloaded = context.downloadedBytes
+        context.resumeData = nil
+        context.stateLock.unlock()
+        
+        NSLog("[IPAMarketDownload] 🎉 《%@》后台下载已完成 (%lld 字节)，进入校验与安装流程", title, downloaded)
+        Task { @MainActor in
+            self.completeDownloadAndDispatchInstall(for: context)
         }
     }
     
@@ -873,42 +1078,61 @@ extension IPAMarketDownloadManager: URLSessionDataDelegate {
         guard let idStr = task.taskDescription, let appId = Int(idStr) else { return }
         guard let context = getContext(for: appId) else { return }
         
-        context.closeFileHandle()
-        
-        // 1. 若是主动切换加速节点引发的中断，直接静默退出（新节点的任务已无缝接管）
-        if context.isSwitchingNode {
-            context.isSwitchingNode = false
-            return
-        }
-        
-        // 2. 若是主动暂停或主动取消
-        if context.isPaused || context.isCancelled {
-            return
-        }
-        
-        // 3. 网络错误处理
+        // 1. 若有错误，优先提取系统附带的 resumeData 落盘，支持后续断点续传
         if let error = error {
             let nsErr = error as NSError
-            if nsErr.code == NSURLErrorCancelled { return }
+            if let resumeData = nsErr.userInfo[NSURLSessionDownloadTaskResumeData] as? Data, !resumeData.isEmpty {
+                context.stateLock.lock()
+                let cancelled = context.isCancelled
+                let switching = context.isSwitchingNode
+                if !cancelled && !switching {
+                    context.resumeData = resumeData
+                }
+                context.stateLock.unlock()
+                if !cancelled && !switching {
+                    MarketDownloadRegistry.saveResumeData(resumeData, for: appId)
+                }
+            }
             
-            NSLog("[IPAMarketDownload] ⚠️ 任务下载中断: %@", error.localizedDescription)
+            context.stateLock.lock()
+            let isSwitching = context.isSwitchingNode
+            let isPaused = context.isPaused
+            let isCancelled = context.isCancelled
+            if isSwitching { context.isSwitchingNode = false }
+            let downloadedBytes = context.downloadedBytes
+            let totalExpected = context.totalExpectedBytes > 0 ? context.totalExpectedBytes : Int64(context.app.size)
+            let formattedSize = context.app.formattedSize
+            context.stateLock.unlock()
+            
+            if isSwitching || isPaused || isCancelled {
+                return
+            }
+            if nsErr.code == NSURLErrorCancelled {
+                return
+            }
+            
+            NSLog("[IPAMarketDownload] ⚠️ 后台下载中断: %@", error.localizedDescription)
             Task { @MainActor in
-                // 自动保存为暂停态，保留已下载文件，允许用户点击恢复继续断点续传
                 let prog = self.downloadStates[appId]?.currentProgress ?? 0.0
-                let downloadedMB = String(format: "%.1f MB", Double(context.downloadedBytes) / 1048576.0)
-                let totalBytes = context.totalExpectedBytes > 0 ? context.totalExpectedBytes : Int64(context.app.size)
-                let totalMB = totalBytes > 0 ? String(format: "%.1f MB", Double(totalBytes) / 1048576.0) : context.app.formattedSize
+                let downloadedMB = String(format: "%.1f MB", Double(downloadedBytes) / 1048576.0)
+                let totalMB = totalExpected > 0 ? String(format: "%.1f MB", Double(totalExpected) / 1048576.0) : formattedSize
                 self.downloadStates[appId] = .paused(progress: prog, downloaded: downloadedMB, total: totalMB)
                 self.taskProgressMap.removeValue(forKey: appId)
                 self.refreshGlobalBanner()
+                self.persistAllTaskMetadata()
             }
             return
         }
         
-        // 4. 下载完成！
-        NSLog("[IPAMarketDownload] 🎉 《%@》数据流已完整接收 (%lld 字节)，进入校验与安装流程", context.app.title, context.downloadedBytes)
+        // 下载成功路径已由 didFinishDownloadingTo 接管并启动安装，此处无需重复调度
+    }
+    
+    public nonisolated func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
         Task { @MainActor in
-            self.completeDownloadAndDispatchInstall(for: context)
+            if let completion = self.backgroundCompletionHandler {
+                self.backgroundCompletionHandler = nil
+                completion()
+            }
         }
     }
 }

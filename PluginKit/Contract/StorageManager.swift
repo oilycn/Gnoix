@@ -301,7 +301,9 @@ public final class StorageManager: ObservableObject {
                 // 2. 清理 URLCache
                 URLCache.shared.removeAllCachedResponses()
                 
+                #if !targetEnvironment(macCatalyst)
                 // 3. 清理 Library/Caches 目录下的各类网络与多媒体缓存
+                // 注意：Mac Catalyst 未沙盒时该路径是用户级 ~/Library/Caches，绝不能批量删除。
                 if let cachesDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first,
                    let cacheFiles = try? FileManager.default.contentsOfDirectory(at: cachesDir, includingPropertiesForKeys: nil) {
                     for file in cacheFiles {
@@ -339,6 +341,7 @@ public final class StorageManager: ObservableObject {
                         }
                     }
                 }
+                #endif
                 
                 continuation.resume()
             }
@@ -351,6 +354,10 @@ public final class StorageManager: ObservableObject {
     
     // MARK: - 清理全部沙盒容器内部缓存 (Library/Caches + tmp，保留用户数据与账号)
     public func cleanContainerCaches() async -> Int64 {
+        #if targetEnvironment(macCatalyst)
+        // Catalyst 未沙盒时 ~/Documents/Data/Application 可能属于其它容器工具，禁止清理。
+        return 0
+        #else
         let freed: Int64 = await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 let total = Self.purgeContainerCaches()
@@ -359,6 +366,7 @@ public final class StorageManager: ObservableObject {
         }
         refreshStorage()
         return freed
+        #endif
     }
 
     private nonisolated static func containerDataRoots() -> [URL] {
@@ -411,6 +419,10 @@ public final class StorageManager: ObservableObject {
 
     // MARK: - 清理全部已下载/已签名 IPA
     public func cleanAllIPAs() async {
+        #if targetEnvironment(macCatalyst)
+        // Mac 版不管理 IPA，也不扫描用户文稿。
+        return
+        #else
         await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 let ipas = Self.scanIPAFiles()
@@ -421,6 +433,7 @@ public final class StorageManager: ObservableObject {
             }
         }
         refreshStorage()
+        #endif
     }
     
     // MARK: - 清理指定单项文件或目录
@@ -490,6 +503,9 @@ public final class StorageManager: ObservableObject {
     }
     
     private nonisolated static func scanIPAFiles() -> [StorageItem] {
+        #if targetEnvironment(macCatalyst)
+        return []
+        #else
         var results: [StorageItem] = []
         let fm = FileManager.default
         let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first!
@@ -528,9 +544,13 @@ public final class StorageManager: ObservableObject {
         }
         
         return results.sorted { $0.size > $1.size }
+        #endif
     }
     
     private nonisolated static func scanContainerApplications() -> (items: [StorageItem], matchedDataDirNames: Set<String>) {
+        #if targetEnvironment(macCatalyst)
+        return ([], [])
+        #else
         var results: [StorageItem] = []
         var matchedDataDirNames = Set<String>()
         let fm = FileManager.default
@@ -576,9 +596,13 @@ public final class StorageManager: ObservableObject {
         }
         
         return (results.sorted { $0.size > $1.size }, matchedDataDirNames)
+        #endif
     }
     
     private nonisolated static func scanBookFiles() -> [StorageItem] {
+        #if targetEnvironment(macCatalyst)
+        return []
+        #else
         var results: [StorageItem] = []
         let fm = FileManager.default
         let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first!
@@ -605,9 +629,13 @@ public final class StorageManager: ObservableObject {
         }
         
         return results.sorted { $0.size > $1.size }
+        #endif
     }
     
     private nonisolated static func scanLogFiles() -> [StorageItem] {
+        #if targetEnvironment(macCatalyst)
+        return []
+        #else
         var results: [StorageItem] = []
         let fm = FileManager.default
         let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first!
@@ -654,9 +682,13 @@ public final class StorageManager: ObservableObject {
         }
         
         return results.sorted { $0.size > $1.size }
+        #endif
     }
     
     private nonisolated static func scanTempFiles() -> [StorageItem] {
+        #if targetEnvironment(macCatalyst)
+        return []
+        #else
         var results: [StorageItem] = []
         let fm = FileManager.default
         let tmpDir = fm.temporaryDirectory
@@ -681,6 +713,7 @@ public final class StorageManager: ObservableObject {
         }
         
         return results.sorted { $0.size > $1.size }
+        #endif
     }
     
     private nonisolated static func calculateMediaCaches() -> (size: Int64, count: Int) {
@@ -698,7 +731,9 @@ public final class StorageManager: ObservableObject {
         total += urlCacheUsage
         if urlCacheUsage > 0 { count += 1 }
         
+        #if !targetEnvironment(macCatalyst)
         // 3. Library/Caches 其它非系统缓存大小
+        // Catalyst 未沙盒时跳过，避免把用户级缓存算作 App 缓存。
         if let cachesDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first,
            let cacheFiles = try? FileManager.default.contentsOfDirectory(at: cachesDir, includingPropertiesForKeys: nil) {
             let urlCacheDirName = Bundle.main.bundleIdentifier ?? ""
@@ -713,11 +748,16 @@ public final class StorageManager: ObservableObject {
                 }
             }
         }
+        #endif
         
         return (total, max(count, 1))
     }
     
     private nonisolated static func scanOtherDocuments(ipaItems: [StorageItem] = [], matchedDataDirNames: Set<String> = []) -> [StorageItem] {
+        #if targetEnvironment(macCatalyst)
+        // Mac 未沙盒时 ~/Documents 是用户文稿目录，不能列入可删除的“其它文件”。
+        return []
+        #else
         var results: [StorageItem] = []
         let fm = FileManager.default
         let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first!
@@ -800,6 +840,7 @@ public final class StorageManager: ObservableObject {
         }
 
         return results.sorted { $0.size > $1.size }
+        #endif
     }
     
     // MARK: - 应用本体与系统数据（与 iOS 设置口径对齐）
@@ -821,6 +862,10 @@ public final class StorageManager: ObservableObject {
     }
 
     private nonisolated static func scanSystemData(mediaSize: Int64) -> [StorageItem] {
+        #if targetEnvironment(macCatalyst)
+        // Mac 未沙盒时 ~/Library 是用户级目录，扫描既慢又涉及隐私；App 自身占用由应用本体统计承担。
+        return []
+        #else
         var results: [StorageItem] = []
         let fm = FileManager.default
 
@@ -866,6 +911,7 @@ public final class StorageManager: ObservableObject {
         }
 
         return results
+        #endif
     }
 
     // MARK: - 保护性判定 (禁止误删核心数据)

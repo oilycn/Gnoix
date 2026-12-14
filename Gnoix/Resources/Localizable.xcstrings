@@ -2752,13 +2752,13 @@
         }
       }
     },
-    "Legado阅读" : {
+    "Gnoix 阅读" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Legado Reader"
+            "value" : "Gnoix Reader"
           }
         }
       }
@@ -12957,13 +12957,13 @@
         }
       }
     },
-    "支持导入 Gnoix 全量备份、TVBox 影视配置、Legado 书源或净化规则 JSON" : {
+    "支持导入 Gnoix 全量备份、TVBox 影视配置、标准书源或净化规则 JSON" : {
       "extractionState" : "stale",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Supports Gnoix full backups, TVBox video configs, Legado book sources, or replace rules JSON."
+            "value" : "Supports Gnoix full backups, TVBox video configs, standard book sources, or replace rules JSON."
           }
         }
       }
@@ -13595,13 +13595,13 @@
         }
       }
     },
-    "无法识别该文件格式。支持 Gnoix 备份文件、TVBox 影视配置、Legado 书源或净化规则 JSON" : {
+    "无法识别该文件格式。支持 Gnoix 备份文件、TVBox 影视配置、标准书源或净化规则 JSON" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Unrecognized file format. Supports Gnoix backup, TVBox configs, Legado book sources, or replace rules JSON."
+            "value" : "Unrecognized file format. Supports Gnoix backup, TVBox configs, standard book sources, or replace rules JSON."
           }
         }
       }

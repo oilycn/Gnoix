@@ -323,7 +323,7 @@ public final class GnoixContainerManager: ObservableObject {
     /// 由 LCUtils.askForJIT 以 &script-data= 原样拼入 stikjit://enable-jit URL。
     /// 未走 app 资源文件: Gnoix app target 不消费文件系统同步组, 其 Resources 阶段为显式引用清单,
     /// 新增资源文件必须改 pbxproj 才能进入 app 包, 故以内嵌常量交付; LC 核心同步刷新该脚本时需同步更新此常量。
-    private static let universalJITScriptByteCount = 9828
+    private static let universalJITScriptByteCount = 10558
     private static let universalJITScriptBase64: String =
         "Ly8gVW5pdmVyc2FsIEpJVCBTY3JpcHQsIGxhc3QgdXBkYXRlZCAyMDI2LTAzLTI5Ci8qCiAvLyBKSVQgInN5c2NhbGxzIgogX19h" +
         "dHRyaWJ1dGVfXygobm9pbmxpbmUsb3B0bm9uZSxuYWtlZCkpCiB2b2lkIEpJVDI2RGV0YWNoKHZvaWQpIHsKICAgICBhc20oIm1v" +
@@ -344,144 +344,284 @@ public final class GnoixContainerManager: ObservableObject {
         "IHBjOwpsZXQgZGV0YWNoZWQgPSBmYWxzZTsKbGV0IGNvbnRpbnVlc1dpdGhTaWduYWwgPSB0cnVlOwpsZXQgcGlkID0gZ2V0X3Bp" +
         "ZCgpOwpsZXQgYXR0YWNoUmVzcG9uc2UgPSBzZW5kX2NvbW1hbmQoYHZBdHRhY2g7JHtwaWQudG9TdHJpbmcoMTYpfWApOwoKbG9n" +
         "KGBwaWQgPSAke3BpZH1gKTsKbG9nKGBhdHRhY2hfcmVzcG9uc2UgPSAke2F0dGFjaFJlc3BvbnNlfWApOwogICAgCmxldCB0b3Rh" +
-        "bEJyZWFrcG9pbnRzID0gMDsKd2hpbGUgKCFkZXRhY2hlZCkgewogICAgdG90YWxCcmVha3BvaW50cysrOwogICAgbG9nKGBIYW5k" +
-        "bGluZyBzaWduYWwgJHt0b3RhbEJyZWFrcG9pbnRzfWApOwogICAgCiAgICBsZXQgYnJrUmVzcG9uc2UgPSBzZW5kX2NvbW1hbmQo" +
-        "YGNgKTsKICAgIGxvZ192ZXJib3NlKGBicmtSZXNwb25zZSA9ICR7YnJrUmVzcG9uc2V9YCk7CiAgICAKICAgIC8vIGV4dHJhY3Qg" +
-        "dGlkLCBwYywgeDE2CiAgICBsZXQgdG1wTWF0Y2ggPSAvVFswLTlhLWZdK3RocmVhZDooPzx0aWQ+WzAtOWEtZl0rKTsvLmV4ZWMo" +
-        "YnJrUmVzcG9uc2UpOwogICAgdGlkID0gdG1wTWF0Y2ggPyB0bXBNYXRjaC5ncm91cHNbJ3RpZCddIDogbnVsbDsKICAgIHRtcE1h" +
-        "dGNoID0gLzIwOig/PHJlZz5bMC05YS1mXXsxNn0pOy8uZXhlYyhicmtSZXNwb25zZSk7CiAgICBwYyA9IHRtcE1hdGNoID8gdG1w" +
-        "TWF0Y2guZ3JvdXBzWydyZWcnXSA6IG51bGw7CiAgICB0bXBNYXRjaCA9IC8xMDooPzxyZWc+WzAtOWEtZl17MTZ9KTsvLmV4ZWMo" +
-        "YnJrUmVzcG9uc2UpOwogICAgeDE2ID0gdG1wTWF0Y2ggPyB0bXBNYXRjaC5ncm91cHNbJ3JlZyddIDogbnVsbDsKICAgIGlmICgh" +
-        "dGlkIHx8ICFwYyB8fCAheDE2KSB7CiAgICAgICAgbG9nKGBGYWlsZWQgdG8gZXh0cmFjdCByZWdpc3RlcnM6IHRpZD0ke3RpZH0s" +
-        "IHBjPSR7cGN9LCB4MTY9JHt4MTZ9YCk7CiAgICAgICAgY29udGludWU7CiAgICB9CiAgICBwYyA9IGxpdHRsZUVuZGlhbkhleFN0" +
-        "cmluZ1RvTnVtYmVyKHBjKTsKICAgIHgxNiA9IGxpdHRsZUVuZGlhbkhleFN0cmluZ1RvTnVtYmVyKHgxNik7CiAgICAKICAgIGxl" +
-        "dCBpbnN0cnVjdGlvblJlc3BvbnNlID0gc2VuZF9jb21tYW5kKGBtJHtwYy50b1N0cmluZygxNil9LDRgKTsKICAgIGxvZyhgaW5z" +
-        "dHJ1Y3Rpb24gYXQgcGM6ICR7aW5zdHJ1Y3Rpb25SZXNwb25zZX1gKTsKICAgIGxldCBpbnN0clUzMiA9IGxpdHRsZUVuZGlhbkhl" +
-        "eFRvVTMyKGluc3RydWN0aW9uUmVzcG9uc2UpOwogICAgCiAgICAvLyBjaGVjayBpZiB0aGlzIGlzIGEgYnJrCiAgICBpZiAoKGlu" +
-        "c3RyVTMyICYgMHhGRkUwMDAxRik+Pj4wICE9IDB4RDQyMDAwMDApIHsKICAgICAgICBsb2coYFNraXBwaW5nOiBpbnN0cnVjdGlv" +
-        "biB3YXMgbm90IGEgYnJrICh3YXMgMHgke2luc3RyVTMyLnRvU3RyaW5nKDE2KX0pYCk7CiAgICAgICAgaWYgKGNvbnRpbnVlc1dp" +
-        "dGhTaWduYWwpIHsKICAgICAgICAgICAgbGV0IHNpZ251bSA9IC9eVCg/PHNpZz5bYS16MC05O117Mn0pLy5leGVjKGJya1Jlc3Bv" +
-        "bnNlKTsKICAgICAgICAgICAgc2lnbnVtID0gc2lnbnVtID8gc2lnbnVtLmdyb3Vwc1snc2lnJ10gOiBudWxsOwogICAgICAgICAg" +
-        "ICBpZiAoIXNpZ251bSkgewogICAgICAgICAgICAgICAgbG9nKGBGYWlsZWQgdG8gZXh0cmFjdCBzaWduYWwgbnVtYmVyOiAke3Np" +
-        "Z251bX1gKTsKICAgICAgICAgICAgICAgIGNvbnRpbnVlOwogICAgICAgICAgICB9CiAgICAgICAgICAgIGxvZyhgQ29udGludWlu" +
-        "ZyB3aXRoIHNpZ25hbCAweCR7c2lnbnVtfWApOwogICAgICAgICAgICBzZW5kX2NvbW1hbmQoYHZDb250O1Mke3NpZ251bX06JHt0" +
-        "aWR9YCk7CiAgICAgICAgfQogICAgICAgIGNvbnRpbnVlOwogICAgfQogICAgCiAgICBsZXQgYnJrSW1tZWRpYXRlID0gZXh0cmFj" +
-        "dEJya0ltbWVkaWF0ZShpbnN0clUzMik7CiAgICBsb2coYEJSSyBpbW1lZGlhdGU6IDB4JHticmtJbW1lZGlhdGUudG9TdHJpbmco" +
-        "MTYpfSAoJHticmtJbW1lZGlhdGV9KWApOwogICAgaWYgKGxlZ2FjeUNvbW1hbmRzW2Jya0ltbWVkaWF0ZV0gIT0gdW5kZWZpbmVk" +
-        "KSB7CiAgICAgICAgLy8gd2hlbiB3ZSBmaW5kIGEgdmFsaWQgYnJrIGltbWVkaWF0ZSBjb21tYW5kLCBwYXJzZSB4MCBhbmQgeDEK" +
-        "ICAgICAgICB0bXBNYXRjaCA9IC8wMDooPzxyZWc+WzAtOWEtZl17MTZ9KTsvLmV4ZWMoYnJrUmVzcG9uc2UpOwogICAgICAgIHgw" +
-        "ID0gdG1wTWF0Y2ggPyB0bXBNYXRjaC5ncm91cHNbJ3JlZyddIDogbnVsbDsKICAgICAgICB0bXBNYXRjaCA9IC8wMTooPzxyZWc+" +
-        "WzAtOWEtZl17MTZ9KTsvLmV4ZWMoYnJrUmVzcG9uc2UpOwogICAgICAgIHgxID0gdG1wTWF0Y2ggPyB0bXBNYXRjaC5ncm91cHNb" +
-        "J3JlZyddIDogbnVsbDsKICAgICAgICBpZiAoIXgwIHx8ICF4MSkgewogICAgICAgICAgICBsb2coYEZhaWxlZCB0byBleHRyYWN0" +
-        "IHJlZ2lzdGVyczogeDA9JHt4MH0sIHgxPSR7eDF9YCk7CiAgICAgICAgICAgIGNvbnRpbnVlOwogICAgICAgIH0KICAgICAgICB4" +
-        "MCA9IGxpdHRsZUVuZGlhbkhleFN0cmluZ1RvTnVtYmVyKHgwKTsKICAgICAgICB4MSA9IGxpdHRsZUVuZGlhbkhleFN0cmluZ1Rv" +
-        "TnVtYmVyKHgxKTsKICAgICAgICAKICAgICAgICAvLyBqdW1wIG92ZXIgYnJrCiAgICAgICAgbGV0IHBjUGx1czQgPSBudW1iZXJU" +
-        "b0xpdHRsZUVuZGlhbkhleFN0cmluZyhwYyArIDRuKTsKICAgICAgICBsZXQgcGNQbHVzNFJlc3BvbnNlID0gc2VuZF9jb21tYW5k" +
-        "KGBQMjA9JHtwY1BsdXM0fTt0aHJlYWQ6JHt0aWR9O2ApOwogICAgICAgIGxvZyhgcGNQbHVzNFJlc3BvbnNlID0gJHtwY1BsdXM0" +
-        "UmVzcG9uc2V9YCk7CiAgICAgICAgCiAgICAgICAgLy8gZGlzcGF0Y2ggYnJrLWltbWVkaWF0ZSBjb21tYW5kCiAgICAgICAgY29u" +
-        "c3QgY29tbWFuZCA9IGxlZ2FjeUNvbW1hbmRzW2Jya0ltbWVkaWF0ZV07CiAgICAgICAgY29tbWFuZChicmtSZXNwb25zZSk7CiAg" +
-        "ICB9IGVsc2UgewogICAgICAgIGxvZyhgU2tpcHBpbmcgYnJlYWtwb2ludDogYnJrIGltbWVkaWF0ZSAweCR7YnJrSW1tZWRpYXRl" +
-        "LnRvU3RyaW5nKDE2KX0gd2FzIG5vdCBoYW5kbGVkIGJ5IHRoaXMgc2NyaXB0LiBZb3UgY291bGQgYWRkIGl0IGJ5IGV2YWx1YXRp" +
-        "bmcgbGVnYWN5Q29tbWFuZHNbMHgke2Jya0ltbWVkaWF0ZS50b1N0cmluZygxNil9XSA9IHlvdXJGdW5jdGlvbjtgKTsKICAgICAg" +
-        "ICBjb250aW51ZTsKICAgIH0KfQoKZnVuY3Rpb24gSklUMjZEZXRhY2goKSB7CiAgICBsZXQgZGV0YWNoUmVzcG9uc2UgPSBzZW5k" +
-        "X2NvbW1hbmQoYERgKTsKICAgIGxvZ192ZXJib3NlKGBkZXRhY2hSZXNwb25zZSA9ICR7ZGV0YWNoUmVzcG9uc2V9YCk7CiAgICBk" +
-        "ZXRhY2hlZCA9IHRydWU7Cn0KCi8vIGJyayAweDY4CmZ1bmN0aW9uIEpJVDI2TmV3QnJlYWtwb2ludHMoYnJrUmVzcG9uc2UpIHsK" +
-        "ICAgIGxldCBpbnN0cnVjdGlvblJlc3BvbnNlID0gc2VuZF9jb21tYW5kKGBtJHtwYy50b1N0cmluZygxNil9LDRgKTsKICAgIGxv" +
-        "ZyhgaW5zdHJ1Y3Rpb24gYXQgcGM6ICR7aW5zdHJ1Y3Rpb25SZXNwb25zZX1gKTsKICAgIGxldCBpbnN0clUzMiA9IGxpdHRsZUVu" +
-        "ZGlhbkhleFRvVTMyKGluc3RydWN0aW9uUmVzcG9uc2UpOwogICAgbGV0IGJya0ltbWVkaWF0ZSA9IGV4dHJhY3RCcmtJbW1lZGlh" +
-        "dGUoaW5zdHJVMzIpOwogICAgCiAgICBsZXQgbWVtUmVzcG9uc2UgPSBzZW5kX2NvbW1hbmQoYG0ke3gwLnRvU3RyaW5nKDE2KX0s" +
-        "JHt4MX1gKTsKCiAgICBsZXQgc2NyaXB0VGV4dCA9IGhleFRvQXNjaWkobWVtUmVzcG9uc2UpOwogICAgbG9nX3ZlcmJvc2UoYFNj" +
-        "cmlwdCB0ZXh0OiAke3NjcmlwdFRleHR9YCk7CgogICAgY29uc3QgcmVzID0gcnVuU2NyaXB0QW5kQ2FwdHVyZShzY3JpcHRUZXh0" +
-        "KTsKICAgIGlmIChyZXMub2spIHsKICAgICAgICBsb2coJ1NjcmlwdCBzdWNjZWVkZWQ6JywgcmVzLnZhbHVlKTsKICAgIH0gZWxz" +
-        "ZSB7CiAgICAgICAgbG9nKCdTY3JpcHQgZmFpbGVkOicsIHJlcy5uYW1lLCByZXMubWVzc2FnZSk7CiAgICAgICAgbG9nKHJlcy5z" +
-        "dGFjayk7CiAgICB9Cn0KCi8vIGJyayAweDY5CmZ1bmN0aW9uIEpJVDI2SGFuZGxlQnJrMHg2OShicmtSZXNwb25zZSkgewogICAg" +
-        "Ly8gaW4gdGhlIG9sZCBzY3JpcHQgd2UgY2hvc2UgMHg2OSwgc28gbm93IHdlIGNoZWNrIGhlcmUgYW5kIHJldHVybiBlcnJvcgog" +
-        "ICAgLy8gaWYgeW91IHdpc2ggdG8ga2VlcCB1c2luZyB0aGlzLCB5b3UgY2FuIHNldCB5b3VyIG93biBoYW5kbGVyIGxpa2UgYGxl" +
-        "Z2FjeUNvbW1hbmRzWzB4NjldID0geW91ckhhbmRsZXI7YCB1c2luZyBCcmVha1NlbmRKSVRTY3JpcHQKICAgIGxvZyhgRXJyb3I6" +
-        "IEl0IHNlZW1zIHlvdSBhcmUgdXNpbmcgbGVnYWN5IGJyZWFrcG9pbnQgMHg2OS4gUGxlYXNlIHNldCB5b3VyIGxlZ2FjeSBoYW5k" +
-        "bGVyIHVzaW5nIFxgbGVnYWN5Q29tbWFuZHNbMHg2OV0gPSB5b3VySGFuZGxlcjtcYCBvciBtaWdyYXRlIHRvIHVuaXZlcnNhbCBq" +
-        "aXRjYWxscyB0byB1c2UgdGhpcyBzY3JpcHQuIFRoZSBmdW5jdGlvbiB3aWxsIG5vdyByZXR1cm4gMHhFMDAwMDA2OS5gKTsKICAg" +
-        "IGxldCBwdXRYMFJlc3BvbnNlID0gc2VuZF9jb21tYW5kKGBQMD1FMDAwMDA2OTt0aHJlYWQ6JHt0aWR9O2ApOwogICAgbG9nKGBw" +
-        "dXRYMFJlc3BvbnNlID0gJHtwdXRYMFJlc3BvbnNlfWApOwp9CgovLyBicmsgMHhmMDBkCmZ1bmN0aW9uIEpJVDI2SGFuZGxlQnJr" +
-        "MHhmMDBkKGJya1Jlc3BvbnNlKSB7CiAgICAvLyBkaXNwYXRjaCBjb21tYW5kIHZpYSB4MTYKICAgIGNvbnN0IGNvbW1hbmQgPSBj" +
-        "b21tYW5kc1t4MTZdOwogICAgaWYgKGNvbW1hbmQgPT09IHVuZGVmaW5lZCkgewogICAgICAgIGxvZyhgVW5rbm93biBjb21tYW5k" +
-        "ICR7eDE2LnRvU3RyaW5nKDE2KX1gKTsKICAgICAgICByZXR1cm47CiAgICB9CiAgICBsb2coYEludm9raW5nIGNvbW1hbmQgJHt4" +
-        "MTYudG9TdHJpbmcoMTYpfWApOwogICAgY29tbWFuZChicmtSZXNwb25zZSk7Cn0KCmZ1bmN0aW9uIEpJVDI2UHJlcGFyZVJlZ2lv" +
-        "bihicmtSZXNwb25zZSkgewogICAgbGV0IGluc3RydWN0aW9uUmVzcG9uc2UgPSBzZW5kX2NvbW1hbmQoYG0ke3BjLnRvU3RyaW5n" +
-        "KDE2KX0sNGApOwogICAgbG9nKGBpbnN0cnVjdGlvbiBhdCBwYzogJHtpbnN0cnVjdGlvblJlc3BvbnNlfWApOwogICAgbGV0IGlu" +
-        "c3RyVTMyID0gbGl0dGxlRW5kaWFuSGV4VG9VMzIoaW5zdHJ1Y3Rpb25SZXNwb25zZSk7CiAgICBsZXQgYnJrSW1tZWRpYXRlID0g" +
-        "ZXh0cmFjdEJya0ltbWVkaWF0ZShpbnN0clUzMik7CiAgICAKICAgIGlmICh4MCA9PSAwbiAmJiB4MSA9PSAwbikgewogICAgICAg" +
-        "IHJldHVybjsKICAgIH0KCiAgICBsZXQgaml0UGFnZUFkZHJlc3MgPSB4MDsKICAgIGlmICh4MCA9PSAwbikgewogICAgICAgIGxl" +
-        "dCByZXF1ZXN0UlhSZXNwb25zZSA9IHNlbmRfY29tbWFuZChgX00ke3gxLnRvU3RyaW5nKDE2KX0scnhgKTsKICAgICAgICBsb2df" +
-        "dmVyYm9zZShgcmVxdWVzdFJYUmVzcG9uc2UgPSAke3JlcXVlc3RSWFJlc3BvbnNlfWApOwogICAgICAgIAogICAgICAgIGlmICgh" +
-        "cmVxdWVzdFJYUmVzcG9uc2UgfHwgcmVxdWVzdFJYUmVzcG9uc2UubGVuZ3RoID09PSAwKSB7CiAgICAgICAgICAgIGxvZyhgRmFp" +
-        "bGVkIHRvIGFsbG9jYXRlIFJYIG1lbW9yeWApOwogICAgICAgICAgICByZXR1cm47CiAgICAgICAgfQogICAgICAgIAogICAgICAg" +
-        "IGppdFBhZ2VBZGRyZXNzID0gQmlnSW50KGAweCR7cmVxdWVzdFJYUmVzcG9uc2V9YCk7CiAgICAgICAgbG9nKGBBbGxvY2F0ZWQg" +
-        "SklUIHBhZ2UgYXQgYWRkcmVzczogMHgke2ppdFBhZ2VBZGRyZXNzLnRvU3RyaW5nKDE2KX1gKTsKICAgIH0KCiAgICBsZXQgcHJl" +
-        "cGFyZUpJVFBhZ2VSZXNwb25zZSA9IHByZXBhcmVfbWVtb3J5X3JlZ2lvbihqaXRQYWdlQWRkcmVzcywgeDEpOwogICAgbG9nKGBw" +
-        "cmVwYXJlSklUUGFnZVJlc3BvbnNlID0gJHtwcmVwYXJlSklUUGFnZVJlc3BvbnNlfWApOwoKICAgIGxldCBwdXRYMFJlc3BvbnNl" +
-        "ID0gc2VuZF9jb21tYW5kKGBQMD0ke251bWJlclRvTGl0dGxlRW5kaWFuSGV4U3RyaW5nKGppdFBhZ2VBZGRyZXNzKX07dGhyZWFk" +
-        "OiR7dGlkfTtgKTsKICAgIGxvZyhgcHV0WDBSZXNwb25zZSA9ICR7cHV0WDBSZXNwb25zZX1gKTsKfQoKLy8gdXRpbGl0aWVzCmZ1" +
-        "bmN0aW9uIGxpdHRsZUVuZGlhbkhleFN0cmluZ1RvTnVtYmVyKGhleFN0cikgewogICAgY29uc3QgYnl0ZXMgPSBbXTsKICAgIGZv" +
-        "ciAobGV0IGkgPSAwOyBpIDwgaGV4U3RyLmxlbmd0aDsgaSArPSAyKSB7CiAgICAgICAgYnl0ZXMucHVzaChwYXJzZUludChoZXhT" +
-        "dHIuc3Vic3RyKGksIDIpLCAxNikpOwogICAgfQogICAgbGV0IG51bSA9IDBuOwogICAgZm9yIChsZXQgaSA9IDQ7IGkgPj0gMDsg" +
-        "aS0tKSB7CiAgICAgICAgbnVtID0gKG51bSA8PCA4bikgfCBCaWdJbnQoYnl0ZXNbaV0pOwogICAgfQogICAgcmV0dXJuIG51bTsK" +
-        "fQoKZnVuY3Rpb24gbnVtYmVyVG9MaXR0bGVFbmRpYW5IZXhTdHJpbmcobnVtKSB7CiAgICBjb25zdCBieXRlcyA9IFtdOwogICAg" +
-        "Zm9yIChsZXQgaSA9IDA7IGkgPCA1OyBpKyspIHsKICAgICAgICBieXRlcy5wdXNoKE51bWJlcihudW0gJiAweEZGbikpOwogICAg" +
-        "ICAgIG51bSA+Pj0gOG47CiAgICB9CiAgICB3aGlsZSAoYnl0ZXMubGVuZ3RoIDwgOCkgewogICAgICAgIGJ5dGVzLnB1c2goMCk7" +
-        "CiAgICB9CiAgICByZXR1cm4gYnl0ZXMubWFwKGIgPT4gYi50b1N0cmluZygxNikucGFkU3RhcnQoMiwgJzAnKSkuam9pbignJyk7" +
-        "Cn0KCmZ1bmN0aW9uIGxpdHRsZUVuZGlhbkhleFRvVTMyKGhleFN0cikgewogICAgcmV0dXJuIHBhcnNlSW50KGhleFN0ci5tYXRj" +
-        "aCgvLi4vZykucmV2ZXJzZSgpLmpvaW4oJycpLCAxNik7Cn0KCmZ1bmN0aW9uIGV4dHJhY3RCcmtJbW1lZGlhdGUodTMyKSB7CiAg" +
-        "ICByZXR1cm4gKHUzMiA+PiA1KSAmIDB4RkZGRjsKfQoKZnVuY3Rpb24gaGV4VG9Bc2NpaShoZXhTdHIpIHsKICAgIGxldCBzdHIg" +
-        "PSAnJzsKICAgIGZvciAobGV0IGkgPSAwOyBpIDwgaGV4U3RyLmxlbmd0aDsgaSArPSAyKSB7CiAgICAgICAgY29uc3QgYnl0ZSA9" +
-        "IHBhcnNlSW50KGhleFN0ci5zdWJzdHIoaSwgMiksIDE2KTsKICAgICAgICBpZiAoYnl0ZSA9PT0gMCkgYnJlYWs7CiAgICAgICAg" +
-        "c3RyICs9IFN0cmluZy5mcm9tQ2hhckNvZGUoYnl0ZSk7CiAgICB9CiAgICByZXR1cm4gc3RyOwp9CgpmdW5jdGlvbiBydW5TY3Jp" +
-        "cHRBbmRDYXB0dXJlKHNjcmlwdFRleHQpIHsKICAgIHRyeSB7CiAgICAgICAgY29uc3QgdmFsdWUgPSBldmFsKHNjcmlwdFRleHQp" +
-        "OwogICAgICAgIHJldHVybiB7IG9rOiB0cnVlLCB2YWx1ZSB9OwogICAgfSBjYXRjaCAoZXJyKSB7CiAgICAgICAgcmV0dXJuIHsK" +
-        "ICAgICAgICAgICAgb2s6IGZhbHNlLAogICAgICAgICAgICBuYW1lOiBlcnIgJiYgZXJyLm5hbWUsCiAgICAgICAgICAgIG1lc3Nh" +
-        "Z2U6IGVyciAmJiBlcnIubWVzc2FnZSwKICAgICAgICAgICAgc3RhY2s6IGVyciAmJiBlcnIuc3RhY2sKICAgICAgICB9OwogICAg" +
-        "fQp9CgovLyBGb3IgbWFraW5nIHlvdXIgb3duIHNjcmlwdCAvIGFkZGluZyB5b3VyIG93biBicmVha3BvaW50cy4geW91IGNhbiBz" +
-        "ZW5kIHRoaXMgc3RyaW5nIHRvIEJyZWFrU2VuZEpJVFNjcmlwdCBhbmQgaXQnbGwgYWRkIGl0IGZvciBhbnkgc3Vic2VxdWVudCBi" +
-        "cmVha3BvaW50cwovLyB4MCwgeDEsIHgxNiwgcGMgYW5kIHRpZCBhcmUgZ2xvYmFsIHZhcmlhYmxlcy4gSWYgeW91IG5lZWQgbW9y" +
-        "ZSByZWdpc3RlcnMsIHBhcnNlIHRoZW0gbGlrZToKLy8gdG1wTWF0Y2ggPSAvMDI6KD88cmVnPlswLTlhLWZdezE2fSk7Ly5leGVj" +
-        "KGJya1Jlc3BvbnNlKTsgLy8geDIKLy8gbGV0IHgyID0gdG1wTWF0Y2ggPyB0bXBNYXRjaC5ncm91cHNbJ3JlZyddIDogbnVsbDsK" +
-        "Ly8gaWYgKCF4MikgewovLyAgICAgbG9nKGBGYWlsZWQgdG8gZXh0cmFjdCByZWdpc3RlcnM6IHgyPSR7eDJ9YCk7Ci8vICAgICBy" +
-        "ZXR1cm47Ci8vIH0KLy8geDIgPSBsaXR0bGVFbmRpYW5IZXhTdHJpbmdUb051bWJlcih4Mik7Ci8vCi8qCmNvbW1hbmRzWzNdID0g" +
-        "d293QnJlYWtQb2ludDsKCmZ1bmN0aW9uIHdvd0JyZWFrUG9pbnQoYnJla3BvaW50KSB7CiAgICBsZXQgaW5zdHJ1Y3Rpb25SZXNw" +
-        "b25zZSA9IHNlbmRfY29tbWFuZChgbSR7cGMudG9TdHJpbmcoMTYpfSw0YCk7CiAgICBsb2coYGluc3RydWN0aW9uIGF0IHBjOiAk" +
-        "e2luc3RydWN0aW9uUmVzcG9uc2V9YCk7CiAgICBsZXQgaW5zdHJVMzIgPSBsaXR0bGVFbmRpYW5IZXhUb1UzMihpbnN0cnVjdGlv" +
-        "blJlc3BvbnNlKTsKICAgIGxldCBicmtJbW1lZGlhdGUgPSBleHRyYWN0QnJrSW1tZWRpYXRlKGluc3RyVTMyKTsKICAgIAogICAg" +
-        "aWYgKHgwID09IDBuICYmIHgxID09IDBuKSB7CiAgICAgICAgcmV0dXJuOwogICAgfQoKICAgIGxldCBqaXRQYWdlQWRkcmVzcyA9" +
-        "IHgwOwogICAgbGV0IHByZXBhcmVKSVRQYWdlUmVzcG9uc2UgPSBwcmVwYXJlX21lbW9yeV9yZWdpb24oaml0UGFnZUFkZHJlc3Ms" +
-        "IHgxKTsKICAgIGxvZyhgcHJlcGFyZUpJVFBhZ2VSZXNwb25zZSA9ICR7cHJlcGFyZUpJVFBhZ2VSZXNwb25zZX1gKTsKCiAgICBs" +
-        "ZXQgcHV0WDBSZXNwb25zZSA9IHNlbmRfY29tbWFuZChgUDA9JHtudW1iZXJUb0xpdHRsZUVuZGlhbkhleFN0cmluZyhqaXRQYWdl" +
-        "QWRkcmVzcyl9O3RocmVhZDoke3RpZH07YCk7CiAgICBsb2coYHB1dFgwUmVzcG9uc2UgPSAke3B1dFgwUmVzcG9uc2V9YCk7Cn0K" +
-        "Ki8K"
+        "bEJyZWFrcG9pbnRzID0gMDsKbGV0IG5leHRSZXN1bWVDbWQgPSBgY2A7CndoaWxlICghZGV0YWNoZWQpIHsKICAgIGxldCBicmtS" +
+        "ZXNwb25zZSA9IHNlbmRfY29tbWFuZChuZXh0UmVzdW1lQ21kKTsKICAgIG5leHRSZXN1bWVDbWQgPSBgY2A7CiAgICBpZiAoIWJy" +
+        "a1Jlc3BvbnNlIHx8IGJya1Jlc3BvbnNlLnN0YXJ0c1dpdGgoIlciKSB8fCBicmtSZXNwb25zZS5zdGFydHNXaXRoKCJYIikgfHwg" +
+        "YnJrUmVzcG9uc2Uuc3RhcnRzV2l0aCgiRSIpKSB7CiAgICAgICAgYnJlYWs7CiAgICB9CiAgICBsZXQgc2lnTWF0Y2ggPSAvXltU" +
+        "U10oWzAtOWEtZkEtRl17Mn0pLy5leGVjKGJya1Jlc3BvbnNlKTsKICAgIGxldCBzaWdIZXggPSBzaWdNYXRjaCA/IHNpZ01hdGNo" +
+        "WzFdLnRvTG93ZXJDYXNlKCkgOiAiIjsKICAgIGlmIChzaWdIZXggJiYgc2lnSGV4ICE9PSAiMDUiKSB7CiAgICAgICAgaWYgKHNp" +
+        "Z0hleCA9PT0gIjExIiB8fCBzaWdIZXggPT09ICIwMiIpIHsKICAgICAgICAgICAgY29udGludWU7CiAgICAgICAgfQogICAgICAg" +
+        "IGlmIChjb250aW51ZXNXaXRoU2lnbmFsKSB7CiAgICAgICAgICAgIGxldCB0aWRPbmx5TWF0Y2ggPSAvdGhyZWFkOihbMC05YS1m" +
+        "QS1GXSspOy8uZXhlYyhicmtSZXNwb25zZSk7CiAgICAgICAgICAgIGxldCBzaWdUaWQgPSB0aWRPbmx5TWF0Y2ggPyB0aWRPbmx5" +
+        "TWF0Y2hbMV0gOiBudWxsOwogICAgICAgICAgICBuZXh0UmVzdW1lQ21kID0gc2lnVGlkID8gYHZDb250O0Mke3NpZ0hleH06JHtz" +
+        "aWdUaWR9O2NgIDogYEMke3NpZ0hleH1gOwogICAgICAgIH0KICAgICAgICBjb250aW51ZTsKICAgIH0KICAgIHRvdGFsQnJlYWtw" +
+        "b2ludHMrKzsKICAgIGxvZyhgSGFuZGxpbmcgc2lnbmFsICR7dG90YWxCcmVha3BvaW50c31gKTsKICAgIGxvZ192ZXJib3NlKGBi" +
+        "cmtSZXNwb25zZSA9ICR7YnJrUmVzcG9uc2V9YCk7CiAgICAKICAgIC8vIGV4dHJhY3QgdGlkLCBwYywgeDE2CiAgICBsZXQgdG1w" +
+        "TWF0Y2ggPSAvVFswLTlhLWZdK3RocmVhZDooPzx0aWQ+WzAtOWEtZl0rKTsvLmV4ZWMoYnJrUmVzcG9uc2UpOwogICAgdGlkID0g" +
+        "dG1wTWF0Y2ggPyB0bXBNYXRjaC5ncm91cHNbJ3RpZCddIDogbnVsbDsKICAgIHRtcE1hdGNoID0gLzIwOig/PHJlZz5bMC05YS1m" +
+        "XXsxNn0pOy8uZXhlYyhicmtSZXNwb25zZSk7CiAgICBwYyA9IHRtcE1hdGNoID8gdG1wTWF0Y2guZ3JvdXBzWydyZWcnXSA6IG51" +
+        "bGw7CiAgICB0bXBNYXRjaCA9IC8xMDooPzxyZWc+WzAtOWEtZl17MTZ9KTsvLmV4ZWMoYnJrUmVzcG9uc2UpOwogICAgeDE2ID0g" +
+        "dG1wTWF0Y2ggPyB0bXBNYXRjaC5ncm91cHNbJ3JlZyddIDogbnVsbDsKICAgIGlmICghdGlkIHx8ICFwYyB8fCAheDE2KSB7CiAg" +
+        "ICAgICAgbG9nKGBGYWlsZWQgdG8gZXh0cmFjdCByZWdpc3RlcnM6IHRpZD0ke3RpZH0sIHBjPSR7cGN9LCB4MTY9JHt4MTZ9YCk7" +
+        "CiAgICAgICAgY29udGludWU7CiAgICB9CiAgICBwYyA9IGxpdHRsZUVuZGlhbkhleFN0cmluZ1RvTnVtYmVyKHBjKTsKICAgIHgx" +
+        "NiA9IGxpdHRsZUVuZGlhbkhleFN0cmluZ1RvTnVtYmVyKHgxNik7CiAgICAKICAgIGxldCBpbnN0cnVjdGlvblJlc3BvbnNlID0g" +
+        "c2VuZF9jb21tYW5kKGBtJHtwYy50b1N0cmluZygxNil9LDRgKTsKICAgIGxvZyhgaW5zdHJ1Y3Rpb24gYXQgcGM6ICR7aW5zdHJ1" +
+        "Y3Rpb25SZXNwb25zZX1gKTsKICAgIGxldCBpbnN0clUzMiA9IGxpdHRsZUVuZGlhbkhleFRvVTMyKGluc3RydWN0aW9uUmVzcG9u" +
+        "c2UpOwogICAgCiAgICAvLyBjaGVjayBpZiB0aGlzIGlzIGEgYnJrCiAgICBpZiAoKGluc3RyVTMyICYgMHhGRkUwMDAxRik+Pj4w" +
+        "ICE9IDB4RDQyMDAwMDApIHsKICAgICAgICBsb2coYFNraXBwaW5nOiBpbnN0cnVjdGlvbiB3YXMgbm90IGEgYnJrICh3YXMgMHgk" +
+        "e2luc3RyVTMyLnRvU3RyaW5nKDE2KX0pYCk7CiAgICAgICAgaWYgKGNvbnRpbnVlc1dpdGhTaWduYWwpIHsKICAgICAgICAgICAg" +
+        "bGV0IHNpZ251bSA9IC9eVCg/PHNpZz5bYS16MC05O117Mn0pLy5leGVjKGJya1Jlc3BvbnNlKTsKICAgICAgICAgICAgc2lnbnVt" +
+        "ID0gc2lnbnVtID8gc2lnbnVtLmdyb3Vwc1snc2lnJ10gOiBudWxsOwogICAgICAgICAgICBpZiAoIXNpZ251bSkgewogICAgICAg" +
+        "ICAgICAgICAgbG9nKGBGYWlsZWQgdG8gZXh0cmFjdCBzaWduYWwgbnVtYmVyOiAke3NpZ251bX1gKTsKICAgICAgICAgICAgICAg" +
+        "IGNvbnRpbnVlOwogICAgICAgICAgICB9CiAgICAgICAgICAgIGxvZyhgQ29udGludWluZyB3aXRoIHNpZ25hbCAweCR7c2lnbnVt" +
+        "fWApOwogICAgICAgICAgICBuZXh0UmVzdW1lQ21kID0gYHZDb250O0Mke3NpZ251bX06JHt0aWR9O2NgOwogICAgICAgIH0KICAg" +
+        "ICAgICBjb250aW51ZTsKICAgIH0KICAgIAogICAgbGV0IGJya0ltbWVkaWF0ZSA9IGV4dHJhY3RCcmtJbW1lZGlhdGUoaW5zdHJV" +
+        "MzIpOwogICAgbG9nKGBCUksgaW1tZWRpYXRlOiAweCR7YnJrSW1tZWRpYXRlLnRvU3RyaW5nKDE2KX0gKCR7YnJrSW1tZWRpYXRl" +
+        "fSlgKTsKICAgIGlmIChsZWdhY3lDb21tYW5kc1ticmtJbW1lZGlhdGVdICE9IHVuZGVmaW5lZCkgewogICAgICAgIC8vIHdoZW4g" +
+        "d2UgZmluZCBhIHZhbGlkIGJyayBpbW1lZGlhdGUgY29tbWFuZCwgcGFyc2UgeDAgYW5kIHgxCiAgICAgICAgdG1wTWF0Y2ggPSAv" +
+        "MDA6KD88cmVnPlswLTlhLWZdezE2fSk7Ly5leGVjKGJya1Jlc3BvbnNlKTsKICAgICAgICB4MCA9IHRtcE1hdGNoID8gdG1wTWF0" +
+        "Y2guZ3JvdXBzWydyZWcnXSA6IG51bGw7CiAgICAgICAgdG1wTWF0Y2ggPSAvMDE6KD88cmVnPlswLTlhLWZdezE2fSk7Ly5leGVj" +
+        "KGJya1Jlc3BvbnNlKTsKICAgICAgICB4MSA9IHRtcE1hdGNoID8gdG1wTWF0Y2guZ3JvdXBzWydyZWcnXSA6IG51bGw7CiAgICAg" +
+        "ICAgaWYgKCF4MCB8fCAheDEpIHsKICAgICAgICAgICAgbG9nKGBGYWlsZWQgdG8gZXh0cmFjdCByZWdpc3RlcnM6IHgwPSR7eDB9" +
+        "LCB4MT0ke3gxfWApOwogICAgICAgICAgICBjb250aW51ZTsKICAgICAgICB9CiAgICAgICAgeDAgPSBsaXR0bGVFbmRpYW5IZXhT" +
+        "dHJpbmdUb051bWJlcih4MCk7CiAgICAgICAgeDEgPSBsaXR0bGVFbmRpYW5IZXhTdHJpbmdUb051bWJlcih4MSk7CiAgICAgICAg" +
+        "CiAgICAgICAgLy8ganVtcCBvdmVyIGJyawogICAgICAgIGxldCBwY1BsdXM0ID0gbnVtYmVyVG9MaXR0bGVFbmRpYW5IZXhTdHJp" +
+        "bmcocGMgKyA0bik7CiAgICAgICAgbGV0IHBjUGx1czRSZXNwb25zZSA9IHNlbmRfY29tbWFuZChgUDIwPSR7cGNQbHVzNH07dGhy" +
+        "ZWFkOiR7dGlkfTtgKTsKICAgICAgICBsb2coYHBjUGx1czRSZXNwb25zZSA9ICR7cGNQbHVzNFJlc3BvbnNlfWApOwogICAgICAg" +
+        "IAogICAgICAgIC8vIGRpc3BhdGNoIGJyay1pbW1lZGlhdGUgY29tbWFuZAogICAgICAgIGNvbnN0IGNvbW1hbmQgPSBsZWdhY3lD" +
+        "b21tYW5kc1ticmtJbW1lZGlhdGVdOwogICAgICAgIGNvbW1hbmQoYnJrUmVzcG9uc2UpOwogICAgfSBlbHNlIHsKICAgICAgICBs" +
+        "b2coYFNraXBwaW5nIGJyZWFrcG9pbnQ6IGJyayBpbW1lZGlhdGUgMHgke2Jya0ltbWVkaWF0ZS50b1N0cmluZygxNil9IHdhcyBu" +
+        "b3QgaGFuZGxlZCBieSB0aGlzIHNjcmlwdC4gWW91IGNvdWxkIGFkZCBpdCBieSBldmFsdWF0aW5nIGxlZ2FjeUNvbW1hbmRzWzB4" +
+        "JHticmtJbW1lZGlhdGUudG9TdHJpbmcoMTYpfV0gPSB5b3VyRnVuY3Rpb247YCk7CiAgICAgICAgY29udGludWU7CiAgICB9Cn0K" +
+        "CmZ1bmN0aW9uIEpJVDI2RGV0YWNoKCkgewogICAgbGV0IGRldGFjaFJlc3BvbnNlID0gc2VuZF9jb21tYW5kKGBEYCk7CiAgICBs" +
+        "b2dfdmVyYm9zZShgZGV0YWNoUmVzcG9uc2UgPSAke2RldGFjaFJlc3BvbnNlfWApOwogICAgZGV0YWNoZWQgPSB0cnVlOwp9Cgov" +
+        "LyBicmsgMHg2OApmdW5jdGlvbiBKSVQyNk5ld0JyZWFrcG9pbnRzKGJya1Jlc3BvbnNlKSB7CiAgICBsZXQgaW5zdHJ1Y3Rpb25S" +
+        "ZXNwb25zZSA9IHNlbmRfY29tbWFuZChgbSR7cGMudG9TdHJpbmcoMTYpfSw0YCk7CiAgICBsb2coYGluc3RydWN0aW9uIGF0IHBj" +
+        "OiAke2luc3RydWN0aW9uUmVzcG9uc2V9YCk7CiAgICBsZXQgaW5zdHJVMzIgPSBsaXR0bGVFbmRpYW5IZXhUb1UzMihpbnN0cnVj" +
+        "dGlvblJlc3BvbnNlKTsKICAgIGxldCBicmtJbW1lZGlhdGUgPSBleHRyYWN0QnJrSW1tZWRpYXRlKGluc3RyVTMyKTsKICAgIAog" +
+        "ICAgbGV0IG1lbVJlc3BvbnNlID0gc2VuZF9jb21tYW5kKGBtJHt4MC50b1N0cmluZygxNil9LCR7eDF9YCk7CgogICAgbGV0IHNj" +
+        "cmlwdFRleHQgPSBoZXhUb0FzY2lpKG1lbVJlc3BvbnNlKTsKICAgIGxvZ192ZXJib3NlKGBTY3JpcHQgdGV4dDogJHtzY3JpcHRU" +
+        "ZXh0fWApOwoKICAgIGNvbnN0IHJlcyA9IHJ1blNjcmlwdEFuZENhcHR1cmUoc2NyaXB0VGV4dCk7CiAgICBpZiAocmVzLm9rKSB7" +
+        "CiAgICAgICAgbG9nKCdTY3JpcHQgc3VjY2VlZGVkOicsIHJlcy52YWx1ZSk7CiAgICB9IGVsc2UgewogICAgICAgIGxvZygnU2Ny" +
+        "aXB0IGZhaWxlZDonLCByZXMubmFtZSwgcmVzLm1lc3NhZ2UpOwogICAgICAgIGxvZyhyZXMuc3RhY2spOwogICAgfQp9CgovLyBi" +
+        "cmsgMHg2OQpmdW5jdGlvbiBKSVQyNkhhbmRsZUJyazB4NjkoYnJrUmVzcG9uc2UpIHsKICAgIC8vIGluIHRoZSBvbGQgc2NyaXB0" +
+        "IHdlIGNob3NlIDB4NjksIHNvIG5vdyB3ZSBjaGVjayBoZXJlIGFuZCByZXR1cm4gZXJyb3IKICAgIC8vIGlmIHlvdSB3aXNoIHRv" +
+        "IGtlZXAgdXNpbmcgdGhpcywgeW91IGNhbiBzZXQgeW91ciBvd24gaGFuZGxlciBsaWtlIGBsZWdhY3lDb21tYW5kc1sweDY5XSA9" +
+        "IHlvdXJIYW5kbGVyO2AgdXNpbmcgQnJlYWtTZW5kSklUU2NyaXB0CiAgICBsb2coYEVycm9yOiBJdCBzZWVtcyB5b3UgYXJlIHVz" +
+        "aW5nIGxlZ2FjeSBicmVha3BvaW50IDB4NjkuIFBsZWFzZSBzZXQgeW91ciBsZWdhY3kgaGFuZGxlciB1c2luZyBcYGxlZ2FjeUNv" +
+        "bW1hbmRzWzB4NjldID0geW91ckhhbmRsZXI7XGAgb3IgbWlncmF0ZSB0byB1bml2ZXJzYWwgaml0Y2FsbHMgdG8gdXNlIHRoaXMg" +
+        "c2NyaXB0LiBUaGUgZnVuY3Rpb24gd2lsbCBub3cgcmV0dXJuIDB4RTAwMDAwNjkuYCk7CiAgICBsZXQgcHV0WDBSZXNwb25zZSA9" +
+        "IHNlbmRfY29tbWFuZChgUDA9RTAwMDAwNjk7dGhyZWFkOiR7dGlkfTtgKTsKICAgIGxvZyhgcHV0WDBSZXNwb25zZSA9ICR7cHV0" +
+        "WDBSZXNwb25zZX1gKTsKfQoKLy8gYnJrIDB4ZjAwZApmdW5jdGlvbiBKSVQyNkhhbmRsZUJyazB4ZjAwZChicmtSZXNwb25zZSkg" +
+        "ewogICAgLy8gZGlzcGF0Y2ggY29tbWFuZCB2aWEgeDE2CiAgICBjb25zdCBjb21tYW5kID0gY29tbWFuZHNbeDE2XTsKICAgIGlm" +
+        "IChjb21tYW5kID09PSB1bmRlZmluZWQpIHsKICAgICAgICBsb2coYFVua25vd24gY29tbWFuZCAke3gxNi50b1N0cmluZygxNil9" +
+        "YCk7CiAgICAgICAgcmV0dXJuOwogICAgfQogICAgbG9nKGBJbnZva2luZyBjb21tYW5kICR7eDE2LnRvU3RyaW5nKDE2KX1gKTsK" +
+        "ICAgIGNvbW1hbmQoYnJrUmVzcG9uc2UpOwp9CgpmdW5jdGlvbiBKSVQyNlByZXBhcmVSZWdpb24oYnJrUmVzcG9uc2UpIHsKICAg" +
+        "IGxldCBpbnN0cnVjdGlvblJlc3BvbnNlID0gc2VuZF9jb21tYW5kKGBtJHtwYy50b1N0cmluZygxNil9LDRgKTsKICAgIGxvZyhg" +
+        "aW5zdHJ1Y3Rpb24gYXQgcGM6ICR7aW5zdHJ1Y3Rpb25SZXNwb25zZX1gKTsKICAgIGxldCBpbnN0clUzMiA9IGxpdHRsZUVuZGlh" +
+        "bkhleFRvVTMyKGluc3RydWN0aW9uUmVzcG9uc2UpOwogICAgbGV0IGJya0ltbWVkaWF0ZSA9IGV4dHJhY3RCcmtJbW1lZGlhdGUo" +
+        "aW5zdHJVMzIpOwogICAgCiAgICBpZiAoeDAgPT0gMG4gJiYgeDEgPT0gMG4pIHsKICAgICAgICByZXR1cm47CiAgICB9CgogICAg" +
+        "bGV0IGppdFBhZ2VBZGRyZXNzID0geDA7CiAgICBpZiAoeDAgPT0gMG4pIHsKICAgICAgICBsZXQgcmVxdWVzdFJYUmVzcG9uc2Ug" +
+        "PSBzZW5kX2NvbW1hbmQoYF9NJHt4MS50b1N0cmluZygxNil9LHJ4YCk7CiAgICAgICAgbG9nX3ZlcmJvc2UoYHJlcXVlc3RSWFJl" +
+        "c3BvbnNlID0gJHtyZXF1ZXN0UlhSZXNwb25zZX1gKTsKICAgICAgICAKICAgICAgICBpZiAoIXJlcXVlc3RSWFJlc3BvbnNlIHx8" +
+        "IHJlcXVlc3RSWFJlc3BvbnNlLmxlbmd0aCA9PT0gMCkgewogICAgICAgICAgICBsb2coYEZhaWxlZCB0byBhbGxvY2F0ZSBSWCBt" +
+        "ZW1vcnlgKTsKICAgICAgICAgICAgcmV0dXJuOwogICAgICAgIH0KICAgICAgICAKICAgICAgICBqaXRQYWdlQWRkcmVzcyA9IEJp" +
+        "Z0ludChgMHgke3JlcXVlc3RSWFJlc3BvbnNlfWApOwogICAgICAgIGxvZyhgQWxsb2NhdGVkIEpJVCBwYWdlIGF0IGFkZHJlc3M6" +
+        "IDB4JHtqaXRQYWdlQWRkcmVzcy50b1N0cmluZygxNil9YCk7CiAgICB9CgogICAgbGV0IHByZXBhcmVKSVRQYWdlUmVzcG9uc2Ug" +
+        "PSBwcmVwYXJlX21lbW9yeV9yZWdpb24oaml0UGFnZUFkZHJlc3MsIHgxKTsKICAgIGxvZyhgcHJlcGFyZUpJVFBhZ2VSZXNwb25z" +
+        "ZSA9ICR7cHJlcGFyZUpJVFBhZ2VSZXNwb25zZX1gKTsKCiAgICBsZXQgcHV0WDBSZXNwb25zZSA9IHNlbmRfY29tbWFuZChgUDA9" +
+        "JHtudW1iZXJUb0xpdHRsZUVuZGlhbkhleFN0cmluZyhqaXRQYWdlQWRkcmVzcyl9O3RocmVhZDoke3RpZH07YCk7CiAgICBsb2co" +
+        "YHB1dFgwUmVzcG9uc2UgPSAke3B1dFgwUmVzcG9uc2V9YCk7Cn0KCi8vIHV0aWxpdGllcwpmdW5jdGlvbiBsaXR0bGVFbmRpYW5I" +
+        "ZXhTdHJpbmdUb051bWJlcihoZXhTdHIpIHsKICAgIGNvbnN0IGJ5dGVzID0gW107CiAgICBmb3IgKGxldCBpID0gMDsgaSA8IGhl" +
+        "eFN0ci5sZW5ndGg7IGkgKz0gMikgewogICAgICAgIGJ5dGVzLnB1c2gocGFyc2VJbnQoaGV4U3RyLnN1YnN0cihpLCAyKSwgMTYp" +
+        "KTsKICAgIH0KICAgIGxldCBudW0gPSAwbjsKICAgIGZvciAobGV0IGkgPSA0OyBpID49IDA7IGktLSkgewogICAgICAgIG51bSA9" +
+        "IChudW0gPDwgOG4pIHwgQmlnSW50KGJ5dGVzW2ldKTsKICAgIH0KICAgIHJldHVybiBudW07Cn0KCmZ1bmN0aW9uIG51bWJlclRv" +
+        "TGl0dGxlRW5kaWFuSGV4U3RyaW5nKG51bSkgewogICAgY29uc3QgYnl0ZXMgPSBbXTsKICAgIGZvciAobGV0IGkgPSAwOyBpIDwg" +
+        "NTsgaSsrKSB7CiAgICAgICAgYnl0ZXMucHVzaChOdW1iZXIobnVtICYgMHhGRm4pKTsKICAgICAgICBudW0gPj49IDhuOwogICAg" +
+        "fQogICAgd2hpbGUgKGJ5dGVzLmxlbmd0aCA8IDgpIHsKICAgICAgICBieXRlcy5wdXNoKDApOwogICAgfQogICAgcmV0dXJuIGJ5" +
+        "dGVzLm1hcChiID0+IGIudG9TdHJpbmcoMTYpLnBhZFN0YXJ0KDIsICcwJykpLmpvaW4oJycpOwp9CgpmdW5jdGlvbiBsaXR0bGVF" +
+        "bmRpYW5IZXhUb1UzMihoZXhTdHIpIHsKICAgIHJldHVybiBwYXJzZUludChoZXhTdHIubWF0Y2goLy4uL2cpLnJldmVyc2UoKS5q" +
+        "b2luKCcnKSwgMTYpOwp9CgpmdW5jdGlvbiBleHRyYWN0QnJrSW1tZWRpYXRlKHUzMikgewogICAgcmV0dXJuICh1MzIgPj4gNSkg" +
+        "JiAweEZGRkY7Cn0KCmZ1bmN0aW9uIGhleFRvQXNjaWkoaGV4U3RyKSB7CiAgICBsZXQgc3RyID0gJyc7CiAgICBmb3IgKGxldCBp" +
+        "ID0gMDsgaSA8IGhleFN0ci5sZW5ndGg7IGkgKz0gMikgewogICAgICAgIGNvbnN0IGJ5dGUgPSBwYXJzZUludChoZXhTdHIuc3Vi" +
+        "c3RyKGksIDIpLCAxNik7CiAgICAgICAgaWYgKGJ5dGUgPT09IDApIGJyZWFrOwogICAgICAgIHN0ciArPSBTdHJpbmcuZnJvbUNo" +
+        "YXJDb2RlKGJ5dGUpOwogICAgfQogICAgcmV0dXJuIHN0cjsKfQoKZnVuY3Rpb24gcnVuU2NyaXB0QW5kQ2FwdHVyZShzY3JpcHRU" +
+        "ZXh0KSB7CiAgICB0cnkgewogICAgICAgIGNvbnN0IHZhbHVlID0gZXZhbChzY3JpcHRUZXh0KTsKICAgICAgICByZXR1cm4geyBv" +
+        "azogdHJ1ZSwgdmFsdWUgfTsKICAgIH0gY2F0Y2ggKGVycikgewogICAgICAgIHJldHVybiB7CiAgICAgICAgICAgIG9rOiBmYWxz" +
+        "ZSwKICAgICAgICAgICAgbmFtZTogZXJyICYmIGVyci5uYW1lLAogICAgICAgICAgICBtZXNzYWdlOiBlcnIgJiYgZXJyLm1lc3Nh" +
+        "Z2UsCiAgICAgICAgICAgIHN0YWNrOiBlcnIgJiYgZXJyLnN0YWNrCiAgICAgICAgfTsKICAgIH0KfQoKLy8gRm9yIG1ha2luZyB5" +
+        "b3VyIG93biBzY3JpcHQgLyBhZGRpbmcgeW91ciBvd24gYnJlYWtwb2ludHMuIHlvdSBjYW4gc2VuZCB0aGlzIHN0cmluZyB0byBC" +
+        "cmVha1NlbmRKSVRTY3JpcHQgYW5kIGl0J2xsIGFkZCBpdCBmb3IgYW55IHN1YnNlcXVlbnQgYnJlYWtwb2ludHMKLy8geDAsIHgx" +
+        "LCB4MTYsIHBjIGFuZCB0aWQgYXJlIGdsb2JhbCB2YXJpYWJsZXMuIElmIHlvdSBuZWVkIG1vcmUgcmVnaXN0ZXJzLCBwYXJzZSB0" +
+        "aGVtIGxpa2U6Ci8vIHRtcE1hdGNoID0gLzAyOig/PHJlZz5bMC05YS1mXXsxNn0pOy8uZXhlYyhicmtSZXNwb25zZSk7IC8vIHgy" +
+        "Ci8vIGxldCB4MiA9IHRtcE1hdGNoID8gdG1wTWF0Y2guZ3JvdXBzWydyZWcnXSA6IG51bGw7Ci8vIGlmICgheDIpIHsKLy8gICAg" +
+        "IGxvZyhgRmFpbGVkIHRvIGV4dHJhY3QgcmVnaXN0ZXJzOiB4Mj0ke3gyfWApOwovLyAgICAgcmV0dXJuOwovLyB9Ci8vIHgyID0g" +
+        "bGl0dGxlRW5kaWFuSGV4U3RyaW5nVG9OdW1iZXIoeDIpOwovLwovKgpjb21tYW5kc1szXSA9IHdvd0JyZWFrUG9pbnQ7CgpmdW5j" +
+        "dGlvbiB3b3dCcmVha1BvaW50KGJyZWtwb2ludCkgewogICAgbGV0IGluc3RydWN0aW9uUmVzcG9uc2UgPSBzZW5kX2NvbW1hbmQo" +
+        "YG0ke3BjLnRvU3RyaW5nKDE2KX0sNGApOwogICAgbG9nKGBpbnN0cnVjdGlvbiBhdCBwYzogJHtpbnN0cnVjdGlvblJlc3BvbnNl" +
+        "fWApOwogICAgbGV0IGluc3RyVTMyID0gbGl0dGxlRW5kaWFuSGV4VG9VMzIoaW5zdHJ1Y3Rpb25SZXNwb25zZSk7CiAgICBsZXQg" +
+        "YnJrSW1tZWRpYXRlID0gZXh0cmFjdEJya0ltbWVkaWF0ZShpbnN0clUzMik7CiAgICAKICAgIGlmICh4MCA9PSAwbiAmJiB4MSA9" +
+        "PSAwbikgewogICAgICAgIHJldHVybjsKICAgIH0KCiAgICBsZXQgaml0UGFnZUFkZHJlc3MgPSB4MDsKICAgIGxldCBwcmVwYXJl" +
+        "SklUUGFnZVJlc3BvbnNlID0gcHJlcGFyZV9tZW1vcnlfcmVnaW9uKGppdFBhZ2VBZGRyZXNzLCB4MSk7CiAgICBsb2coYHByZXBh" +
+        "cmVKSVRQYWdlUmVzcG9uc2UgPSAke3ByZXBhcmVKSVRQYWdlUmVzcG9uc2V9YCk7CgogICAgbGV0IHB1dFgwUmVzcG9uc2UgPSBz" +
+        "ZW5kX2NvbW1hbmQoYFAwPSR7bnVtYmVyVG9MaXR0bGVFbmRpYW5IZXhTdHJpbmcoaml0UGFnZUFkZHJlc3MpfTt0aHJlYWQ6JHt0" +
+        "aWR9O2ApOwogICAgbG9nKGBwdXRYMFJlc3BvbnNlID0gJHtwdXRYMFJlc3BvbnNlfWApOwp9CiovCg=="
+
+    /// 单开模式外部 JIT (StikDebug) 启动脚本来源配置（仅 iOS 26+ TXM 生效）
+    public enum SingleTaskJITScriptMode: String, CaseIterable, Identifiable {
+        case builtIn = "builtIn"
+        case scriptName = "scriptName"
+        case customContent = "customContent"
+
+        public var id: String { rawValue }
+
+        public var title: String {
+            switch self {
+            case .builtIn: return "内置优化脚本"
+            case .scriptName: return "StikDebug 本地脚本名"
+            case .customContent: return "自定义 JS 脚本"
+            }
+        }
+
+        public var shortBadge: String {
+            switch self {
+            case .builtIn: return "内置默认"
+            case .scriptName: return "本地脚本名"
+            case .customContent: return "自定义脚本"
+            }
+        }
+    }
+
+    private static let singleTaskJITScriptModeKey = "GnoixSingleTaskJITScriptMode"
+    private static let singleTaskJITScriptNameKey = "GnoixSingleTaskJITScriptName"
+    private static let singleTaskJITCustomScriptFileName = "GnoixSingleTaskJITScript.js"
+
+    private static var singleTaskJITCustomScriptURL: URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        return docs.appendingPathComponent(singleTaskJITCustomScriptFileName)
+    }
+
+    public static var singleTaskJITScriptMode: SingleTaskJITScriptMode {
+        get {
+            guard let raw = UserDefaults.standard.string(forKey: singleTaskJITScriptModeKey),
+                  let mode = SingleTaskJITScriptMode(rawValue: raw) else {
+                return .builtIn
+            }
+            return mode
+        }
+        set {
+            UserDefaults.standard.set(newValue.rawValue, forKey: singleTaskJITScriptModeKey)
+        }
+    }
+
+    public static var singleTaskJITScriptName: String {
+        get {
+            let saved = UserDefaults.standard.string(forKey: singleTaskJITScriptNameKey)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return saved.isEmpty ? "universal.js" : saved
+        }
+        set {
+            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            UserDefaults.standard.set(trimmed.isEmpty ? "universal.js" : trimmed, forKey: singleTaskJITScriptNameKey)
+        }
+    }
+
+    public static var singleTaskJITCustomScriptText: String {
+        get {
+            (try? String(contentsOf: singleTaskJITCustomScriptURL, encoding: .utf8)) ?? ""
+        }
+        set {
+            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                try? FileManager.default.removeItem(at: singleTaskJITCustomScriptURL)
+            } else {
+                try? newValue.write(to: singleTaskJITCustomScriptURL, atomically: true, encoding: .utf8)
+            }
+        }
+    }
+
+    public static var builtInUniversalJITScriptText: String {
+        guard let data = Data(base64Encoded: universalJITScriptBase64),
+              let text = String(data: data, encoding: .utf8) else {
+            return ""
+        }
+        return text
+    }
+
+    public static func resetSingleTaskJITScriptToDefault() {
+        UserDefaults.standard.removeObject(forKey: singleTaskJITScriptModeKey)
+        UserDefaults.standard.removeObject(forKey: singleTaskJITScriptNameKey)
+        try? FileManager.default.removeItem(at: singleTaskJITCustomScriptURL)
+    }
+
+    private static func buildJITEnablerURL(scheme: String, bundleId: String, queryName: String?, queryValue: String?) -> String? {
+        var components = URLComponents()
+        components.scheme = scheme
+        components.host = "enable-jit"
+        var items = [URLQueryItem(name: "bundle-id", value: bundleId)]
+        if let queryName, let queryValue, !queryValue.isEmpty {
+            items.append(URLQueryItem(name: queryName, value: queryValue))
+        }
+        components.queryItems = items
+        return components.string
+    }
 
     /// 唤起外部 JIT 激活器 (StikDebug)
     public static func openJITEnabler(type: String = "stikjit", completion: ((Bool) -> Void)? = nil) {
         let hostBundleId = Bundle.main.bundleIdentifier ?? "cn.oily.Gnoix"
-        let isTXM = ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 26
-        let txmScriptQuery = isTXM ? "&script-name=universal.js" : ""
-        var candidates: [String] = [
-            "stikdebug://enable-jit?bundle-id=\(hostBundleId)\(txmScriptQuery)",
-            "stikjit://enable-jit?bundle-id=\(hostBundleId)\(txmScriptQuery)",
+        let isTXM = ProcessInfo.processInfo.gnoixHasTXM
+        let fallbackScriptName = singleTaskJITScriptName
+        var candidates: [String] = []
+
+        if isTXM {
+            switch singleTaskJITScriptMode {
+            case .builtIn:
+                if let u1 = buildJITEnablerURL(scheme: "stikdebug", bundleId: hostBundleId, queryName: "script-data", queryValue: universalJITScriptBase64) {
+                    candidates.append(u1)
+                }
+                if let u2 = buildJITEnablerURL(scheme: "stikjit", bundleId: hostBundleId, queryName: "script-data", queryValue: universalJITScriptBase64) {
+                    candidates.append(u2)
+                }
+                NSLog("[JIT] 移交形态: script-data (内置优化 universal.js, %d bytes)", universalJITScriptByteCount)
+            case .scriptName:
+                if let u1 = buildJITEnablerURL(scheme: "stikdebug", bundleId: hostBundleId, queryName: "script-name", queryValue: fallbackScriptName) {
+                    candidates.append(u1)
+                }
+                if let u2 = buildJITEnablerURL(scheme: "stikjit", bundleId: hostBundleId, queryName: "script-name", queryValue: fallbackScriptName) {
+                    candidates.append(u2)
+                }
+                NSLog("[JIT] 移交形态: script-name (用户指定 StikDebug 本地脚本: %@)", fallbackScriptName)
+            case .customContent:
+                let customText = singleTaskJITCustomScriptText
+                let customBytes = customText.data(using: .utf8)
+                let customBase64 = (customBytes?.isEmpty == false) ? customBytes!.base64EncodedString() : universalJITScriptBase64
+                if let u1 = buildJITEnablerURL(scheme: "stikdebug", bundleId: hostBundleId, queryName: "script-data", queryValue: customBase64) {
+                    candidates.append(u1)
+                }
+                if let u2 = buildJITEnablerURL(scheme: "stikjit", bundleId: hostBundleId, queryName: "script-data", queryValue: customBase64) {
+                    candidates.append(u2)
+                }
+                NSLog("[JIT] 移交形态: script-data (用户自定义 JS 脚本, %d bytes)", customBytes?.count ?? universalJITScriptByteCount)
+            }
+            if let f1 = buildJITEnablerURL(scheme: "stikdebug", bundleId: hostBundleId, queryName: "script-name", queryValue: fallbackScriptName) {
+                candidates.append(f1)
+            }
+            if let f2 = buildJITEnablerURL(scheme: "stikjit", bundleId: hostBundleId, queryName: "script-name", queryValue: fallbackScriptName) {
+                candidates.append(f2)
+            }
+        }
+
+        candidates.append(contentsOf: [
             "stikdebug://enable-jit?bundle-id=\(hostBundleId)",
             "stikjit://enable-jit?bundle-id=\(hostBundleId)",
             "stikdebug://",
             "stikjit://"
-        ]
-        if isTXM {
-            // 对齐上游 LCUtils.askForJIT: iOS 26+ 优先以 script-data 直接交付脚本内容
-            // (内嵌 universal.js 的 base64, 与 LCUtils.base64EncodedUniversalJITScript 同形态),
-            // 避免 script-name 按名解析命中 StikDebug scripts 目录中残留的旧版同名脚本
-            // (旧版无 brk 校验守卫, 会把信号停机误判为断点, 导致 guest 卡死在 starting)。
-            // 原有 script-name 等候选保留在后作兜底, 顺序不变; iOS<26 路径原样不动。
-            candidates.insert("stikjit://enable-jit?bundle-id=\(hostBundleId)&script-data=\(universalJITScriptBase64)", at: 0)
-            NSLog("[JIT] 移交形态: script-data (内嵌 LC universal.js, 脚本 %d bytes)", universalJITScriptByteCount)
-        }
-        
-        tryOpenNext(candidates: candidates, index: 0, completion: completion)
+        ])
+
+        // 去重保持优先级顺序
+        var seen = Set<String>()
+        let uniqueCandidates = candidates.filter { seen.insert($0).inserted }
+        tryOpenNext(candidates: uniqueCandidates, index: 0, completion: completion)
     }
     
     /// 日志脱敏: script-data 候选 URL 内嵌整份脚本的 base64, 打印时截断以免日志爆炸
@@ -3469,9 +3609,9 @@ public final class GnoixContainerManager: ObservableObject {
                 preferMultitaskForApp = false
             }
         }
-        // 多任务模式下，iOS 26+ 使用 Gnoix 内置 TXM 调试器（主进程常驻响应子进程 brk #0xf00d / #0x69，完全免 StikDebug）；
-        // 单启动模式由于单进程无法自己调试自己，iOS 26+ TXM 系统仍需路由至 StikDebug 分配可执行内存区。
-        let requiresTXMDebugger = ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 26
+        // 多任务模式下，TXM 硬件设备 (iOS 26+) 使用 Gnoix 内置 TXM 调试器（主进程常驻响应子进程 brk #0xf00d / #0x69，完全免 StikDebug）；
+        // 单启动模式由于单进程无法自己调试自己，TXM 设备仍需路由至 StikDebug 分配可执行内存区。
+        let requiresTXMDebugger = ProcessInfo.processInfo.gnoixHasTXM
         let useMultitask = preferMultitaskForApp && GnoixMultitaskManager.shared.isMultitaskSupported
 
         // 多任务极速直通：若目标应用会话已在运行，点击瞬间直接切回前台，0 转圈 0 延迟
@@ -5046,7 +5186,7 @@ public final class GnoixContainerManager: ObservableObject {
 public final class GnoixMultitaskJITBridge: NSObject {
     @objc(enableJITForPID:completion:)
     public static func enableJIT(forPID pid: pid_t, completion: @escaping (Bool, String?) -> Void) {
-        let isTXM = ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 26
+        let isTXM = ProcessInfo.processInfo.gnoixHasTXM
         Task {
             do {
                 if isTXM && pid != getpid() {
@@ -5171,5 +5311,48 @@ private struct GnoixOpenURLAppPickerSheet: View {
                 }
             }
         }
+    }
+}
+
+public extension ProcessInfo {
+    /// 精确判定当前真机硬件是否启用 TXM (Trusted Execution Monitor)，对齐 StikDebug ProcessInfo+TXM：
+    /// - iOS < 26：无 TXM；
+    /// - iOS 26：iPhone14,2+ / iPad14,5+ 启用 TXM（iPhone 13/SE3/老 iPad 等 A15 及以下仅需单次 vAttach+D 激活 CS_DEBUGGED）；
+    /// - iOS 27+：除 iPad8,11 / iPad8,12 外均启用 TXM。
+    var gnoixHasTXM: Bool {
+        let majorVersion = operatingSystemVersion.majorVersion
+        guard majorVersion >= 26 else { return false }
+
+        var systemInfo = utsname()
+        uname(&systemInfo)
+        let hardware = withUnsafePointer(to: &systemInfo.machine) {
+            $0.withMemoryRebound(to: CChar.self, capacity: 1) {
+                String(cString: $0)
+            }
+        }
+
+        if majorVersion >= 27 {
+            return hardware != "iPad8,11" && hardware != "iPad8,12"
+        }
+
+        let parseVersion: (_ prefix: String) -> (Int, Int)? = { prefix in
+            guard hardware.hasPrefix(prefix) else { return nil }
+            let rest = hardware.dropFirst(prefix.count)
+            let parts = rest.split(separator: ",", maxSplits: 1)
+            guard parts.count == 2,
+                  let hwMajor = Int(parts[0]),
+                  let hwMinor = Int(parts[1]) else {
+                return nil
+            }
+            return (hwMajor, hwMinor)
+        }
+
+        if let ver = parseVersion("iPad") {
+            return ver >= (14, 5)
+        }
+        if let ver = parseVersion("iPhone") {
+            return ver >= (14, 2)
+        }
+        return false
     }
 }

@@ -97,6 +97,8 @@ struct AutoSignView: View {
     @State private var showingContainerInstallModeDialog: Bool = false
     @State private var targetOverwriteContainerApp: ContainerAppItem? = nil
     @State private var selectedContainerAppForDetail: ContainerAppItem? = nil
+    @State private var containerAppToDelete: ContainerAppItem? = nil
+    @State private var cachedCertDiagnosis: ContainerCertDiagnosis? = nil
     @State private var showingBootLogSheet: Bool = false
     @State private var showingReorderSheet: Bool = false
     @State private var showingMCPControlSheet: Bool = false
@@ -167,6 +169,10 @@ struct AutoSignView: View {
         .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
     }
     
+    private func refreshCachedCertDiagnosis() {
+        cachedCertDiagnosis = containerManager.diagnoseCertificate()
+    }
+
     /// 沙盒免 JIT 证书一键同步（未配置 / 不匹配都走这一条）
     private func runSandboxCertOneClickSync() {
         guard !containerManager.isProcessing && !manager.isProcessing else { return }
@@ -202,12 +208,12 @@ struct AutoSignView: View {
     
     private var displayedSideloadedApps: [SideloadedApp] {
         let selectedCat = categoryManager.selectedFilterCategory
-        // 容器全部分类不包含桌面自签：仅在用户明确切换到"ID签名"分类时展示桌面自签应用
-        guard selectedCat == "ID签名" else {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        // 搜索非空时自动跨分类检索桌面自签；无搜索词时仅在"ID签名"分类展示
+        guard selectedCat == "ID签名" || !q.isEmpty else {
             return []
         }
         var apps = manager.sideloadedApps
-        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if !q.isEmpty {
             apps = apps.filter { app in
                 app.appName.lowercased().contains(q) ||
@@ -264,7 +270,9 @@ struct AutoSignView: View {
                     manager.refreshCertInfo()
                     manager.cleanAndDeduplicateApps()
                     containerManager.scanInstalledApps(force: true)
+                    refreshCachedCertDiagnosis()
                 }
+                .gnoixSoftTopScrollEdge()
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -330,9 +338,6 @@ struct AutoSignView: View {
                 Button {
                     withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
                         isMinimalMode.toggle()
-                        if isMinimalMode && categoryManager.selectedFilterCategory == "ID签名" {
-                            categoryManager.selectedFilterCategory = nil
-                        }
                     }
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 } label: {
@@ -367,21 +372,6 @@ struct AutoSignView: View {
                 }
             }
         }
-        .alert("新建分类", isPresented: $showingAddCategoryAlert) {
-            TextField("分类名称", text: $newCategoryName)
-            Button("取消", role: .cancel) { newCategoryName = "" }
-            Button("添加") {
-                let name = newCategoryName.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !name.isEmpty {
-                    categoryManager.addCategory(name)
-                    categoryManager.selectedFilterCategory = name
-                }
-                newCategoryName = ""
-            }
-        } message: {
-            Text("输入新分类的名称")
-        }
-
         // 统一单点 Sheet 管理
         .sheet(item: $activeSheet) { sheet in
             switch sheet {
@@ -432,7 +422,12 @@ struct AutoSignView: View {
             case .importCustomCert:
                 CustomCertImportSheetView()
             case .settingsSheet:
-                AutoSignSettingsSheetView(activeSheet: $activeSheet, activeModal: $activeModal)
+                ContainerSettingsHubView(
+                    initialTab: (!manager.isLoggedInApple && !manager.hasCustomCertificate) ? .signing : .sandbox,
+                    activeSheet: $activeSheet,
+                    activeModal: $activeModal,
+                    onTestAnisette: performServerConnectionTest
+                )
             case .registeredAppIDs:
                 NavigationStack {
                     RegisteredAppIDsDetailView()
@@ -444,7 +439,12 @@ struct AutoSignView: View {
             case .exportP12:
                 ExportContainerP12SheetView()
             case .sandboxSettings:
-                GnoixMultitaskSettingsView()
+                ContainerSettingsHubView(
+                    initialTab: .sandbox,
+                    activeSheet: $activeSheet,
+                    activeModal: $activeModal,
+                    onTestAnisette: performServerConnectionTest
+                )
             }
         }
         .onChange(of: manager.showingTwoFactorInput) { show in
@@ -512,6 +512,20 @@ struct AutoSignView: View {
             let delay = hadOtherSheet ? 0.35 : 0.10
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
                 activeSheet = .cloudCertificates
+            }
+        }
+        .onChange(of: containerManager.hasJITLessCertificate) { _ in
+            refreshCachedCertDiagnosis()
+        }
+        .onChange(of: manager.hasCustomCertificate) { _ in
+            refreshCachedCertDiagnosis()
+        }
+        .onChange(of: manager.certInfo.daysRemaining) { _ in
+            refreshCachedCertDiagnosis()
+        }
+        .onChange(of: containerManager.isProcessing) { processing in
+            if !processing {
+                refreshCachedCertDiagnosis()
             }
         }
         .onChange(of: containerManager.showingAlert) { show in
@@ -894,25 +908,111 @@ struct AutoSignView: View {
         .sheet(isPresented: $showingMCPControlSheet) {
             GnoixMCPControlView()
         }
-        .alert(item: $appToUninstall) { app in
-            Alert(
-                title: Text("确认卸载《\(app.appName)》？"),
-                message: Text("卸载后将自动清理本地描述文件并释放 7 天签名槽位配额。"),
-                primaryButton: .destructive(Text("确认卸载")) {
-                    manager.removeSideloadedApp(app)
-                },
-                secondaryButton: .cancel(Text("取消"))
-            )
-        }
-        .alert(item: $appToDeactivate) { app in
-            Alert(
-                title: Text("将《\(app.appName)》设为休眠？"),
-                message: Text("休眠前将自动通过本地通道备份该应用的沙盒数据（Documents / Library），再卸载桌面图标以释放 1 个免费签名名额。\n\n恢复时会自动重签装回并还原数据（注：系统钥匙串 Keychain 中的敏感登录凭据受 iOS 限制无法跨卸载保留）。"),
-                primaryButton: .default(Text("休眠")) {
-                    performDeactivateApp(app)
-                },
-                secondaryButton: .cancel(Text("取消"))
-            )
+        .background {
+            ZStack {
+                Color.clear
+                    .frame(width: 0, height: 0)
+                    .alert("新建分类", isPresented: $showingAddCategoryAlert) {
+                        TextField("分类名称", text: $newCategoryName)
+                        Button("取消", role: .cancel) { newCategoryName = "" }
+                        Button("添加") {
+                            let name = newCategoryName.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !name.isEmpty {
+                                categoryManager.addCategory(name)
+                                categoryManager.selectedFilterCategory = name
+                            }
+                            newCategoryName = ""
+                        }
+                    } message: {
+                        Text("输入新分类的名称")
+                    }
+
+                Color.clear
+                    .frame(width: 0, height: 0)
+                    .alert(
+                        "确认卸载《\(appToUninstall?.appName ?? "")》？",
+                        isPresented: Binding(
+                            get: { appToUninstall != nil },
+                            set: { if !$0 { appToUninstall = nil } }
+                        ),
+                        presenting: appToUninstall
+                    ) { app in
+                        Button("确认卸载", role: .destructive) {
+                            appToUninstall = nil
+                            manager.removeSideloadedApp(app)
+                        }
+                        Button("取消", role: .cancel) {
+                            appToUninstall = nil
+                        }
+                    } message: { _ in
+                        Text("卸载后将自动清理本地描述文件并释放 7 天签名槽位配额。")
+                    }
+
+                Color.clear
+                    .frame(width: 0, height: 0)
+                    .alert(
+                        "将《\(appToDeactivate?.appName ?? "")》设为休眠？",
+                        isPresented: Binding(
+                            get: { appToDeactivate != nil },
+                            set: { if !$0 { appToDeactivate = nil } }
+                        ),
+                        presenting: appToDeactivate
+                    ) { app in
+                        Button("休眠") {
+                            appToDeactivate = nil
+                            performDeactivateApp(app)
+                        }
+                        Button("取消", role: .cancel) {
+                            appToDeactivate = nil
+                        }
+                    } message: { _ in
+                        Text("休眠前将自动通过本地通道备份该应用的沙盒数据（Documents / Library），再卸载桌面图标以释放 1 个免费签名名额。\n\n恢复时会自动重签装回并还原数据（注：系统钥匙串 Keychain 中的敏感登录凭据受 iOS 限制无法跨卸载保留）。")
+                    }
+
+                Color.clear
+                    .frame(width: 0, height: 0)
+                    .alert(
+                        "确认删除《\(containerAppToDelete?.name ?? "")》？",
+                        isPresented: Binding(
+                            get: { containerAppToDelete != nil },
+                            set: { if !$0 { containerAppToDelete = nil } }
+                        ),
+                        presenting: containerAppToDelete
+                    ) { app in
+                        Button("删除", role: .destructive) {
+                            containerAppToDelete = nil
+                            containerManager.deleteApp(app)
+                        }
+                        Button("取消", role: .cancel) {
+                            containerAppToDelete = nil
+                        }
+                    } message: { _ in
+                        Text("此操作将清除该应用的包文件及沙盒数据，无法恢复。")
+                    }
+
+                Color.clear
+                    .frame(width: 0, height: 0)
+                    .alert("需要重新登录以获取长效票据", isPresented: $manager.showingMissingGrandSlamTicketPrompt) {
+                        Button("立即重登") {
+                            manager.resetAnisetteAndLogoutForRelogin()
+                            let hadOpenSheet = (activeSheet != nil || selectedAppForDetail != nil || selectedContainerAppForDetail != nil)
+                            if activeSheet != nil { activeSheet = nil }
+                            if selectedAppForDetail != nil { selectedAppForDetail = nil }
+                            if selectedContainerAppForDetail != nil { selectedContainerAppForDetail = nil }
+                            if case .alert = activeModal { activeModal = nil }
+                            let delay = hadOpenSheet ? 0.35 : 0.12
+                            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                                activeSheet = .appleLogin
+                            }
+                        }
+                        Button("取消", role: .cancel) {}
+                    } message: {
+                        Text(manager.config.anisetteMode == .remoteOnly
+                             ? "检测到当前账号尚未保存新版无密码长效续签票据，或票据已与当前设备指纹不匹配，直接续签容易触发 1100 会话过期。\n\n点击「立即重登」将自动重置 Anisette 指纹、退出当前账号并跳转登录页面，重新登录一次即可保存长效票据。"
+                             : "检测到当前账号尚未保存新版无密码长效续签票据，或票据已与当前端内设备指纹不匹配。\n\n点击「立即重登」将保留已激活的端内设备指纹、退出当前账号并跳转登录页面，重新登录一次即可绑定长效票据。")
+                    }
+            }
+            .allowsHitTesting(false)
         }
         .confirmationDialog(
             "免费账号已达 3 个活跃应用上限",
@@ -940,38 +1040,26 @@ struct AutoSignView: View {
         } message: {
             Text("请选择要暂时休眠的活跃应用以腾出 1 个签名名额（本地安装包会保留，随时可再恢复）。")
         }
-        .alert("需要重新登录以获取长效票据", isPresented: $manager.showingMissingGrandSlamTicketPrompt) {
-            Button("立即重登") {
-                manager.resetAnisetteAndLogoutForRelogin()
-                let hadOpenSheet = (activeSheet != nil || selectedAppForDetail != nil || selectedContainerAppForDetail != nil)
-                if activeSheet != nil { activeSheet = nil }
-                if selectedAppForDetail != nil { selectedAppForDetail = nil }
-                if selectedContainerAppForDetail != nil { selectedContainerAppForDetail = nil }
-                if case .alert = activeModal { activeModal = nil }
-                let delay = hadOpenSheet ? 0.35 : 0.12
-                DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
-                    activeSheet = .appleLogin
-                }
-            }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("检测到当前账号尚未保存新版无密码长效续签票据，直接续签容易触发 1100 会话过期。\n\n点击「立即重登」将自动重置 Anisette 指纹、退出当前账号并跳转登录页面，重新登录一次即可保存长效票据。")
-        }
     }
     
     // MARK: - 简洁模式（原生桌面级纯图标空间 · 轻点即进 · 长按弹出应用详情设置）
     
     @ViewBuilder
     private var minimalModeContent: some View {
-        let certDiag = containerManager.diagnoseCertificate()
+        let certDiag = cachedCertDiagnosis ?? containerManager.diagnoseCertificate()
         let gridColumns = [GridItem(.adaptive(minimum: 72, maximum: 88), spacing: 18)]
+        let updatable = MarketAppInstallHelper.updatableAppIDs(
+            from: marketService.apps,
+            containerApps: containerManager.installedApps,
+            sideloadedApps: manager.sideloadedApps
+        )
         
         VStack(spacing: 18) {
             // 1. 一体化毛玻璃控制胶囊（灵动岛式状态与快捷入口收口）
             minimalTopStatusBar(certDiag: certDiag)
             
             if !manager.hasCustomCertificate {
-                if containerManager.installedApps.isEmpty {
+                if containerManager.installedApps.isEmpty && manager.sideloadedApps.isEmpty {
                     VStack(spacing: 14) {
                         ZStack {
                             RoundedRectangle(cornerRadius: 18, style: .continuous)
@@ -1033,8 +1121,9 @@ struct AutoSignView: View {
                     let activeCats = categoryManager.activeCategories(in: containerManager.installedApps)
                     minimalCategoryBar(activeCats: activeCats)
                     
-                    let appsToDisplay = displayedContainerApps
-                    if appsToDisplay.isEmpty {
+                    let containerApps = displayedContainerApps
+                    let sideloadedApps = displayedSideloadedApps
+                    if containerApps.isEmpty && sideloadedApps.isEmpty {
                         if !searchText.isEmpty {
                             VStack(spacing: 8) {
                                 Image(systemName: "magnifyingglass")
@@ -1075,12 +1164,30 @@ struct AutoSignView: View {
                             .padding(.vertical, 40)
                         }
                     } else {
-                        // 开放式原生桌面画布：无厚重外框束缚，让彩色应用图标本身成为视觉主角
+                        // 开放式原生桌面画布：同时支持容器多开与 ID 签名磁贴，统一原生 ContextMenu 长按菜单
                         LazyVGrid(columns: gridColumns, spacing: 20) {
-                            ForEach(appsToDisplay) { app in
+                            ForEach(sideloadedApps) { app in
+                                MinimalSideloadedIconTile(
+                                    app: app,
+                                    hasUpdate: updatable.sideloadedBundleIDs.contains(app.bundleID),
+                                    onTap: { selectedAppForDetail = app }
+                                )
+                                .contextMenu {
+                                    Button {
+                                        selectedAppForDetail = app
+                                    } label: {
+                                        Label("应用详情与设置", systemImage: "info.circle")
+                                    }
+                                    Divider()
+                                    appActionMenuItems(for: app)
+                                }
+                            }
+
+                            ForEach(containerApps) { app in
                                 let isRunning = multitaskManager.sessions.contains(where: { $0.app.id == app.id })
                                 let isLaunching = (containerManager.launchingAppId == app.id)
                                 let tweakCount = containerManager.activeTweakCount(for: app)
+                                let appHasUpdate = updatable.containerIDs.contains(app.id)
                                 MinimalAppIconTile(
                                     iconImage: app.iconImage,
                                     placeholderSystemName: "shippingbox.fill",
@@ -1090,6 +1197,7 @@ struct AutoSignView: View {
                                     isLaunching: isLaunching,
                                     isJITEnabled: app.isJITEnabled,
                                     hasError: app.dataDirectoryError != nil,
+                                    hasUpdate: appHasUpdate,
                                     tweakCount: tweakCount,
                                     onTap: {
                                         guard containerManager.launchingAppId == nil else { return }
@@ -1098,11 +1206,17 @@ struct AutoSignView: View {
                                         } else {
                                             containerManager.launchApp(app)
                                         }
-                                    },
-                                    onLongPress: {
-                                        selectedContainerAppForDetail = app
                                     }
                                 )
+                                .contextMenu {
+                                    Button {
+                                        selectedContainerAppForDetail = app
+                                    } label: {
+                                        Label("应用详情与设置", systemImage: "info.circle")
+                                    }
+                                    Divider()
+                                    containerAppContextMenu(app: app, hasUpdate: appHasUpdate)
+                                }
                             }
                         }
                         .padding(.horizontal, 4)
@@ -1112,7 +1226,7 @@ struct AutoSignView: View {
                     HStack(spacing: 5) {
                         Image(systemName: "hand.tap")
                             .font(.system(size: 10))
-                        Text("轻点进入 · 长按设置")
+                        Text("轻点启动 · 长按呼出管理菜单")
                             .font(.system(size: 11, weight: .regular))
                     }
                     .foregroundColor(.secondary.opacity(0.45))
@@ -1136,9 +1250,18 @@ struct AutoSignView: View {
                         ForEach(manager.sideloadedApps) { app in
                             MinimalSideloadedIconTile(
                                 app: app,
-                                onTap: { selectedAppForDetail = app },
-                                onLongPress: { selectedAppForDetail = app }
+                                hasUpdate: updatable.sideloadedBundleIDs.contains(app.bundleID),
+                                onTap: { selectedAppForDetail = app }
                             )
+                            .contextMenu {
+                                Button {
+                                    selectedAppForDetail = app
+                                } label: {
+                                    Label("应用详情与设置", systemImage: "info.circle")
+                                }
+                                Divider()
+                                appActionMenuItems(for: app)
+                            }
                         }
                     }
                     .padding(.horizontal, 4)
@@ -1147,7 +1270,7 @@ struct AutoSignView: View {
                     HStack(spacing: 5) {
                         Image(systemName: "hand.tap")
                             .font(.system(size: 10))
-                        Text("轻点或长按打开应用详情")
+                        Text("轻点打开详情 · 长按呼出管理菜单")
                             .font(.system(size: 11, weight: .regular))
                     }
                     .foregroundColor(.secondary.opacity(0.45))
@@ -1172,11 +1295,56 @@ struct AutoSignView: View {
         }()
         let runningCount = multitaskManager.sessions.count
 
+        let rightStatusTitle: String = {
+            if runningCount > 0 { return "运行中" }
+            return isJITReady ? "多任务" : "待同步"
+        }()
+
+        let rightCapsuleLabel = HStack(spacing: 4.5) {
+            if containerManager.isProcessing {
+                ProgressView()
+                    .scaleEffect(0.62)
+                    .frame(width: 13, height: 13)
+            } else {
+                Image(systemName: runningCount > 0 ? "macwindow.on.rectangle" : jitIconName)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(runningCount > 0 ? .green : jitIconColor)
+            }
+            Text(rightStatusTitle)
+                .font(.system(size: 12, weight: .semibold, design: .rounded))
+                .foregroundColor(.primary)
+            if runningCount > 0 {
+                Text("\(runningCount)")
+                    .font(.system(size: 10, weight: .bold, design: .rounded))
+                    .foregroundColor(.green)
+                    .monospacedDigit()
+                    .padding(.horizontal, 4.5)
+                    .padding(.vertical, 1)
+                    .background(Color.green.opacity(0.14), in: Capsule())
+            }
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 30)
+        .background(
+            Capsule(style: .continuous)
+                .fill((runningCount > 0 || isJITReady) ? Color(UIColor.tertiarySystemFill).opacity(0.75) : jitIconColor.opacity(0.12))
+        )
+
         HStack(spacing: 0) {
-            // 1. 左侧：环形天数进度 + 一键续签
-            Button {
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                renewAllApps()
+            // 1. 左侧：环形天数进度（点击展开菜单，防误触一键全量续签）
+            Menu {
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    renewAllApps()
+                } label: {
+                    Label("一键续签全部应用", systemImage: "arrow.clockwise")
+                }
+
+                Button {
+                    activeSheet = .settingsSheet
+                } label: {
+                    Label("查看签名与证书状态", systemImage: "checkmark.seal")
+                }
             } label: {
                 HStack(spacing: 6) {
                     if isRenewingAll {
@@ -1215,7 +1383,6 @@ struct AutoSignView: View {
                 .frame(height: 36)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
             .disabled(isRenewingAll)
 
             // 竖向极细发丝分隔线
@@ -1252,42 +1419,53 @@ struct AutoSignView: View {
             .frame(maxWidth: .infinity)
             .frame(height: 36)
 
-            // 3. 右侧：沙盒设置入口（图标直接呈现免 JIT 证书状态）
-            Button {
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                activeSheet = .sandboxSettings
-            } label: {
-                HStack(spacing: 4.5) {
-                    if containerManager.isProcessing {
-                        ProgressView()
-                            .scaleEffect(0.62)
-                            .frame(width: 13, height: 13)
-                    } else {
-                        Image(systemName: jitIconName)
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundColor(jitIconColor)
+            // 3. 右侧：状态胶囊（运行中展开切回/结束菜单；待同步直达一键同步；已就绪打开容器设置）
+            Group {
+                if runningCount > 0 {
+                    Menu {
+                        ForEach(multitaskManager.sessions) { session in
+                            Button {
+                                multitaskManager.restoreAndFocus(sessionID: session.id)
+                            } label: {
+                                Label("切回 \(session.app.name)", systemImage: "macwindow")
+                            }
+                        }
+
+                        Divider()
+
+                        Button(role: .destructive) {
+                            multitaskManager.terminateAllSessions()
+                        } label: {
+                            Label("结束全部运行会话", systemImage: "xmark.circle")
+                        }
+
+                        Button {
+                            activeSheet = .sandboxSettings
+                        } label: {
+                            Label("多任务与沙盒设置", systemImage: "gearshape")
+                        }
+                    } label: {
+                        rightCapsuleLabel
                     }
-                    Text("沙盒设置")
-                        .font(.system(size: 12, weight: .semibold, design: .rounded))
-                        .foregroundColor(.primary)
-                    if runningCount > 0 {
-                        Text("\(runningCount)")
-                            .font(.system(size: 10, weight: .bold, design: .rounded))
-                            .foregroundColor(.green)
-                            .monospacedDigit()
-                            .padding(.horizontal, 4.5)
-                            .padding(.vertical, 1)
-                            .background(Color.green.opacity(0.14), in: Capsule())
+                } else if !isJITReady {
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        runSandboxCertOneClickSync()
+                    } label: {
+                        rightCapsuleLabel
                     }
+                    .buttonStyle(.plain)
+                    .disabled(containerManager.isProcessing || manager.isProcessing)
+                } else {
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        activeSheet = .sandboxSettings
+                    } label: {
+                        rightCapsuleLabel
+                    }
+                    .buttonStyle(.plain)
                 }
-                .padding(.horizontal, 10)
-                .frame(height: 30)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(isJITReady ? Color(UIColor.tertiarySystemFill).opacity(0.75) : jitIconColor.opacity(0.12))
-                )
             }
-            .buttonStyle(.plain)
             .padding(.trailing, 5)
         }
         .padding(.leading, 2)
@@ -1334,6 +1512,7 @@ struct AutoSignView: View {
                 }
                 
                 await MainActor.run {
+                    refreshCachedCertDiagnosis()
                     containerManager.checkAndShowDiagnosisIfNeeded()
                 }
             }
@@ -1401,10 +1580,12 @@ struct AutoSignView: View {
     private func minimalCategoryBar(activeCats: [String]) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 7) {
-                // 排序下拉菜单置于分类栏最前面
-                sortOrderMenu
-                
                 let selectedCat = categoryManager.selectedFilterCategory
+                // 切到"ID签名"时隐藏容器排序菜单（容器排序对自签列表不生效）
+                if selectedCat != "ID签名" {
+                    sortOrderMenu
+                }
+                
                 let isAllSelected = (selectedCat == nil || selectedCat == "全部")
                 Button {
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
@@ -1428,8 +1609,8 @@ struct AutoSignView: View {
                 }
                 .buttonStyle(.plain)
                 
-                // 桌面自签快捷分类标签（仅在完整列表模式且有自签应用时显示；简洁模式不显示自签应用故不展示该分类）
-                if !isMinimalMode && !manager.sideloadedApps.isEmpty {
+                // 桌面自签快捷分类标签（列表模式与简洁网格模式均支持）
+                if !manager.sideloadedApps.isEmpty {
                     let isSideloadedSelected = selectedCat == "ID签名"
                     Button {
                         UIImpactFeedbackGenerator(style: .light).impactOccurred()
@@ -1544,11 +1725,16 @@ struct AutoSignView: View {
     
     @ViewBuilder
     private var unifiedListContent: some View {
-        let certDiag = containerManager.diagnoseCertificate()
+        let certDiag = cachedCertDiagnosis ?? containerManager.diagnoseCertificate()
         let activeCats = categoryManager.activeCategories(in: containerManager.installedApps)
         let sideloadedApps = displayedSideloadedApps
         let containerApps = displayedContainerApps
         let totalCount = sideloadedApps.count + containerApps.count
+        let updatable = MarketAppInstallHelper.updatableAppIDs(
+            from: marketService.apps,
+            containerApps: containerManager.installedApps,
+            sideloadedApps: manager.sideloadedApps
+        )
         
         VStack(spacing: 12) {
             // 1. 顶部健康状态胶囊
@@ -1635,6 +1821,7 @@ struct AutoSignView: View {
                         AppRowCard(
                             app: app,
                             isRenewing: renewingAppID == app.bundleID,
+                            hasUpdate: updatable.sideloadedBundleIDs.contains(app.bundleID),
                             onRenew: { renewSingleApp(app) },
                             onReinstall: { resignApp(app) },
                             onActivate: { activateOrSwapApp(app) }
@@ -1651,8 +1838,11 @@ struct AutoSignView: View {
                     
                     // 沙盒容器应用（容器多开卡片）
                     ForEach(containerApps) { app in
-                        containerAppRowCard(app: app)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                        containerAppRowCard(
+                            app: app,
+                            hasUpdate: updatable.containerIDs.contains(app.id)
+                        )
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
                     }
                 }
             }
@@ -1776,7 +1966,27 @@ struct AutoSignView: View {
     }
 
     @ViewBuilder
-    private func containerAppContextMenu(app: ContainerAppItem) -> some View {
+    private func containerAppContextMenu(app: ContainerAppItem, hasUpdate: Bool = false) -> some View {
+        if let session = multitaskManager.activeSession(for: app) {
+            Button {
+                multitaskManager.restoreAndFocus(sessionID: session.id)
+            } label: {
+                Label("切回运行窗口", systemImage: "macwindow")
+            }
+            Button(role: .destructive) {
+                multitaskManager.terminateSession(session.id)
+            } label: {
+                Label("结束运行", systemImage: "xmark.circle")
+            }
+            Divider()
+        }
+        if hasUpdate {
+            Button {
+                showingIPAMarket = true
+            } label: {
+                Label("前往商店更新", systemImage: "arrow.down.circle.fill")
+            }
+        }
         Button {
             containerManager.launchApp(app, forceClassic: true)
         } label: {
@@ -1863,22 +2073,30 @@ struct AutoSignView: View {
         
         Divider()
         Button(role: .destructive) {
-            containerManager.deleteApp(app)
+            containerAppToDelete = app
         } label: {
             Label("删除", systemImage: "trash")
         }
     }
 
-    private func containerAppRowCard(app: ContainerAppItem) -> some View {
-        let isRunning = multitaskManager.sessions.contains(where: { $0.app.id == app.id })
-        let tweakCount = containerManager.activeTweakCount(for: app)
-        let buttonTitle = app.dataDirectoryError == nil ? (app.isJITEnabled ? "JIT启动" : "启动") : "修复"
-        let buttonColor: Color = app.dataDirectoryError != nil ? .orange : (app.isJITEnabled ? .purple : .green)
+    private func containerAppRowCard(app: ContainerAppItem, hasUpdate: Bool = false) -> some View {
+        let activeSession = multitaskManager.activeSession(for: app)
+        let isRunning = activeSession != nil
+        let buttonTitle: String = {
+            if app.dataDirectoryError != nil { return "修复" }
+            if isRunning { return "切回" }
+            return app.isJITEnabled ? "JIT启动" : "启动"
+        }()
+        let buttonColor: Color = {
+            if app.dataDirectoryError != nil { return .orange }
+            if isRunning { return .teal }
+            return app.isJITEnabled ? .purple : .green
+        }()
 
         return HStack(spacing: 13) {
             containerAppIconView(app: app)
             
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: 3.5) {
                 HStack(spacing: 5) {
                     if isRunning {
                         Circle()
@@ -1903,36 +2121,27 @@ struct AutoSignView: View {
                             .background(Color.green.opacity(0.12))
                             .clipShape(Capsule())
                     }
-                    
-                    if tweakCount > 0 {
-                        HStack(spacing: 2) {
-                            Image(systemName: "puzzlepiece.extension.fill")
-                                .font(.system(size: 7.5))
-                            Text("\(tweakCount)")
-                                .font(.system(size: 9, weight: .bold))
-                                .lineLimit(1)
-                        }
-                        .foregroundColor(.indigo)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(Color.indigo.opacity(0.12))
-                        .clipShape(Capsule())
+
+                    if hasUpdate {
+                        Text("可更新")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundColor(.blue)
+                            .lineLimit(1)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Color.blue.opacity(0.12))
+                            .clipShape(Capsule())
                     }
                     
                     if app.isJITEnabled {
                         Image(systemName: "bolt.fill")
-                            .font(.system(size: 12, weight: .bold))
+                            .font(.system(size: 11.5, weight: .bold))
                             .foregroundColor(.purple)
                     }
-                    
-                    Text("v\(app.version)")
-                        .font(.system(size: 11))
-                        .foregroundColor(.secondary)
-                        .lineLimit(1)
                 }
                 
-                Text(app.bundleId)
-                    .font(.system(size: 11, design: .monospaced))
+                Text("v\(app.version) · \(app.sizeString)")
+                    .font(.system(size: 11.5))
                     .foregroundColor(.secondary)
                     .lineLimit(1)
 
@@ -1942,11 +2151,6 @@ struct AutoSignView: View {
                         .foregroundColor(.orange)
                         .lineLimit(1)
                 }
-                
-                Text("占用: \(app.sizeString)")
-                    .font(.system(size: 10))
-                    .foregroundColor(.secondary.opacity(0.8))
-                    .lineLimit(1)
             }
             
             Spacer(minLength: 4)
@@ -1957,6 +2161,8 @@ struct AutoSignView: View {
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 if app.dataDirectoryError != nil {
                     containerManager.repairContainerDataDirectory(for: app)
+                } else if let session = activeSession {
+                    multitaskManager.restoreAndFocus(sessionID: session.id)
                 } else {
                     containerManager.launchApp(app)
                 }
@@ -1993,7 +2199,7 @@ struct AutoSignView: View {
             selectedContainerAppForDetail = app
         }
         .contextMenu {
-            containerAppContextMenu(app: app)
+            containerAppContextMenu(app: app, hasUpdate: hasUpdate)
         }
     }
     
@@ -2354,6 +2560,7 @@ struct GnoixPillButton: View {
 struct AppRowCard: View {
     let app: SideloadedApp
     let isRenewing: Bool
+    var hasUpdate: Bool = false
     let onRenew: () -> Void
     let onReinstall: () -> Void
     var onActivate: (() -> Void)? = nil
@@ -2402,6 +2609,17 @@ struct AppRowCard: View {
                             .clipShape(Capsule())
                     } else {
                         Text("ID签名")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundColor(.blue)
+                            .lineLimit(1)
+                            .padding(.horizontal, 5.5)
+                            .padding(.vertical, 1.5)
+                            .background(Color.blue.opacity(0.12))
+                            .clipShape(Capsule())
+                    }
+
+                    if hasUpdate {
+                        Text("可更新")
                             .font(.system(size: 9.5, weight: .semibold))
                             .foregroundColor(.blue)
                             .lineLimit(1)
@@ -2496,7 +2714,7 @@ struct AppRowCard: View {
     }
 }
 
-/// 简洁模式应用磁贴：原生桌面级 Squircle 图标 + 简洁名称 + 运行指示点，轻点进入，长按设置
+/// 简洁模式应用磁贴：原生桌面级 Squircle 图标 + 简洁名称 + 运行指示点，轻点启动，长按呼出原生菜单
 private struct MinimalAppIconTile: View {
     let iconImage: UIImage?
     let placeholderSystemName: String
@@ -2506,11 +2724,9 @@ private struct MinimalAppIconTile: View {
     var isLaunching: Bool = false
     let isJITEnabled: Bool
     let hasError: Bool
+    var hasUpdate: Bool = false
     var tweakCount: Int = 0
     let onTap: () -> Void
-    let onLongPress: () -> Void
-    
-    @State private var isPressing: Bool = false
     
     var body: some View {
         VStack(spacing: 6) {
@@ -2560,13 +2776,22 @@ private struct MinimalAppIconTile: View {
                     .shadow(color: Color.black.opacity(0.10), radius: 8, x: 0, y: 4)
                     .shadow(color: Color.black.opacity(0.05), radius: 2, x: 0, y: 1)
                 
-                // 右上角极简状态角标（仅在异常或开启 JIT 时出现）
+                // 右上角极简状态角标（异常 > 可更新 > JIT）
                 if hasError {
                     Image(systemName: "exclamationmark")
                         .font(.system(size: 9, weight: .black))
                         .foregroundColor(.white)
                         .frame(width: 17, height: 17)
                         .background(Color.orange)
+                        .clipShape(Circle())
+                        .overlay(Circle().stroke(Color(UIColor.systemGroupedBackground), lineWidth: 1.8))
+                        .frame(width: 70, height: 70, alignment: .topTrailing)
+                } else if hasUpdate {
+                    Image(systemName: "arrow.down")
+                        .font(.system(size: 8.5, weight: .bold))
+                        .foregroundColor(.white)
+                        .frame(width: 17, height: 17)
+                        .background(Color.blue)
                         .clipShape(Circle())
                         .overlay(Circle().stroke(Color(UIColor.systemGroupedBackground), lineWidth: 1.8))
                         .frame(width: 70, height: 70, alignment: .topTrailing)
@@ -2618,73 +2843,76 @@ private struct MinimalAppIconTile: View {
             }
             .frame(maxWidth: 76)
         }
-        .brightness(isPressing ? -0.05 : 0)
-        .scaleEffect(isPressing ? 0.88 : 1.0)
-        .animation(.spring(response: 0.22, dampingFraction: 0.72), value: isPressing)
         .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         .onTapGesture {
             guard !isLaunching else { return }
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
             onTap()
         }
-        .onLongPressGesture(minimumDuration: 0.42, maximumDistance: 14, pressing: { pressing in
-            isPressing = pressing
-        }, perform: {
-            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-            onLongPress()
-        })
         .accessibilityLabel(accessibilityLabel)
     }
 }
 
-/// 简洁模式自签应用图标磁贴（用于 Ad-Hoc 独立证书模式）
+/// 简洁模式自签应用图标磁贴（配合原生 ContextMenu 长按菜单）
 private struct MinimalSideloadedIconTile: View {
     let app: SideloadedApp
+    var hasUpdate: Bool = false
     let onTap: () -> Void
-    let onLongPress: () -> Void
-    
-    @State private var isPressing: Bool = false
     
     var body: some View {
         VStack(spacing: 6) {
-            AppIconView(app: app, size: 64)
-                .clipShape(RoundedRectangle(cornerRadius: 15.5, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 15.5, style: .continuous)
-                        .stroke(
-                            LinearGradient(
-                                colors: [Color.white.opacity(0.32), Color.primary.opacity(0.08)],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            ),
-                            lineWidth: 0.75
-                        )
-                )
-                .shadow(color: Color.black.opacity(0.10), radius: 8, x: 0, y: 4)
-                .shadow(color: Color.black.opacity(0.05), radius: 2, x: 0, y: 1)
-                .frame(width: 70, height: 70)
+            ZStack {
+                AppIconView(app: app, size: 64)
+                    .clipShape(RoundedRectangle(cornerRadius: 15.5, style: .continuous))
+                    .opacity(app.isInactive ? 0.62 : 1.0)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 15.5, style: .continuous)
+                            .stroke(
+                                LinearGradient(
+                                    colors: [Color.white.opacity(0.32), Color.primary.opacity(0.08)],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                ),
+                                lineWidth: 0.75
+                            )
+                    )
+                    .shadow(color: Color.black.opacity(0.10), radius: 8, x: 0, y: 4)
+                    .shadow(color: Color.black.opacity(0.05), radius: 2, x: 0, y: 1)
+
+                if hasUpdate {
+                    Image(systemName: "arrow.down")
+                        .font(.system(size: 8.5, weight: .bold))
+                        .foregroundColor(.white)
+                        .frame(width: 17, height: 17)
+                        .background(Color.blue)
+                        .clipShape(Circle())
+                        .overlay(Circle().stroke(Color(UIColor.systemGroupedBackground), lineWidth: 1.8))
+                        .frame(width: 70, height: 70, alignment: .topTrailing)
+                } else if app.isInactive {
+                    Image(systemName: "moon.zzz.fill")
+                        .font(.system(size: 8, weight: .bold))
+                        .foregroundColor(.white)
+                        .frame(width: 17, height: 17)
+                        .background(Color.indigo)
+                        .clipShape(Circle())
+                        .overlay(Circle().stroke(Color(UIColor.systemGroupedBackground), lineWidth: 1.8))
+                        .frame(width: 70, height: 70, alignment: .topTrailing)
+                }
+            }
+            .frame(width: 70, height: 70)
             
             Text(app.appName)
                 .font(.system(size: 11.5, weight: .medium))
-                .foregroundColor(.primary)
+                .foregroundColor(app.isInactive ? .secondary : .primary)
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .frame(maxWidth: 76)
         }
-        .brightness(isPressing ? -0.05 : 0)
-        .scaleEffect(isPressing ? 0.88 : 1.0)
-        .animation(.spring(response: 0.22, dampingFraction: 0.72), value: isPressing)
         .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         .onTapGesture {
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
             onTap()
         }
-        .onLongPressGesture(minimumDuration: 0.42, maximumDistance: 14, pressing: { pressing in
-            isPressing = pressing
-        }, perform: {
-            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-            onLongPress()
-        })
         .accessibilityLabel(app.appName)
     }
 }

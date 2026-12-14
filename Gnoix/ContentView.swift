@@ -458,6 +458,7 @@ struct ContentView: View {
             ? (activeFolderPage ?? overflowTabs.first ?? page)
             : page
         tabViewBody(for: resolvedPage)
+            .gnoixSoftTopScrollEdge()
             .id(resolvedPage.rawValue)
             .safeAreaInset(edge: .bottom) {
                 if hasActiveMusicTrack && !isCustomWebFullscreen && !isTabBarAutoHidden && resolvedPage != .customWeb {

@@ -541,7 +541,7 @@ int LiveProcessMain(int argc, char *argv[]) {
                          stringByAppendingPathComponent:@".gnoix_jit_abort"];
         }
         GnoixGuestBootLog(@"⚡️ [多任务JIT] 等待宿主挂载 debug_proxy / TXM 调试器 (pid=%d)...", getpid());
-        NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:8.0];
+        NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:12.0];
         BOOL aborted = NO;
         while (!GnoixGuestIsJITEnabled() && [deadline timeIntervalSinceNow] > 0) {
             if (abortPath && access(abortPath.fileSystemRepresentation, F_OK) == 0) {
@@ -555,7 +555,7 @@ int LiveProcessMain(int argc, char *argv[]) {
         } else if (aborted) {
             GnoixGuestBootLog(@"⚠️ [多任务JIT] 收到宿主挂载失败中止信号 (.gnoix_jit_abort)，继续按降级路径启动");
         } else {
-            GnoixGuestBootLog(@"⚠️ [多任务JIT] 等待宿主 JIT 挂载超时 (8s)，继续启动客态应用");
+            GnoixGuestBootLog(@"⚠️ [多任务JIT] 等待宿主 JIT 挂载超时 (12s)，继续启动客态应用");
         }
     }
 

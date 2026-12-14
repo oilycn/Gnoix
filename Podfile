@@ -22,12 +22,6 @@ end
 
 
 
-# App Store 商店下载与历史版本降级插件（独立动态框架；Kingfisher / ZIPFoundation 均由宿主共享提供）
-target 'AppStorePlugin' do
-  use_frameworks!
-  pod 'Kingfisher'
-  pod 'ZIPFoundation'
-end
 
 post_install do |installer|
   installer.pods_project.targets.each do |target|
@@ -157,8 +151,9 @@ post_install do |installer|
       # 于是 `-framework A -framework B` 只剩一个 -framework。改成 -Wl,-framework,Name
       # 这种单一 token 就不会被合并。
       custom_ldflags = %w[
-        $(inherited) -ObjC -limobiledevice
+        $(inherited) -ObjC -limobiledevice -lapple_auth -lc++
         -lresolv -lsqlite3 -lswiftCoreGraphics -lxml2
+        -Wl,-framework,CoreFoundation
         -Wl,-framework,OpenSSL
       ]
       if parsed.key?('OTHER_LDFLAGS')

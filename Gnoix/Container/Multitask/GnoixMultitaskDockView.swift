@@ -55,6 +55,7 @@ final class GnoixMultitaskDockView: UIView {
     private var appsScrollHeightConstraint: NSLayoutConstraint?
     private let stripGrabberView = UIView()
     private let edgeRevealButton = UIButton(type: .custom)
+    private var beadLongPressGesture: UILongPressGestureRecognizer?
     private var currentSessions: [GnoixMultitaskSession] = []
     private var focusedSession: GnoixMultitaskSession?
 
@@ -163,6 +164,7 @@ final class GnoixMultitaskDockView: UIView {
         stackView.isHidden = showBead
         if showBead {
             applyBeadStyle(GnoixMultitaskManager.shared.beadStyle)
+            applyTriggerGuard()
         }
         updateDockOpacityAndShadow()
         invalidateIntrinsicContentSize()
@@ -337,10 +339,37 @@ final class GnoixMultitaskDockView: UIView {
         edgeRevealButton.isHidden = true
         stackView.isHidden = false
         edgeRevealButton.addAction(UIAction { [weak self] _ in
-            // 统一由 setDockEdgeHidden(false) 触发一次展开震动，避免与侧滑手势或松手时重复震动
+            guard GnoixMultitaskManager.shared.sidebarTriggerGuard == .standard else { return }
+            // 仅在「灵敏」模式下允许轻点即呼出；推荐与严格模式需长按或明确内滑
             self?.onRevealFromEdge?()
         }, for: .touchUpInside)
+        let beadLongPress = UILongPressGestureRecognizer(target: self, action: #selector(handleBeadLongPress(_:)))
+        beadLongPress.minimumPressDuration = 0.35
+        edgeRevealButton.addGestureRecognizer(beadLongPress)
+        self.beadLongPressGesture = beadLongPress
+        applyTriggerGuard()
         addSubview(edgeRevealButton)
+    }
+
+    @objc private func handleBeadLongPress(_ gesture: UILongPressGestureRecognizer) {
+        guard gesture.state == .began else { return }
+        guard !isEdgeSwipeMode, isEdgeHidden else { return }
+        onRevealFromEdge?()
+    }
+
+    func applyTriggerGuard() {
+        let guardMode = GnoixMultitaskManager.shared.sidebarTriggerGuard
+        switch guardMode {
+        case .standard:
+            beadLongPressGesture?.isEnabled = false
+        case .balanced:
+            beadLongPressGesture?.minimumPressDuration = 0.35
+            beadLongPressGesture?.isEnabled = true
+        case .strict:
+            beadLongPressGesture?.minimumPressDuration = 0.45
+            beadLongPressGesture?.isEnabled = true
+        }
+        setNeedsLayout()
     }
 
     private func setupPulseAnimation() {
@@ -902,9 +931,11 @@ final class GnoixMultitaskDockView: UIView {
                     sub.frame = stripGrabberView.bounds
                 }
             }
-            // alpha = 0.004 低于 8-bit 屏幕最小色阶（人眼完全看不出任何框影），同时确保跨进程 BackBoardd 100% 命中大热区
+            // alpha = 0.004 低于 8-bit 屏幕最小色阶（人眼完全看不出任何框影），按防误触档位收窄热区
+            let dxInset: CGFloat = (GnoixMultitaskManager.shared.sidebarTriggerGuard == .standard) ? -16 : -10
+            let dyInset: CGFloat = (GnoixMultitaskManager.shared.sidebarTriggerGuard == .standard) ? -12 : -8
             edgeRevealButton.backgroundColor = UIColor(white: 0.5, alpha: 0.004)
-            edgeRevealButton.frame = bounds.insetBy(dx: -24, dy: -16)
+            edgeRevealButton.frame = bounds.insetBy(dx: dxInset, dy: dyInset)
             bringSubviewToFront(stripGrabberView)
             bringSubviewToFront(edgeRevealButton)
         } else {
@@ -937,8 +968,10 @@ final class GnoixMultitaskDockView: UIView {
             if isEdgeSwipeMode {
                 return nil
             }
-            // 视觉极简光条，但隐藏触控热区向内扩至 34 x 92pt，轻点与向内滑出均极好命中
-            let touchFrame = bounds.insetBy(dx: -24, dy: -16)
+            // 按防误触级别收窄热区：防误触/严格模式下仅保留紧凑热区，避免日常边缘操作误触
+            let dxInset: CGFloat = (GnoixMultitaskManager.shared.sidebarTriggerGuard == .standard) ? -16 : -10
+            let dyInset: CGFloat = (GnoixMultitaskManager.shared.sidebarTriggerGuard == .standard) ? -12 : -8
+            let touchFrame = bounds.insetBy(dx: dxInset, dy: dyInset)
             if touchFrame.contains(point) {
                 return edgeRevealButton
             }

@@ -62,15 +62,8 @@ struct IPAMarketView: View {
                 Color(.systemGroupedBackground)
                     .ignoresSafeArea()
                 
-                VStack(spacing: 0) {
-                    // 1. 源切换栏 (AltStore 风格源胶囊选择)
-                    sourceTabBar
-                        .padding(.vertical, 8)
-                        .background(Color(.secondarySystemGroupedBackground).opacity(0.95))
-                    
-                    // 2. 应用列表
-                    contentList
-                }
+                // 应用列表（源切换栏随列表滚动，顶部无硬分割线，触发系统原生顶部渐进模糊）
+                contentList
                 
                 // 自定义美化居中安装目标弹窗
                 if showInstallTargetDialog, let app = pendingInstallApp {
@@ -154,7 +147,6 @@ struct IPAMarketView: View {
                         }
                     } label: {
                         ZStack {
-                            // 1. 图标绝对居中
                             Image(systemName: filterOnlyUpdates ? "arrow.triangle.2.circlepath.circle.fill" : "bag.fill")
                                 .font(.system(size: 16.5, weight: .bold))
                                 .foregroundStyle(
@@ -164,7 +156,6 @@ struct IPAMarketView: View {
                                 )
                                 .frame(width: 26, height: 26)
                             
-                            // 2. 数量角标 (在容器范围内自然浮于右上角，防裁切)
                             if updateAvailableCount > 0 {
                                 Text(updateAvailableCount > 99 ? "99+" : "\(updateAvailableCount)")
                                     .font(.system(size: 9.5, weight: .heavy))
@@ -189,7 +180,6 @@ struct IPAMarketView: View {
                 
                 ToolbarItem(placement: .navigationBarTrailing) {
                     HStack(spacing: 12) {
-                        // 源管理按钮 (仿 AltStore Sources)
                         Button {
                             showingSourcesSheet = true
                         } label: {
@@ -422,19 +412,19 @@ struct IPAMarketView: View {
     }
 
     private var contentList: some View {
-        VStack(spacing: 0) {
-            // 横幅固定在滚动区外，避免下载状态变化导致 LazyVStack 结构性重排、
-            // 把用户正在浏览的列表顶走或跳到最底部。
-            if filterOnlyUpdates {
-                updateFilterBanner
-            }
-            if downloadManager.isAnyTaskRunning {
-                downloadBanner
-            }
+        ScrollView {
+            LazyVStack(spacing: 12) {
+                sourceTabBar
+                    .padding(.top, 4)
 
-            ScrollView {
-                LazyVStack(spacing: 12) {
-                    if service.isLoading && service.apps.isEmpty {
+                if filterOnlyUpdates {
+                    updateFilterBanner
+                }
+                if downloadManager.isAnyTaskRunning {
+                    downloadBanner
+                }
+
+                if service.isLoading && service.apps.isEmpty {
                     VStack(spacing: 14) {
                         ProgressView()
                             .scaleEffect(1.2)
@@ -563,7 +553,7 @@ struct IPAMarketView: View {
             let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : searchQuery
             await service.refresh(sourceID: service.selectedSourceID, query: q)
         }
-        }
+        .gnoixSoftTopScrollEdge()
     }
 }
 

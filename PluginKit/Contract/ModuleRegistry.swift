@@ -16,15 +16,34 @@ public struct RegisteredModule: Identifiable {
     public let capabilities: Set<GnoixCapability>
     /// 懒实例化：只有真正需要视图时才构造模块对象
     public let makeModule: () -> GnoixModule
+    /// 实例创建后的登记回调：用于注册模块自带 surface / environment / 引擎等。
+    /// 实例被释放后这些登记会一并清理，重新启用时再按新实例登记。
+    public let onInstanceCreated: ((GnoixModule) -> Void)?
 
+    /// 保留 3 参数构造器以维持 GnoixPluginKit 二进制 ABI 兼容，确保既有 .gnoixplugin 可直接 dlopen。
     public init(
         descriptor: GnoixModuleDescriptor,
         capabilities: Set<GnoixCapability>,
         makeModule: @escaping () -> GnoixModule
     ) {
+        self.init(
+            descriptor: descriptor,
+            capabilities: capabilities,
+            makeModule: makeModule,
+            onInstanceCreated: nil
+        )
+    }
+
+    public init(
+        descriptor: GnoixModuleDescriptor,
+        capabilities: Set<GnoixCapability>,
+        makeModule: @escaping () -> GnoixModule,
+        onInstanceCreated: ((GnoixModule) -> Void)?
+    ) {
         self.descriptor = descriptor
         self.capabilities = capabilities
         self.makeModule = makeModule
+        self.onInstanceCreated = onInstanceCreated
     }
 }
 
@@ -98,15 +117,18 @@ public final class ModuleRegistry {
     }
 
     public func unregister(id: String) {
+        releaseInstance(for: id)
         registrations.removeValue(forKey: id)
-        instances.removeValue(forKey: id)
+        disabledModuleIDs.remove(id)
         ModuleDescriptorCatalog.shared.remove(id: id)
     }
 
     /// 禁用模块（能力不足、加载失败、用户关闭）
     public func disable(id: String, reason: String? = nil) {
+        // 先走完整卸载生命周期，再移除实例与模块自带登记。
+        // 顺序不能反过来：旧实现先 remove 实例，导致 moduleWillUnload 永远不会执行。
+        releaseInstance(for: id)
         disabledModuleIDs.insert(id)
-        instances.removeValue(forKey: id)
     }
 
     public func enable(id: String) {
@@ -145,18 +167,31 @@ public final class ModuleRegistry {
         guard let registration = registrations[id] else { return nil }
         let module = registration.makeModule()
         instances[id] = module
+        registration.onInstanceCreated?(module)
         return module
     }
 
     /// 释放模块实例（模块被卸载 / 内存告警）
     public func releaseInstance(for id: String) {
-        instances[id]?.moduleWillUnload()
-        instances.removeValue(forKey: id)
+        if let module = instances.removeValue(forKey: id) {
+            module.moduleWillUnload()
+        }
+        surfaceProviders.removeValue(forKey: id)
+        environmentProviders.removeValue(forKey: id)
     }
 
     public func releaseAllInstances() {
-        instances.values.forEach { $0.moduleWillUnload() }
+        let loaded = Array(instances.values)
         instances.removeAll()
+        loaded.forEach { $0.moduleWillUnload() }
+        surfaceProviders.removeAll()
+        environmentProviders.removeAll()
+    }
+
+    /// 仅当当前正在播放提供者就是该实例时清空，避免旧实例误清新实例。
+    public func clearNowPlaying(if provider: GnoixNowPlayingProviding) {
+        guard let current = nowPlaying, current === provider else { return }
+        nowPlaying = nil
     }
 
     // MARK: - 生命周期派发

@@ -116,6 +116,30 @@ public enum GnoixMultitaskSwitcherForm: String, CaseIterable, Identifiable {
     }
 }
 
+public enum GnoixSidebarTriggerGuard: String, CaseIterable, Identifiable {
+    case standard = "standard"
+    case balanced = "balanced"
+    case strict = "strict"
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .standard: return "灵敏"
+        case .balanced: return "防误触（推荐）"
+        case .strict: return "严格（长按 / 双指）"
+        }
+    }
+
+    public var detail: String {
+        switch self {
+        case .standard: return "边缘轻滑或轻点液态边框立即呼出。"
+        case .balanced: return "收窄边缘热区，需明确水平内滑或长按液态边框（0.35s）呼出，日常滑动不误触。"
+        case .strict: return "边缘手势需双指左滑或右缘长按（0.45s）；液态边框仅长按（0.45s）呼出，游戏/刷视频零误触。"
+        }
+    }
+}
+
 public enum GnoixBeadStyle: String, CaseIterable, Identifiable {
     case minimalLine = "minimalLine"
     case glassCapsule = "glassCapsule"
@@ -173,6 +197,7 @@ public final class GnoixMultitaskManager: NSObject, ObservableObject {
     public static let followSystemOrientationKey = "GnoixMultitask_FollowSystemOrientation"
     public static let singleTaskFollowSystemOrientationKey = "GnoixContainer_SingleTaskFollowSystemOrientation"
     public static let singleTaskQuickSwitcherKey = "GnoixContainer_SingleTaskQuickSwitcher"
+    public static let sidebarTriggerGuardKey = "GnoixContainer_SidebarTriggerGuard"
 
     @Published public private(set) var sessions: [GnoixMultitaskSession] = []
     @Published public private(set) var focusedSessionID: String?
@@ -393,6 +418,15 @@ public final class GnoixMultitaskManager: NSObject, ObservableObject {
         }
     }
 
+    /// 侧边栏与边缘手势防误触级别
+    @Published public var sidebarTriggerGuard: GnoixSidebarTriggerGuard {
+        didSet {
+            UserDefaults.standard.set(sidebarTriggerGuard.rawValue, forKey: Self.sidebarTriggerGuardKey)
+            GnoixMultitaskOverlayController.shared.refreshSidebarStyle()
+            GnoixMultitaskOverlayController.shared.refreshDockAppearance()
+        }
+    }
+
     private func hostMultitaskControlDirectoryURL() -> URL {
         let realDocsPath = LCMachOHelper.realHostDocumentsDirectory()
         let docsURL = realDocsPath.isEmpty
@@ -610,6 +644,12 @@ public final class GnoixMultitaskManager: NSObject, ObservableObject {
             ? ud.bool(forKey: Self.singleTaskFollowSystemOrientationKey) : true
         self.enableSingleTaskQuickSwitcher = ud.object(forKey: Self.singleTaskQuickSwitcherKey) != nil
             ? ud.bool(forKey: Self.singleTaskQuickSwitcherKey) : true
+        if let rawGuard = ud.string(forKey: Self.sidebarTriggerGuardKey),
+           let parsedGuard = GnoixSidebarTriggerGuard(rawValue: rawGuard) {
+            self.sidebarTriggerGuard = parsedGuard
+        } else {
+            self.sidebarTriggerGuard = .balanced
+        }
         super.init()
         syncFollowSystemOrientationFlagToDisk()
         syncSingleTaskSwitcherConfigToDisk()
@@ -668,6 +708,7 @@ public final class GnoixMultitaskManager: NSObject, ObservableObject {
         autoEndPiP = true
         followSystemOrientation = false
         enableSingleTaskQuickSwitcher = true
+        sidebarTriggerGuard = .balanced
         UserDefaults.standard.removeObject(forKey: "GnoixMultitask_DockPinnedRight")
         UserDefaults.standard.removeObject(forKey: "GnoixMultitask_DockTopY")
         GnoixMultitaskOverlayController.shared.setDockEdgeHidden(false, animated: true)
@@ -1641,8 +1682,14 @@ extension GnoixMultitaskManager: LCMultitaskSceneDelegate {
                 let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
                 let jitAbortFile = docs?.appendingPathComponent("Data/Application/\(session.id)/.gnoix_jit_abort")
                 if let jf = jitAbortFile, FileManager.default.fileExists(atPath: jf.path) {
+                    let abortReason = ((try? String(contentsOf: jf, encoding: .utf8)) ?? "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
                     try? FileManager.default.removeItem(at: jf)
-                    detail = "⚡️ 端内 JIT 激活未成功（系统拒绝或 CDTunnel 隧道被重置）。\n\n💡 解决方法：长按该应用图标，在设置菜单中切换为【免 JIT 容器模式】启动即可稳定运行。"
+                    if !abortReason.isEmpty && abortReason != "1" {
+                        detail = "⚡️ 端内 JIT 激活未成功：\n\(abortReason)\n\n💡 您也可以长按该应用图标，在设置菜单中切换为【免 JIT 容器模式】启动。"
+                    } else {
+                        detail = "⚡️ 端内 JIT 激活未成功（系统拒绝或 CDTunnel 隧道被重置）。\n\n💡 解决方法：长按该应用图标，在设置菜单中切换为【免 JIT 容器模式】启动即可稳定运行。"
+                    }
                 } else if let crashTrace = consumeLiveProcessCrashTrace() {
                     detail = crashTrace
                 } else if let rbsReason = vc.lastExitReason, !rbsReason.isEmpty {

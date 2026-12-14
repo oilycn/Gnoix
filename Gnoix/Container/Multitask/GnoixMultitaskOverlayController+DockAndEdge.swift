@@ -15,6 +15,7 @@ extension GnoixMultitaskOverlayController {
     public func refreshDockAppearance() {
         dockPillView.collapsedAlpha = CGFloat(GnoixMultitaskManager.shared.collapsedDockOpacity)
         dockPillView.applyBeadStyle(GnoixMultitaskManager.shared.beadStyle)
+        dockPillView.applyTriggerGuard()
         if !isEdgeSwipeStyle && isDockEdgeHidden && !GnoixMultitaskManager.shared.sessions.isEmpty {
             dockPillView.alpha = dockPillView.collapsedAlpha
         }
@@ -300,6 +301,14 @@ extension GnoixMultitaskOverlayController {
         rightEdgeCaptureView.addGestureRecognizer(pan)
         self.rightEdgePanGesture = pan
 
+        let longPress = UILongPressGestureRecognizer(target: self, action: #selector(handleRightEdgeLongPress(_:)))
+        longPress.minimumPressDuration = 0.45
+        longPress.delaysTouchesBegan = false
+        longPress.cancelsTouchesInView = false
+        longPress.delegate = self
+        rightEdgeCaptureView.addGestureRecognizer(longPress)
+        self.rightEdgeLongPressGesture = longPress
+
         let swipeRight = UISwipeGestureRecognizer(target: self, action: #selector(handleDockSwipeRight))
         swipeRight.direction = .right
         dockPillView.addGestureRecognizer(swipeRight)
@@ -307,11 +316,21 @@ extension GnoixMultitaskOverlayController {
         updateRightEdgeCaptureFrame()
     }
 
+    @objc func handleRightEdgeLongPress(_ gesture: UILongPressGestureRecognizer) {
+        guard gesture.state == .began else { return }
+        guard isEdgeSwipeStyle else { return }
+        guard GnoixMultitaskManager.shared.sidebarTriggerGuard == .strict else { return }
+        guard !GnoixMultitaskManager.shared.sessions.isEmpty else { return }
+        guard isDockEdgeHidden else { return }
+        setDockEdgeHidden(false, animated: true)
+    }
+
     @objc func handleRightEdgeSwipe(_ gesture: UIPanGestureRecognizer) {
         guard isEdgeSwipeStyle else { return }
         guard !GnoixMultitaskManager.shared.sessions.isEmpty else { return }
         guard isDockEdgeHidden || isInteractiveEdgeDragging else { return }
 
+        let guardMode = GnoixMultitaskManager.shared.sidebarTriggerGuard
         let trans = gesture.translation(in: view)
         let velocity = gesture.velocity(in: view)
         let touchLoc = gesture.location(in: view)
@@ -338,13 +357,17 @@ extension GnoixMultitaskOverlayController {
             dockPillView.alpha = 0.0
             dockPillView.transform = CGAffineTransform(translationX: slideWidth, y: 0).scaledBy(x: 0.90, y: 0.90)
 
-            // 跟手边缘弧形微光在手指高度贴边浮现
-            let glowH: CGFloat = 112
-            let glowW: CGFloat = 22
-            let clampedY = min(max(touchLoc.y, safe.top + glowH * 0.5), bounds.height - safe.bottom - glowH * 0.5)
-            edgeGlowView.frame = CGRect(x: bounds.width - glowW, y: clampedY - glowH * 0.5, width: glowW, height: glowH)
-            edgeGlowView.isHidden = false
-            edgeGlowView.alpha = 0.35
+            let clampH: CGFloat = 112
+            let clampY = min(max(touchLoc.y, safe.top + clampH * 0.5), bounds.height - safe.bottom - clampH * 0.5)
+            edgeGlowView.frame = CGRect(x: bounds.width - 22, y: clampY - clampH * 0.5, width: 22, height: clampH)
+            if guardMode == .balanced {
+                // 防误触模式：等确认明显向内横滑再显露边缘微光，避免竖滑擦边闪烁
+                edgeGlowView.isHidden = true
+                edgeGlowView.alpha = 0.0
+            } else {
+                edgeGlowView.isHidden = false
+                edgeGlowView.alpha = 0.35
+            }
             view.bringSubviewToFront(edgeGlowView)
             view.bringSubviewToFront(dockPillView)
             view.bringSubviewToFront(rightEdgeCaptureView)
@@ -352,6 +375,14 @@ extension GnoixMultitaskOverlayController {
         case .changed:
             guard isInteractiveEdgeDragging else { return }
             let inwardDist = max(0, -trans.x)
+            if guardMode == .balanced && !(inwardDist >= 10 && abs(trans.x) >= abs(trans.y)) {
+                dockPillView.transform = CGAffineTransform(translationX: slideWidth, y: 0).scaledBy(x: 0.90, y: 0.90)
+                dockPillView.alpha = 0.0
+                edgeGlowView.isHidden = true
+                edgeGlowView.alpha = 0.0
+                return
+            }
+
             let progress = min(inwardDist / 68.0, 1.0)
             // 超过完全展开距离时，增加精致橡胶阻尼拉伸感
             let overshoot: CGFloat = inwardDist > 68.0 ? log1p((inwardDist - 68.0) / 36.0) * 7.0 : 0.0
@@ -368,6 +399,7 @@ extension GnoixMultitaskOverlayController {
             let glowAlpha: CGFloat = progress < 0.42
                 ? (0.35 + (progress / 0.42) * 0.60)
                 : max(0.0, 0.95 * (1.0 - (progress - 0.42) / 0.45))
+            edgeGlowView.isHidden = glowAlpha <= 0.01
             edgeGlowView.alpha = glowAlpha
 
             // 首次越过临界点时，触发一次极轻的“拉到位”触感反馈
@@ -392,8 +424,18 @@ extension GnoixMultitaskOverlayController {
             }
 
             let inwardDist = max(0, -trans.x)
-            let shouldOpen = (inwardDist >= 28 && abs(trans.x) >= abs(trans.y) * 0.5) ||
-                (velocity.x < -140 && abs(velocity.x) >= abs(velocity.y) * 0.5)
+            let shouldOpen: Bool
+            switch guardMode {
+            case .standard:
+                shouldOpen = (inwardDist >= 34 && abs(trans.x) >= abs(trans.y) * 1.1) ||
+                    (velocity.x < -260 && abs(velocity.x) >= abs(velocity.y) * 1.1)
+            case .balanced:
+                shouldOpen = (inwardDist >= 46 && abs(trans.x) >= abs(trans.y) * 1.45) ||
+                    (velocity.x < -380 && abs(velocity.x) >= abs(velocity.y) * 1.5)
+            case .strict:
+                shouldOpen = (inwardDist >= 32 && abs(trans.x) >= abs(trans.y) * 1.0) ||
+                    (velocity.x < -240 && abs(velocity.x) >= abs(velocity.y) * 1.0)
+            }
 
             if shouldOpen {
                 setDockEdgeHidden(false, animated: true, fromInteractiveDrag: true)
@@ -431,7 +473,19 @@ extension GnoixMultitaskOverlayController {
         guard isViewLoaded else { return }
         let bounds = view.bounds.isEmpty ? activeCanvasBounds : view.bounds
         let safe = view.safeAreaInsets
-        let width: CGFloat = 18.0
+        let guardMode = GnoixMultitaskManager.shared.sidebarTriggerGuard
+        let width: CGFloat
+        switch guardMode {
+        case .standard:
+            width = 12.0
+            rightEdgePanGesture?.minimumNumberOfTouches = 1
+        case .balanced:
+            width = 10.0
+            rightEdgePanGesture?.minimumNumberOfTouches = 1
+        case .strict:
+            width = 14.0
+            rightEdgePanGesture?.minimumNumberOfTouches = 2
+        }
         let topInset = max(safe.top, 44.0)
         let bottomInset = max(safe.bottom, 30.0)
         let height = max(bounds.height - topInset - bottomInset, 120.0)
@@ -441,6 +495,7 @@ extension GnoixMultitaskOverlayController {
         let shouldCapture = isEdgeSwipeStyle && hasActiveSessions && isDockEdgeHidden
         rightEdgeCaptureView.isHidden = !shouldCapture
         rightEdgePanGesture?.isEnabled = shouldCapture
+        rightEdgeLongPressGesture?.isEnabled = shouldCapture && (guardMode == .strict)
         if shouldCapture {
             overlayWindow?.isHidden = false
             view.bringSubviewToFront(rightEdgeCaptureView)
@@ -615,17 +670,23 @@ extension GnoixMultitaskOverlayController {
                 dockPillView.cancelEdgeRevealTracking()
             case .changed:
                 if !isDraggingDock {
-                    let isHorizontalDominant = abs(trans.x) > abs(trans.y) * 1.45
-                    let isSwipingInward = dockPinnedRight
-                        ? (isHorizontalDominant && (trans.x < -16 || velocity.x < -160))
-                        : (isHorizontalDominant && (trans.x > 16 || velocity.x > 160))
-                    if isSwipingInward {
-                        gesture.state = .cancelled
-                        setDockEdgeHidden(false, animated: true)
-                        return
+                    let guardMode = GnoixMultitaskManager.shared.sidebarTriggerGuard
+                    if guardMode != .strict {
+                        let ratioThreshold: CGFloat = (guardMode == .balanced) ? 1.65 : 1.5
+                        let minDist: CGFloat = (guardMode == .balanced) ? 34 : 22
+                        let minVel: CGFloat = (guardMode == .balanced) ? 320 : 220
+                        let isHorizontalDominant = abs(trans.x) > abs(trans.y) * ratioThreshold
+                        let isSwipingInward = dockPinnedRight
+                            ? (isHorizontalDominant && (trans.x < -minDist || velocity.x < -minVel))
+                            : (isHorizontalDominant && (trans.x > minDist || velocity.x > minVel))
+                        if isSwipingInward {
+                            gesture.state = .cancelled
+                            setDockEdgeHidden(false, animated: true)
+                            return
+                        }
                     }
-                    // 位移超过 4pt 即进入跟手拖动模式（无需长按）
-                    if hypot(trans.x, trans.y) < 4 {
+                    // 位移超过 6pt 即进入跟手拖动模式（无需长按）
+                    if hypot(trans.x, trans.y) < 6 {
                         return
                     }
                     isDraggingDock = true

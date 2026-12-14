@@ -380,6 +380,8 @@ public struct EditServerURLCard: View {
     @State private var isDetectingFeatures: Bool = false
     @State private var featureNotice: String? = nil
     @State private var showAdvancedHeaders: Bool = false
+    @State private var onDeviceStatus: OnDeviceAnisetteProvider.IdentityStatus = OnDeviceAnisetteProvider.shared.identityStatus()
+    @State private var showResetOnDeviceConfirm: Bool = false
     @FocusState private var isFieldFocused: Bool
     
     public init(
@@ -420,7 +422,7 @@ public struct EditServerURLCard: View {
                             Text("Apple 签名凭证引擎")
                                 .font(.system(size: 14, weight: .semibold))
                                 .foregroundColor(.primary)
-                            Text("配置 Anisette 服务器节点；遇到 -80045 或 -22410 时可切换至其他远程节点")
+                            Text("支持端内原生离线派生与远程节点双轨兜底，遇到风控可随时切换")
                                 .font(.system(size: 12))
                                 .foregroundColor(.secondary)
                         }
@@ -429,12 +431,52 @@ public struct EditServerURLCard: View {
                     .padding(14)
                     .background(Color(UIColor.secondarySystemGroupedBackground))
                     .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
-                    
-                    // 1. 当前模式说明
-                    modeExplanationBanner
 
-                    // 2. 远程 Anisette 服务器配置
-                    serverConfigCardSection
+                    // 1. 工作模式切换（端内优先 / 仅端内 / 仅远程）
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("工作模式")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(.primary)
+                        Picker("工作模式", selection: $mode) {
+                            Text("端内优先").tag(AnisetteMode.smartHybrid)
+                            Text("仅端内").tag(AnisetteMode.onDevice)
+                            Text("仅远程").tag(AnisetteMode.remoteOnly)
+                        }
+                        .pickerStyle(.segmented)
+                        modeExplanationBanner
+
+                        if mode != initialMode,
+                           AppleAuthService.shared.isLoggedIn,
+                           (mode == .remoteOnly) != (initialMode == .remoteOnly) {
+                            HStack(alignment: .top, spacing: 8) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundColor(.orange)
+                                    .padding(.top, 1)
+                                Text("切换端内 / 远程模式会改变设备指纹（MachineID），原有长效票据将失效；保存后请重新登录一次 Apple ID 以绑定新指纹。")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundColor(.orange)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Spacer(minLength: 0)
+                            }
+                            .padding(10)
+                            .background(Color.orange.opacity(0.12))
+                            .cornerRadius(10)
+                        }
+                    }
+                    .padding(14)
+                    .background(Color(UIColor.secondarySystemGroupedBackground))
+                    .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+
+                    // 2. 端内引擎状态卡片（端内优先 / 仅端内时显示）
+                    if mode != .remoteOnly {
+                        onDeviceStatusCardSection
+                    }
+
+                    // 3. 远程 Anisette 服务器配置（仅远程 / 端内优先兜底时显示）
+                    if mode != .onDevice {
+                        serverConfigCardSection
+                    }
 
                     // 3. 操作反馈轻提示
                     if let notice = featureNotice {
@@ -468,16 +510,43 @@ public struct EditServerURLCard: View {
                         let cleaned = cleanURL(serverURL)
                         let cInfo = clientInfo.trimmingCharacters(in: .whitespacesAndNewlines)
                         let uAgent = userAgent.trimmingCharacters(in: .whitespacesAndNewlines)
-                        onSave(cleaned, cInfo.isEmpty ? AutoSignConfig.defaultClientInfo : cInfo, uAgent.isEmpty ? AutoSignConfig.defaultUserAgent : uAgent, mode, !cleaned.isEmpty)
+                        AppleAuthService.clearSessionCache()
+                        onSave(
+                            cleaned,
+                            cInfo.isEmpty ? AutoSignConfig.defaultClientInfo : cInfo,
+                            uAgent.isEmpty ? AutoSignConfig.defaultUserAgent : uAgent,
+                            mode,
+                            mode != .onDevice && !cleaned.isEmpty
+                        )
                     }
                     .font(.system(size: 15, weight: .semibold))
                 }
             }
         }
         .onAppear {
+            onDeviceStatus = OnDeviceAnisetteProvider.shared.identityStatus()
             Task {
                 await serverListManager.fetchServers(force: false)
             }
+        }
+        .confirmationDialog(
+            "重置端内设备身份？",
+            isPresented: $showResetOnDeviceConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("确认重置", role: .destructive) {
+                Task {
+                    await OnDeviceAnisetteProvider.shared.resetIdentity()
+                    AppleAuthService.shared.invalidateGrandSlamTicket()
+                    await MainActor.run {
+                        onDeviceStatus = OnDeviceAnisetteProvider.shared.identityStatus()
+                        featureNotice = "🧹 已重置端内设备身份并清理旧长效票据，请重新登录以绑定新指纹"
+                    }
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("重置后将生成全新设备 ID，原有长效登录票据会同时失效并需重新登录，请勿频繁重置。")
         }
     }
     
@@ -507,6 +576,52 @@ public struct EditServerURLCard: View {
         .cornerRadius(10)
     }
     
+    // MARK: - 端内 Anisette 身份状态卡片
+
+    @ViewBuilder
+    private var onDeviceStatusCardSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("端内原生引擎状态")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(.primary)
+                Spacer()
+                Text(onDeviceStatus.isProvisioned ? "已激活" : "待首次激活")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(onDeviceStatus.isProvisioned ? .green : .orange)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background((onDeviceStatus.isProvisioned ? Color.green : Color.orange).opacity(0.14))
+                    .clipShape(Capsule())
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                if onDeviceStatus.isProvisioned {
+                    Text("设备指纹 MID：\(onDeviceStatus.midPrefix.map { "\($0)…" } ?? "已保存")（AES-256-GCM 加密快照 \(onDeviceStatus.stateBytes) 字节）")
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundColor(.secondary)
+                } else {
+                    Text("首次登录或续签时将直连 *.apple.com 激活，随后纯本地离线派生 OTP。")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(.secondary)
+                }
+            }
+
+            if onDeviceStatus.isProvisioned {
+                Button(role: .destructive) {
+                    showResetOnDeviceConfirm = true
+                } label: {
+                    Label("重置端内设备身份", systemImage: "arrow.counterclockwise")
+                        .font(.system(size: 12, weight: .medium))
+                }
+                .padding(.top, 2)
+            }
+        }
+        .padding(14)
+        .background(Color(UIColor.secondarySystemGroupedBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+    }
+
     // MARK: - 远程 Anisette 服务器配置卡片
     
     @ViewBuilder
@@ -514,7 +629,7 @@ public struct EditServerURLCard: View {
         VStack(alignment: .leading, spacing: 12) {
             // 节点标题行
             HStack {
-                Text("远程 Anisette 服务器节点")
+                Text(mode == .smartHybrid ? "兜底远程 Anisette 节点" : "远程 Anisette 服务器节点")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundColor(.primary)
                 Spacer()
@@ -1052,14 +1167,32 @@ public struct EditServerURLCard: View {
     
     // MARK: - 模式辅助方法
 
-    private func modeThemeColor(_ m: AnisetteMode) -> Color { .purple }
+    private func modeThemeColor(_ m: AnisetteMode) -> Color {
+        switch m {
+        case .smartHybrid: return .blue
+        case .onDevice: return .green
+        case .remoteOnly: return .purple
+        }
+    }
 
-    private func modeIcon(_ m: AnisetteMode) -> String { "macmini.fill" }
+    private func modeIcon(_ m: AnisetteMode) -> String {
+        switch m {
+        case .smartHybrid: return "bolt.shield.fill"
+        case .onDevice: return "iphone.gen3"
+        case .remoteOnly: return "macmini.fill"
+        }
+    }
 
-    private func modeBannerTitle(_ m: AnisetteMode) -> String { "远程 Anisette 服务器模式" }
+    private func modeBannerTitle(_ m: AnisetteMode) -> String {
+        switch m {
+        case .smartHybrid: return "端内优先 · 远程兜底模式（推荐）"
+        case .onDevice: return "纯端内原生引擎模式"
+        case .remoteOnly: return "远程 Anisette 服务器模式"
+        }
+    }
 
     private func modeBannerSubtitle(_ m: AnisetteMode) -> String {
-        "连接您配置的自建或官方 Anisette 服务器。远程节点可提供真实 Apple 设备环境，但签名仍可能受账号、网络或 Apple 服务状态影响。"
+        m.description
     }
     
     private func cleanURL(_ raw: String) -> String {

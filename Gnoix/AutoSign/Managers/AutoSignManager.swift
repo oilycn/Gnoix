@@ -272,14 +272,18 @@ public final class AutoSignManager: ObservableObject {
         completion?(false)
     }
 
-    /// 确认重登获取长效票据：自动重置 Anisette 指纹 + 静默退出账号（保留邮箱便于一键重登）
+    /// 确认重登获取长效票据：远程模式下顺带重置 Anisette 指纹，端内模式下保留已激活指纹直接退出并重登
     @MainActor
     public func resetAnisetteAndLogoutForRelogin() {
-        _ = resetAnisetteFingerprint()
+        if config.anisetteMode == .remoteOnly {
+            _ = resetAnisetteFingerprint()
+        }
         AppleAuthService.shared.logout()
         isLoggedInApple = false
         UserDefaults.standard.set(false, forKey: isLoggedInAppleKey)
-        statusMessage = "已重置 Anisette 指纹并退出账号，请重新登录以获取长效续签票据"
+        statusMessage = config.anisetteMode == .remoteOnly
+            ? "已重置 Anisette 指纹并退出账号，请重新登录以获取长效续签票据"
+            : "已退出当前账号并保留端内设备指纹，请重新登录一次以绑定长效续签票据"
     }
     
     // 蜂窝网络交互式卡点引导弹窗状态 (类似 WLOC 方案：引导用户下拉控制中心关闭蜂窝并感知断网)

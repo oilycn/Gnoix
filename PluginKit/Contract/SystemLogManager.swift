@@ -147,6 +147,18 @@ private func writeAsyncSignalCrashFile(
 @objcMembers
 public final class SystemLogManager: NSObject, ObservableObject {
     public static let shared = SystemLogManager()
+
+    /// 日志根目录：iOS 在沙盒 Documents；Mac Catalyst 无沙盒，改放
+    /// ~/Library/Application Support/GnoixMac，避免污染用户文稿目录。
+    static var baseDirectory: URL {
+        #if targetEnvironment(macCatalyst)
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return base.appendingPathComponent("GnoixMac", isDirectory: true)
+        #else
+        return FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+        #endif
+    }
     
     // 内存中保留的最大日志条数（滚动保留最近排障窗口，避免长时运行无限占用内存与拖慢渲染）
     static let maxMemoryLogCount = 500
@@ -177,8 +189,7 @@ public final class SystemLogManager: NSObject, ObservableObject {
     private static let sizeCacheTTL: TimeInterval = 5
     
     private lazy var logDirectory: URL = {
-        let doc = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-        let dir = doc.appendingPathComponent("SystemLogs", isDirectory: true)
+        let dir = Self.baseDirectory.appendingPathComponent("SystemLogs", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }()
@@ -378,11 +389,10 @@ public final class SystemLogManager: NSObject, ObservableObject {
             let fm = FileManager.default
             try? fm.removeItem(at: self.logFileURL)
             try? fm.removeItem(at: self.crashMarkerURL)
-            if let doc = fm.urls(for: .documentDirectory, in: .userDomainMask).first {
-                try? fm.removeItem(at: doc.appendingPathComponent("container_boot.log"))
-                try? fm.removeItem(at: doc.appendingPathComponent("GnoixGuestCrash.txt"))
-                try? fm.removeItem(at: doc.appendingPathComponent("GnoixLiveProcessCrash.txt"))
-            }
+            let doc = Self.baseDirectory
+            try? fm.removeItem(at: doc.appendingPathComponent("container_boot.log"))
+            try? fm.removeItem(at: doc.appendingPathComponent("GnoixGuestCrash.txt"))
+            try? fm.removeItem(at: doc.appendingPathComponent("GnoixLiveProcessCrash.txt"))
             DispatchQueue.main.async {
                 self.logs.removeAll()
                 self.hasLastCrash = false
@@ -412,8 +422,7 @@ public final class SystemLogManager: NSObject, ObservableObject {
 
     public func getExportText() -> String {
         var result = snapshotAllLogs().map { $0.exportLine }.joined(separator: "\n")
-        let doc = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-        let bootLogURL = doc.appendingPathComponent("container_boot.log")
+        let bootLogURL = Self.baseDirectory.appendingPathComponent("container_boot.log")
         if let bootData = try? Data(contentsOf: bootLogURL), !bootData.isEmpty {
             let maxBytes = 256 * 1024
             let slice = bootData.count > maxBytes ? bootData.suffix(maxBytes) : bootData
@@ -640,7 +649,7 @@ public final class SystemLogManager: NSObject, ObservableObject {
         let fullLog = "[\(timestamp)] [CRASH] \(crashInfo)\n"
         
         // 1. 同步持久化至 last_fatal_crash.txt
-        let doc = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+        let doc = baseDirectory
         let crashFile = doc.appendingPathComponent("SystemLogs/last_fatal_crash.txt")
         try? FileManager.default.createDirectory(at: crashFile.deletingLastPathComponent(), withIntermediateDirectories: true)
         try? fullLog.write(to: crashFile, atomically: true, encoding: .utf8)

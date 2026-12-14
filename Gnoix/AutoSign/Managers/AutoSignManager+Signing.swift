@@ -175,7 +175,7 @@ extension AutoSignManager {
             // 避免每次快捷指令自动化触发都对全部应用全量拉 profile + 注入（增加苹果接口频次与风控暴露）。
             // preFetchOnly / injectOnly 是分段自动化步骤，与 performRenewInternal 既有策略一致，不做门禁；
             // 已标记 needsReinstall 的应用需要覆盖安装，不受门禁阻拦；手动单应用续签走 renewSingleApp，不经过此处、永远执行。
-            if phase == .full && !app.needsReinstall && app.daysRemaining > config.renewThresholdDays {
+            if phase == .full && config.renewThresholdDays > 0 && !app.needsReinstall && app.daysRemaining > config.renewThresholdDays {
                 skippedNotes.append("《\(app.appName)》未到期跳过（剩余 \(app.daysRemaining) 天 > 阈值 \(config.renewThresholdDays) 天）")
                 continue
             }
@@ -324,7 +324,7 @@ extension AutoSignManager {
         // 1. 检查是否满足续签阈值 (仅在 full 模式且非强制时检查阈值；preFetchOnly / injectOnly 作为特定自动化执行，不阻断)
         if phase == .full {
             refreshCertInfo()
-            if !force && certInfo.expirationDate != nil && certInfo.daysRemaining > config.renewThresholdDays {
+            if !force && config.renewThresholdDays > 0 && certInfo.expirationDate != nil && certInfo.daysRemaining > config.renewThresholdDays {
                 let msg = "证书仍在有效期内 (剩余 \(certInfo.daysRemaining) 天 > 阈值 \(config.renewThresholdDays) 天)，跳过续签"
                 self.statusMessage = msg
                 return (true, msg)

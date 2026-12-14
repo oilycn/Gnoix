@@ -1,21 +1,45 @@
 import Foundation
 import GnoixPluginKit
 
-/// Anisette 工作模式。
-/// 端内 Anisette 已移除，仅保留远程服务器模式。
+/// Anisette 工作模式（双轨兜底架构）。
 public enum AnisetteMode: String, Codable, CaseIterable {
+    /// 端内优先，端内激活或取头失败时自动回退到已配置的远程 Anisette 服务器
+    case smartHybrid = "smartHybrid"
+    /// 仅使用端内 Anisette（直连 *.apple.com 激活，本地离线派生 OTP，不连第三方节点）
+    case onDevice = "onDevice"
+    /// 仅使用远程 Anisette 服务器（老用户默认保留此模式）
     case remoteOnly = "remoteOnly"
 
-    /// 兼容旧版本持久化数据：onDevice / smartHybrid 统一迁移到 remoteOnly。
     public init(from decoder: Decoder) throws {
-        _ = try decoder.singleValueContainer().decode(String.self)
-        self = .remoteOnly
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = AnisetteMode(rawValue: raw) ?? .remoteOnly
     }
 
-    public var title: String { "远程服务器" }
+    public var title: String {
+        switch self {
+        case .smartHybrid: return "端内优先 · 远程兜底"
+        case .onDevice: return "仅端内引擎"
+        case .remoteOnly: return "仅远程服务器"
+        }
+    }
+
+    public var shortBadge: String {
+        switch self {
+        case .smartHybrid: return "双轨兜底"
+        case .onDevice: return "纯端内"
+        case .remoteOnly: return "远程模式"
+        }
+    }
 
     public var description: String {
-        "通过自建或官方 Anisette 服务器获取设备指纹。远程节点可提供真实 Apple 设备环境，但签名是否成功仍取决于账号状态、网络和 Apple 服务响应。"
+        switch self {
+        case .smartHybrid:
+            return "优先使用端内原生引擎离线派生设备指纹（零第三方延迟）；端内异常时自动回退到下方配置的远程 Anisette 节点。"
+        case .onDevice:
+            return "完全在设备本地激活并离线派生 OTP，不向任何第三方 Anisette 服务器发送请求。"
+        case .remoteOnly:
+            return "仅通过自建或公共远程 Anisette 服务器获取设备指纹，保留原有远程签发链路。"
+        }
     }
 }
 
@@ -39,7 +63,7 @@ public struct AutoSignConfig: Codable, Equatable {
     public static let defaultClientInfo = defaultMacClientInfo
     public static let defaultUserAgent = defaultMacUserAgent
     
-    /// 工作模式 (仅远程服务器)
+    /// 工作模式（新安装默认端内优先+远程兜底；老用户保留原有 remoteOnly 配置）
     public var anisetteMode: AnisetteMode
     
     /// 自建 Anisette 服务器地址 (如: https://win.ani.sidestore.io 或自建 http://ip:6969)
@@ -48,7 +72,7 @@ public struct AutoSignConfig: Codable, Equatable {
     /// Apple ID 账号 (邮箱)
     public var appleID: String
     
-    /// 自动续签触发阈值 (当证书剩余有效天数 <= 该值时执行续签，默认 3 天)
+    /// 自动续签触发阈值（0 = 不限制，每次触发都无感更新描述文件；> 0 时仅在剩余天数 <= 该值时续签）
     public var renewThresholdDays: Int
     
     /// 快捷指令安全密钥 (可选，防止未授权调用 URL Scheme)
@@ -68,6 +92,19 @@ public struct AutoSignConfig: Codable, Equatable {
     
     /// 自定义 User Agent (User-Agent)
     public var userAgent: String
+
+    /// 设置页与登录页展示用的 Anisette 摘要副标题
+    public var anisetteSummarySubtitle: String {
+        let host = URL(string: anisetteServerURL)?.host ?? (anisetteServerURL.isEmpty ? "未配置" : anisetteServerURL)
+        switch anisetteMode {
+        case .smartHybrid:
+            return anisetteServerURL.isEmpty ? "端内优先（未设兜底节点）" : "端内优先 · 兜底: \(host)"
+        case .onDevice:
+            return "纯端内离线派生"
+        case .remoteOnly:
+            return anisetteServerURL.isEmpty ? "尚未配置 Anisette 服务器" : "节点: \(host)"
+        }
+    }
     
     /// 是否保留 LiveContainer 多任务扩展 (LiveProcess) 插件支持浮窗
     public var keepLiveContainerExtensions: Bool
@@ -76,10 +113,10 @@ public struct AutoSignConfig: Codable, Equatable {
     public var enableAppGroupsOnSign: Bool
     
     public init(
-        anisetteMode: AnisetteMode = .remoteOnly,
+        anisetteMode: AnisetteMode = .smartHybrid,
         anisetteServerURL: String = defaultAnisetteURL,
         appleID: String = "",
-        renewThresholdDays: Int = 3,
+        renewThresholdDays: Int = 0,
         shortcutsSecretKey: String = "",
         selectedTeamIDByAppleID: [String: String] = [:],
         sendNotificationOnComplete: Bool = true,
@@ -108,7 +145,7 @@ public struct AutoSignConfig: Codable, Equatable {
         self.anisetteMode = try container.decodeIfPresent(AnisetteMode.self, forKey: .anisetteMode) ?? .remoteOnly
         self.anisetteServerURL = try container.decodeIfPresent(String.self, forKey: .anisetteServerURL) ?? Self.defaultAnisetteURL
         self.appleID = try container.decodeIfPresent(String.self, forKey: .appleID) ?? ""
-        self.renewThresholdDays = try container.decodeIfPresent(Int.self, forKey: .renewThresholdDays) ?? 3
+        self.renewThresholdDays = try container.decodeIfPresent(Int.self, forKey: .renewThresholdDays) ?? 0
         self.shortcutsSecretKey = try container.decodeIfPresent(String.self, forKey: .shortcutsSecretKey) ?? ""
         self.selectedTeamIDByAppleID = try container.decodeIfPresent([String: String].self, forKey: .selectedTeamIDByAppleID) ?? [:]
         self.sendNotificationOnComplete = try container.decodeIfPresent(Bool.self, forKey: .sendNotificationOnComplete) ?? true

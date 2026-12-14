@@ -99,6 +99,7 @@ public final class GnoixMultitaskOverlayController: UIViewController {
     let rightEdgeCaptureView = UIView()
     let edgeGlowView = GnoixEdgeGlowHintView()
     var rightEdgePanGesture: UIPanGestureRecognizer?
+    var rightEdgeLongPressGesture: UILongPressGestureRecognizer?
     var isRightEdgeGestureSetup: Bool = false
     var isInteractiveEdgeDragging: Bool = false
     var hasPassedInteractiveThreshold: Bool = false
