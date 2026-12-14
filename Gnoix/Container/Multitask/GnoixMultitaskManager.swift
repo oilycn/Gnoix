@@ -127,15 +127,15 @@ public enum GnoixSidebarTriggerGuard: String, CaseIterable, Identifiable {
         switch self {
         case .standard: return "灵敏"
         case .balanced: return "防误触（推荐）"
-        case .strict: return "严格（长按 / 双指）"
+        case .strict: return "严格（长按呼出）"
         }
     }
 
     public var detail: String {
         switch self {
         case .standard: return "边缘轻滑或轻点液态边框立即呼出。"
-        case .balanced: return "收窄边缘热区，需明确水平内滑或长按液态边框（0.35s）呼出，日常滑动不误触。"
-        case .strict: return "边缘手势需双指左滑或右缘长按（0.45s）；液态边框仅长按（0.45s）呼出，游戏/刷视频零误触。"
+        case .balanced: return "收窄边缘热区并禁用轻点触发，需明确水平内滑或长按液态边框（0.35s）呼出。"
+        case .strict: return "禁用轻点与单指滑出，仅支持屏幕边缘或液态边框原位长按（0.45~0.5s）呼出（长按拖动可移位）。"
         }
     }
 }
@@ -422,6 +422,7 @@ public final class GnoixMultitaskManager: NSObject, ObservableObject {
     @Published public var sidebarTriggerGuard: GnoixSidebarTriggerGuard {
         didSet {
             UserDefaults.standard.set(sidebarTriggerGuard.rawValue, forKey: Self.sidebarTriggerGuardKey)
+            syncSingleTaskSwitcherConfigToDisk(overwritePluginKeys: true)
             GnoixMultitaskOverlayController.shared.refreshSidebarStyle()
             GnoixMultitaskOverlayController.shared.refreshDockAppearance()
         }
@@ -475,6 +476,10 @@ public final class GnoixMultitaskManager: NSObject, ObservableObject {
             lcDict["collapsedOpacity"] = collapsedDockOpacity
             lcDictChanged = true
         }
+        if overwritePluginKeys || lcDict["sidebarTriggerGuard"] == nil {
+            lcDict["sidebarTriggerGuard"] = sidebarTriggerGuard.rawValue
+            lcDictChanged = true
+        }
         if overwritePluginKeys || lcDict["defaultFollowSystemOrientation"] == nil {
             lcDict["defaultFollowSystemOrientation"] = singleTaskFollowSystemOrientation
             lcDictChanged = true
@@ -483,6 +488,7 @@ public final class GnoixMultitaskManager: NSObject, ObservableObject {
         let effectiveSidebarStyle = (lcDict["sidebarStyle"] as? String) ?? sidebarStyle.rawValue
         let effectiveBeadStyle = (lcDict["beadStyle"] as? String) ?? beadStyle.rawValue
         let effectiveOpacity = (lcDict["collapsedOpacity"] as? Double) ?? collapsedDockOpacity
+        let effectiveGuard = (lcDict["sidebarTriggerGuard"] as? String) ?? sidebarTriggerGuard.rawValue
         let effectiveFollowRotate = (lcDict["defaultFollowSystemOrientation"] as? Bool) ?? singleTaskFollowSystemOrientation
 
         let configURL = hostMultitaskControlDirectoryURL().appendingPathComponent("single_task_quick_switcher.plist")
@@ -491,6 +497,7 @@ public final class GnoixMultitaskManager: NSObject, ObservableObject {
             "sidebarStyle": effectiveSidebarStyle,
             "beadStyle": effectiveBeadStyle,
             "collapsedDockOpacity": effectiveOpacity,
+            "sidebarTriggerGuard": effectiveGuard,
             "followSystemOrientation": effectiveFollowRotate
         ]
         if let data = try? PropertyListSerialization.data(fromPropertyList: dict, format: .xml, options: 0) {

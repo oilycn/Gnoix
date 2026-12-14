@@ -791,6 +791,19 @@ struct MultitaskSidebarSettingsView: View {
                 }
                 .tint(.blue)
 
+                HStack {
+                    MultitaskSettingsIconBadge(systemName: "hand.raised.fill", colors: [.orange, .pink])
+                    Text("呼出防误触")
+                    Spacer()
+                    Picker("呼出防误触", selection: $multitaskManager.sidebarTriggerGuard) {
+                        ForEach(GnoixSidebarTriggerGuard.allCases) { mode in
+                            Text(mode.title).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                }
+
                 if switcherPluginManager.usePluginSidebar || multitaskManager.enableSingleTaskQuickSwitcher {
                     Button {
                         if !switcherPluginManager.openPluginSettingsIfSupported() {
@@ -808,6 +821,8 @@ struct MultitaskSidebarSettingsView: View {
                 }
             } header: {
                 Text("侧边栏体验")
+            } footer: {
+                Text(multitaskManager.sidebarTriggerGuard.detail)
             }
 
             if !switcherPluginManager.usePluginSidebar && !isActiveNativeCardMode {
@@ -823,19 +838,6 @@ struct MultitaskSidebarSettingsView: View {
                         }
                         .pickerStyle(.segmented)
                         .frame(width: 164)
-                    }
-
-                    HStack {
-                        MultitaskSettingsIconBadge(systemName: "hand.raised.fill", colors: [.orange, .pink])
-                        Text("呼出防误触")
-                        Spacer()
-                        Picker("呼出防误触", selection: $multitaskManager.sidebarTriggerGuard) {
-                            ForEach(GnoixSidebarTriggerGuard.allCases) { mode in
-                                Text(mode.title).tag(mode)
-                            }
-                        }
-                        .pickerStyle(.menu)
-                        .labelsHidden()
                     }
 
                     if multitaskManager.sidebarStyle == .floatingBead {
@@ -884,8 +886,6 @@ struct MultitaskSidebarSettingsView: View {
                     }
                 } header: {
                     Text("原生侧边栏（回退模式）")
-                } footer: {
-                    Text(multitaskManager.sidebarTriggerGuard.detail)
                 }
             }
 

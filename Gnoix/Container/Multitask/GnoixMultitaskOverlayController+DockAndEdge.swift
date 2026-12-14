@@ -478,14 +478,12 @@ extension GnoixMultitaskOverlayController {
         switch guardMode {
         case .standard:
             width = 12.0
-            rightEdgePanGesture?.minimumNumberOfTouches = 1
         case .balanced:
             width = 10.0
-            rightEdgePanGesture?.minimumNumberOfTouches = 1
         case .strict:
             width = 14.0
-            rightEdgePanGesture?.minimumNumberOfTouches = 2
         }
+        rightEdgePanGesture?.minimumNumberOfTouches = 1
         let topInset = max(safe.top, 44.0)
         let bottomInset = max(safe.bottom, 30.0)
         let height = max(bounds.height - topInset - bottomInset, 120.0)
@@ -494,7 +492,7 @@ extension GnoixMultitaskOverlayController {
         // 仅在「边缘手势」模式 + 有运行中会话 + 侧边栏折叠时激活右侧透明捕获热区
         let shouldCapture = isEdgeSwipeStyle && hasActiveSessions && isDockEdgeHidden
         rightEdgeCaptureView.isHidden = !shouldCapture
-        rightEdgePanGesture?.isEnabled = shouldCapture
+        rightEdgePanGesture?.isEnabled = shouldCapture && (guardMode != .strict)
         rightEdgeLongPressGesture?.isEnabled = shouldCapture && (guardMode == .strict)
         if shouldCapture {
             overlayWindow?.isHidden = false

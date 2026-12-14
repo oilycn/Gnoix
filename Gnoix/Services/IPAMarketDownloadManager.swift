@@ -99,6 +99,8 @@ final class MarketDownloadTaskContext: @unchecked Sendable {
     
     var downloadTask: URLSessionDownloadTask? = nil
     var resumeData: Data? = nil
+    var usedResumeData: Bool = false
+    var hasRetriedFreshAfterResumeFailure: Bool = false
     
     var isSwitchingNode: Bool = false
     var isPaused: Bool = false
@@ -136,6 +138,7 @@ final class MarketDownloadRegistry: @unchecked Sendable {
     static let shared = MarketDownloadRegistry()
     private let lock = NSLock()
     private var contexts: [Int: MarketDownloadTaskContext] = [:]
+    private var pendingBackgroundInstallIds: Set<Int> = []
     
     private init() {}
     
@@ -159,6 +162,24 @@ final class MarketDownloadRegistry: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return Array(contexts.values)
+    }
+
+    func beginPendingBackgroundInstall(for appId: Int) {
+        lock.lock()
+        pendingBackgroundInstallIds.insert(appId)
+        lock.unlock()
+    }
+
+    func endPendingBackgroundInstall(for appId: Int) {
+        lock.lock()
+        pendingBackgroundInstallIds.remove(appId)
+        lock.unlock()
+    }
+
+    func hasPendingBackgroundInstalls() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return !pendingBackgroundInstallIds.isEmpty
     }
     
     static func tempDirectoryURL() -> URL {
@@ -184,6 +205,10 @@ final class MarketDownloadRegistry: @unchecked Sendable {
     
     static func metadataFileURL() -> URL {
         return tempDirectoryURL().appendingPathComponent("MarketDownloadsMetadata.json")
+    }
+
+    static func hasPersistedMetadata() -> Bool {
+        return FileManager.default.fileExists(atPath: metadataFileURL().path)
     }
     
     static func saveResumeData(_ data: Data?, for appId: Int) {
@@ -243,6 +268,7 @@ public final class IPAMarketDownloadManager: NSObject, ObservableObject {
     private var installingTaskIds: Set<Int> = []
     private var activeInstallBackgroundTasks: [Int: UIBackgroundTaskIdentifier] = [:]
     private var backgroundCompletionHandler: (() -> Void)? = nil
+    private var hasPendingBackgroundSessionFinishEvent: Bool = false
     private var session: URLSession!
     
     override private init() {
@@ -262,7 +288,18 @@ public final class IPAMarketDownloadManager: NSObject, ObservableObject {
     
     /// AppDelegate 收到系统后台 URLSession 事件唤醒时注入 completionHandler
     public func handleBackgroundSessionEvents(completionHandler: @escaping () -> Void) {
+        self.hasPendingBackgroundSessionFinishEvent = false
         self.backgroundCompletionHandler = completionHandler
+    }
+
+    private func flushBackgroundCompletionHandlerIfReady() {
+        guard hasPendingBackgroundSessionFinishEvent else { return }
+        guard !MarketDownloadRegistry.shared.hasPendingBackgroundInstalls() else { return }
+        hasPendingBackgroundSessionFinishEvent = false
+        if let completion = self.backgroundCompletionHandler {
+            self.backgroundCompletionHandler = nil
+            completion()
+        }
     }
     
     /// 将当前活跃/暂停的任务元数据落盘，防止后台切换或挂起重建丢失目标安装方式与 Bundle ID
@@ -489,11 +526,13 @@ public final class IPAMarketDownloadManager: NSObject, ObservableObject {
     /// 核心发起器：通过系统后台 URLSessionDownloadTask 发起或从 resumeData 断点恢复下载
     private func startOrResumeTask(for context: MarketDownloadTaskContext) {
         let existingResumeData = context.resumeData ?? MarketDownloadRegistry.loadResumeData(for: context.appId)
+        let willUseResumeData = (existingResumeData != nil && !(existingResumeData!.isEmpty))
         
         context.stateLock.lock()
         context.isSwitchingNode = false
         context.isPaused = false
         context.isCancelled = false
+        context.usedResumeData = willUseResumeData
         context.resumeData = nil
         context.speedCalcBytes = context.downloadedBytes
         context.speedCalcTime = CACurrentMediaTime()
@@ -544,6 +583,7 @@ public final class IPAMarketDownloadManager: NSObject, ObservableObject {
         
         context.stateLock.lock()
         context.isPaused = true
+        context.hasRetriedFreshAfterResumeFailure = false
         let currentTask = context.downloadTask
         context.downloadTask = nil
         let downloadedBytes = context.downloadedBytes
@@ -811,6 +851,10 @@ public final class IPAMarketDownloadManager: NSObject, ObservableObject {
     
     private func completeDownloadAndDispatchInstall(for context: MarketDownloadTaskContext) {
         let appId = context.appId
+        defer {
+            MarketDownloadRegistry.shared.endPendingBackgroundInstall(for: appId)
+            self.flushBackgroundCompletionHandlerIfReady()
+        }
         let finalIPA = MarketDownloadRegistry.finalIPAURL(for: appId)
         let fm = FileManager.default
         
@@ -1031,7 +1075,27 @@ extension IPAMarketDownloadManager: URLSessionDownloadDelegate {
         
         if let httpResponse = downloadTask.response as? HTTPURLResponse, httpResponse.statusCode >= 400 {
             let statusCode = httpResponse.statusCode
+            context.stateLock.lock()
             let title = context.app.title
+            let shouldRetryFresh = (statusCode == 403 || statusCode == 416) && context.usedResumeData && !context.hasRetriedFreshAfterResumeFailure
+            if shouldRetryFresh {
+                context.hasRetriedFreshAfterResumeFailure = true
+                context.resumeData = nil
+                context.downloadedBytes = 0
+                context.usedResumeData = false
+            }
+            context.stateLock.unlock()
+            
+            if shouldRetryFresh {
+                MarketDownloadRegistry.saveResumeData(nil, for: appId)
+                NSLog("[IPAMarketDownload] ⚠️ 断点续传返回 HTTP %ld，已丢弃过期 resumeData 并自动回退全量重下《%@》", statusCode, title)
+                Task { @MainActor in
+                    guard self.getContext(for: appId) != nil else { return }
+                    self.startOrResumeTask(for: context)
+                }
+                return
+            }
+            
             NSLog("[IPAMarketDownload] ❌ 节点响应异常 (HTTP %ld)", statusCode)
             Task { @MainActor in
                 self.downloadStates[appId] = .failed(message: "服务器异常 (HTTP \(statusCode))")
@@ -1064,6 +1128,8 @@ extension IPAMarketDownloadManager: URLSessionDownloadDelegate {
         context.resumeData = nil
         context.stateLock.unlock()
         
+        // 在离开 didFinishDownloadingTo 前先登记挂起安装态，防止 urlSessionDidFinishEvents 抢在 beginBackgroundTask 之前释放系统唤醒锁
+        MarketDownloadRegistry.shared.beginPendingBackgroundInstall(for: appId)
         NSLog("[IPAMarketDownload] 🎉 《%@》后台下载已完成 (%lld 字节)，进入校验与安装流程", title, downloaded)
         Task { @MainActor in
             self.completeDownloadAndDispatchInstall(for: context)
@@ -1081,28 +1147,48 @@ extension IPAMarketDownloadManager: URLSessionDownloadDelegate {
         // 1. 若有错误，优先提取系统附带的 resumeData 落盘，支持后续断点续传
         if let error = error {
             let nsErr = error as NSError
-            if let resumeData = nsErr.userInfo[NSURLSessionDownloadTaskResumeData] as? Data, !resumeData.isEmpty {
-                context.stateLock.lock()
-                let cancelled = context.isCancelled
-                let switching = context.isSwitchingNode
-                if !cancelled && !switching {
-                    context.resumeData = resumeData
-                }
-                context.stateLock.unlock()
-                if !cancelled && !switching {
-                    MarketDownloadRegistry.saveResumeData(resumeData, for: appId)
-                }
-            }
-            
             context.stateLock.lock()
             let isSwitching = context.isSwitchingNode
             let isPaused = context.isPaused
             let isCancelled = context.isCancelled
+            let shouldRetryFresh = !isSwitching && !isPaused && !isCancelled
+                && nsErr.code != NSURLErrorCancelled
+                && context.usedResumeData
+                && !context.hasRetriedFreshAfterResumeFailure
             if isSwitching { context.isSwitchingNode = false }
+            if shouldRetryFresh {
+                context.hasRetriedFreshAfterResumeFailure = true
+                context.resumeData = nil
+                context.downloadedBytes = 0
+                context.usedResumeData = false
+            }
             let downloadedBytes = context.downloadedBytes
             let totalExpected = context.totalExpectedBytes > 0 ? context.totalExpectedBytes : Int64(context.app.size)
             let formattedSize = context.app.formattedSize
+            let title = context.app.title
             context.stateLock.unlock()
+            
+            if shouldRetryFresh {
+                MarketDownloadRegistry.saveResumeData(nil, for: appId)
+                NSLog("[IPAMarketDownload] ⚠️ resumeData 续传失败 (%@)，自动清理断点并回退从头下载《%@》", error.localizedDescription, title)
+                Task { @MainActor in
+                    guard self.getContext(for: appId) != nil else { return }
+                    self.startOrResumeTask(for: context)
+                }
+                return
+            }
+            
+            if let resumeData = nsErr.userInfo[NSURLSessionDownloadTaskResumeData] as? Data, !resumeData.isEmpty {
+                context.stateLock.lock()
+                let canSave = !context.isCancelled && !isSwitching
+                if canSave {
+                    context.resumeData = resumeData
+                }
+                context.stateLock.unlock()
+                if canSave {
+                    MarketDownloadRegistry.saveResumeData(resumeData, for: appId)
+                }
+            }
             
             if isSwitching || isPaused || isCancelled {
                 return
@@ -1129,10 +1215,8 @@ extension IPAMarketDownloadManager: URLSessionDownloadDelegate {
     
     public nonisolated func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
         Task { @MainActor in
-            if let completion = self.backgroundCompletionHandler {
-                self.backgroundCompletionHandler = nil
-                completion()
-            }
+            self.hasPendingBackgroundSessionFinishEvent = true
+            self.flushBackgroundCompletionHandlerIfReady()
         }
     }
 }

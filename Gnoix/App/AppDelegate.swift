@@ -77,6 +77,11 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         // 后台静默上报匿名日活心跳（仅每日 1 次随机匿名 UUID，供官网实时统计使用人数）
         GnoixUsageStatsService.shared.reportDailyActiveIfNeeded()
 
+        // 若本地存在未完成的后台下载元数据，冷启动即唤醒下载管理器重新接管 URLSession 后台任务
+        if MarketDownloadRegistry.hasPersistedMetadata() {
+            _ = IPAMarketDownloadManager.shared
+        }
+
         GnoixWriteContainerBootLog("AppDelegate.didFinishLaunching 完成")
         return true
     }

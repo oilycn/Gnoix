@@ -38,6 +38,7 @@ final class MultitaskBackgroundKeepAlive {
     private var routeChangeObserver: NSObjectProtocol?
     private var mediaResetObserver: NSObjectProtocol?
     private var backgroundObserver: NSObjectProtocol?
+    private var secondaryAudioHintObserver: NSObjectProtocol?
     /// 仅在系统真实硬中断（如来电/闹钟触发 AVAudioSession.interruptionNotification(.began)）期间暂停静音保活，
     /// 绝不因 secondaryAudioShouldBeSilencedHint 退让：容器内客态音乐 App（运行在 LiveProcess 子进程）
     /// 自身就会使用独占 .playback 音频会话，从而触发宿主的 secondaryAudioShouldBeSilencedHint=true；
@@ -135,10 +136,28 @@ final class MultitaskBackgroundKeepAlive {
                 self?.update(for: GnoixMultitaskManager.shared.sessions)
             }
         }
+
+        secondaryAudioHintObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.silenceSecondaryAudioHintNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let raw = note.userInfo?[AVAudioSessionSilenceSecondaryAudioHintTypeKey] as? UInt,
+                  let type = AVAudioSession.SilenceSecondaryAudioHintType(rawValue: raw) else { return }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if type == .end, self.isYieldedToGuestAudio, !AVAudioSession.sharedInstance().isOtherAudioPlaying {
+                    NSLog("[MultitaskKeepAlive] 🔇 系统次级音频提示结束，恢复宿主静音保活")
+                    self.isYieldedToGuestAudio = false
+                    self.cancelGuestAudioWatcher()
+                    self.update(for: GnoixMultitaskManager.shared.sessions)
+                }
+            }
+        }
     }
 
     deinit {
-        [interruptionObserver, routeChangeObserver, mediaResetObserver, backgroundObserver]
+        [interruptionObserver, routeChangeObserver, mediaResetObserver, backgroundObserver, secondaryAudioHintObserver]
             .compactMap { $0 }
             .forEach { NotificationCenter.default.removeObserver($0) }
     }
@@ -217,25 +236,30 @@ final class MultitaskBackgroundKeepAlive {
     }
 
     func setActive(_ active: Bool) {
-        if active == isActive {
-            if active {
-                if isYieldedToGuestAudio {
-                    scheduleGuestAudioWatcherIfNeeded()
-                } else if player?.isPlaying != true, !isInterruptedBySystemAudio {
-                    start()
-                }
+        if !active {
+            if isActive || isYieldedToGuestAudio || guestAudioWatchTimer != nil || player != nil || backgroundTask != .invalid {
+                stop()
             }
             return
         }
-        if active {
-            if isYieldedToGuestAudio {
+
+        if isYieldedToGuestAudio {
+            if !AVAudioSession.sharedInstance().isOtherAudioPlaying {
+                isYieldedToGuestAudio = false
+                cancelGuestAudioWatcher()
+            } else {
                 scheduleGuestAudioWatcherIfNeeded()
                 return
             }
-            start()
-        } else {
-            stop()
         }
+
+        if isActive {
+            if player?.isPlaying != true, !isInterruptedBySystemAudio {
+                start()
+            }
+            return
+        }
+        start()
     }
 
     private func cancelGuestAudioWatcher() {

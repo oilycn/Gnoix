@@ -1364,7 +1364,13 @@ extension AutoSignManager {
         if appTitle.isEmpty || appTitle.contains("?") {
             appTitle = "网络应用"
         }
-        let appId = abs(urlString.hashValue) % 1_000_000 + 800_000_000
+        // 使用确定性 FNV-1a 64-bit 哈希，保证同一 URL 在冷启动/覆盖安装后始终映射到同一个任务 ID
+        var hash: UInt64 = 14695981039346656037
+        for byte in urlString.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 1099511628211
+        }
+        let appId = Int(hash % 1_000_000) + 800_000_000
         let marketApp = IPAMarketApp(
             id: appId,
             title: appTitle,

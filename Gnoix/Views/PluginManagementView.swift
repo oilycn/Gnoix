@@ -504,6 +504,8 @@ struct PluginManagementView: View {
             return ("已跳过", .orange)
         case .failed:
             return ("异常", .red)
+        @unknown default:
+            return ("未知", .gray)
         }
     }
 
@@ -872,6 +874,7 @@ private enum PluginVisualMeta {
         case .loaded: return .green
         case .skipped: return .orange
         case .failed: return .red
+        @unknown default: return .gray
         }
     }
 
@@ -912,6 +915,7 @@ private enum PluginVisualMeta {
         case .loaded: return .secondary
         case .skipped: return .orange
         case .failed: return .red
+        @unknown default: return .gray
         }
     }
 }
