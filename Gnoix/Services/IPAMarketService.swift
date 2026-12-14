@@ -261,13 +261,10 @@ public final class IPAMarketService: ObservableObject {
             }
         }
         
-        // 3. 搜索关键词模糊匹配 (标题、描述、BundleID、开发者)
+        // 3. 搜索关键词匹配（支持标题、描述、BundleID、源名称，及中文全拼/首字母拼音搜索）
         if let q = query?.trimmingCharacters(in: .whitespacesAndNewlines), !q.isEmpty {
             resultApps = resultApps.filter { app in
-                app.title.localizedCaseInsensitiveContains(q) ||
-                (app.detail?.localizedCaseInsensitiveContains(q) ?? false) ||
-                (app.bundleID?.localizedCaseInsensitiveContains(q) ?? false) ||
-                app.sourceName.localizedCaseInsensitiveContains(q)
+                PinyinSearchMatcher.matchesAny([app.title, app.detail, app.bundleID, app.sourceName], query: q)
             }
         }
         

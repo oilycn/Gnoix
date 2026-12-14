@@ -214,8 +214,7 @@ struct AutoSignView: View {
         var apps = manager.sideloadedApps
         if !q.isEmpty {
             apps = apps.filter { app in
-                app.appName.lowercased().contains(q) ||
-                app.bundleID.lowercased().contains(q)
+                PinyinSearchMatcher.matchesAny([app.appName, app.bundleID], query: q)
             }
         }
         // 活跃应用置顶，已休眠 (Inactive) 应用整齐排在下方
@@ -234,9 +233,7 @@ struct AutoSignView: View {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if !q.isEmpty {
             apps = apps.filter { app in
-                app.name.lowercased().contains(q) ||
-                app.bundleId.lowercased().contains(q) ||
-                app.version.lowercased().contains(q)
+                PinyinSearchMatcher.matchesAny([app.name, app.bundleId, app.version], query: q)
             }
         }
         return apps
