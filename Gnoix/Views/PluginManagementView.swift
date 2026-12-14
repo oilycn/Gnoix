@@ -25,8 +25,7 @@ struct PluginManagementView: View {
     @State private var isUpdatingAll: Bool = false
 
     private let gridColumns = [
-        GridItem(.flexible(), spacing: 12),
-        GridItem(.flexible(), spacing: 12)
+        GridItem(.adaptive(minimum: 158, maximum: 220), spacing: 12)
     ]
 
     var body: some View {
@@ -131,88 +130,36 @@ struct PluginManagementView: View {
     // MARK: - 顶部概览与快捷操作卡片
 
     private var overviewHeaderCard: some View {
-        VStack(spacing: 14) {
-            HStack(spacing: 12) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(
-                            LinearGradient(
-                                colors: [Color.blue, Color.indigo],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
+        HStack(spacing: 12) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [Color.blue, Color.indigo],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
                         )
-                        .frame(width: 44, height: 44)
-                    Image(systemName: "puzzlepiece.extension.fill")
-                        .font(.system(size: 20, weight: .semibold))
-                        .foregroundColor(.white)
-                }
-
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("已启用 \(loader.enabledLoadedCount) / \(loader.records.count) 个插件")
-                        .font(.system(size: 16, weight: .bold))
-                        .foregroundColor(.primary)
-                    Text("轻点任意插件卡片管理启停与专属设置 · API v\(ModulePluginLoader.apiVersion)")
-                        .font(.system(size: 12))
-                        .foregroundColor(.secondary)
-                        .lineLimit(2)
-                }
-
-                Spacer(minLength: 0)
-            }
-
-            HStack(spacing: 10) {
-                Button {
-                    pickAndInstallPlugin()
-                } label: {
-                    HStack(spacing: 6) {
-                        if isImporting {
-                            ProgressView()
-                                .controlSize(.small)
-                                .tint(.white)
-                        } else {
-                            Image(systemName: "plus.circle.fill")
-                                .font(.system(size: 14, weight: .semibold))
-                        }
-                        Text(isImporting ? "正在导入..." : "导入插件")
-                            .font(.system(size: 13.5, weight: .semibold))
-                    }
+                    )
+                    .frame(width: 38, height: 38)
+                Image(systemName: "puzzlepiece.extension.fill")
+                    .font(.system(size: 17, weight: .semibold))
                     .foregroundColor(.white)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 38)
-                    .background(Color.accentColor)
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                }
-                .buttonStyle(.plain)
-                .disabled(isImporting)
-
-                Button {
-                    Task {
-                        await updater.checkAllInstalledPlugins(force: true)
-                    }
-                } label: {
-                    HStack(spacing: 6) {
-                        if updater.isChecking {
-                            ProgressView()
-                                .controlSize(.small)
-                        } else {
-                            Image(systemName: "arrow.triangle.2.circlepath")
-                                .font(.system(size: 13.5, weight: .semibold))
-                        }
-                        Text(updater.isChecking ? "检查中..." : "检查更新")
-                            .font(.system(size: 13.5, weight: .semibold))
-                    }
-                    .foregroundColor(.primary)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 38)
-                    .background(Color(UIColor.tertiarySystemFill))
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                }
-                .buttonStyle(.plain)
-                .disabled(updater.isChecking || isUpdatingAll)
             }
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("已启用 \(loader.enabledLoadedCount) / \(loader.records.count) 个插件")
+                    .font(.system(size: 15, weight: .bold))
+                    .foregroundColor(.primary)
+                Text("轻点卡片管理设置 · 长按快捷操作 · API v\(ModulePluginLoader.apiVersion)")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 0)
         }
-        .padding(14)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
         .background(Color(UIColor.secondarySystemGroupedBackground))
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(
@@ -318,7 +265,7 @@ struct PluginManagementView: View {
             .padding(.horizontal, 4)
 
             if loader.records.isEmpty {
-                VStack(spacing: 10) {
+                VStack(spacing: 12) {
                     Image(systemName: "shippingbox")
                         .font(.system(size: 32))
                         .foregroundColor(.secondary.opacity(0.6))
@@ -328,6 +275,20 @@ struct PluginManagementView: View {
                         .font(.system(size: 12))
                         .foregroundColor(.secondary)
                         .multilineTextAlignment(.center)
+                    Button {
+                        pickAndInstallPlugin()
+                    } label: {
+                        Label(isImporting ? "正在导入..." : "导入插件", systemImage: "plus.circle.fill")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 9)
+                            .background(Color.accentColor)
+                            .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isImporting)
+                    .padding(.top, 2)
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 32)

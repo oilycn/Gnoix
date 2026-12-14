@@ -3,7 +3,7 @@ import GnoixPluginKit
 import UniformTypeIdentifiers
 
 
-// MARK: - 统一精致设置图标组件 (对齐 iOS 系统设置规范)
+// MARK: - 统一精致设置图标组件 (对齐 28x28 容器视觉规范)
 struct SettingsIconBadge: View {
     let icon: String
     let background: Color
@@ -12,9 +12,9 @@ struct SettingsIconBadge: View {
         ZStack {
             RoundedRectangle(cornerRadius: 7, style: .continuous)
                 .fill(background)
-                .frame(width: 30, height: 30)
+                .frame(width: 28, height: 28)
             Image(systemName: icon)
-                .font(.system(size: 14, weight: .semibold))
+                .font(.system(size: 13.5, weight: .semibold))
                 .foregroundColor(.white)
         }
     }
@@ -637,9 +637,9 @@ struct SettingsView: View {
                     ZStack {
                         RoundedRectangle(cornerRadius: 7, style: .continuous)
                             .fill(LinearGradient(colors: [.pink, .red], startPoint: .topLeading, endPoint: .bottomTrailing))
-                            .frame(width: 30, height: 30)
+                            .frame(width: 28, height: 28)
                         Image(systemName: "heart.fill")
-                            .font(.system(size: 14, weight: .semibold))
+                            .font(.system(size: 13.5, weight: .semibold))
                             .foregroundColor(.white)
                     }
                     

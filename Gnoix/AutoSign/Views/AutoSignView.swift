@@ -119,8 +119,6 @@ struct AutoSignView: View {
     @State private var showingHostIdMigration: Bool = false
     @State private var showingCategoryManageSheet: Bool = false
     @State private var searchText: String = ""
-    @State private var showingAddCategoryAlert: Bool = false
-    @State private var newCategoryName: String = ""
     @ObservedObject private var marketService = IPAMarketService.shared
 
     /// 宿主 Bundle ID 与规范 ID 不一致时的提示条
@@ -266,6 +264,7 @@ struct AutoSignView: View {
                     .padding(.top, 12)
                     .padding(.bottom, 12)
                 }
+                .scrollDismissesKeyboard(.interactively)
                 .refreshable {
                     manager.refreshCertInfo()
                     manager.cleanAndDeduplicateApps()
@@ -276,8 +275,8 @@ struct AutoSignView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        // 浮动灵动岛风格进度条悬浮层：独立于列表布局，完全不挤压推移下方内容 (零位移)
-        .overlay(alignment: .top) {
+        // 浮动灵动岛风格进度条贴靠底部导航栏上方，避免遮挡顶部导航与状态控制条
+        .safeAreaInset(edge: .bottom, spacing: 0) {
             Group {
                 if manager.isProcessing {
                     floatingProcessingBanner(
@@ -301,18 +300,23 @@ struct AutoSignView: View {
                         floatingProcessingBanner(
                             text: title,
                             progress: marketDownloadManager.activeTaskProgress,
-                            tintColor: .purple
+                            tintColor: .accentColor
                         )
                     }
                     .buttonStyle(.plain)
                 }
             }
-            .padding(.top, 8)
+            .padding(.bottom, 8)
             .animation(.spring(response: 0.38, dampingFraction: 0.8), value: manager.isProcessing || containerManager.isProcessing || marketDownloadManager.isAnyTaskRunning)
         }
         .background(Color(UIColor.systemGroupedBackground).ignoresSafeArea())
         .navigationTitle(LocalizedStringKey("容器"))
         .navigationBarTitleDisplayMode(.inline)
+        .searchable(
+            text: $searchText,
+            placement: .navigationBarDrawer(displayMode: .automatic),
+            prompt: "搜索容器或自签应用..."
+        )
         .toolbar {
             ToolbarItem(placement: .navigationBarLeading) {
                 Button {
@@ -912,23 +916,6 @@ struct AutoSignView: View {
             ZStack {
                 Color.clear
                     .frame(width: 0, height: 0)
-                    .alert("新建分类", isPresented: $showingAddCategoryAlert) {
-                        TextField("分类名称", text: $newCategoryName)
-                        Button("取消", role: .cancel) { newCategoryName = "" }
-                        Button("添加") {
-                            let name = newCategoryName.trimmingCharacters(in: .whitespacesAndNewlines)
-                            if !name.isEmpty {
-                                categoryManager.addCategory(name)
-                                categoryManager.selectedFilterCategory = name
-                            }
-                            newCategoryName = ""
-                        }
-                    } message: {
-                        Text("输入新分类的名称")
-                    }
-
-                Color.clear
-                    .frame(width: 0, height: 0)
                     .alert(
                         "确认卸载《\(appToUninstall?.appName ?? "")》？",
                         isPresented: Binding(
@@ -1060,63 +1047,17 @@ struct AutoSignView: View {
             
             if !manager.hasCustomCertificate {
                 if containerManager.installedApps.isEmpty && manager.sideloadedApps.isEmpty {
-                    VStack(spacing: 14) {
-                        ZStack {
-                            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                                .fill(.ultraThinMaterial)
-                                .frame(width: 60, height: 60)
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 18, style: .continuous)
-                                        .stroke(Color.primary.opacity(0.08), lineWidth: 0.5)
-                                )
-                            Image(systemName: "square.grid.2x2")
-                                .font(.system(size: 24, weight: .light))
-                                .foregroundColor(.secondary)
-                        }
-                        
-                        VStack(spacing: 4) {
-                            Text("尚未添加应用")
-                                .font(.system(size: 14.5, weight: .semibold))
-                                .foregroundColor(.primary)
-                            Text("导入 IPA 或从商店获取，轻点图标即可直达")
-                                .font(.system(size: 11.5))
-                                .foregroundColor(.secondary)
-                        }
-                        
-                        HStack(spacing: 10) {
-                            Button {
-                                pickLocalIPAForSandbox(overwriteTarget: nil)
-                            } label: {
-                                Label("导入 IPA", systemImage: "plus")
-                                    .font(.system(size: 12.5, weight: .semibold))
-                                    .padding(.horizontal, 16)
-                                    .padding(.vertical, 8)
-                                    .background(Color.primary)
-                                    .foregroundColor(Color(UIColor.systemBackground))
-                                    .clipShape(Capsule())
-                            }
-                            .buttonStyle(.plain)
-                            
-                            Button {
-                                showingIPAMarket = true
-                            } label: {
-                                Label("应用商店", systemImage: "bag")
-                                    .font(.system(size: 12.5, weight: .medium))
-                                    .padding(.horizontal, 16)
-                                    .padding(.vertical, 8)
-                                    .background(.ultraThinMaterial)
-                                    .foregroundColor(.primary)
-                                    .clipShape(Capsule())
-                                    .overlay(
-                                        Capsule().stroke(Color.primary.opacity(0.08), lineWidth: 0.5)
-                                    )
-                            }
-                            .buttonStyle(.plain)
-                        }
-                        .padding(.top, 2)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 56)
+                    containerEmptyStateView(
+                        icon: "square.grid.2x2",
+                        title: "尚未添加应用",
+                        subtitle: "导入 IPA 或从商店获取，轻点图标即可直达",
+                        primaryTitle: "导入 IPA",
+                        primaryIcon: "plus",
+                        primaryAction: { pickLocalIPAForSandbox(overwriteTarget: nil) },
+                        secondaryTitle: "应用商店",
+                        secondaryIcon: "bag",
+                        secondaryAction: { showingIPAMarket = true }
+                    )
                 } else {
                     let activeCats = categoryManager.activeCategories(in: containerManager.installedApps)
                     minimalCategoryBar(activeCats: activeCats)
@@ -1125,43 +1066,25 @@ struct AutoSignView: View {
                     let sideloadedApps = displayedSideloadedApps
                     if containerApps.isEmpty && sideloadedApps.isEmpty {
                         if !searchText.isEmpty {
-                            VStack(spacing: 8) {
-                                Image(systemName: "magnifyingglass")
-                                    .font(.system(size: 26))
-                                    .foregroundColor(.secondary.opacity(0.5))
-                                Text("未找到与「\(searchText)」匹配的应用")
-                                    .font(.system(size: 13, weight: .medium))
-                                    .foregroundColor(.secondary)
-                                Button("清除搜索") {
-                                    searchText = ""
-                                }
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundColor(.accentColor)
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 36)
+                            containerEmptyStateView(
+                                icon: "magnifyingglass",
+                                title: "未找到与「\(searchText)」匹配的应用",
+                                primaryTitle: "清除搜索",
+                                primaryIcon: nil,
+                                primaryAction: { searchText = "" }
+                            )
                         } else {
-                            VStack(spacing: 8) {
-                                Text("该分类下暂无应用")
-                                    .font(.system(size: 12.5))
-                                    .foregroundColor(.secondary)
-                                Button {
+                            containerEmptyStateView(
+                                icon: "shippingbox",
+                                title: "该分类下暂无应用",
+                                primaryTitle: "查看全部",
+                                primaryIcon: nil,
+                                primaryAction: {
                                     withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
                                         categoryManager.selectedFilterCategory = nil
                                     }
-                                } label: {
-                                    Text("查看全部")
-                                        .font(.system(size: 12, weight: .semibold))
-                                        .foregroundColor(.primary)
-                                        .padding(.horizontal, 12)
-                                        .padding(.vertical, 5)
-                                        .background(.ultraThinMaterial)
-                                        .clipShape(Capsule())
                                 }
-                                .buttonStyle(.plain)
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 40)
+                            )
                         }
                     } else {
                         // 开放式原生桌面画布：同时支持容器多开与 ID 签名磁贴，统一原生 ContextMenu 长按菜单
@@ -1235,16 +1158,14 @@ struct AutoSignView: View {
             } else {
                 // Ad-Hoc 独立证书模式（无沙盒板块）下同样提供开放式纯图标画布
                 if manager.sideloadedApps.isEmpty {
-                    VStack(spacing: 10) {
-                        Image(systemName: "app.dashed")
-                            .font(.system(size: 28, weight: .light))
-                            .foregroundColor(.secondary.opacity(0.45))
-                        Text("暂无自签应用")
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundColor(.secondary)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 48)
+                    containerEmptyStateView(
+                        icon: "app.dashed",
+                        title: "暂无自签应用",
+                        subtitle: "右上角「+」可导入 IPA，或前往商店下载安装",
+                        primaryTitle: "应用商店",
+                        primaryIcon: "bag",
+                        primaryAction: { showingIPAMarket = true }
+                    )
                 } else {
                     LazyVGrid(columns: gridColumns, spacing: 20) {
                         ForEach(manager.sideloadedApps) { app in
@@ -1330,7 +1251,7 @@ struct AutoSignView: View {
                 .fill((runningCount > 0 || isJITReady) ? Color(UIColor.tertiarySystemFill).opacity(0.75) : jitIconColor.opacity(0.12))
         )
 
-        HStack(spacing: 0) {
+        HStack(spacing: 10) {
             // 1. 左侧：环形天数进度（点击展开菜单，防误触一键全量续签）
             Menu {
                 Button {
@@ -1346,13 +1267,13 @@ struct AutoSignView: View {
                     Label("查看签名与证书状态", systemImage: "checkmark.seal")
                 }
             } label: {
-                HStack(spacing: 6) {
+                HStack(spacing: 7) {
                     if isRenewingAll {
                         ProgressView()
                             .scaleEffect(0.68)
                             .frame(width: 18, height: 18)
-                        Text("续签中")
-                            .font(.system(size: 12, weight: .semibold, design: .rounded))
+                        Text("正在续签...")
+                            .font(.system(size: 12.5, weight: .semibold, design: .rounded))
                             .foregroundColor(.secondary)
                     } else {
                         ZStack {
@@ -1368,7 +1289,7 @@ struct AutoSignView: View {
                         }
                         .frame(width: 18, height: 18)
 
-                        HStack(alignment: .firstTextBaseline, spacing: 1.5) {
+                        HStack(alignment: .firstTextBaseline, spacing: 2) {
                             Text("\(days)")
                                 .font(.system(size: 14, weight: .bold, design: .rounded))
                                 .foregroundColor(.primary)
@@ -1377,49 +1298,23 @@ struct AutoSignView: View {
                                 .font(.system(size: 11, weight: .medium))
                                 .foregroundColor(.secondary)
                         }
+
+                        Text(days > 2 ? "证书有效" : "即将到期")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(days > 2 ? .secondary : .orange)
+                            .lineLimit(1)
                     }
                 }
                 .padding(.horizontal, 10)
-                .frame(height: 36)
+                .frame(height: 32)
+                .background(Color(UIColor.tertiarySystemFill).opacity(0.55), in: Capsule())
                 .contentShape(Rectangle())
             }
             .disabled(isRenewingAll)
 
-            // 竖向极细发丝分隔线
-            Rectangle()
-                .fill(Color.primary.opacity(0.10))
-                .frame(width: 0.6, height: 16)
+            Spacer(minLength: 6)
 
-            // 2. 中段：内嵌极简搜索栏（替代顶部独立搜索栏）
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundColor(.secondary)
-
-                TextField("搜索应用...", text: $searchText)
-                    .font(.system(size: 13.5))
-                    .textInputAutocapitalization(.never)
-                    .disableAutocorrection(true)
-                    .submitLabel(.search)
-
-                if !searchText.isEmpty {
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.15)) {
-                            searchText = ""
-                        }
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 13.5))
-                            .foregroundColor(.secondary.opacity(0.75))
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.horizontal, 9)
-            .frame(maxWidth: .infinity)
-            .frame(height: 36)
-
-            // 3. 右侧：状态胶囊（运行中展开切回/结束菜单；待同步直达一键同步；已就绪打开容器设置）
+            // 2. 右侧：状态胶囊（运行中展开切回/结束菜单；待同步直达一键同步；已就绪打开容器设置）
             Group {
                 if runningCount > 0 {
                     Menu {
@@ -1466,18 +1361,17 @@ struct AutoSignView: View {
                     .buttonStyle(.plain)
                 }
             }
-            .padding(.trailing, 5)
         }
-        .padding(.leading, 2)
-        .padding(.vertical, 3)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
         .background(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .fill(Color(UIColor.secondarySystemGroupedBackground))
-                .shadow(color: Color.black.opacity(0.05), radius: 6, x: 0, y: 2)
+                .shadow(color: Color.black.opacity(0.04), radius: 5, x: 0, y: 2)
         )
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(Color.primary.opacity(0.07), lineWidth: 0.5)
+                .stroke(Color.primary.opacity(0.06), lineWidth: 0.5)
         )
     }
     
@@ -1679,24 +1573,6 @@ struct AutoSignView: View {
                     }
                 }
                 
-                // 新增分类 (+)
-                Button {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    showingAddCategoryAlert = true
-                } label: {
-                    Image(systemName: "plus")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(.secondary)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5.5)
-                        .background(Capsule().fill(.ultraThinMaterial))
-                        .overlay(
-                            Capsule()
-                                .stroke(Color.primary.opacity(0.06), lineWidth: 0.5)
-                        )
-                }
-                .buttonStyle(.plain)
-                
                 Button {
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     showingCategoryManageSheet = true
@@ -1747,70 +1623,34 @@ struct AutoSignView: View {
             // 3. 统一应用大列表
             if totalCount == 0 {
                 if !searchText.isEmpty {
-                    VStack(spacing: 8) {
-                        Image(systemName: "magnifyingglass")
-                            .font(.system(size: 26))
-                            .foregroundColor(.secondary.opacity(0.5))
-                        Text("未搜索到「\(searchText)」相关的应用")
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundColor(.secondary)
-                        Button {
-                            searchText = ""
-                        } label: {
-                            Text("清除搜索")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundColor(.accentColor)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 5)
-                                .background(Color(UIColor.tertiarySystemFill))
-                                .clipShape(Capsule())
+                    containerEmptyStateView(
+                        icon: "magnifyingglass",
+                        title: "未搜索到「\(searchText)」相关的应用",
+                        primaryTitle: "清除搜索",
+                        primaryIcon: nil,
+                        primaryAction: { searchText = "" }
+                    )
+                } else if categoryManager.selectedFilterCategory != nil {
+                    containerEmptyStateView(
+                        icon: "shippingbox",
+                        title: "当前分类下暂无应用",
+                        primaryTitle: "显示全部应用",
+                        primaryIcon: nil,
+                        primaryAction: {
+                            withAnimation {
+                                categoryManager.selectedFilterCategory = nil
+                            }
                         }
-                        .buttonStyle(.plain)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 32)
+                    )
                 } else {
-                    VStack(spacing: 8) {
-                        Image(systemName: "shippingbox")
-                            .font(.system(size: 26))
-                            .foregroundColor(.secondary.opacity(0.5))
-                        Text("当前分类下暂无应用")
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundColor(.secondary)
-                        
-                        if categoryManager.selectedFilterCategory != nil {
-                            Button {
-                                withAnimation {
-                                    categoryManager.selectedFilterCategory = nil
-                                }
-                            } label: {
-                                Text("显示全部应用")
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .foregroundColor(.accentColor)
-                            }
-                            .padding(.top, 2)
-                        } else {
-                            Button {
-                                showingIPAMarket = true
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Image(systemName: "bag.fill")
-                                        .font(.system(size: 11))
-                                    Text("前往商店挑选应用")
-                                        .font(.system(size: 12, weight: .semibold))
-                                }
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 6)
-                                .background(Color.accentColor.opacity(0.12))
-                                .foregroundColor(.accentColor)
-                                .clipShape(Capsule())
-                            }
-                            .buttonStyle(.plain)
-                            .padding(.top, 4)
-                        }
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 32)
+                    containerEmptyStateView(
+                        icon: "shippingbox",
+                        title: "暂无沙盒或自签应用",
+                        subtitle: "右上角「+」可导入 IPA，或前往商店精选获取",
+                        primaryTitle: "前往商店挑选应用",
+                        primaryIcon: "bag.fill",
+                        primaryAction: { showingIPAMarket = true }
+                    )
                 }
             } else {
                 // 自适应多列列表网格：iPhone 竖屏 1 列，iPad 竖屏 2 列，iPad 横屏最多 3 列（保留充足 Bundle ID 显示宽度）
@@ -1892,9 +1732,95 @@ struct AutoSignView: View {
         )
         .padding(.horizontal, 14)
         .transition(.asymmetric(
-            insertion: .move(edge: .top).combined(with: .opacity),
-            removal: .move(edge: .top).combined(with: .opacity)
+            insertion: .move(edge: .bottom).combined(with: .opacity),
+            removal: .move(edge: .bottom).combined(with: .opacity)
         ))
+    }
+
+    @ViewBuilder
+    private func containerEmptyStateView(
+        icon: String,
+        title: String,
+        subtitle: String? = nil,
+        primaryTitle: String? = nil,
+        primaryIcon: String? = nil,
+        primaryAction: (() -> Void)? = nil,
+        secondaryTitle: String? = nil,
+        secondaryIcon: String? = nil,
+        secondaryAction: (() -> Void)? = nil
+    ) -> some View {
+        VStack(spacing: 12) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(.ultraThinMaterial)
+                    .frame(width: 52, height: 52)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .stroke(Color.primary.opacity(0.07), lineWidth: 0.5)
+                    )
+                Image(systemName: icon)
+                    .font(.system(size: 22, weight: .medium))
+                    .foregroundColor(.secondary)
+            }
+
+            VStack(spacing: 4) {
+                Text(title)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundColor(.primary)
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(.system(size: 11.5))
+                        .foregroundColor(.secondary)
+                        .multilineTextAlignment(.center)
+                }
+            }
+
+            if primaryTitle != nil || secondaryTitle != nil {
+                HStack(spacing: 10) {
+                    if let primaryTitle, let primaryAction {
+                        Button(action: primaryAction) {
+                            HStack(spacing: 5) {
+                                if let primaryIcon {
+                                    Image(systemName: primaryIcon)
+                                        .font(.system(size: 12, weight: .semibold))
+                                }
+                                Text(primaryTitle)
+                                    .font(.system(size: 12.5, weight: .semibold))
+                            }
+                            .padding(.horizontal, 15)
+                            .padding(.vertical, 7.5)
+                            .background(Color.accentColor.opacity(0.14))
+                            .foregroundColor(.accentColor)
+                            .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    if let secondaryTitle, let secondaryAction {
+                        Button(action: secondaryAction) {
+                            HStack(spacing: 5) {
+                                if let secondaryIcon {
+                                    Image(systemName: secondaryIcon)
+                                        .font(.system(size: 12, weight: .medium))
+                                }
+                                Text(secondaryTitle)
+                                    .font(.system(size: 12.5, weight: .medium))
+                            }
+                            .padding(.horizontal, 15)
+                            .padding(.vertical, 7.5)
+                            .background(.ultraThinMaterial)
+                            .foregroundColor(.primary)
+                            .clipShape(Capsule())
+                            .overlay(
+                                Capsule().stroke(Color.primary.opacity(0.08), lineWidth: 0.5)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 40)
     }
     
     @ViewBuilder
@@ -2096,7 +2022,7 @@ struct AutoSignView: View {
         return HStack(spacing: 13) {
             containerAppIconView(app: app)
             
-            VStack(alignment: .leading, spacing: 3.5) {
+            VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 5) {
                     if isRunning {
                         Circle()
@@ -2111,6 +2037,19 @@ struct AutoSignView: View {
                         .lineLimit(1)
                         .layoutPriority(1)
                     
+                    if app.isJITEnabled {
+                        Image(systemName: "bolt.fill")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundColor(.purple)
+                    }
+                }
+                
+                HStack(spacing: 5) {
+                    Text("v\(app.version) · \(app.sizeString)")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+
                     if let cat = app.category, !cat.isEmpty {
                         Text(cat)
                             .font(.system(size: 9.5, weight: .semibold))
@@ -2132,18 +2071,7 @@ struct AutoSignView: View {
                             .background(Color.blue.opacity(0.12))
                             .clipShape(Capsule())
                     }
-                    
-                    if app.isJITEnabled {
-                        Image(systemName: "bolt.fill")
-                            .font(.system(size: 11.5, weight: .bold))
-                            .foregroundColor(.purple)
-                    }
                 }
-                
-                Text("v\(app.version) · \(app.sizeString)")
-                    .font(.system(size: 11.5))
-                    .foregroundColor(.secondary)
-                    .lineLimit(1)
 
                 if app.dataDirectoryError != nil {
                     Label("数据目录异常 · 需修复", systemImage: "exclamationmark.triangle.fill")
@@ -2189,10 +2117,10 @@ struct AutoSignView: View {
         .padding(13)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
         .background(Color(UIColor.secondarySystemGroupedBackground))
-        .cornerRadius(13)
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 13)
-                .stroke(isRunning ? Color.green.opacity(0.35) : Color.primary.opacity(0.04), lineWidth: isRunning ? 1.2 : 0.5)
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(isRunning ? Color.green.opacity(0.35) : Color.primary.opacity(0.05), lineWidth: isRunning ? 1.2 : 0.5)
         )
         .contentShape(Rectangle())
         .onTapGesture {

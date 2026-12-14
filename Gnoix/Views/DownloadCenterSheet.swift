@@ -37,13 +37,10 @@ public struct DownloadCenterSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
-                    Button {
+                    Button("完成") {
                         dismiss()
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 20))
-                            .foregroundStyle(.secondary)
                     }
+                    .fontWeight(.semibold)
                 }
             }
             .gnoixConfirmationDialog(
@@ -83,7 +80,7 @@ public struct DownloadCenterSheet: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 6) {
                 Image(systemName: "bolt.badge.automatic.fill")
-                    .foregroundColor(.purple)
+                    .foregroundColor(.accentColor)
                     .font(.system(size: 14))
                 Text("加速节点切换")
                     .font(.system(size: 14, weight: .bold))
@@ -124,12 +121,12 @@ public struct DownloadCenterSheet: View {
                             .padding(.vertical, 8)
                             .background(
                                 isSelected ?
-                                AnyShapeStyle(LinearGradient(colors: [.purple, .indigo], startPoint: .leading, endPoint: .trailing)) :
+                                AnyShapeStyle(Color.accentColor) :
                                 AnyShapeStyle(Color(UIColor.secondarySystemGroupedBackground))
                             )
                             .foregroundColor(isSelected ? .white : .primary)
                             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                            .shadow(color: isSelected ? Color.purple.opacity(0.3) : Color.black.opacity(0.04), radius: 3, x: 0, y: 1.5)
+                            .shadow(color: isSelected ? Color.accentColor.opacity(0.25) : Color.black.opacity(0.04), radius: 3, x: 0, y: 1.5)
                         }
                         .buttonStyle(.plain)
                     }
@@ -150,7 +147,7 @@ public struct DownloadCenterSheet: View {
         return HStack {
             HStack(spacing: 6) {
                 Circle()
-                    .fill(Color.purple)
+                    .fill(Color.accentColor)
                     .frame(width: 8, height: 8)
                 Text("\(taskList.count) 个活跃任务")
                     .font(.system(size: 13, weight: .semibold))
@@ -179,8 +176,8 @@ public struct DownloadCenterSheet: View {
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
-                    .background(Color.purple.opacity(0.12))
-                    .foregroundColor(.purple)
+                    .background(Color.accentColor.opacity(0.12))
+                    .foregroundColor(.accentColor)
                     .clipShape(Capsule())
                 }
                 .buttonStyle(.plain)
@@ -234,14 +231,14 @@ public struct DownloadCenterSheet: View {
                         .font(.system(size: 9, weight: .medium))
                         .padding(.horizontal, 5)
                         .padding(.vertical, 2)
-                        .background(Color.purple.opacity(0.1))
-                        .foregroundColor(.purple)
+                        .background(Color.accentColor.opacity(0.10))
+                        .foregroundColor(.accentColor)
                         .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
                 }
                 
                 // 进度条
                 ProgressView(value: max(0.02, item.progress), total: 1.0)
-                    .progressViewStyle(LinearProgressViewStyle(tint: item.isPaused ? .secondary : (item.isInstalling ? .green : .purple)))
+                    .progressViewStyle(LinearProgressViewStyle(tint: item.isPaused ? .secondary : (item.isInstalling ? .green : .accentColor)))
                     .scaleEffect(x: 1, y: 0.8, anchor: .center)
                 
                 // 状态说明文本
@@ -279,11 +276,11 @@ public struct DownloadCenterSheet: View {
                     } label: {
                         ZStack {
                             Circle()
-                                .fill(item.isPaused ? Color.blue.opacity(0.12) : Color.purple.opacity(0.12))
+                                .fill(item.isPaused ? Color.blue.opacity(0.12) : Color.accentColor.opacity(0.12))
                                 .frame(width: 34, height: 34)
                             Image(systemName: item.isPaused ? "play.fill" : "pause.fill")
                                 .font(.system(size: 13, weight: .bold))
-                                .foregroundColor(item.isPaused ? .blue : .purple)
+                                .foregroundColor(item.isPaused ? .blue : .accentColor)
                         }
                     }
                     .buttonStyle(.plain)
