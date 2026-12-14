@@ -64,6 +64,8 @@ struct StorageManagementView: View {
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
+            .frame(maxWidth: 780)
+            .frame(maxWidth: .infinity)
         }
         .background(Color(UIColor.systemGroupedBackground).ignoresSafeArea())
         .navigationTitle("存储与文件管理")
@@ -159,8 +161,8 @@ struct StorageManagementView: View {
             .frame(height: 12)
             .clipShape(RoundedRectangle(cornerRadius: 6))
             
-            // 图例明细网格
-            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+            // 图例明细网格（大屏/iPad 自动扩展列数）
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 145), spacing: 10)], spacing: 8) {
                 ForEach(storageManager.overview.summaries) { sum in
                     HStack(spacing: 6) {
                         Circle()

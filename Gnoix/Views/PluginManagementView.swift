@@ -52,6 +52,8 @@ struct PluginManagementView: View {
             .padding(.horizontal, 16)
             .padding(.top, 12)
             .padding(.bottom, 28)
+            .frame(maxWidth: 860)
+            .frame(maxWidth: .infinity)
         }
         .background(Color(UIColor.systemGroupedBackground).ignoresSafeArea())
         .navigationTitle("Gnoix 插件")

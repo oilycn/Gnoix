@@ -248,20 +248,7 @@ struct AutoSignView: View {
                     .ignoresSafeArea()
             } else {
                 ScrollView {
-                    VStack(spacing: 16) {
-                        if GnoixHostIdentity.needsMigration && !dismissHostIdentityMigration {
-                            hostIdentityBanner
-                        }
-                        
-                        if isMinimalMode {
-                            minimalModeContent
-                        } else {
-                            unifiedListContent
-                        }
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.top, 8)
-                    .padding(.bottom, 12)
+                    containerScrollBody
                 }
                 .scrollDismissesKeyboard(.interactively)
                 .refreshable {
@@ -309,7 +296,7 @@ struct AutoSignView: View {
             .animation(.spring(response: 0.38, dampingFraction: 0.8), value: manager.isProcessing || containerManager.isProcessing || marketDownloadManager.isAnyTaskRunning)
         }
         .background(Color(UIColor.systemGroupedBackground).ignoresSafeArea())
-        .navigationTitle(LocalizedStringKey("容器"))
+        .navigationTitle(manager.hasCustomCertificate ? LocalizedStringKey("自签") : LocalizedStringKey("容器"))
         .navigationBarTitleDisplayMode(.inline)
         .searchable(
             text: $searchText,
@@ -334,6 +321,7 @@ struct AutoSignView: View {
                             }
                         }
                 }
+                .accessibilityLabel("应用商店")
             }
             
             ToolbarItemGroup(placement: .navigationBarTrailing) {
@@ -347,6 +335,7 @@ struct AutoSignView: View {
                     Image(systemName: isMinimalMode ? "list.bullet" : "square.grid.2x2")
                         .font(.system(size: 14.5, weight: .semibold))
                 }
+                .accessibilityLabel(isMinimalMode ? "切换为列表视图" : "切换为图标网格视图")
                 
                 // 1. 安装/导入操作菜单
                 Menu {
@@ -365,6 +354,7 @@ struct AutoSignView: View {
                     Image(systemName: "plus.app")
                         .font(.system(size: 15, weight: .semibold))
                 }
+                .accessibilityLabel("导入或安装应用")
                 
                 // 2. 自签与高级设置入口 (直达自签设置面板，日志与体检统一在设置内查阅)
                 Button {
@@ -373,6 +363,7 @@ struct AutoSignView: View {
                     Image(systemName: "gearshape")
                         .font(.system(size: 15, weight: .semibold))
                 }
+                .accessibilityLabel("容器设置")
             }
         }
         // 统一单点 Sheet 管理
@@ -1029,11 +1020,54 @@ struct AutoSignView: View {
         }
     }
     
+    @ViewBuilder
+    private var containerScrollBody: some View {
+        let certDiag = cachedCertDiagnosis ?? containerManager.diagnoseCertificate()
+        let activeCats = categoryManager.activeCategories(in: containerManager.installedApps)
+        let hasAnyApps = !containerManager.installedApps.isEmpty || !manager.sideloadedApps.isEmpty
+        let shouldShowCategoryBar = !manager.hasCustomCertificate && hasAnyApps
+
+        LazyVStack(spacing: 12, pinnedViews: [.sectionHeaders]) {
+            if GnoixHostIdentity.needsMigration && !dismissHostIdentityMigration {
+                hostIdentityBanner
+            }
+
+            containerHeaderSection(certDiag: certDiag)
+
+            if shouldShowCategoryBar {
+                Section {
+                    if isMinimalMode {
+                        minimalModeContent
+                    } else {
+                        unifiedListContent
+                    }
+                } header: {
+                    pinnedCategoryBar(activeCats: activeCats)
+                }
+            } else {
+                if isMinimalMode {
+                    minimalModeContent
+                } else {
+                    unifiedListContent
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 8)
+        .padding(.bottom, 12)
+    }
+
+    @ViewBuilder
+    private func pinnedCategoryBar(activeCats: [String]) -> some View {
+        minimalCategoryBar(activeCats: activeCats)
+            .padding(.vertical, 6)
+            .background(Color(UIColor.systemGroupedBackground).opacity(0.96))
+    }
+
     // MARK: - 简洁模式（原生桌面级纯图标空间 · 轻点即进 · 长按弹出应用详情设置）
     
     @ViewBuilder
     private var minimalModeContent: some View {
-        let certDiag = cachedCertDiagnosis ?? containerManager.diagnoseCertificate()
         let gridColumns = [GridItem(.adaptive(minimum: 72, maximum: 88), spacing: 18)]
         let updatable = MarketAppInstallHelper.updatableAppIDs(
             from: marketService.apps,
@@ -1042,9 +1076,6 @@ struct AutoSignView: View {
         )
         
         VStack(spacing: 12) {
-            // 1. 顶部轻量状态栏（实时运行会话 / 证书天数续签 / 异常态证书同步提醒）
-            containerHeaderSection(certDiag: certDiag)
-            
             if !manager.hasCustomCertificate {
                 if containerManager.installedApps.isEmpty && manager.sideloadedApps.isEmpty {
                     containerEmptyStateView(
@@ -1059,9 +1090,6 @@ struct AutoSignView: View {
                         secondaryAction: { showingIPAMarket = true }
                     )
                 } else {
-                    let activeCats = categoryManager.activeCategories(in: containerManager.installedApps)
-                    minimalCategoryBar(activeCats: activeCats)
-                    
                     let containerApps = displayedContainerApps
                     let sideloadedApps = displayedSideloadedApps
                     if containerApps.isEmpty && sideloadedApps.isEmpty {
@@ -1146,14 +1174,16 @@ struct AutoSignView: View {
                         .padding(.top, 6)
                     }
                     
-                    HStack(spacing: 5) {
-                        Image(systemName: "hand.tap")
-                            .font(.system(size: 10))
-                        Text("轻点启动 · 长按呼出管理菜单")
-                            .font(.system(size: 11, weight: .regular))
+                    if (containerApps.count + sideloadedApps.count) <= 3 {
+                        HStack(spacing: 5) {
+                            Image(systemName: "hand.tap")
+                                .font(.system(size: 10))
+                            Text("轻点启动 · 长按呼出管理菜单")
+                                .font(.system(size: 11, weight: .regular))
+                        }
+                        .foregroundColor(.secondary.opacity(0.6))
+                        .padding(.top, 10)
                     }
-                    .foregroundColor(.secondary.opacity(0.45))
-                    .padding(.top, 10)
                 }
             } else {
                 // Ad-Hoc 独立证书模式（无沙盒板块）下同样提供开放式纯图标画布
@@ -1188,14 +1218,16 @@ struct AutoSignView: View {
                     .padding(.horizontal, 4)
                     .padding(.top, 6)
                     
-                    HStack(spacing: 5) {
-                        Image(systemName: "hand.tap")
-                            .font(.system(size: 10))
-                        Text("轻点打开详情 · 长按呼出管理菜单")
-                            .font(.system(size: 11, weight: .regular))
+                    if manager.sideloadedApps.count <= 3 {
+                        HStack(spacing: 5) {
+                            Image(systemName: "hand.tap")
+                                .font(.system(size: 10))
+                            Text("轻点打开详情 · 长按呼出管理菜单")
+                                .font(.system(size: 11, weight: .regular))
+                        }
+                        .foregroundColor(.secondary.opacity(0.6))
+                        .padding(.top, 10)
                     }
-                    .foregroundColor(.secondary.opacity(0.45))
-                    .padding(.top, 10)
                 }
             }
         }
@@ -1297,6 +1329,7 @@ struct AutoSignView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(isRenewingAll)
+                .accessibilityLabel(days > 0 ? "证书剩余 \(days) 天，轻点一键续签" : "证书已过期，轻点一键续签")
             }
 
             // 仅在免 JIT 证书未配置或与当前签名证书不匹配时显示同步提醒
@@ -1436,140 +1469,161 @@ struct AutoSignView: View {
                     .font(.system(size: 7.5))
             }
             .foregroundColor(.secondary)
-            .padding(.horizontal, 9)
-            .padding(.vertical, 5.5)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .frame(minHeight: 34)
             .background(Capsule().fill(.ultraThinMaterial))
             .overlay(
                 Capsule()
                     .stroke(Color.primary.opacity(0.06), lineWidth: 0.5)
             )
+            .contentShape(Capsule())
         }
+        .accessibilityLabel("排序方式：\(sortShortTitle)")
     }
     
     @ViewBuilder
     private func minimalCategoryBar(activeCats: [String]) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 7) {
-                let selectedCat = categoryManager.selectedFilterCategory
-                // 切到"ID签名"时隐藏容器排序菜单（容器排序对自签列表不生效）
-                if selectedCat != "ID签名" {
-                    sortOrderMenu
-                }
-                
-                let isAllSelected = (selectedCat == nil || selectedCat == "全部")
-                Button {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
-                        categoryManager.selectedFilterCategory = nil
-                    }
-                } label: {
-                    Text("全部")
-                        .font(.system(size: 11.5, weight: isAllSelected ? .semibold : .medium))
-                        .foregroundColor(isAllSelected ? Color(UIColor.systemBackground) : .secondary)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 5.5)
-                        .background(
-                            Capsule()
-                                .fill(isAllSelected ? AnyShapeStyle(Color.primary) : AnyShapeStyle(.ultraThinMaterial))
-                        )
-                        .overlay(
-                            Capsule()
-                                .stroke(Color.primary.opacity(isAllSelected ? 0 : 0.06), lineWidth: 0.5)
-                        )
-                }
-                .buttonStyle(.plain)
-                
-                // 桌面自签快捷分类标签（列表模式与简洁网格模式均支持）
-                if !manager.sideloadedApps.isEmpty {
-                    let isSideloadedSelected = selectedCat == "ID签名"
+        let selectedCat = categoryManager.selectedFilterCategory
+
+        HStack(spacing: 8) {
+            // 排序作为全局控制在左侧固定，不随分类芯片滚动离开视线（ID签名子视图下隐藏）
+            if selectedCat != "ID签名" {
+                sortOrderMenu
+                Rectangle()
+                    .fill(Color.primary.opacity(0.1))
+                    .frame(width: 0.5, height: 16)
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 7) {
+                    let isAllSelected = (selectedCat == nil || selectedCat == "全部")
                     Button {
                         UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
-                            categoryManager.selectedFilterCategory = isSideloadedSelected ? nil : "ID签名"
+                            categoryManager.selectedFilterCategory = nil
                         }
                     } label: {
-                        HStack(spacing: 3) {
-                            Text("ID签名")
-                            Text("\(manager.sideloadedApps.count)")
-                                .font(.system(size: 9.5, weight: .bold))
-                                .opacity(0.85)
-                        }
-                        .font(.system(size: 11.5, weight: isSideloadedSelected ? .semibold : .medium))
-                        .foregroundColor(isSideloadedSelected ? .white : .blue)
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 5.5)
-                        .background(
-                            Capsule()
-                                .fill(isSideloadedSelected ? AnyShapeStyle(Color.blue) : AnyShapeStyle(Color.blue.opacity(0.12)))
-                        )
-                        .overlay(
-                            Capsule()
-                                .stroke(Color.blue.opacity(isSideloadedSelected ? 0 : 0.2), lineWidth: 0.5)
-                        )
-                    }
-                    .buttonStyle(.plain)
-                }
-                
-                ForEach(activeCats, id: \.self) { cat in
-                    let isSelected = selectedCat == cat
-                    Button {
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
-                            categoryManager.selectedFilterCategory = isSelected ? nil : cat
-                        }
-                    } label: {
-                        Text(cat)
-                            .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
-                            .foregroundColor(isSelected ? Color(UIColor.systemBackground) : .secondary)
+                        Text("全部")
+                            .font(.system(size: 11.5, weight: isAllSelected ? .semibold : .medium))
+                            .foregroundColor(isAllSelected ? Color(UIColor.systemBackground) : .secondary)
                             .padding(.horizontal, 12)
-                            .padding(.vertical, 5.5)
+                            .padding(.vertical, 7)
+                            .frame(minHeight: 34)
                             .background(
                                 Capsule()
-                                    .fill(isSelected ? AnyShapeStyle(Color.primary) : AnyShapeStyle(.ultraThinMaterial))
+                                    .fill(isAllSelected ? AnyShapeStyle(Color.primary) : AnyShapeStyle(.ultraThinMaterial))
                             )
                             .overlay(
                                 Capsule()
-                                    .stroke(Color.primary.opacity(isSelected ? 0 : 0.06), lineWidth: 0.5)
+                                    .stroke(Color.primary.opacity(isAllSelected ? 0 : 0.06), lineWidth: 0.5)
                             )
+                            .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
-                    .contextMenu {
-                        Button(role: .destructive) {
-                            withAnimation {
-                                categoryManager.deleteCategory(cat)
+                    .accessibilityAddTraits(isAllSelected ? .isSelected : [])
+                    
+                    // 桌面自签快捷分类标签（列表模式与简洁网格模式均支持）
+                    if !manager.sideloadedApps.isEmpty {
+                        let isSideloadedSelected = selectedCat == "ID签名"
+                        Button {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                                categoryManager.selectedFilterCategory = isSideloadedSelected ? nil : "ID签名"
                             }
                         } label: {
-                            Label("删除分类「\(cat)」", systemImage: "trash")
+                            HStack(spacing: 3) {
+                                Text("ID签名")
+                                Text("\(manager.sideloadedApps.count)")
+                                    .font(.system(size: 9.5, weight: .bold))
+                                    .opacity(0.85)
+                            }
+                            .font(.system(size: 11.5, weight: isSideloadedSelected ? .semibold : .medium))
+                            .foregroundColor(isSideloadedSelected ? .white : .blue)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 7)
+                            .frame(minHeight: 34)
+                            .background(
+                                Capsule()
+                                    .fill(isSideloadedSelected ? AnyShapeStyle(Color.blue) : AnyShapeStyle(Color.blue.opacity(0.12)))
+                            )
+                            .overlay(
+                                Capsule()
+                                    .stroke(Color.blue.opacity(isSideloadedSelected ? 0 : 0.2), lineWidth: 0.5)
+                            )
+                            .contentShape(Capsule())
                         }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(isSideloadedSelected ? .isSelected : [])
+                    }
+                    
+                    ForEach(activeCats, id: \.self) { cat in
+                        let isSelected = selectedCat == cat
                         Button {
-                            showingCategoryManageSheet = true
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                                categoryManager.selectedFilterCategory = isSelected ? nil : cat
+                            }
                         } label: {
-                            Label("管理全部分类", systemImage: "slider.horizontal.2.square")
+                            Text(cat)
+                                .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
+                                .foregroundColor(isSelected ? Color(UIColor.systemBackground) : .secondary)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .frame(minHeight: 34)
+                                .background(
+                                    Capsule()
+                                        .fill(isSelected ? AnyShapeStyle(Color.primary) : AnyShapeStyle(.ultraThinMaterial))
+                                )
+                                .overlay(
+                                    Capsule()
+                                        .stroke(Color.primary.opacity(isSelected ? 0 : 0.06), lineWidth: 0.5)
+                                )
+                                .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
+                        .contextMenu {
+                            Button(role: .destructive) {
+                                withAnimation {
+                                    categoryManager.deleteCategory(cat)
+                                }
+                            } label: {
+                                Label("删除分类「\(cat)」", systemImage: "trash")
+                            }
+                            Button {
+                                showingCategoryManageSheet = true
+                            } label: {
+                                Label("管理全部分类", systemImage: "slider.horizontal.2.square")
+                            }
                         }
                     }
-                }
-                
-                Button {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    showingCategoryManageSheet = true
-                } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: "slider.horizontal.2.square")
-                        Text("管理")
+                    
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        showingCategoryManageSheet = true
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "slider.horizontal.2.square")
+                            Text("管理")
+                        }
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundColor(.secondary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .frame(minHeight: 34)
+                        .background(Capsule().fill(.ultraThinMaterial))
+                        .overlay(
+                            Capsule()
+                                .stroke(Color.primary.opacity(0.06), lineWidth: 0.5)
+                        )
+                        .contentShape(Capsule())
                     }
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundColor(.secondary)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5.5)
-                    .background(Capsule().fill(.ultraThinMaterial))
-                    .overlay(
-                        Capsule()
-                            .stroke(Color.primary.opacity(0.06), lineWidth: 0.5)
-                    )
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("管理应用分类")
                 }
-                .buttonStyle(.plain)
+                .padding(.horizontal, 2)
             }
-            .padding(.horizontal, 2)
         }
     }
     
@@ -1577,8 +1631,6 @@ struct AutoSignView: View {
     
     @ViewBuilder
     private var unifiedListContent: some View {
-        let certDiag = cachedCertDiagnosis ?? containerManager.diagnoseCertificate()
-        let activeCats = categoryManager.activeCategories(in: containerManager.installedApps)
         let sideloadedApps = displayedSideloadedApps
         let containerApps = displayedContainerApps
         let totalCount = sideloadedApps.count + containerApps.count
@@ -1589,13 +1641,7 @@ struct AutoSignView: View {
         )
         
         VStack(spacing: 12) {
-            // 1. 顶部轻量状态栏
-            containerHeaderSection(certDiag: certDiag)
-            
-            // 2. 统一横向滑动分类栏（首项为紧凑排序菜单，次项为全部及桌面自签，随后为各分类标签）
-            minimalCategoryBar(activeCats: activeCats)
-            
-            // 3. 统一应用大列表
+            // 统一应用大列表
             if totalCount == 0 {
                 if !searchText.isEmpty {
                     containerEmptyStateView(
@@ -1662,11 +1708,13 @@ struct AutoSignView: View {
                 }
             }
             
-            Text("长按应用呼出管理菜单 · 顶部「+」可导入本地 IPA 或网络直装")
-                .font(.system(size: 11))
-                .foregroundColor(.secondary.opacity(0.5))
-                .multilineTextAlignment(.center)
-                .padding(.top, 6)
+            if totalCount <= 3 && totalCount > 0 {
+                Text("长按应用呼出管理菜单 · 顶部「+」可导入本地 IPA 或网络直装")
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary.opacity(0.6))
+                    .multilineTextAlignment(.center)
+                    .padding(.top, 6)
+            }
         }
     }
     
@@ -2410,9 +2458,9 @@ struct GnoixPillButton: View {
     let progress: Double
     let action: () -> Void
     
-    // 对齐 SideStore 舒适药丸规格
+    // 对齐 SideStore 舒适药丸规格（扩大隐形触控热区至 44pt，不撑大卡片视觉高度）
     private let pillWidth: CGFloat = 68
-    private let pillHeight: CGFloat = 30
+    private let pillHeight: CGFloat = 32
     
     var body: some View {
         Button(action: {
@@ -2453,6 +2501,8 @@ struct GnoixPillButton: View {
             }
             .frame(width: pillWidth, height: pillHeight)
             .clipShape(Capsule())
+            .frame(minWidth: pillWidth, minHeight: 44)
+            .contentShape(Rectangle())
         }
         .buttonStyle(BorderlessButtonStyle())
         .animation(.spring(response: 0.32, dampingFraction: 0.8), value: isProcessing)

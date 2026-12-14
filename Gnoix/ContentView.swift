@@ -31,8 +31,6 @@ struct ContentView: View {
     @State private var isTabBarAutoHidden: Bool = false
     @State private var customWebAutoHideTimer: Timer? = nil
     @State private var hasActiveMusicTrack: Bool = false
-    /// 从底部栏溢出、临时以全屏方式打开的模块（兼容兜底）
-    @State private var overflowPresentedPage: AppLaunchPage?
     /// 第一个圆形软件图标文件夹弹窗开关
     @State private var showingPluginFolder: Bool = false
     /// 文件夹内当前正在展示的插件页（选中后直接替代第 1 个 Tab 的内容，效果与底部导航栏一致）
@@ -299,13 +297,6 @@ struct ContentView: View {
                 resetCustomWebAutoHideTimer()
             }
         }
-        .fullScreenCover(item: $overflowPresentedPage) { page in
-            OverflowModuleView(page: page,
-                               title: tabDisplayTitle(for: page),
-                               content: AnyView(tabViewBody(for: page)))
-                .environmentObject(themeManager)
-                .environmentObject(preferencesManager)
-        }
         .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("SwitchToContainerTab"))) { _ in
             if preferencesManager.isTabHidden(.container) {
                 preferencesManager.setTabHidden(false, for: .container)
@@ -518,10 +509,12 @@ struct ContentView: View {
         let isCustomCert = autoSignManager.hasCustomCertificate
         let isSelected = (selectedTab == page)
         if ShellTabLayout.isFolderPage(page) {
+            let accent = UIColor(themeManager.getAccentColor())
+            let themeKey = themeManager.isDarkMode() ? "dark" : "light"
             Label {
                 Text("Gnoix")
             } icon: {
-                if let iconImage = GnoixCircularAppIconCache.tabBarIcon(isSelected: isSelected) {
+                if let iconImage = GnoixCircularAppIconCache.tabBarIcon(isSelected: isSelected, accentColor: accent, themeKey: themeKey) {
                     Image(uiImage: iconImage)
                         .renderingMode(.original)
                 } else {
@@ -705,8 +698,9 @@ private enum GnoixCircularAppIconCache {
         return UIImage(named: "AppIcon60x60") ?? UIImage(named: "AppIcon")
     }
 
-    static func tabBarIcon(isSelected: Bool) -> UIImage? {
-        let key = UIApplication.shared.alternateIconName ?? "__primary__"
+    static func tabBarIcon(isSelected: Bool, accentColor: UIColor = .systemBlue, themeKey: String = "light") -> UIImage? {
+        let iconName = UIApplication.shared.alternateIconName ?? "__primary__"
+        let key = "\(iconName)|\(themeKey)"
         if cachedKey != key {
             cachedKey = key
             cachedNormal = nil
@@ -729,7 +723,7 @@ private enum GnoixCircularAppIconCache {
             ctx.cgContext.restoreGState()
 
             let strokeColor = isSelected
-                ? UIColor.systemBlue.withAlphaComponent(0.92)
+                ? accentColor.withAlphaComponent(0.92)
                 : UIColor.label.withAlphaComponent(0.18)
             strokeColor.setStroke()
             path.lineWidth = isSelected ? 1.5 : 0.75
@@ -752,7 +746,9 @@ private struct PluginFolderNativeSheetView: View {
     let items: [ShellTabLayout.FolderMenuItem]
     let onSelectPage: (AppLaunchPage) -> Void
 
-    private let columns = Array(repeating: GridItem(.flexible(), spacing: 12), count: 4)
+    private let columns = [
+        GridItem(.adaptive(minimum: 74, maximum: 96), spacing: 12)
+    ]
 
     private var sheetHeight: CGFloat {
         let rows = max(Int(ceil(Double(items.count) / 4.0)), 1)
@@ -797,7 +793,7 @@ private struct PluginFolderNativeSheetView: View {
             .padding(.top, 26)
             .padding(.bottom, 18)
         }
-        .presentationDetents([.height(sheetHeight), .medium])
+        .presentationDetents([.height(sheetHeight), .medium, .large])
         .presentationDragIndicator(.visible)
     }
 }
@@ -843,28 +839,6 @@ struct PluginFolderNativePopoverView: View {
                 }
             }
             .padding(12)
-        }
-    }
-}
-
-// MARK: - 溢出模块全屏承载（底部栏之外的模块临时打开）
-
-private struct OverflowModuleView: View {
-    let page: AppLaunchPage
-    let title: String
-    let content: AnyView
-    @Environment(\.dismiss) private var dismiss
-
-    var body: some View {
-        NavigationStack {
-            content
-                .navigationTitle(title)
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .navigationBarTrailing) {
-                        Button("完成") { dismiss() }
-                    }
-                }
         }
     }
 }
