@@ -20,7 +20,6 @@ enum AutoSignActiveSheet: Identifiable {
     case cloudCertificates
     case otaSettings
     case exportP12
-    case sandboxSettings
     
     var id: String {
         switch self {
@@ -40,7 +39,6 @@ enum AutoSignActiveSheet: Identifiable {
         case .cloudCertificates: return "cloudCertificates"
         case .otaSettings: return "otaSettings"
         case .exportP12: return "exportP12"
-        case .sandboxSettings: return "sandboxSettings"
         }
     }
 }
@@ -89,6 +87,7 @@ struct AutoSignView: View {
     @State private var appToDeactivate: SideloadedApp? = nil
     @State private var appPendingSlotSwap: SideloadedApp? = nil
     @State private var isRenewingAll: Bool = false
+    @State private var showingRenewAllConfirm: Bool = false
     
     // 沙盒容器相关状态
     @State private var showingContainerPicker: Bool = false
@@ -261,7 +260,7 @@ struct AutoSignView: View {
                         }
                     }
                     .padding(.horizontal, 16)
-                    .padding(.top, 12)
+                    .padding(.top, 8)
                     .padding(.bottom, 12)
                 }
                 .scrollDismissesKeyboard(.interactively)
@@ -442,13 +441,6 @@ struct AutoSignView: View {
                 OTASettingsSheetView()
             case .exportP12:
                 ExportContainerP12SheetView()
-            case .sandboxSettings:
-                ContainerSettingsHubView(
-                    initialTab: .sandbox,
-                    activeSheet: $activeSheet,
-                    activeModal: $activeModal,
-                    onTestAnisette: performServerConnectionTest
-                )
             }
         }
         .onChange(of: manager.showingTwoFactorInput) { show in
@@ -786,6 +778,14 @@ struct AutoSignView: View {
         .sheet(isPresented: $showingSponsorSheet) {
             SponsorView()
         }
+        .alert("一键续签全部应用", isPresented: $showingRenewAllConfirm) {
+            Button("立即续签") {
+                renewAllApps()
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("将刷新当前设备上全部自签应用的签名有效期。")
+        }
         .fullScreenCover(isPresented: $showingFullScreenOnboarding) {
             GnoixSetupWizardView(
                 isExternalBootstrapMode: manager.isHostRunningUnderExternalBootstrapCert,
@@ -1041,9 +1041,9 @@ struct AutoSignView: View {
             sideloadedApps: manager.sideloadedApps
         )
         
-        VStack(spacing: 18) {
-            // 1. 一体化毛玻璃控制胶囊（灵动岛式状态与快捷入口收口）
-            minimalTopStatusBar(certDiag: certDiag)
+        VStack(spacing: 12) {
+            // 1. 顶部轻量状态栏（实时运行会话 / 证书天数续签 / 异常态证书同步提醒）
+            containerHeaderSection(certDiag: certDiag)
             
             if !manager.hasCustomCertificate {
                 if containerManager.installedApps.isEmpty && manager.sideloadedApps.isEmpty {
@@ -1202,120 +1202,19 @@ struct AutoSignView: View {
     }
     
     @ViewBuilder
-    private func minimalTopStatusBar(certDiag: ContainerCertDiagnosis) -> some View {
+    private func containerHeaderSection(certDiag: ContainerCertDiagnosis) -> some View {
         let days = max(0, manager.certInfo.daysRemaining)
         let ringProgress = min(1.0, max(0.08, Double(days) / 7.0))
         let isJITReady = manager.hasCustomCertificate || (certDiag.isConfigured && certDiag.isCertMatched)
-        let jitIconName: String = {
-            if isJITReady { return "checkmark.seal.fill" }
-            return !certDiag.isConfigured ? "bolt.shield.fill" : "exclamationmark.triangle.fill"
-        }()
-        let jitIconColor: Color = {
-            if isJITReady { return .green }
-            return !certDiag.isConfigured ? .blue : .orange
-        }()
+        let jitIconColor: Color = !certDiag.isConfigured ? .blue : .orange
         let runningCount = multitaskManager.sessions.count
+        let totalInstalledCount = manager.hasCustomCertificate
+            ? manager.sideloadedApps.count
+            : (containerManager.installedApps.count + manager.sideloadedApps.count)
 
-        let rightStatusTitle: String = {
-            if runningCount > 0 { return "运行中" }
-            return isJITReady ? "多任务" : "待同步"
-        }()
-
-        let rightCapsuleLabel = HStack(spacing: 4.5) {
-            if containerManager.isProcessing {
-                ProgressView()
-                    .scaleEffect(0.62)
-                    .frame(width: 13, height: 13)
-            } else {
-                Image(systemName: runningCount > 0 ? "macwindow.on.rectangle" : jitIconName)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundColor(runningCount > 0 ? .green : jitIconColor)
-            }
-            Text(rightStatusTitle)
-                .font(.system(size: 12, weight: .semibold, design: .rounded))
-                .foregroundColor(.primary)
-            if runningCount > 0 {
-                Text("\(runningCount)")
-                    .font(.system(size: 10, weight: .bold, design: .rounded))
-                    .foregroundColor(.green)
-                    .monospacedDigit()
-                    .padding(.horizontal, 4.5)
-                    .padding(.vertical, 1)
-                    .background(Color.green.opacity(0.14), in: Capsule())
-            }
-        }
-        .padding(.horizontal, 10)
-        .frame(height: 30)
-        .background(
-            Capsule(style: .continuous)
-                .fill((runningCount > 0 || isJITReady) ? Color(UIColor.tertiarySystemFill).opacity(0.75) : jitIconColor.opacity(0.12))
-        )
-
-        HStack(spacing: 10) {
-            // 1. 左侧：环形天数进度（点击展开菜单，防误触一键全量续签）
-            Menu {
-                Button {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    renewAllApps()
-                } label: {
-                    Label("一键续签全部应用", systemImage: "arrow.clockwise")
-                }
-
-                Button {
-                    activeSheet = .settingsSheet
-                } label: {
-                    Label("查看签名与证书状态", systemImage: "checkmark.seal")
-                }
-            } label: {
-                HStack(spacing: 7) {
-                    if isRenewingAll {
-                        ProgressView()
-                            .scaleEffect(0.68)
-                            .frame(width: 18, height: 18)
-                        Text("正在续签...")
-                            .font(.system(size: 12.5, weight: .semibold, design: .rounded))
-                            .foregroundColor(.secondary)
-                    } else {
-                        ZStack {
-                            Circle()
-                                .stroke(statusColor.opacity(0.18), lineWidth: 2.2)
-                            Circle()
-                                .trim(from: 0, to: ringProgress)
-                                .stroke(statusColor, style: StrokeStyle(lineWidth: 2.2, lineCap: .round))
-                                .rotationEffect(.degrees(-90))
-                            Image(systemName: "arrow.clockwise")
-                                .font(.system(size: 7.5, weight: .bold))
-                                .foregroundColor(statusColor)
-                        }
-                        .frame(width: 18, height: 18)
-
-                        HStack(alignment: .firstTextBaseline, spacing: 2) {
-                            Text("\(days)")
-                                .font(.system(size: 14, weight: .bold, design: .rounded))
-                                .foregroundColor(.primary)
-                                .monospacedDigit()
-                            Text("天")
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundColor(.secondary)
-                        }
-
-                        Text(days > 2 ? "证书有效" : "即将到期")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundColor(days > 2 ? .secondary : .orange)
-                            .lineLimit(1)
-                    }
-                }
-                .padding(.horizontal, 10)
-                .frame(height: 32)
-                .background(Color(UIColor.tertiarySystemFill).opacity(0.55), in: Capsule())
-                .contentShape(Rectangle())
-            }
-            .disabled(isRenewingAll)
-
-            Spacer(minLength: 6)
-
-            // 2. 右侧：状态胶囊（运行中展开切回/结束菜单；待同步直达一键同步；已就绪打开容器设置）
-            Group {
+        VStack(spacing: 10) {
+            // 无外框轻量页眉：左侧展示运行会话或应用总数，右侧单点展示剩余天数与一键续签
+            HStack(alignment: .center, spacing: 10) {
                 if runningCount > 0 {
                     Menu {
                         ForEach(multitaskManager.sessions) { session in
@@ -1331,48 +1230,125 @@ struct AutoSignView: View {
                         Button(role: .destructive) {
                             multitaskManager.terminateAllSessions()
                         } label: {
-                            Label("结束全部运行会话", systemImage: "xmark.circle")
-                        }
-
-                        Button {
-                            activeSheet = .sandboxSettings
-                        } label: {
-                            Label("多任务与沙盒设置", systemImage: "gearshape")
+                            Label("结束全部会话", systemImage: "xmark.circle")
                         }
                     } label: {
-                        rightCapsuleLabel
+                        HStack(spacing: 5.5) {
+                            Circle()
+                                .fill(Color.green)
+                                .frame(width: 6, height: 6)
+                            Text("运行中 \(runningCount)")
+                                .font(.system(size: 12, weight: .semibold, design: .rounded))
+                                .foregroundColor(.green)
+                                .monospacedDigit()
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundColor(.green.opacity(0.75))
+                        }
+                        .padding(.horizontal, 10)
+                        .frame(height: 28)
+                        .background(Color.green.opacity(0.13), in: Capsule())
                     }
-                } else if !isJITReady {
+                } else {
+                    Text(totalInstalledCount > 0 ? "全部应用 · \(totalInstalledCount)" : "应用容器")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundColor(.secondary)
+                        .padding(.leading, 2)
+                }
+
+                Spacer(minLength: 8)
+
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    showingRenewAllConfirm = true
+                } label: {
+                    HStack(spacing: 5.5) {
+                        if isRenewingAll {
+                            ProgressView()
+                                .scaleEffect(0.65)
+                                .frame(width: 14, height: 14)
+                            Text("续签中...")
+                                .font(.system(size: 12, weight: .semibold, design: .rounded))
+                                .foregroundColor(.secondary)
+                        } else {
+                            ZStack {
+                                Circle()
+                                    .stroke(statusColor.opacity(0.22), lineWidth: 2)
+                                Circle()
+                                    .trim(from: 0, to: ringProgress)
+                                    .stroke(statusColor, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                                    .rotationEffect(.degrees(-90))
+                            }
+                            .frame(width: 14, height: 14)
+
+                            Text(days > 0 ? "剩余 \(days) 天" : "证书已过期")
+                                .font(.system(size: 12, weight: .semibold, design: .rounded))
+                                .foregroundColor(statusColor)
+                                .monospacedDigit()
+
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundColor(statusColor.opacity(0.85))
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .frame(height: 28)
+                    .background(statusColor.opacity(isRenewingAll ? 0.08 : 0.11), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(isRenewingAll)
+            }
+
+            // 仅在免 JIT 证书未配置或与当前签名证书不匹配时显示同步提醒
+            if !isJITReady && !manager.hasCustomCertificate {
+                HStack(spacing: 10) {
+                    Image(systemName: !certDiag.isConfigured ? "bolt.shield.fill" : "exclamationmark.triangle.fill")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundColor(jitIconColor)
+
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(!certDiag.isConfigured ? "免 JIT 证书待同步" : "沙盒证书不匹配")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(.primary)
+                        Text("同步后可直接启动沙盒应用")
+                            .font(.system(size: 11.5))
+                            .foregroundColor(.secondary)
+                    }
+
+                    Spacer(minLength: 6)
+
                     Button {
                         UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         runSandboxCertOneClickSync()
                     } label: {
-                        rightCapsuleLabel
+                        if containerManager.isProcessing {
+                            ProgressView()
+                                .scaleEffect(0.7)
+                                .frame(width: 44, height: 24)
+                        } else {
+                            Text("同步")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 5)
+                                .background(jitIconColor, in: Capsule())
+                        }
                     }
                     .buttonStyle(.plain)
                     .disabled(containerManager.isProcessing || manager.isProcessing)
-                } else {
-                    Button {
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        activeSheet = .sandboxSettings
-                    } label: {
-                        rightCapsuleLabel
-                    }
-                    .buttonStyle(.plain)
                 }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(jitIconColor.opacity(0.08))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(jitIconColor.opacity(0.18), lineWidth: 0.5)
+                )
             }
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
-        .background(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(Color(UIColor.secondarySystemGroupedBackground))
-                .shadow(color: Color.black.opacity(0.04), radius: 5, x: 0, y: 2)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(Color.primary.opacity(0.06), lineWidth: 0.5)
-        )
     }
     
     private func handleOnAppear() {
@@ -1613,9 +1589,8 @@ struct AutoSignView: View {
         )
         
         VStack(spacing: 12) {
-            // 1. 顶部健康状态胶囊
-            minimalTopStatusBar(certDiag: certDiag)
-                .padding(.bottom, 2)
+            // 1. 顶部轻量状态栏
+            containerHeaderSection(certDiag: certDiag)
             
             // 2. 统一横向滑动分类栏（首项为紧凑排序菜单，次项为全部及桌面自签，随后为各分类标签）
             minimalCategoryBar(activeCats: activeCats)
