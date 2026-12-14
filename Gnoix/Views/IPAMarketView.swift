@@ -417,8 +417,15 @@ struct IPAMarketView: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
-            .background(Color.accentColor.opacity(0.10))
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(Color.accentColor.opacity(0.08))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(Color.accentColor.opacity(0.18), lineWidth: 0.5)
+            )
             .padding(.horizontal, 16)
             .padding(.top, 4)
             .animation(.easeInOut(duration: 0.25), value: downloadManager.activeTaskTitle)
@@ -428,15 +435,13 @@ struct IPAMarketView: View {
 
     private var contentList: some View {
         ScrollView {
-            LazyVStack(spacing: 12) {
+            // 使用普通 VStack 承载内部 LazyVGrid，避免双层 Lazy 容器嵌套并在任务结束收起顶部横幅时引发滚动偏移错乱
+            VStack(spacing: 12) {
                 sourceTabBar
                     .padding(.top, 4)
 
                 if filterOnlyUpdates {
                     updateFilterBanner
-                }
-                if downloadManager.isAnyTaskRunning {
-                    downloadBanner
                 }
 
                 if service.isLoading && service.apps.isEmpty {
@@ -565,6 +570,17 @@ struct IPAMarketView: View {
                 }
             }
             .padding(.bottom, 24)
+        }
+        .scrollDismissesKeyboard(.interactively)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            Group {
+                if downloadManager.isAnyTaskRunning {
+                    downloadBanner
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+            .padding(.bottom, 8)
+            .animation(.spring(response: 0.35, dampingFraction: 0.85), value: downloadManager.isAnyTaskRunning)
         }
         .refreshable {
             let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : searchQuery

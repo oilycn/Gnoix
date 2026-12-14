@@ -525,6 +525,24 @@ struct AutoSignSettingsSheetView: View {
                     }
                 }
 
+                Button {
+                    openSubSheet(.editAnisette)
+                } label: {
+                    HStack {
+                        autoSignListRowLabel(
+                            icon: "cpu.fill",
+                            iconColor: manager.config.anisetteMode == .onDevice ? .green : .blue,
+                            title: "Anisette 引擎",
+                            subtitle: manager.config.anisetteSummarySubtitle
+                        )
+                        Spacer()
+                        autoSignCapsuleBadge(
+                            manager.config.anisetteMode.shortBadge,
+                            color: manager.config.anisetteMode == .onDevice ? .green : .blue
+                        )
+                    }
+                }
+
                 HStack {
                     autoSignListRowLabel(
                         icon: "calendar.badge.clock",
@@ -598,7 +616,7 @@ struct AutoSignSettingsSheetView: View {
                         icon: "slider.horizontal.3",
                         iconColor: .indigo,
                         title: "开发者工具",
-                        subtitle: "Anisette · 证书导出 · JIT 脚本 · MCP · 组件替换"
+                        subtitle: "证书导出 · JIT 脚本 · MCP · 组件替换"
                     )
                 }
             } header: {
@@ -888,26 +906,8 @@ struct AutoSignAdvancedSettingsView: View {
 
     var body: some View {
         List {
-            Section {
-                Button {
-                    onOpenSubSheet(.editAnisette)
-                } label: {
-                    HStack {
-                        autoSignListRowLabel(
-                            icon: "cpu.fill",
-                            iconColor: manager.config.anisetteMode == .onDevice ? .green : .blue,
-                            title: "Anisette 引擎",
-                            subtitle: manager.config.anisetteSummarySubtitle
-                        )
-                        Spacer()
-                        autoSignCapsuleBadge(
-                            manager.config.anisetteMode.shortBadge,
-                            color: manager.config.anisetteMode == .onDevice ? .green : .blue
-                        )
-                    }
-                }
-
-                if manager.hasCustomCertificate {
+            if manager.hasCustomCertificate {
+                Section {
                     Button {
                         onOpenSubSheet(.otaSettings)
                     } label: {
@@ -924,9 +924,9 @@ struct AutoSignAdvancedSettingsView: View {
                                 .foregroundColor(Color(UIColor.tertiaryLabel))
                         }
                     }
+                } header: {
+                    Text("签名分发")
                 }
-            } header: {
-                Text("签名引擎与分发")
             }
 
             Section {

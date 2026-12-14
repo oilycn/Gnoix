@@ -88,6 +88,7 @@ struct AutoSignView: View {
     @State private var appPendingSlotSwap: SideloadedApp? = nil
     @State private var isRenewingAll: Bool = false
     @State private var showingRenewAllConfirm: Bool = false
+    @FocusState private var isSearchFocused: Bool
     
     // 沙盒容器相关状态
     @State private var showingContainerPicker: Bool = false
@@ -298,11 +299,6 @@ struct AutoSignView: View {
         .background(Color(UIColor.systemGroupedBackground).ignoresSafeArea())
         .navigationTitle(manager.hasCustomCertificate ? LocalizedStringKey("自签") : LocalizedStringKey("容器"))
         .navigationBarTitleDisplayMode(.inline)
-        .searchable(
-            text: $searchText,
-            placement: .navigationBarDrawer(displayMode: .automatic),
-            prompt: "搜索容器或自签应用..."
-        )
         .toolbar {
             ToolbarItem(placement: .navigationBarLeading) {
                 Button {
@@ -1240,14 +1236,107 @@ struct AutoSignView: View {
         let isJITReady = manager.hasCustomCertificate || (certDiag.isConfigured && certDiag.isCertMatched)
         let jitIconColor: Color = !certDiag.isConfigured ? .blue : .orange
         let runningCount = multitaskManager.sessions.count
-        let totalInstalledCount = manager.hasCustomCertificate
-            ? manager.sideloadedApps.count
-            : (containerManager.installedApps.count + manager.sideloadedApps.count)
 
         VStack(spacing: 10) {
-            // 无外框轻量页眉：左侧展示运行会话或应用总数，右侧单点展示剩余天数与一键续签
-            HStack(alignment: .center, spacing: 10) {
-                if runningCount > 0 {
+            // 搜索框与证书剩余天数/续签按钮同处一行，减少首屏高度占用
+            HStack(spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundColor(.secondary)
+
+                    TextField("搜索应用...", text: $searchText)
+                        .font(.system(size: 15))
+                        .focused($isSearchFocused)
+                        .submitLabel(.search)
+                        .autocorrectionDisabled(true)
+
+                    if !searchText.isEmpty {
+                        Button {
+                            searchText = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 14))
+                                .foregroundColor(Color(UIColor.tertiaryLabel))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("清除搜索内容")
+                    }
+                }
+                .padding(.horizontal, 10)
+                .frame(height: 36)
+                .background(
+                    Color(UIColor.tertiarySystemFill),
+                    in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                )
+
+                if isSearchFocused {
+                    Button("取消") {
+                        searchText = ""
+                        isSearchFocused = false
+                    }
+                    .font(.system(size: 15))
+                    .foregroundColor(.accentColor)
+                    .transition(.move(edge: .trailing).combined(with: .opacity))
+                } else {
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        showingRenewAllConfirm = true
+                    } label: {
+                        HStack(spacing: 5.5) {
+                            if isRenewingAll {
+                                ProgressView()
+                                    .scaleEffect(0.65)
+                                    .frame(width: 14, height: 14)
+                                Text("续签中")
+                                    .font(.system(size: 12.5, weight: .semibold, design: .rounded))
+                                    .foregroundColor(.secondary)
+                            } else {
+                                ZStack {
+                                    Circle()
+                                        .stroke(statusColor.opacity(0.22), lineWidth: 2)
+                                    Circle()
+                                        .trim(from: 0, to: ringProgress)
+                                        .stroke(statusColor, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                                        .rotationEffect(.degrees(-90))
+                                }
+                                .frame(width: 14, height: 14)
+
+                                Text(days > 0 ? "\(days)天" : "已过期")
+                                    .font(.system(size: 12.5, weight: .semibold, design: .rounded))
+                                    .foregroundColor(statusColor)
+                                    .monospacedDigit()
+
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundColor(statusColor.opacity(0.85))
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .frame(height: 36)
+                        .background(
+                            statusColor.opacity(isRenewingAll ? 0.08 : 0.12),
+                            in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isRenewingAll)
+                    .accessibilityLabel(days > 0 ? "证书剩余 \(days) 天，轻点一键续签" : "证书已过期，轻点一键续签")
+                    .transition(.opacity)
+                }
+            }
+            .animation(.spring(response: 0.25, dampingFraction: 0.85), value: isSearchFocused)
+
+            // 仅当多任务真实存在活跃运行会话时展示切换/管理条
+            if runningCount > 0 {
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(Color.green)
+                        .frame(width: 7, height: 7)
+                    Text("多任务运行中 · \(runningCount) 个会话")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(.green)
+                    Spacer(minLength: 6)
                     Menu {
                         ForEach(multitaskManager.sessions) { session in
                             Button {
@@ -1265,71 +1354,24 @@ struct AutoSignView: View {
                             Label("结束全部会话", systemImage: "xmark.circle")
                         }
                     } label: {
-                        HStack(spacing: 5.5) {
-                            Circle()
-                                .fill(Color.green)
-                                .frame(width: 6, height: 6)
-                            Text("运行中 \(runningCount)")
-                                .font(.system(size: 12, weight: .semibold, design: .rounded))
-                                .foregroundColor(.green)
-                                .monospacedDigit()
+                        HStack(spacing: 3) {
+                            Text("切换")
                             Image(systemName: "chevron.down")
                                 .font(.system(size: 9, weight: .bold))
-                                .foregroundColor(.green.opacity(0.75))
                         }
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(.green)
                         .padding(.horizontal, 10)
-                        .frame(height: 28)
-                        .background(Color.green.opacity(0.13), in: Capsule())
+                        .padding(.vertical, 4)
+                        .background(Color.green.opacity(0.14), in: Capsule())
                     }
-                } else {
-                    Text(totalInstalledCount > 0 ? "全部应用 · \(totalInstalledCount)" : "应用容器")
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundColor(.secondary)
-                        .padding(.leading, 2)
                 }
-
-                Spacer(minLength: 8)
-
-                Button {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    showingRenewAllConfirm = true
-                } label: {
-                    HStack(spacing: 5.5) {
-                        if isRenewingAll {
-                            ProgressView()
-                                .scaleEffect(0.65)
-                                .frame(width: 14, height: 14)
-                            Text("续签中...")
-                                .font(.system(size: 12, weight: .semibold, design: .rounded))
-                                .foregroundColor(.secondary)
-                        } else {
-                            ZStack {
-                                Circle()
-                                    .stroke(statusColor.opacity(0.22), lineWidth: 2)
-                                Circle()
-                                    .trim(from: 0, to: ringProgress)
-                                    .stroke(statusColor, style: StrokeStyle(lineWidth: 2, lineCap: .round))
-                                    .rotationEffect(.degrees(-90))
-                            }
-                            .frame(width: 14, height: 14)
-
-                            Text(days > 0 ? "剩余 \(days) 天" : "证书已过期")
-                                .font(.system(size: 12, weight: .semibold, design: .rounded))
-                                .foregroundColor(statusColor)
-                                .monospacedDigit()
-
-                            Image(systemName: "arrow.clockwise")
-                                .font(.system(size: 10, weight: .bold))
-                                .foregroundColor(statusColor.opacity(0.85))
-                        }
-                    }
-                    .padding(.horizontal, 10)
-                    .frame(height: 28)
-                    .background(statusColor.opacity(isRenewingAll ? 0.08 : 0.11), in: Capsule())
-                }
-                .buttonStyle(.plain)
-                .disabled(isRenewingAll)
-                .accessibilityLabel(days > 0 ? "证书剩余 \(days) 天，轻点一键续签" : "证书已过期，轻点一键续签")
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .fill(Color.green.opacity(0.08))
+                )
             }
 
             // 仅在免 JIT 证书未配置或与当前签名证书不匹配时显示同步提醒
