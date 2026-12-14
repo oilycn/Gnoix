@@ -1023,7 +1023,7 @@ struct AutoSignView: View {
         let hasAnyApps = !containerManager.installedApps.isEmpty || !manager.sideloadedApps.isEmpty
         let shouldShowCategoryBar = !manager.hasCustomCertificate && hasAnyApps
 
-        LazyVStack(spacing: 12, pinnedViews: [.sectionHeaders]) {
+        VStack(spacing: 12) {
             if GnoixHostIdentity.needsMigration && !dismissHostIdentityMigration {
                 hostIdentityBanner
             }
@@ -1031,33 +1031,18 @@ struct AutoSignView: View {
             containerHeaderSection(certDiag: certDiag)
 
             if shouldShowCategoryBar {
-                Section {
-                    if isMinimalMode {
-                        minimalModeContent
-                    } else {
-                        unifiedListContent
-                    }
-                } header: {
-                    pinnedCategoryBar(activeCats: activeCats)
-                }
+                minimalCategoryBar(activeCats: activeCats)
+            }
+
+            if isMinimalMode {
+                minimalModeContent
             } else {
-                if isMinimalMode {
-                    minimalModeContent
-                } else {
-                    unifiedListContent
-                }
+                unifiedListContent
             }
         }
         .padding(.horizontal, 16)
         .padding(.top, 8)
         .padding(.bottom, 12)
-    }
-
-    @ViewBuilder
-    private func pinnedCategoryBar(activeCats: [String]) -> some View {
-        minimalCategoryBar(activeCats: activeCats)
-            .padding(.vertical, 6)
-            .background(Color(UIColor.systemGroupedBackground).opacity(0.96))
     }
 
     // MARK: - 简洁模式（原生桌面级纯图标空间 · 轻点即进 · 长按弹出应用详情设置）
