@@ -67,7 +67,8 @@ struct StorageManagementView: View {
             .frame(maxWidth: 780)
             .frame(maxWidth: .infinity)
         }
-        .background(Color(UIColor.systemGroupedBackground).ignoresSafeArea())
+        .gnoixAmbientBackground(tint: .purple)
+        .gnoixSoftTopScrollEdge()
         .navigationTitle("存储与文件管理")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -182,9 +183,7 @@ struct StorageManagementView: View {
             .padding(.top, 4)
         }
         .padding(16)
-        .background(Color(UIColor.secondarySystemGroupedBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .shadow(color: Color.black.opacity(0.03), radius: 8, x: 0, y: 2)
+        .gnoixCard(radius: GnoixDS.cardRadius, tintWash: .purple)
     }
     
     // MARK: - 2. 一键智能安全清理卡片
@@ -239,8 +238,7 @@ struct StorageManagementView: View {
             .opacity(storageManager.overview.safeCleanableBytes == 0 ? 0.4 : 1.0)
         }
         .padding(14)
-        .background(Color(UIColor.secondarySystemGroupedBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .gnoixCard(radius: GnoixDS.cardRadius)
         .alert("确定要清理临时缓存吗？", isPresented: $showingSafeCleanConfirm) {
             Button("取消", role: .cancel) { }
             Button("立即清理", role: .destructive) {
@@ -306,8 +304,7 @@ struct StorageManagementView: View {
             .opacity(storageManager.containerCacheBytes == 0 ? 0.4 : 1.0)
         }
         .padding(14)
-        .background(Color(UIColor.secondarySystemGroupedBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .gnoixCard(radius: GnoixDS.cardRadius)
         .alert("确定要清理所有容器缓存吗？", isPresented: $showingContainerCacheCleanConfirm) {
             Button("取消", role: .cancel) { }
             Button("立即清理", role: .destructive) {
@@ -369,13 +366,11 @@ struct StorageManagementView: View {
                     }
                     
                     if cat != StorageCategory.allCases.last {
-                        Divider()
-                            .padding(.leading, 60)
+                        GnoixRowDivider(leadingInset: 60)
                     }
                 }
             }
-            .background(Color(UIColor.secondarySystemGroupedBackground))
-            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .gnoixCard(radius: GnoixDS.cardRadius)
         }
     }
     
@@ -411,9 +406,9 @@ struct StorageManagementView: View {
                     .foregroundColor(Color(UIColor.tertiaryLabel))
             }
             .padding(14)
-            .background(Color(UIColor.secondarySystemGroupedBackground))
-            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .gnoixCard(radius: GnoixDS.cardRadius)
         }
+        .buttonStyle(GnoixPressButtonStyle())
     }
     
     // MARK: - 辅助计算

@@ -55,7 +55,8 @@ struct PluginManagementView: View {
             .frame(maxWidth: 860)
             .frame(maxWidth: .infinity)
         }
-        .background(Color(UIColor.systemGroupedBackground).ignoresSafeArea())
+        .gnoixAmbientBackground(tint: .indigo)
+        .gnoixSoftTopScrollEdge()
         .navigationTitle("Gnoix 插件")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -132,42 +133,82 @@ struct PluginManagementView: View {
     // MARK: - 顶部概览与快捷操作卡片
 
     private var overviewHeaderCard: some View {
-        HStack(spacing: 12) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: [Color.blue, Color.indigo],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                    )
-                    .frame(width: 38, height: 38)
-                Image(systemName: "puzzlepiece.extension.fill")
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundColor(.white)
+        VStack(spacing: 14) {
+            HStack(spacing: 12) {
+                GnoixSoftIconBadge(
+                    icon: "puzzlepiece.extension.fill",
+                    colors: [.blue, .indigo],
+                    size: 40,
+                    iconSize: 18,
+                    cornerRadius: 11
+                )
+
+                VStack(alignment: .leading, spacing: 2.5) {
+                    Text("插件工作台")
+                        .font(.system(size: 16.5, weight: .bold, design: .rounded))
+                        .foregroundColor(.primary)
+                    Text("轻点卡片管理设置 · 长按快捷操作")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 6)
+
+                Text("API v\(ModulePluginLoader.apiVersion)")
+                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                    .foregroundColor(.indigo)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3.5)
+                    .background(Color.indigo.opacity(0.12), in: Capsule())
             }
 
-            VStack(alignment: .leading, spacing: 2) {
-                Text("已启用 \(loader.enabledLoadedCount) / \(loader.records.count) 个插件")
-                    .font(.system(size: 15, weight: .bold))
-                    .foregroundColor(.primary)
-                Text("轻点卡片管理设置 · 长按快捷操作 · API v\(ModulePluginLoader.apiVersion)")
-                    .font(.system(size: 11.5))
-                    .foregroundColor(.secondary)
-                    .lineLimit(1)
-            }
+            HStack(spacing: 0) {
+                overviewMetricColumn(
+                    value: "\(loader.enabledLoadedCount)",
+                    label: "已启用",
+                    color: .green
+                )
 
-            Spacer(minLength: 0)
+                Rectangle()
+                    .fill(GnoixDS.cardBorder)
+                    .frame(width: 0.6, height: 26)
+
+                overviewMetricColumn(
+                    value: "\(loader.records.count)",
+                    label: "已安装",
+                    color: .primary
+                )
+
+                Rectangle()
+                    .fill(GnoixDS.cardBorder)
+                    .frame(width: 0.6, height: 26)
+
+                overviewMetricColumn(
+                    value: "\(updater.availableUpdateCount)",
+                    label: "可更新",
+                    color: updater.availableUpdateCount > 0 ? .blue : .secondary
+                )
+            }
+            .padding(.vertical, 8)
+            .background(GnoixDS.elevatedFill, in: RoundedRectangle(cornerRadius: GnoixDS.controlRadius, style: .continuous))
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
-        .background(Color(UIColor.secondarySystemGroupedBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(Color.primary.opacity(0.05), lineWidth: 0.5)
-        )
+        .padding(14)
+        .gnoixCard(radius: GnoixDS.heroRadius, tintWash: .indigo)
+    }
+
+    @ViewBuilder
+    private func overviewMetricColumn(value: String, label: String, color: Color) -> some View {
+        VStack(spacing: 2) {
+            Text(value)
+                .font(.system(size: 18, weight: .bold, design: .rounded))
+                .foregroundColor(color)
+                .monospacedDigit()
+            Text(label)
+                .font(.system(size: 11))
+                .foregroundColor(.secondary)
+        }
+        .frame(maxWidth: .infinity)
     }
 
     // MARK: - 条件横幅
@@ -215,12 +256,7 @@ struct PluginManagementView: View {
             .disabled(isUpdatingAll)
         }
         .padding(13)
-        .background(Color(UIColor.secondarySystemGroupedBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 15, style: .continuous)
-                .stroke(Color.blue.opacity(0.22), lineWidth: 0.8)
-        )
+        .gnoixCard(radius: GnoixDS.cardRadius, accentBorder: Color.blue.opacity(0.32), tintWash: .blue)
     }
 
     private var restartRequiredBanner: some View {
@@ -295,8 +331,7 @@ struct PluginManagementView: View {
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 32)
                 .padding(.horizontal, 16)
-                .background(Color(UIColor.secondarySystemGroupedBackground))
-                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .gnoixCard(radius: GnoixDS.cardRadius)
             } else {
                 LazyVGrid(columns: gridColumns, spacing: 12) {
                     ForEach(loader.records) { record in
@@ -392,18 +427,14 @@ struct PluginManagementView: View {
             }
             .padding(13)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color(UIColor.secondarySystemGroupedBackground))
-            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .stroke(
-                        candidate != nil ? Color.green.opacity(0.32) : Color.primary.opacity(0.05),
-                        lineWidth: candidate != nil ? 1.0 : 0.5
-                    )
+            .gnoixCard(
+                radius: GnoixDS.cardRadius,
+                accentBorder: candidate != nil ? Color.green.opacity(0.45) : nil,
+                tintWash: record.isEnabled ? PluginVisualMeta.style(for: record.id).colors.first : nil
             )
             .opacity(record.isEnabled ? 1.0 : 0.82)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(GnoixPressButtonStyle())
         .contextMenu {
             Button {
                 selectedPluginForSheet = SelectedPluginSheetItem(id: record.id)

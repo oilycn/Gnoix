@@ -59,11 +59,9 @@ struct IPAMarketView: View {
     var body: some View {
         NavigationStack {
             ZStack {
-                Color(.systemGroupedBackground)
-                    .ignoresSafeArea()
-                
                 // 应用列表（源切换栏随列表滚动，顶部无硬分割线，触发系统原生顶部渐进模糊）
                 contentList
+                    .gnoixAmbientBackground(tint: .cyan)
                 
                 // 自定义美化居中安装目标弹窗
                 if showInstallTargetDialog, let app = pendingInstallApp {
@@ -289,9 +287,12 @@ struct IPAMarketView: View {
                             .font(.system(size: 12.5, weight: isAllSelected ? .semibold : .regular))
                     }
                     .padding(.horizontal, 11)
-                    .padding(.vertical, 5)
+                    .padding(.vertical, 6)
                     .background(
-                        Capsule().fill(isAllSelected ? Color.accentColor : Color(.tertiarySystemFill))
+                        Capsule().fill(isAllSelected ? Color.accentColor : GnoixDS.cardSurface)
+                    )
+                    .overlay(
+                        Capsule().strokeBorder(isAllSelected ? Color.clear : GnoixDS.cardBorder, lineWidth: 0.6)
                     )
                     .foregroundColor(isAllSelected ? .white : .primary)
                 }
@@ -341,9 +342,12 @@ struct IPAMarketView: View {
                                 .font(.system(size: 12.5, weight: isSelected ? .semibold : .regular))
                         }
                         .padding(.horizontal, 11)
-                        .padding(.vertical, 5)
+                        .padding(.vertical, 6)
                         .background(
-                            Capsule().fill(isSelected ? Color.accentColor : Color(.tertiarySystemFill))
+                            Capsule().fill(isSelected ? Color.accentColor : GnoixDS.cardSurface)
+                        )
+                        .overlay(
+                            Capsule().strokeBorder(isSelected ? Color.clear : GnoixDS.cardBorder, lineWidth: 0.6)
                         )
                         .foregroundColor(isSelected ? .white : .primary)
                     }
@@ -679,13 +683,7 @@ private struct MarketAppRowCard: View {
             installActionArea
         }
         .padding(12)
-        .background(Color(.secondarySystemGroupedBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(Color.primary.opacity(0.05), lineWidth: 0.5)
-        )
-        .shadow(color: .black.opacity(0.03), radius: 3, x: 0, y: 1.5)
+        .gnoixCard(radius: GnoixDS.rowCardRadius)
     }
     
     @ViewBuilder

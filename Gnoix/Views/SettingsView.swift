@@ -24,12 +24,14 @@ struct SettingsIconBadge: View {
 struct SettingsView: View {
     @EnvironmentObject var themeManager: ThemeManager
     @EnvironmentObject var preferencesManager: UserPreferencesManager
-    
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+
     @ObservedObject private var updateService = AppUpdateService.shared
     @ObservedObject private var languageManager = LanguageManager.shared
     @ObservedObject private var storageManager = StorageManager.shared
     /// 必须观察：否则「Gnoix 插件」行的数量徽标与待重启状态不会随插件启停刷新
     @ObservedObject private var pluginLoader = ModulePluginLoader.shared
+    @ObservedObject private var pluginUpdater = PluginUpdateService.shared
     @ObservedObject private var switcherPluginManager = GnoixSwitcherPluginManager.shared
     
     // MARK: - State
@@ -68,23 +70,44 @@ struct SettingsView: View {
 
     var body: some View {
         NavigationStack {
-            List {
-                // 0. 顶部应用品牌卡片
-                brandHeroSection
+            ScrollView(.vertical, showsIndicators: false) {
+                Group {
+                    if horizontalSizeClass == .regular {
+                        HStack(alignment: .top, spacing: 20) {
+                            VStack(spacing: 18) {
+                                brandHeroSection
+                                pendingRestartSection
+                                quickBentoSection
+                                contentSourcesSection
+                            }
+                            .frame(maxWidth: .infinity, alignment: .top)
 
-                // 0.5 有插件变更且尚未重启时的全局提示（避免离开插件页后提示消失）
-                pendingRestartSection
-                
-                // 1. 功能与数据
-                contentSourcesSection
-                
-                // 2. 外观与网络
-                themeSection
-                
-                // 3. 支持与关于
-                aboutSection
+                            VStack(spacing: 18) {
+                                themeSection
+                                aboutSection
+                                footerCaption
+                            }
+                            .frame(maxWidth: .infinity, alignment: .top)
+                        }
+                        .frame(maxWidth: 1040)
+                    } else {
+                        VStack(spacing: 18) {
+                            brandHeroSection
+                            pendingRestartSection
+                            quickBentoSection
+                            contentSourcesSection
+                            themeSection
+                            aboutSection
+                            footerCaption
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.horizontal, 16)
+                .padding(.top, 10)
+                .padding(.bottom, 28)
             }
-            .listStyle(.insetGrouped)
+            .gnoixAmbientBackground(tint: .blue)
             .gnoixSoftTopScrollEdge()
             .navigationTitle("设置")
             .navigationBarTitleDisplayMode(.inline)
@@ -264,24 +287,26 @@ struct SettingsView: View {
         let pluginPending = pluginLoader.needsRestartToApplyChanges
         let switcherPending = switcherPluginManager.pendingRestartAfterSwap
         if pluginPending || switcherPending {
-            Section {
-                HStack(alignment: .top, spacing: 12) {
-                    Image(systemName: "arrow.clockwise.circle.fill")
-                        .font(.system(size: 22))
-                        .foregroundColor(.orange)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("有变更待重启生效")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundColor(.primary)
-                        Text(restartPendingDetail(pluginPending: pluginPending, switcherPending: switcherPending))
-                            .font(.system(size: 12))
-                            .foregroundColor(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    Spacer(minLength: 0)
+            HStack(alignment: .top, spacing: 12) {
+                GnoixSoftIconBadge(icon: "arrow.clockwise", color: .orange, size: 34, iconSize: 15, cornerRadius: 10, isSoftTint: true)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("有变更待重启生效")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundColor(.primary)
+                    Text(restartPendingDetail(pluginPending: pluginPending, switcherPending: switcherPending))
+                        .font(.system(size: 12))
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                .padding(.vertical, 4)
+                Spacer(minLength: 0)
             }
+            .padding(14)
+            .gnoixCard(
+                radius: GnoixDS.cardRadius,
+                accentBorder: Color.orange.opacity(0.32),
+                tintWash: .orange
+            )
         }
     }
 
@@ -298,192 +323,236 @@ struct SettingsView: View {
 
     // MARK: - 0. 顶部应用品牌卡片 (Brand Hero · 点击检查更新)
     private var brandHeroSection: some View {
-        Section {
-            Button {
-                Task {
-                    await updateService.checkForUpdates(isManual: true)
+        Button {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            Task {
+                await updateService.checkForUpdates(isManual: true)
+            }
+        } label: {
+            HStack(spacing: 14) {
+                if let activeIconImage = GnoixAppIconOption.currentPreviewUIImage ?? UIImage(named: "AppLogo") {
+                    Image(uiImage: activeIconImage)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                        .frame(width: 58, height: 58)
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .stroke(Color.primary.opacity(0.08), lineWidth: 0.6)
+                        )
+                        .shadow(color: Color.black.opacity(0.12), radius: 6, x: 0, y: 2)
+                } else {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .fill(LinearGradient(colors: [.blue, .indigo], startPoint: .topLeading, endPoint: .bottomTrailing))
+                            .frame(width: 58, height: 58)
+                        Image(systemName: "app.fill")
+                            .font(.system(size: 26, weight: .bold))
+                            .foregroundColor(.white)
+                    }
                 }
-            } label: {
-                HStack(spacing: 16) {
-                    if let activeIconImage = GnoixAppIconOption.currentPreviewUIImage ?? UIImage(named: "AppLogo") {
-                        Image(uiImage: activeIconImage)
-                            .resizable()
-                            .aspectRatio(contentMode: .fill)
-                            .frame(width: 56, height: 56)
-                            .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
-                            .shadow(color: Color.black.opacity(0.12), radius: 6, x: 0, y: 2)
-                    } else {
-                        ZStack {
-                            RoundedRectangle(cornerRadius: 13, style: .continuous)
-                                .fill(LinearGradient(colors: [.blue, .purple], startPoint: .topLeading, endPoint: .bottomTrailing))
-                                .frame(width: 56, height: 56)
-                            Image(systemName: "app.fill")
-                                .font(.system(size: 26, weight: .bold))
-                                .foregroundColor(.white)
-                        }
-                    }
 
-                    VStack(alignment: .leading, spacing: 5) {
-                        HStack(spacing: 8) {
-                            Text("Gnoix")
-                                .font(.system(size: 20, weight: .bold, design: .rounded))
-                                .foregroundColor(.primary)
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 7) {
+                        Text("Gnoix")
+                            .font(.system(size: 21, weight: .bold, design: .rounded))
+                            .foregroundColor(.primary)
 
-                            Text("v\(updateService.currentVersion)")
-                                .font(.system(size: 11, weight: .semibold, design: .rounded))
-                                .foregroundColor(.secondary)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2.5)
-                                .background(Color(UIColor.tertiarySystemFill))
-                                .clipShape(Capsule())
-                        }
-
-                        Text("多媒体聚合与沙盒自签容器")
-                            .font(.system(size: 12))
+                        Text("v\(updateService.currentVersion)")
+                            .font(.system(size: 11, weight: .semibold, design: .rounded))
                             .foregroundColor(.secondary)
-                    }
-
-                    Spacer()
-
-                    if updateService.isChecking {
-                        ProgressView()
-                            .scaleEffect(0.8)
-                    } else if updateService.hasNewVersion {
-                        HStack(spacing: 5) {
-                            Circle().fill(Color.red).frame(width: 7, height: 7)
-                            Text("新版 v\(updateService.updateInfo?.version ?? "")")
-                                .font(.system(size: 12, weight: .bold))
-                                .foregroundColor(.red)
-                        }
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(Color.red.opacity(0.10))
-                        .clipShape(Capsule())
-                    } else {
-                        Text(updateService.updateChannel == .beta ? "测版检查" : "检查更新")
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundColor(.blue)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4)
-                            .background(Color.blue.opacity(0.10))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2.5)
+                            .background(GnoixDS.elevatedFill)
                             .clipShape(Capsule())
                     }
+
+                    Text("微内核插件宿主 · 多开与自签容器")
+                        .font(.system(size: 12))
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
                 }
-                .padding(.vertical, 4)
-                .contentShape(Rectangle())
+
+                Spacer(minLength: 6)
+
+                if updateService.isChecking {
+                    ProgressView()
+                        .scaleEffect(0.85)
+                        .padding(.trailing, 4)
+                } else if updateService.hasNewVersion {
+                    HStack(spacing: 5) {
+                        Circle().fill(Color.red).frame(width: 6.5, height: 6.5)
+                        Text("新版 v\(updateService.updateInfo?.version ?? "")")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundColor(.red)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Color.red.opacity(0.12))
+                    .clipShape(Capsule())
+                } else {
+                    HStack(spacing: 4) {
+                        Text(updateService.updateChannel == .beta ? "测版检查" : "检查更新")
+                        Image(systemName: "arrow.triangle.2.circlepath")
+                            .font(.system(size: 10, weight: .bold))
+                    }
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundColor(.accentColor)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5.5)
+                    .background(Color.accentColor.opacity(0.11))
+                    .clipShape(Capsule())
+                }
             }
-            .buttonStyle(.plain)
-            .disabled(updateService.isChecking || updateService.isDownloading)
+            .padding(16)
+            .gnoixCard(radius: GnoixDS.heroRadius, tintWash: .blue)
+            .contentShape(Rectangle())
         }
+        .buttonStyle(GnoixPressButtonStyle())
+        .disabled(updateService.isChecking || updateService.isDownloading)
     }
 
-    // MARK: - 1. Plugins & Configuration Section
-    private var contentSourcesSection: some View {
-        Section {
-            // Gnoix 插件（宿主功能插件）：导入/启用/禁用/卸载任意 .gnoixplugin 扩展
+    // MARK: - 0.8 双列高频 Bento 快捷卡片（Gnoix 插件 / 存储与缓存）
+    private var quickBentoSection: some View {
+        let loadedCount = pluginLoader.enabledLoadedCount
+        let totalCount = pluginLoader.records.count
+        let pluginSummary: String = {
+            if totalCount == 0 { return "尚未安装插件" }
+            return "已启用 \(loadedCount) / \(totalCount)"
+        }()
+        let storageSummary: String = {
+            if storageManager.overview.totalAppUsageBytes > 0 {
+                return "缓存 \(formattedCacheSize) · 共 \(storageManager.overview.formattedAppUsage)"
+            }
+            return "缓存 \(formattedCacheSize)"
+        }()
+
+        return HStack(spacing: 12) {
             NavigationLink {
                 PluginManagementView()
             } label: {
-                HStack(spacing: 12) {
-                    SettingsIconBadge(icon: "puzzlepiece.extension.fill", background: .blue)
-                    VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(alignment: .top) {
+                        GnoixSoftIconBadge(
+                            icon: "puzzlepiece.extension.fill",
+                            colors: [.blue, .indigo],
+                            size: 36,
+                            iconSize: 16,
+                            cornerRadius: 10
+                        )
+                        Spacer(minLength: 4)
+                        if pluginUpdater.availableUpdateCount > 0 {
+                            HStack(spacing: 3.5) {
+                                Circle().fill(Color.green).frame(width: 6, height: 6)
+                                Text("\(pluginUpdater.availableUpdateCount) 更新")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundColor(.green)
+                            }
+                            .padding(.horizontal, 6.5)
+                            .padding(.vertical, 2.5)
+                            .background(Color.green.opacity(0.13), in: Capsule())
+                        } else {
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundColor(Color(UIColor.tertiaryLabel))
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 2.5) {
                         Text("Gnoix 插件")
-                            .font(.system(size: 15, weight: .medium))
+                            .font(.system(size: 15, weight: .semibold))
                             .foregroundColor(.primary)
-                        Text("管理插件启停、更新与各插件专属设置")
-                            .font(.system(size: 12))
+                        Text(pluginSummary)
+                            .font(.system(size: 11.5))
                             .foregroundColor(.secondary)
                             .lineLimit(1)
                     }
-                    Spacer()
-                    let loadedCount = pluginLoader.enabledLoadedCount
-                    if loadedCount > 0 {
-                        countBadge(loadedCount)
-                    } else if pluginLoader.records.isEmpty {
-                        Text("未安装")
-                            .font(.system(size: 12, weight: .medium))
+                }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .gnoixCard(radius: GnoixDS.cardRadius)
+            }
+            .buttonStyle(GnoixPressButtonStyle())
+
+            NavigationLink {
+                StorageManagementView()
+            } label: {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(alignment: .top) {
+                        GnoixSoftIconBadge(
+                            icon: "internaldrive.fill",
+                            colors: [.purple, .pink],
+                            size: 36,
+                            iconSize: 16,
+                            cornerRadius: 10
+                        )
+                        Spacer(minLength: 4)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(Color(UIColor.tertiaryLabel))
+                    }
+
+                    VStack(alignment: .leading, spacing: 2.5) {
+                        Text("存储与缓存")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundColor(.primary)
+                        Text(storageSummary)
+                            .font(.system(size: 11.5))
                             .foregroundColor(.secondary)
-                    } else {
-                        Text("已停用")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundColor(.secondary)
+                            .lineLimit(1)
                     }
                 }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .gnoixCard(radius: GnoixDS.cardRadius)
             }
+            .buttonStyle(GnoixPressButtonStyle())
+        }
+    }
 
-            // 仅兜底展示未归属于已发现插件的独立模块设置；所有插件专属设置已收口至「Gnoix 插件 → 点击对应插件」
-            let installedPluginIDs = Set(pluginLoader.records.map { $0.id.lowercased() })
-            let standaloneEntries = ModuleSettingsRegistry.shared.allEntries.filter {
-                !installedPluginIDs.contains($0.moduleID.lowercased())
-            }
+    // MARK: - 1. Data & Extensions Card
+    private var contentSourcesSection: some View {
+        let installedPluginIDs = Set(pluginLoader.records.map { $0.id.lowercased() })
+        let standaloneEntries = ModuleSettingsRegistry.shared.allEntries.filter {
+            !installedPluginIDs.contains($0.moduleID.lowercased())
+        }
+
+        return GnoixGroupedCard(
+            title: "数据与扩展",
+            footer: "宿主插件专属设置在「Gnoix 插件 → 点击对应插件」中配置；沙盒应用插件请在「容器 → 设置」中管理。"
+        ) {
             ForEach(standaloneEntries) { entry in
                 NavigationLink {
                     entry.destination()
                 } label: {
-                    HStack(spacing: 12) {
-                        SettingsIconBadge(
-                            icon: entry.iconSystemName,
-                            background: entry.tintColor
-                        )
-                        Text(entry.title)
-                            .font(.system(size: 15, weight: .medium))
-                            .foregroundColor(.primary)
-                        Spacer()
+                    settingsRowContent(
+                        icon: entry.iconSystemName,
+                        iconColors: [entry.tintColor],
+                        title: entry.title,
+                        showChevron: true
+                    ) {
                         if let count = entry.badgeCount?(), count > 0 {
                             countBadge(count)
                         }
                     }
                 }
+                .buttonStyle(.plain)
+
+                GnoixRowDivider()
             }
 
             Button {
                 showingRestoreActionSheet = true
             } label: {
-                HStack(spacing: 12) {
-                    SettingsIconBadge(icon: "externaldrive.fill.badge.timemachine", background: .indigo)
-                    Text("备份与恢复")
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundColor(.primary)
-                    Spacer()
-                    Text("导入 / 导出")
-                        .font(.system(size: 12.5))
-                        .foregroundColor(.secondary)
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(Color(UIColor.tertiaryLabel))
-                }
+                settingsRowContent(
+                    icon: "externaldrive.fill.badge.timemachine",
+                    iconColors: [.indigo, .blue],
+                    title: "备份与恢复",
+                    subtitle: "全量配置导出、文件或剪贴板恢复",
+                    showChevron: true
+                )
             }
-
-            NavigationLink {
-                StorageManagementView()
-            } label: {
-                HStack(spacing: 12) {
-                    SettingsIconBadge(icon: "internaldrive.fill", background: .purple)
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("存储与缓存")
-                            .font(.system(size: 15, weight: .medium))
-                            .foregroundColor(.primary)
-                        Text(storageManager.overview.totalAppUsageBytes > 0 ? "已用 \(storageManager.overview.formattedAppUsage) · 含一键清理缓存" : "分析存储空间与清理临时缓存")
-                            .font(.system(size: 12))
-                            .foregroundColor(.secondary)
-                            .lineLimit(1)
-                    }
-
-                    Spacer()
-
-                    Text(formattedCacheSize)
-                        .font(.system(size: 13, weight: .semibold, design: .rounded))
-                        .foregroundColor(.secondary)
-                }
-                .padding(.vertical, 2)
-            }
-        } header: {
-            Text("功能与数据")
-        } footer: {
-            Text("此处管理宿主功能插件、全局备份与存储清理；沙盒应用插件请在「容器 → 设置」中管理。")
-                .font(.system(size: 11.5))
-                .foregroundColor(.secondary)
+            .buttonStyle(.plain)
         }
     }
 
@@ -495,85 +564,52 @@ struct SettingsView: View {
             let detachedName = (detached == .container && AutoSignManager.shared.hasCustomCertificate) ? "自签" : detached.displayName
             return "已显示 \(visibleCount) 项 · 默认：\(defaultName) · 独立：\(detachedName)"
         }
-        let capNote = visibleCount > 5 ? " · 底部栏最多 5 项，其余在「更多模块」" : ""
-        return "已显示 \(visibleCount) 项\(capNote) · 默认启动：\(defaultName)"
+        let capNote = visibleCount > 5 ? " · 其余收进文件夹" : ""
+        return "已显示 \(visibleCount) 项\(capNote) · 默认：\(defaultName)"
     }
 
-    // MARK: - 3. Theme Section
+    // MARK: - 2. Appearance & Network Card
     private var themeSection: some View {
-        Section {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 12) {
-                    SettingsIconBadge(icon: "circle.lefthalf.filled", background: .gray)
-                    Text("外观主题")
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundColor(.primary)
-                    Spacer()
-                }
-                
-                Picker("主题", selection: Binding(
-                    get: { themeManager.getCurrentTheme() },
-                    set: { newTheme in
-                        if themeManager.getCurrentTheme() != newTheme {
-                            themeManager.setTheme(newTheme)
-                            preferencesManager.setTheme(newTheme)
-                        }
-                    }
-                )) {
-                    ForEach([Theme.system, Theme.light, Theme.dark], id: \.self) { theme in
-                        Text(theme.displayName).tag(theme)
-                    }
-                }
-                .pickerStyle(SegmentedPickerStyle())
-            }
-            .padding(.vertical, 4)
-            
-            // 桌面图标切换
+        GnoixGroupedCard(title: "外观与网络") {
+            appearancePickerRow
+
+            GnoixRowDivider()
+
             NavigationLink {
                 GnoixAppIconPickerView()
             } label: {
-                HStack(spacing: 12) {
-                    SettingsIconBadge(icon: "app.dashed", background: .blue)
-                    Text("桌面图标")
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundColor(.primary)
-                    Spacer()
+                settingsRowContent(
+                    icon: "app.dashed",
+                    iconColors: [.blue, .cyan],
+                    title: "桌面图标",
+                    showChevron: true
+                ) {
                     Text(GnoixAppIconOption.currentDisplayName)
-                        .font(.system(size: 14))
+                        .font(.system(size: 13))
                         .foregroundColor(.secondary)
                 }
-                .padding(.vertical, 2)
             }
+            .buttonStyle(.plain)
 
-            // 底部导航栏与启动页设置
+            GnoixRowDivider()
+
             NavigationLink {
                 TabBarCustomizationView()
             } label: {
-                HStack(spacing: 12) {
-                    SettingsIconBadge(icon: "dock.rectangle", background: .indigo)
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(UserPreferencesManager.isDetachedTabSupported ? "底部导航栏、启动页与独立按钮" : "底部导航栏与启动页")
-                            .font(.system(size: 15, weight: .medium))
-                            .foregroundColor(.primary)
-                        Text(tabBarCustomizationSummary)
-                            .font(.system(size: 12))
-                            .foregroundColor(.secondary)
-                            .lineLimit(1)
-                    }
-
-                    Spacer()
-
-                    Text("自定义")
-                        .font(.system(size: 14))
-                        .foregroundColor(.secondary)
-                }
-                .padding(.vertical, 2)
+                settingsRowContent(
+                    icon: "dock.rectangle",
+                    iconColors: [.indigo, .purple],
+                    title: UserPreferencesManager.isDetachedTabSupported ? "底部导航栏、启动页与独立按钮" : "底部导航栏与启动页",
+                    subtitle: tabBarCustomizationSummary,
+                    showChevron: true
+                )
             }
-            
-            // 语言设置
+            .buttonStyle(.plain)
+
+            GnoixRowDivider()
+
             HStack(spacing: 12) {
-                SettingsIconBadge(icon: "globe", background: .blue)
+                GnoixSoftIconBadge(icon: "globe", colors: [.blue, .teal], size: 32, iconSize: 14, cornerRadius: 9)
                 Text("语言设置")
                     .font(.system(size: 15, weight: .medium))
                     .foregroundColor(.primary)
@@ -596,90 +632,183 @@ struct SettingsView: View {
                 } label: {
                     HStack(spacing: 4) {
                         Text(languageManager.currentLanguage.displayName)
-                            .font(.system(size: 14))
+                            .font(.system(size: 13.5))
                             .foregroundColor(.secondary)
                         Image(systemName: "chevron.up.chevron.down")
-                            .font(.system(size: 11, weight: .semibold))
+                            .font(.system(size: 10.5, weight: .semibold))
                             .foregroundColor(Color(UIColor.tertiaryLabel))
                     }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(GnoixDS.elevatedFill, in: Capsule())
                 }
             }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 11.5)
+
+            GnoixRowDivider()
 
             NavigationLink {
                 GitHubAccelerationSettingsView()
             } label: {
-                HStack(spacing: 12) {
-                    SettingsIconBadge(icon: "bolt.horizontal.fill", background: .orange)
-                    Text("GitHub 加速服务")
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundColor(.primary)
-                    Spacer()
+                settingsRowContent(
+                    icon: "bolt.horizontal.fill",
+                    iconColors: [.orange, .red],
+                    title: "GitHub 加速服务",
+                    showChevron: true
+                ) {
                     Text(GitHubAccelerationHelper.currentNode.name)
                         .font(.system(size: 13))
                         .foregroundColor(.secondary)
                 }
             }
-        } header: {
-            Text("外观与网络")
+            .buttonStyle(.plain)
         }
     }
-    
-    // MARK: - 3. Support & About Section
+
+    @ViewBuilder
+    private var appearancePickerRow: some View {
+        let currentTheme = themeManager.getCurrentTheme()
+        HStack(spacing: 12) {
+            GnoixSoftIconBadge(icon: "circle.lefthalf.filled", color: .gray, size: 32, iconSize: 14, cornerRadius: 9)
+
+            Text("外观主题")
+                .font(.system(size: 15, weight: .medium))
+                .foregroundColor(.primary)
+
+            Spacer(minLength: 8)
+
+            HStack(spacing: 3) {
+                ForEach([Theme.system, Theme.light, Theme.dark], id: \.self) { theme in
+                    let isSelected = (currentTheme == theme)
+                    let shortIcon: String = {
+                        switch theme {
+                        case .system: return "circle.lefthalf.filled"
+                        case .light: return "sun.max.fill"
+                        case .dark: return "moon.fill"
+                        @unknown default: return "circle.lefthalf.filled"
+                        }
+                    }()
+                    Button {
+                        if currentTheme != theme {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            withAnimation(GnoixDS.select) {
+                                themeManager.setTheme(theme)
+                                preferencesManager.setTheme(theme)
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 3.5) {
+                            Image(systemName: shortIcon)
+                                .font(.system(size: 10.5, weight: .semibold))
+                            Text(theme.displayName)
+                                .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
+                        }
+                        .foregroundColor(isSelected ? .primary : .secondary)
+                        .padding(.horizontal, 8.5)
+                        .padding(.vertical, 5.5)
+                        .background {
+                            if isSelected {
+                                Capsule()
+                                    .fill(GnoixDS.cardSurface)
+                                    .shadow(color: Color.black.opacity(0.08), radius: 2, x: 0, y: 1)
+                            }
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+                }
+            }
+            .padding(3)
+            .background(GnoixDS.elevatedFill, in: Capsule())
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+    }
+
+    // MARK: - 3. Support & About Card
     @ViewBuilder
     private var aboutSection: some View {
-        Section {
+        GnoixGroupedCard(title: "支持与关于") {
             SettingsSystemLogRow()
+
+            GnoixRowDivider()
 
             Button {
                 showingSponsorSheet = true
             } label: {
-                HStack(spacing: 12) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .fill(LinearGradient(colors: [.pink, .red], startPoint: .topLeading, endPoint: .bottomTrailing))
-                            .frame(width: 28, height: 28)
-                        Image(systemName: "heart.fill")
-                            .font(.system(size: 13.5, weight: .semibold))
-                            .foregroundColor(.white)
-                    }
-                    
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("赞助支持作者")
-                            .font(.system(size: 15, weight: .medium))
-                            .foregroundColor(.primary)
-                        Text("独立开发不易，欢迎请作者喝杯咖啡 ☕️")
-                            .font(.system(size: 11.5))
-                            .foregroundColor(.secondary)
-                    }
-                    
-                    Spacer()
-                    
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(Color(UIColor.tertiaryLabel))
-                }
+                settingsRowContent(
+                    icon: "heart.fill",
+                    iconColors: [.pink, .red],
+                    title: "赞助支持作者",
+                    subtitle: "独立开发不易，欢迎请作者喝杯咖啡 ☕️",
+                    showChevron: true
+                )
             }
+            .buttonStyle(.plain)
+
+            GnoixRowDivider()
 
             NavigationLink {
                 AboutGnoixView()
             } label: {
-                HStack(spacing: 12) {
-                    SettingsIconBadge(icon: "info.circle.fill", background: .blue)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("关于 Gnoix 与更新设置")
-                            .font(.system(size: 15, weight: .medium))
-                            .foregroundColor(.primary)
-                        Text("更新通道、开源仓库、交流频道与免责声明")
-                            .font(.system(size: 11.5))
-                            .foregroundColor(.secondary)
-                            .lineLimit(1)
-                    }
-                    Spacer()
+                settingsRowContent(
+                    icon: "info.circle.fill",
+                    iconColors: [.blue, .indigo],
+                    title: "关于 Gnoix 与更新设置",
+                    subtitle: "更新通道、开源仓库、交流频道与免责声明",
+                    showChevron: true
+                )
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    private var footerCaption: some View {
+        Text("Gnoix · 开源微内核宿主")
+            .font(.system(size: 11.5))
+            .foregroundColor(Color(UIColor.tertiaryLabel))
+            .frame(maxWidth: .infinity)
+            .padding(.top, 2)
+    }
+
+    @ViewBuilder
+    private func settingsRowContent<Trailing: View>(
+        icon: String,
+        iconColors: [Color],
+        title: String,
+        subtitle: String? = nil,
+        showChevron: Bool = false,
+        @ViewBuilder trailing: () -> Trailing = { EmptyView() }
+    ) -> some View {
+        HStack(spacing: 12) {
+            GnoixSoftIconBadge(icon: icon, colors: iconColors, size: 32, iconSize: 14, cornerRadius: 9)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundColor(.primary)
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(.system(size: 11.5))
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
                 }
             }
-        } header: {
-            Text("支持与关于")
+
+            Spacer(minLength: 8)
+
+            trailing()
+
+            if showChevron {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundColor(Color(UIColor.tertiaryLabel))
+            }
         }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11.5)
+        .contentShape(Rectangle())
     }
     
     // MARK: - Helper Methods
@@ -1678,7 +1807,7 @@ private struct SettingsSystemLogRow: View {
             SystemLogView()
         } label: {
             HStack(spacing: 12) {
-                SettingsIconBadge(icon: "terminal.fill", background: .gray)
+                GnoixSoftIconBadge(icon: "terminal.fill", color: .gray, size: 32, iconSize: 14, cornerRadius: 9)
                 Text("系统运行日志")
                     .font(.system(size: 15, weight: .medium))
                     .foregroundColor(.primary)
@@ -1695,8 +1824,15 @@ private struct SettingsSystemLogRow: View {
                         .font(.system(size: 13, weight: .medium, design: .rounded))
                         .foregroundColor(.secondary)
                 }
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundColor(Color(UIColor.tertiaryLabel))
             }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 11.5)
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
     }
 }
 

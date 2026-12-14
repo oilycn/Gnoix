@@ -293,7 +293,7 @@ struct AutoSignView: View {
             .padding(.bottom, 8)
             .animation(.spring(response: 0.38, dampingFraction: 0.8), value: manager.isProcessing || containerManager.isProcessing || marketDownloadManager.isAnyTaskRunning)
         }
-        .background(Color(UIColor.systemGroupedBackground).ignoresSafeArea())
+        .gnoixAmbientBackground(tint: .blue)
         .navigationTitle(manager.hasCustomCertificate ? LocalizedStringKey("自签") : LocalizedStringKey("容器"))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -1248,8 +1248,12 @@ struct AutoSignView: View {
                 .padding(.horizontal, 10)
                 .frame(height: 36)
                 .background(
-                    Color(UIColor.tertiarySystemFill),
-                    in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    GnoixDS.cardSurface,
+                    in: RoundedRectangle(cornerRadius: GnoixDS.controlRadius, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: GnoixDS.controlRadius, style: .continuous)
+                        .strokeBorder(GnoixDS.cardBorder, lineWidth: 0.6)
                 )
 
                 if isSearchFocused {
@@ -1298,10 +1302,14 @@ struct AutoSignView: View {
                         .frame(height: 36)
                         .background(
                             statusColor.opacity(isRenewingAll ? 0.08 : 0.12),
-                            in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            in: RoundedRectangle(cornerRadius: GnoixDS.controlRadius, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: GnoixDS.controlRadius, style: .continuous)
+                                .strokeBorder(statusColor.opacity(0.22), lineWidth: 0.6)
                         )
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(GnoixPressButtonStyle())
                     .disabled(isRenewingAll)
                     .accessibilityLabel(days > 0 ? "证书剩余 \(days) 天，轻点一键续签" : "证书已过期，轻点一键续签")
                     .transition(.opacity)
@@ -1496,10 +1504,10 @@ struct AutoSignView: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 7)
             .frame(minHeight: 34)
-            .background(Capsule().fill(.ultraThinMaterial))
+            .background(Capsule().fill(GnoixDS.cardSurface))
             .overlay(
                 Capsule()
-                    .stroke(Color.primary.opacity(0.06), lineWidth: 0.5)
+                    .strokeBorder(GnoixDS.cardBorder, lineWidth: 0.6)
             )
             .contentShape(Capsule())
         }
@@ -1515,8 +1523,8 @@ struct AutoSignView: View {
             if selectedCat != "ID签名" {
                 sortOrderMenu
                 Rectangle()
-                    .fill(Color.primary.opacity(0.1))
-                    .frame(width: 0.5, height: 16)
+                    .fill(GnoixDS.cardBorder)
+                    .frame(width: 0.6, height: 16)
             }
 
             ScrollView(.horizontal, showsIndicators: false) {
@@ -1524,7 +1532,7 @@ struct AutoSignView: View {
                     let isAllSelected = (selectedCat == nil || selectedCat == "全部")
                     Button {
                         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                        withAnimation(GnoixDS.select) {
                             categoryManager.selectedFilterCategory = nil
                         }
                     } label: {
@@ -1536,11 +1544,11 @@ struct AutoSignView: View {
                             .frame(minHeight: 34)
                             .background(
                                 Capsule()
-                                    .fill(isAllSelected ? AnyShapeStyle(Color.primary) : AnyShapeStyle(.ultraThinMaterial))
+                                    .fill(isAllSelected ? Color.primary : GnoixDS.cardSurface)
                             )
                             .overlay(
                                 Capsule()
-                                    .stroke(Color.primary.opacity(isAllSelected ? 0 : 0.06), lineWidth: 0.5)
+                                    .strokeBorder(isAllSelected ? Color.clear : GnoixDS.cardBorder, lineWidth: 0.6)
                             )
                             .contentShape(Capsule())
                     }
@@ -1552,7 +1560,7 @@ struct AutoSignView: View {
                         let isSideloadedSelected = selectedCat == "ID签名"
                         Button {
                             UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                            withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                            withAnimation(GnoixDS.select) {
                                 categoryManager.selectedFilterCategory = isSideloadedSelected ? nil : "ID签名"
                             }
                         } label: {
@@ -1569,11 +1577,11 @@ struct AutoSignView: View {
                             .frame(minHeight: 34)
                             .background(
                                 Capsule()
-                                    .fill(isSideloadedSelected ? AnyShapeStyle(Color.blue) : AnyShapeStyle(Color.blue.opacity(0.12)))
+                                    .fill(isSideloadedSelected ? Color.blue : Color.blue.opacity(0.11))
                             )
                             .overlay(
                                 Capsule()
-                                    .stroke(Color.blue.opacity(isSideloadedSelected ? 0 : 0.2), lineWidth: 0.5)
+                                    .strokeBorder(Color.blue.opacity(isSideloadedSelected ? 0 : 0.22), lineWidth: 0.6)
                             )
                             .contentShape(Capsule())
                         }
@@ -1585,7 +1593,7 @@ struct AutoSignView: View {
                         let isSelected = selectedCat == cat
                         Button {
                             UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                            withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                            withAnimation(GnoixDS.select) {
                                 categoryManager.selectedFilterCategory = isSelected ? nil : cat
                             }
                         } label: {
@@ -1597,11 +1605,11 @@ struct AutoSignView: View {
                                 .frame(minHeight: 34)
                                 .background(
                                     Capsule()
-                                        .fill(isSelected ? AnyShapeStyle(Color.primary) : AnyShapeStyle(.ultraThinMaterial))
+                                        .fill(isSelected ? Color.primary : GnoixDS.cardSurface)
                                 )
                                 .overlay(
                                     Capsule()
-                                        .stroke(Color.primary.opacity(isSelected ? 0 : 0.06), lineWidth: 0.5)
+                                        .strokeBorder(isSelected ? Color.clear : GnoixDS.cardBorder, lineWidth: 0.6)
                                 )
                                 .contentShape(Capsule())
                         }
@@ -1636,10 +1644,10 @@ struct AutoSignView: View {
                         .padding(.horizontal, 10)
                         .padding(.vertical, 7)
                         .frame(minHeight: 34)
-                        .background(Capsule().fill(.ultraThinMaterial))
+                        .background(Capsule().fill(GnoixDS.cardSurface))
                         .overlay(
                             Capsule()
-                                .stroke(Color.primary.opacity(0.06), lineWidth: 0.5)
+                                .strokeBorder(GnoixDS.cardBorder, lineWidth: 0.6)
                         )
                         .contentShape(Capsule())
                     }
@@ -2146,28 +2154,31 @@ struct AutoSignView: View {
                     ProgressView()
                         .progressViewStyle(CircularProgressViewStyle(tint: .white))
                         .scaleEffect(0.8)
-                        .frame(width: 62, height: 28)
+                        .frame(width: 62, height: 30)
                         .background(buttonColor)
                         .clipShape(Capsule())
+                        .frame(minWidth: 62, minHeight: 40)
+                        .contentShape(Rectangle())
                 } else {
                     Text(buttonTitle)
                         .font(.system(size: 12.5, weight: .bold, design: .rounded))
                         .foregroundColor(.white)
                         .lineLimit(1)
-                        .frame(width: 62, height: 28)
+                        .frame(width: 62, height: 30)
                         .background(buttonColor)
                         .clipShape(Capsule())
+                        .frame(minWidth: 62, minHeight: 40)
+                        .contentShape(Rectangle())
                 }
             }
             .buttonStyle(BorderlessButtonStyle())
         }
         .padding(13)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-        .background(Color(UIColor.secondarySystemGroupedBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(isRunning ? Color.green.opacity(0.35) : Color.primary.opacity(0.05), lineWidth: isRunning ? 1.2 : 0.5)
+        .gnoixCard(
+            radius: GnoixDS.rowCardRadius,
+            accentBorder: isRunning ? Color.green.opacity(0.45) : nil,
+            tintWash: isRunning ? .green : nil
         )
         .contentShape(Rectangle())
         .onTapGesture {
@@ -2651,22 +2662,10 @@ struct AppRowCard: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 11)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-        .background(
-            ZStack {
-                Color(UIColor.secondarySystemGroupedBackground)
-                LinearGradient(
-                    colors: app.isInactive
-                        ? [Color.indigo.opacity(0.06), Color.gray.opacity(0.02)]
-                        : [Color.blue.opacity(0.09), Color.blue.opacity(0.02)],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-            }
-        )
-        .cornerRadius(14)
-        .overlay(
-            RoundedRectangle(cornerRadius: 14)
-                .stroke(app.isInactive ? Color.indigo.opacity(0.22) : Color.blue.opacity(0.20), lineWidth: 1)
+        .gnoixCard(
+            radius: GnoixDS.rowCardRadius,
+            accentBorder: app.isInactive ? Color.indigo.opacity(0.22) : Color.blue.opacity(0.22),
+            tintWash: app.isInactive ? .indigo : .blue
         )
     }
     
