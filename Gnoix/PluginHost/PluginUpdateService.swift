@@ -202,9 +202,14 @@ public final class PluginUpdateService: ObservableObject {
         let destFile = tempDir.appendingPathComponent(filename)
 
         do {
-            try await downloadFile(from: candidate.downloadURL, to: destFile) { [weak self] progress in
-                Task { @MainActor in
-                    self?.installStates[pluginID] = .downloading(progress: progress)
+            try await downloadFile(
+                from: candidate.downloadURL,
+                to: destFile,
+                expectedBytes: candidate.fileSize
+            ) { [weak self] progress in
+                Task { @MainActor [weak self] in
+                    guard let self, case .downloading = self.installStates[pluginID] else { return }
+                    self.installStates[pluginID] = .downloading(progress: progress)
                 }
             }
 
@@ -382,32 +387,78 @@ public final class PluginUpdateService: ObservableObject {
     private func downloadFile(
         from url: URL,
         to destination: URL,
+        expectedBytes: Int64?,
         onProgress: @escaping @Sendable (Double) -> Void
     ) async throws {
-        let delegate = PluginDownloadDelegate(onProgress: onProgress)
+        let delegate = PluginDownloadDelegate(
+            destination: destination,
+            fallbackExpectedBytes: expectedBytes,
+            onProgress: onProgress
+        )
         let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
 
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 120)
         request.setValue("GnoixPluginUpdater/1.0", forHTTPHeaderField: "User-Agent")
 
-        let (tempURL, response) = try await session.download(for: request)
-        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            throw PluginUpdateError.downloadFailed("HTTP \(http.statusCode)")
+        let task = session.downloadTask(with: request)
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                delegate.attach(continuation: continuation)
+                if Task.isCancelled {
+                    task.cancel()
+                } else {
+                    task.resume()
+                }
+            }
+        } onCancel: {
+            task.cancel()
         }
-        if FileManager.default.fileExists(atPath: destination.path) {
-            try FileManager.default.removeItem(at: destination)
-        }
-        try FileManager.default.moveItem(at: tempURL, to: destination)
-        onProgress(1.0)
     }
 }
 
-private final class PluginDownloadDelegate: NSObject, URLSessionDownloadDelegate {
+private final class PluginDownloadDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+    private let destination: URL
+    private let fallbackExpectedBytes: Int64?
     private let onProgress: @Sendable (Double) -> Void
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Void, Error>?
+    private var didResume = false
+    private var lastReportedProgress: Double = 0
+    private var lastReportTimestamp: TimeInterval = 0
 
-    init(onProgress: @escaping @Sendable (Double) -> Void) {
+    init(
+        destination: URL,
+        fallbackExpectedBytes: Int64?,
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) {
+        self.destination = destination
+        self.fallbackExpectedBytes = fallbackExpectedBytes
         self.onProgress = onProgress
+    }
+
+    func attach(continuation: CheckedContinuation<Void, Error>) {
+        lock.lock()
+        self.continuation = continuation
+        lock.unlock()
+    }
+
+    private func finishOnce(with result: Result<Void, Error>) {
+        lock.lock()
+        guard !didResume, let cont = continuation else {
+            lock.unlock()
+            return
+        }
+        didResume = true
+        continuation = nil
+        lock.unlock()
+
+        switch result {
+        case .success:
+            cont.resume()
+        case .failure(let error):
+            cont.resume(throwing: error)
+        }
     }
 
     func urlSession(
@@ -417,10 +468,57 @@ private final class PluginDownloadDelegate: NSObject, URLSessionDownloadDelegate
         totalBytesWritten: Int64,
         totalBytesExpectedToWrite: Int64
     ) {
-        guard totalBytesExpectedToWrite > 0 else { return }
-        let ratio = min(1.0, max(0.0, Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)))
+        let expected = totalBytesExpectedToWrite > 0
+            ? totalBytesExpectedToWrite
+            : (fallbackExpectedBytes ?? 0)
+        guard expected > 0 else { return }
+
+        let ratio = min(0.99, max(0.0, Double(totalBytesWritten) / Double(expected)))
+        let now = Date.timeIntervalSinceReferenceDate
+
+        lock.lock()
+        let delta = ratio - lastReportedProgress
+        let elapsed = now - lastReportTimestamp
+        guard delta >= 0.01 || elapsed >= 0.05 else {
+            lock.unlock()
+            return
+        }
+        lastReportedProgress = ratio
+        lastReportTimestamp = now
+        lock.unlock()
+
         onProgress(ratio)
     }
 
-    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {}
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didFinishDownloadingTo location: URL
+    ) {
+        if let http = downloadTask.response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            finishOnce(with: .failure(PluginUpdateError.downloadFailed("HTTP \(http.statusCode)")))
+            return
+        }
+
+        do {
+            let fm = FileManager.default
+            if fm.fileExists(atPath: destination.path) {
+                try fm.removeItem(at: destination)
+            }
+            try fm.moveItem(at: location, to: destination)
+            onProgress(1.0)
+            finishOnce(with: .success(()))
+        } catch {
+            finishOnce(with: .failure(error))
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let error {
+            finishOnce(with: .failure(error))
+        } else {
+            // 若未触发 didFinishDownloadingTo 就结束，兜底返回下载失败避免永久挂起
+            finishOnce(with: .failure(PluginUpdateError.downloadFailed("下载意外中断")))
+        }
+    }
 }
