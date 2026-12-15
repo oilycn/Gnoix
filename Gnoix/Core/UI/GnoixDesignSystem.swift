@@ -299,3 +299,107 @@ public struct GnoixGroupedCard<Content: View>: View {
         }
     }
 }
+
+// MARK: - 紧凑胶囊切换器 & 行内下拉胶囊
+
+public struct GnoixCompactPillToggle<Option: Hashable>: View {
+    public let options: [(title: String, value: Option)]
+    @Binding public var selection: Option
+    public var accent: Color
+
+    @Namespace private var pillNS
+    @Environment(\.colorScheme) private var scheme
+
+    public init(
+        options: [(title: String, value: Option)],
+        selection: Binding<Option>,
+        accent: Color = .blue
+    ) {
+        self.options = options
+        self._selection = selection
+        self.accent = accent
+    }
+
+    public var body: some View {
+        HStack(spacing: 2) {
+            ForEach(Array(options.enumerated()), id: \.offset) { _, option in
+                let isSelected = selection == option.value
+                Button {
+                    guard selection != option.value else { return }
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    withAnimation(GnoixDS.select) {
+                        selection = option.value
+                    }
+                } label: {
+                    Text(option.title)
+                        .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
+                        .foregroundColor(isSelected ? accent : .secondary)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 5.5)
+                        .background {
+                            if isSelected {
+                                Capsule(style: .continuous)
+                                    .fill(scheme == .dark ? Color.white.opacity(0.14) : GnoixDS.cardSurface)
+                                    .overlay(
+                                        Capsule(style: .continuous)
+                                            .strokeBorder(
+                                                scheme == .dark ? accent.opacity(0.32) : GnoixDS.cardBorder,
+                                                lineWidth: 0.6
+                                            )
+                                    )
+                                    .shadow(
+                                        color: scheme == .dark ? .clear : Color.black.opacity(0.08),
+                                        radius: 4,
+                                        x: 0,
+                                        y: 1.5
+                                    )
+                                    .matchedGeometryEffect(id: "compactPill", in: pillNS)
+                            }
+                        }
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(3)
+        .background(
+            Capsule(style: .continuous)
+                .fill(GnoixDS.elevatedFill)
+                .overlay(
+                    Capsule(style: .continuous)
+                        .strokeBorder(GnoixDS.cardBorder, lineWidth: 0.5)
+                )
+        )
+    }
+}
+
+public struct GnoixMenuValueChip: View {
+    public let text: String
+    public var tint: Color
+
+    public init(text: String, tint: Color = .secondary) {
+        self.text = text
+        self.tint = tint
+    }
+
+    public var body: some View {
+        HStack(spacing: 5) {
+            Text(text)
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundColor(tint == .secondary ? .primary : tint)
+                .lineLimit(1)
+            Image(systemName: "chevron.up.chevron.down")
+                .font(.system(size: 9.5, weight: .semibold))
+                .foregroundColor(.secondary)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5.5)
+        .background(
+            Capsule(style: .continuous)
+                .fill(GnoixDS.elevatedFill)
+                .overlay(
+                    Capsule(style: .continuous)
+                        .strokeBorder(GnoixDS.cardBorder, lineWidth: 0.5)
+                )
+        )
+    }
+}

@@ -84,6 +84,13 @@ enum ContainerSettingsTab: String, CaseIterable, Identifiable {
         case .signing: return "签名与证书"
         }
     }
+
+    var icon: String {
+        switch self {
+        case .sandbox: return "square.stack.3d.up.fill"
+        case .signing: return "checkmark.seal.fill"
+        }
+    }
 }
 
 enum ContainerSettingsSubSheet: Identifiable {
@@ -126,6 +133,8 @@ struct ContainerSettingsHubView: View {
 
     @State private var selectedTab: ContainerSettingsTab
     @State private var presentedSubSheet: ContainerSettingsSubSheet?
+    @Namespace private var tabNamespace
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dismiss) private var dismiss
 
     init(
@@ -140,44 +149,55 @@ struct ContainerSettingsHubView: View {
         self.onTestAnisette = onTestAnisette
     }
 
+    private var ambientTint: Color {
+        switch selectedTab {
+        case .sandbox:
+            return .indigo
+        case .signing:
+            return manager.hasCustomCertificate ? .orange : .blue
+        }
+    }
+
+    private var signingNeedsAttention: Bool {
+        manager.pairingFile == nil || (!manager.hasCustomCertificate && !manager.isLoggedInApple)
+    }
+
     var body: some View {
         NavigationStack {
-            Group {
-                switch selectedTab {
-                case .sandbox:
-                    GnoixMultitaskSettingsView(showsDoneButton: false)
-                case .signing:
-                    AutoSignSettingsSheetView(
-                        activeSheet: $activeSheet,
-                        activeModal: $activeModal,
-                        showsNavigationChrome: false,
-                        onOpenSubSheet: { sub in
-                            presentedSubSheet = sub
-                        },
-                        onCloseAndSyncContainer: {
-                            dismiss()
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                                manager.syncCertificateToLiveContainer()
-                            }
-                        }
-                    )
-                }
-            }
-            .safeAreaInset(edge: .top, spacing: 0) {
-                VStack(spacing: 0) {
-                    Picker("设置页签", selection: $selectedTab) {
-                        ForEach(ContainerSettingsTab.allCases) { tab in
-                            Text(tab.title).tag(tab)
-                        }
-                    }
-                    .pickerStyle(.segmented)
+            VStack(spacing: 0) {
+                floatingTabBar
+                    .frame(maxWidth: 720)
                     .padding(.horizontal, 16)
-                    .padding(.top, 6)
+                    .padding(.top, 8)
                     .padding(.bottom, 10)
-                    Divider()
+
+                Group {
+                    switch selectedTab {
+                    case .sandbox:
+                        GnoixMultitaskSettingsView(showsDoneButton: false)
+                            .transition(.opacity)
+                    case .signing:
+                        AutoSignSettingsSheetView(
+                            activeSheet: $activeSheet,
+                            activeModal: $activeModal,
+                            showsNavigationChrome: false,
+                            onOpenSubSheet: { sub in
+                                presentedSubSheet = sub
+                            },
+                            onCloseAndSyncContainer: {
+                                dismiss()
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                                    manager.syncCertificateToLiveContainer()
+                                }
+                            }
+                        )
+                        .transition(.opacity)
+                    }
                 }
-                .background(Color(UIColor.systemGroupedBackground))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+            .gnoixAmbientBackground(tint: ambientTint)
+            .animation(.easeInOut(duration: 0.35), value: selectedTab)
             .navigationTitle("容器设置")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -238,6 +258,69 @@ struct ContainerSettingsHubView: View {
             }
         }
     }
+
+    private var floatingTabBar: some View {
+        HStack(spacing: 4) {
+            ForEach(ContainerSettingsTab.allCases) { tab in
+                let isSelected = selectedTab == tab
+                let tabAccent: Color = tab == .sandbox ? .indigo : (manager.hasCustomCertificate ? .orange : .blue)
+                Button {
+                    guard selectedTab != tab else { return }
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    withAnimation(GnoixDS.select) {
+                        selectedTab = tab
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: tab.icon)
+                            .font(.system(size: 13, weight: .semibold))
+                        Text(tab.title)
+                            .font(.system(size: 13.5, weight: isSelected ? .semibold : .medium))
+                            .lineLimit(1)
+                        if tab == .signing && signingNeedsAttention {
+                            Circle()
+                                .fill(Color.orange)
+                                .frame(width: 6, height: 6)
+                        }
+                    }
+                    .foregroundColor(isSelected ? (colorScheme == .dark ? .white : tabAccent) : .secondary)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 36)
+                    .background {
+                        if isSelected {
+                            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                .fill(colorScheme == .dark ? Color.white.opacity(0.13) : GnoixDS.cardSurface)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                        .strokeBorder(
+                                            colorScheme == .dark ? tabAccent.opacity(0.38) : GnoixDS.cardBorder,
+                                            lineWidth: 0.7
+                                        )
+                                )
+                                .shadow(
+                                    color: colorScheme == .dark ? .clear : Color.black.opacity(0.08),
+                                    radius: 8,
+                                    x: 0,
+                                    y: 2
+                                )
+                                .matchedGeometryEffect(id: "containerSettingsActiveTab", in: tabNamespace)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(4)
+        .background(
+            RoundedRectangle(cornerRadius: 15, style: .continuous)
+                .fill(GnoixDS.elevatedFill)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 15, style: .continuous)
+                        .strokeBorder(GnoixDS.cardBorder, lineWidth: 0.6)
+                )
+        )
+    }
 }
 
 // MARK: - 共享图标行辅助
@@ -249,18 +332,17 @@ fileprivate func autoSignListRowLabel(
     subtitle: String? = nil
 ) -> some View {
     HStack(spacing: 12) {
-        ZStack {
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .fill(iconColor)
-            Image(systemName: icon)
-                .font(.system(size: 13.5, weight: .semibold))
-                .foregroundColor(.white)
-        }
-        .frame(width: 28, height: 28)
+        GnoixSoftIconBadge(
+            icon: icon,
+            color: iconColor,
+            size: 30,
+            iconSize: 13.5,
+            cornerRadius: 8.5
+        )
 
         VStack(alignment: .leading, spacing: 2) {
             Text(title)
-                .font(.system(size: 15))
+                .font(.system(size: 15, weight: .medium))
                 .foregroundColor(.primary)
             if let subtitle, !subtitle.isEmpty {
                 Text(subtitle)
@@ -270,7 +352,6 @@ fileprivate func autoSignListRowLabel(
             }
         }
     }
-    .padding(.vertical, 1)
 }
 
 fileprivate func autoSignCapsuleBadge(_ text: String, color: Color) -> some View {
@@ -347,6 +428,7 @@ struct AutoSignSettingsSheetView: View {
             if showsNavigationChrome {
                 NavigationStack {
                     settingsListContent
+                        .gnoixAmbientBackground(tint: manager.hasCustomCertificate ? .orange : .blue)
                         .navigationTitle("签名与证书")
                         .navigationBarTitleDisplayMode(.inline)
                         .toolbar {
@@ -399,30 +481,34 @@ struct AutoSignSettingsSheetView: View {
         }
     }
 
-    private var settingsListContent: some View {
-        List {
-            // 1. 顶部账号与证书状态卡
-            Section {
-                heroDashboardCard
-            }
+    private func renewThresholdOptionTitle(_ days: Int) -> String {
+        switch days {
+        case 0: return "每次都续"
+        default: return "剩余 ≤ \(days) 天"
+        }
+    }
 
-            // 1.5 未完成初始配置时才展示新手向导横幅，已配置用户免打扰
-            if needsInitialOnboardingBanner {
-                Section {
+    private var settingsListContent: some View {
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(spacing: 16) {
+                // 1. 顶部账号与证书状态卡
+                heroDashboardCard
+
+                // 1.5 未完成初始配置时才展示新手向导横幅，已配置用户免打扰
+                if needsInitialOnboardingBanner {
                     Button {
                         openSubSheet(.setupWizard)
                     } label: {
                         HStack(spacing: 12) {
-                            ZStack {
-                                LinearGradient(colors: [Color.blue, Color.purple], startPoint: .topLeading, endPoint: .bottomTrailing)
-                                    .frame(width: 34, height: 34)
-                                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                                Image(systemName: "wand.and.stars")
-                                    .font(.system(size: 16, weight: .bold))
-                                    .foregroundColor(.white)
-                            }
+                            GnoixSoftIconBadge(
+                                icon: "wand.and.stars",
+                                colors: [.blue, .purple],
+                                size: 36,
+                                iconSize: 15.5,
+                                cornerRadius: 10
+                            )
 
-                            VStack(alignment: .leading, spacing: 2) {
+                            VStack(alignment: .leading, spacing: 2.5) {
                                 HStack(spacing: 6) {
                                     Text("新手配置向导")
                                         .font(.system(size: 14.5, weight: .semibold))
@@ -440,190 +526,262 @@ struct AutoSignSettingsSheetView: View {
                                 .font(.system(size: 12, weight: .semibold))
                                 .foregroundColor(Color(UIColor.tertiaryLabel))
                         }
-                        .padding(.vertical, 2)
-                    }
-                }
-            }
-
-            // 2. 核心配置（4 行高频操作）
-            Section {
-                if manager.hasCustomCertificate {
-                    Button {
-                        openSubSheet(.importCustomCert)
-                    } label: {
-                        HStack {
-                            autoSignListRowLabel(
-                                icon: "key.fill",
-                                iconColor: .orange,
-                                title: "管理独立 P12 证书",
-                                subtitle: "查看或更换当前一年有效证书"
-                            )
-                            Spacer()
-                            autoSignCapsuleBadge("已导入", color: .orange)
-                        }
-                    }
-
-                    Button(role: .destructive) {
-                        showingRemoveP12Confirm = true
-                    } label: {
-                        autoSignListRowLabel(
-                            icon: "trash.fill",
-                            iconColor: .red,
-                            title: "移除当前 P12 证书",
-                            subtitle: "恢复为 Apple ID 免费自签模式"
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 13)
+                        .gnoixCard(
+                            radius: GnoixDS.cardRadius,
+                            accentBorder: Color.purple.opacity(0.28),
+                            tintWash: .purple
                         )
                     }
-                } else if !manager.isLoggedInApple {
+                    .buttonStyle(GnoixPressButtonStyle())
+                }
+
+                // 2. 核心配置
+                GnoixGroupedCard(title: "核心配置") {
+                    if manager.hasCustomCertificate {
+                        Button {
+                            openSubSheet(.importCustomCert)
+                        } label: {
+                            HStack {
+                                autoSignListRowLabel(
+                                    icon: "key.fill",
+                                    iconColor: .orange,
+                                    title: "管理独立 P12 证书",
+                                    subtitle: "查看或更换当前一年有效证书"
+                                )
+                                Spacer()
+                                autoSignCapsuleBadge("已导入", color: .orange)
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 12)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(GnoixPressButtonStyle())
+
+                        GnoixRowDivider(leadingInset: 56)
+
+                        Button(role: .destructive) {
+                            showingRemoveP12Confirm = true
+                        } label: {
+                            HStack {
+                                autoSignListRowLabel(
+                                    icon: "trash.fill",
+                                    iconColor: .red,
+                                    title: "移除当前 P12 证书",
+                                    subtitle: "恢复为 Apple ID 免费自签模式"
+                                )
+                                Spacer()
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 12)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(GnoixPressButtonStyle())
+                    } else if !manager.isLoggedInApple {
+                        Button {
+                            openSubSheet(.appleLogin)
+                        } label: {
+                            HStack {
+                                autoSignListRowLabel(
+                                    icon: "person.badge.key.fill",
+                                    iconColor: .blue,
+                                    title: "登录 Apple ID",
+                                    subtitle: "7 天免费自签 · 支持免 JIT 多开"
+                                )
+                                Spacer()
+                                autoSignCapsuleBadge("推荐", color: .blue)
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 12)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(GnoixPressButtonStyle())
+                    } else {
+                        Button {
+                            openSubSheet(.importCustomCert)
+                        } label: {
+                            HStack {
+                                autoSignListRowLabel(
+                                    icon: "doc.badge.plus",
+                                    iconColor: .teal,
+                                    title: "导入独立 P12 证书",
+                                    subtitle: "切换第三方个人/企业一年有效证书"
+                                )
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundColor(Color(UIColor.tertiaryLabel))
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 12)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(GnoixPressButtonStyle())
+                    }
+
+                    GnoixRowDivider(leadingInset: 56)
+
                     Button {
-                        openSubSheet(.appleLogin)
+                        openSubSheet(.editUDID)
                     } label: {
                         HStack {
                             autoSignListRowLabel(
-                                icon: "person.badge.key.fill",
-                                iconColor: .blue,
-                                title: "登录 Apple ID",
-                                subtitle: "7 天免费自签 · 支持免 JIT 多开"
+                                icon: "link.circle.fill",
+                                iconColor: .teal,
+                                title: "设备配对凭证",
+                                subtitle: "端内直装、同步与内置 JIT 必需"
                             )
                             Spacer()
-                            autoSignCapsuleBadge("推荐", color: .blue)
+                            autoSignCapsuleBadge(
+                                manager.pairingFile != nil ? "已配对" : "待导入",
+                                color: manager.pairingFile != nil ? .teal : .orange
+                            )
                         }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 12)
+                        .contentShape(Rectangle())
                     }
-                } else {
+                    .buttonStyle(GnoixPressButtonStyle())
+
+                    GnoixRowDivider(leadingInset: 56)
+
                     Button {
-                        openSubSheet(.importCustomCert)
+                        openSubSheet(.editAnisette)
                     } label: {
                         HStack {
                             autoSignListRowLabel(
-                                icon: "doc.badge.plus",
-                                iconColor: .teal,
-                                title: "导入独立 P12 证书",
-                                subtitle: "切换第三方个人/企业一年有效证书"
+                                icon: "cpu.fill",
+                                iconColor: manager.config.anisetteMode == .onDevice ? .green : .blue,
+                                title: "Anisette 引擎",
+                                subtitle: manager.config.anisetteSummarySubtitle
+                            )
+                            Spacer()
+                            autoSignCapsuleBadge(
+                                manager.config.anisetteMode.shortBadge,
+                                color: manager.config.anisetteMode == .onDevice ? .green : .blue
+                            )
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 12)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(GnoixPressButtonStyle())
+
+                    GnoixRowDivider(leadingInset: 56)
+
+                    HStack {
+                        autoSignListRowLabel(
+                            icon: "calendar.badge.clock",
+                            iconColor: .blue,
+                            title: "自动续签阈值",
+                            subtitle: manager.config.renewThresholdDays == 0 ? "每次触发都无感刷新" : "剩余有效期 ≤ \(manager.config.renewThresholdDays) 天时续签"
+                        )
+                        Spacer()
+                        Menu {
+                            ForEach([0, 5, 3, 1], id: \.self) { days in
+                                Button {
+                                    manager.config.renewThresholdDays = days
+                                    manager.saveConfig()
+                                } label: {
+                                    if manager.config.renewThresholdDays == days {
+                                        Label(renewThresholdOptionTitle(days), systemImage: "checkmark")
+                                    } else {
+                                        Text(renewThresholdOptionTitle(days))
+                                    }
+                                }
+                            }
+                        } label: {
+                            GnoixMenuValueChip(
+                                text: renewThresholdOptionTitle(manager.config.renewThresholdDays),
+                                tint: .blue
+                            )
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
+
+                    GnoixRowDivider(leadingInset: 56)
+
+                    Button {
+                        openSubSheet(.shortcutsHelp)
+                    } label: {
+                        HStack {
+                            autoSignListRowLabel(
+                                icon: "sparkles.rectangle.stack.fill",
+                                iconColor: .pink,
+                                title: "快捷指令自动续签指引",
+                                subtitle: "配置系统自动化，后台定时无感防掉签"
                             )
                             Spacer()
                             Image(systemName: "chevron.right")
                                 .font(.system(size: 12, weight: .semibold))
                                 .foregroundColor(Color(UIColor.tertiaryLabel))
                         }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 12)
+                        .contentShape(Rectangle())
                     }
-                }
+                    .buttonStyle(GnoixPressButtonStyle())
 
-                Button {
-                    openSubSheet(.editUDID)
-                } label: {
-                    HStack {
-                        autoSignListRowLabel(
-                            icon: "link.circle.fill",
-                            iconColor: .teal,
-                            title: "设备配对凭证",
-                            subtitle: "端内直装、同步与内置 JIT 必需"
-                        )
-                        Spacer()
-                        autoSignCapsuleBadge(
-                            manager.pairingFile != nil ? "已配对" : "待导入",
-                            color: manager.pairingFile != nil ? .teal : .orange
-                        )
-                    }
-                }
+                    GnoixRowDivider(leadingInset: 56)
 
-                Button {
-                    openSubSheet(.editAnisette)
-                } label: {
-                    HStack {
-                        autoSignListRowLabel(
-                            icon: "cpu.fill",
-                            iconColor: manager.config.anisetteMode == .onDevice ? .green : .blue,
-                            title: "Anisette 引擎",
-                            subtitle: manager.config.anisetteSummarySubtitle
-                        )
-                        Spacer()
-                        autoSignCapsuleBadge(
-                            manager.config.anisetteMode.shortBadge,
-                            color: manager.config.anisetteMode == .onDevice ? .green : .blue
-                        )
-                    }
-                }
-
-                HStack {
-                    autoSignListRowLabel(
-                        icon: "calendar.badge.clock",
-                        iconColor: .blue,
-                        title: "自动续签阈值",
-                        subtitle: manager.config.renewThresholdDays == 0 ? "每次触发都无感刷新" : "剩余有效期 ≤ \(manager.config.renewThresholdDays) 天时续签"
-                    )
-                    Spacer()
-                    Picker("自动续签阈值", selection: Binding(
-                        get: { manager.config.renewThresholdDays },
-                        set: { newValue in
-                            manager.config.renewThresholdDays = newValue
-                            manager.saveConfig()
+                    Button {
+                        openSubSheet(.healthCheck)
+                    } label: {
+                        HStack {
+                            autoSignListRowLabel(
+                                icon: "heart.text.square.fill",
+                                iconColor: .green,
+                                title: "服务链路体检",
+                                subtitle: "自检证书健康度、回环通道与配对状态"
+                            )
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(Color(UIColor.tertiaryLabel))
                         }
-                    )) {
-                        Text("每次都续").tag(0)
-                        Text("剩余 ≤ 5 天").tag(5)
-                        Text("剩余 ≤ 3 天").tag(3)
-                        Text("剩余 ≤ 1 天").tag(1)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 12)
+                        .contentShape(Rectangle())
                     }
-                    .pickerStyle(.menu)
-                    .labelsHidden()
+                    .buttonStyle(GnoixPressButtonStyle())
                 }
 
-                Button {
-                    openSubSheet(.shortcutsHelp)
-                } label: {
-                    HStack {
-                        autoSignListRowLabel(
-                            icon: "sparkles.rectangle.stack.fill",
-                            iconColor: .pink,
-                            title: "快捷指令自动续签指引",
-                            subtitle: "配置系统自动化，后台定时无感防掉签"
+                // 3. 开发者工具（收拢低频极客选项）
+                GnoixGroupedCard(title: "更多工具") {
+                    NavigationLink {
+                        AutoSignAdvancedSettingsView(
+                            onOpenSubSheet: openSubSheet,
+                            onSyncToContainer: closeAndSyncToContainer
                         )
-                        Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundColor(Color(UIColor.tertiaryLabel))
+                    } label: {
+                        HStack {
+                            autoSignListRowLabel(
+                                icon: "slider.horizontal.3",
+                                iconColor: .indigo,
+                                title: "开发者工具",
+                                subtitle: "证书导出 · JIT 脚本 · MCP · 组件替换"
+                            )
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(Color(UIColor.tertiaryLabel))
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 12)
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(GnoixPressButtonStyle())
                 }
-
-                Button {
-                    openSubSheet(.healthCheck)
-                } label: {
-                    HStack {
-                        autoSignListRowLabel(
-                            icon: "heart.text.square.fill",
-                            iconColor: .green,
-                            title: "服务链路体检",
-                            subtitle: "自检证书健康度、回环通道与配对状态"
-                        )
-                        Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundColor(Color(UIColor.tertiaryLabel))
-                    }
-                }
-            } header: {
-                Text("核心配置")
             }
-
-            // 3. 开发者工具（收拢低频极客选项）
-            Section {
-                NavigationLink {
-                    AutoSignAdvancedSettingsView(
-                        onOpenSubSheet: openSubSheet,
-                        onSyncToContainer: closeAndSyncToContainer
-                    )
-                } label: {
-                    autoSignListRowLabel(
-                        icon: "slider.horizontal.3",
-                        iconColor: .indigo,
-                        title: "开发者工具",
-                        subtitle: "证书导出 · JIT 脚本 · MCP · 组件替换"
-                    )
-                }
-            } header: {
-                Text("更多工具")
-            }
+            .frame(maxWidth: 720)
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 16)
+            .padding(.top, 4)
+            .padding(.bottom, 32)
         }
-        .listStyle(.insetGrouped)
+        .gnoixSoftTopScrollEdge()
         .confirmationDialog(
             "退出 Apple ID？",
             isPresented: $showingLogoutConfirm,
@@ -673,21 +831,23 @@ struct AutoSignSettingsSheetView: View {
 
     @ViewBuilder
     private var heroDashboardCard: some View {
-        VStack(spacing: 12) {
-            HStack(spacing: 10) {
-                ZStack {
-                    Circle()
-                        .fill(manager.hasCustomCertificate ? Color.orange.opacity(0.15) : Color.blue.opacity(0.15))
-                        .frame(width: 38, height: 38)
-                    Image(systemName: manager.hasCustomCertificate ? "key.fill" : "apple.logo")
-                        .font(.system(size: 18, weight: .semibold))
-                        .foregroundColor(manager.hasCustomCertificate ? .orange : .blue)
-                }
+        let heroAccent: Color = manager.hasCustomCertificate ? .orange : .blue
+        let daysColor: Color = manager.certInfo.daysRemaining > 3 ? .green : .orange
+
+        VStack(spacing: 14) {
+            HStack(spacing: 12) {
+                GnoixSoftIconBadge(
+                    icon: manager.hasCustomCertificate ? "key.fill" : "apple.logo",
+                    colors: manager.hasCustomCertificate ? [.orange, .pink] : [.blue, .indigo],
+                    size: 44,
+                    iconSize: 19,
+                    cornerRadius: 13
+                )
 
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
                         Text(manager.hasCustomCertificate ? "Ad-Hoc 专属证书" : (manager.isLoggedInApple ? "Apple 开发者账号" : "免费 Apple ID 签"))
-                            .font(.system(size: 15, weight: .bold))
+                            .font(.system(size: 15.5, weight: .bold))
                             .foregroundColor(.primary)
 
                         Circle()
@@ -696,7 +856,7 @@ struct AutoSignSettingsSheetView: View {
                     }
 
                     Text(manager.hasCustomCertificate ? (manager.certInfo.teamName ?? "独立分发证书") : (manager.isLoggedInApple && !manager.config.appleID.isEmpty ? manager.config.appleID : "支持任意个人账号 · 7 天自动续签"))
-                        .font(.system(size: 11.5))
+                        .font(.system(size: 12))
                         .foregroundColor(.secondary)
                         .lineLimit(1)
 
@@ -707,12 +867,12 @@ struct AutoSignSettingsSheetView: View {
                                 .font(.system(size: 9.5))
                                 .foregroundColor(health.isHealthy ? .green : .orange)
                             Text(health.label)
-                                .font(.system(size: 10, weight: .medium))
+                                .font(.system(size: 10.5, weight: .medium))
                                 .foregroundColor(health.isHealthy ? .secondary : .orange)
                                 .lineLimit(1)
                             if health.hasSharedPrivateKey {
                                 Text("· 私钥已同步")
-                                    .font(.system(size: 10))
+                                    .font(.system(size: 10.5))
                                     .foregroundColor(.blue.opacity(0.85))
                                     .lineLimit(1)
                             }
@@ -720,41 +880,47 @@ struct AutoSignSettingsSheetView: View {
                     }
                 }
 
-                Spacer()
+                Spacer(minLength: 6)
 
-                VStack(alignment: .trailing, spacing: 2) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "clock.arrow.circlepath")
-                            .font(.system(size: 11))
-                        Text("\(max(0, manager.certInfo.daysRemaining)) 天")
-                            .font(.system(size: 13, weight: .bold))
+                VStack(alignment: .center, spacing: 1) {
+                    HStack(alignment: .firstTextBaseline, spacing: 2) {
+                        Text("\(max(0, manager.certInfo.daysRemaining))")
+                            .font(.system(size: 20, weight: .bold, design: .rounded))
+                        Text("天")
+                            .font(.system(size: 11, weight: .semibold))
                     }
-                    .foregroundColor(manager.certInfo.daysRemaining > 3 ? .green : .orange)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background((manager.certInfo.daysRemaining > 3 ? Color.green : Color.orange).opacity(0.12))
-                    .clipShape(Capsule())
-
+                    .foregroundColor(daysColor)
                     Text("证书有效期")
-                        .font(.system(size: 10))
-                        .foregroundColor(.secondary)
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundColor(daysColor.opacity(0.85))
                 }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(
+                    RoundedRectangle(cornerRadius: 13, style: .continuous)
+                        .fill(daysColor.opacity(0.12))
+                )
             }
 
             if !manager.hasCustomCertificate && manager.isLoggedInApple && !manager.config.appleID.isEmpty {
-                Divider()
+                GnoixRowDivider(leadingInset: 0)
 
                 Button {
                     loadTeamChoicesForSettings()
                 } label: {
                     HStack(spacing: 10) {
-                        Image(systemName: "person.2.circle.fill")
-                            .font(.system(size: 16))
-                            .foregroundColor(.blue)
+                        GnoixSoftIconBadge(
+                            icon: "person.2.circle.fill",
+                            color: .blue,
+                            size: 30,
+                            iconSize: 14,
+                            cornerRadius: 8.5,
+                            isSoftTint: true
+                        )
 
                         VStack(alignment: .leading, spacing: 2) {
                             Text("签名 Team")
-                                .font(.system(size: 13, weight: .semibold))
+                                .font(.system(size: 13.5, weight: .semibold))
                                 .foregroundColor(.primary)
                             if let rememberedID = manager.rememberedTeamIDForCurrentAccount {
                                 let displayName: String = {
@@ -781,17 +947,12 @@ struct AutoSignSettingsSheetView: View {
                             ProgressView()
                                 .controlSize(.small)
                         } else {
-                            Text("改选")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundColor(.blue)
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundColor(.secondary.opacity(0.6))
+                            GnoixMenuValueChip(text: "改选", tint: .blue)
                         }
                     }
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(PlainButtonStyle())
+                .buttonStyle(GnoixPressButtonStyle())
                 .disabled(isLoadingTeamChoices)
 
                 if let teamError = teamFetchErrorMessage {
@@ -803,66 +964,88 @@ struct AutoSignSettingsSheetView: View {
             }
 
             if manager.isLoggedInApple && !manager.config.appleID.isEmpty {
-                Divider()
+                GnoixRowDivider(leadingInset: 0)
 
-                HStack(spacing: 8) {
-                    NavigationLink {
-                        RegisteredAppIDsDetailView()
-                    } label: {
-                        HStack(spacing: 5) {
+                NavigationLink {
+                    RegisteredAppIDsDetailView()
+                } label: {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 6) {
                             Image(systemName: "number.square.fill")
-                                .font(.system(size: 12))
+                                .font(.system(size: 13))
                                 .foregroundColor(.purple)
-                            Text("周配额: \(manager.registeredAppIDs.count)/10")
-                                .font(.system(size: 11.5, weight: .medium))
+                            Text("App ID 周配额")
+                                .font(.system(size: 13, weight: .semibold))
                                 .foregroundColor(.primary)
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 9))
+                            Spacer()
+                            Text("\(manager.effectiveUsedAppIDQuota)/\(manager.effectiveMaxAppIDQuota)")
+                                .font(.system(size: 12, weight: .semibold, design: .monospaced))
                                 .foregroundColor(.secondary)
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundColor(Color(UIColor.tertiaryLabel))
                         }
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4.5)
-                        .background(Color(UIColor.tertiarySystemGroupedBackground))
-                        .clipShape(Capsule())
-                    }
-                    .buttonStyle(PlainButtonStyle())
 
+                        AppIDQuotaSlotBar(
+                            liveCount: manager.registeredAppIDs.count,
+                            coolingCount: manager.coolingHistoryAppIDs.count,
+                            unknownCount: manager.unknownHistoricalAppIDQuota,
+                            maxQuota: manager.effectiveMaxAppIDQuota,
+                            barHeight: 5.5,
+                            spacing: 4
+                        )
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(GnoixPressButtonStyle())
+
+                GnoixRowDivider(leadingInset: 0)
+
+                HStack(spacing: 10) {
                     Button {
                         openSubSheet(.cloudCertificates)
                     } label: {
-                        HStack(spacing: 4) {
+                        HStack(spacing: 5) {
                             Image(systemName: "signature")
-                                .font(.system(size: 11))
-                                .foregroundColor(.blue)
+                                .font(.system(size: 12, weight: .semibold))
                             Text("云端证书")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundColor(.primary)
+                                .font(.system(size: 12.5, weight: .semibold))
                         }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4.5)
-                        .background(Color(UIColor.tertiarySystemGroupedBackground))
+                        .foregroundColor(.blue)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(Color.blue.opacity(0.11))
                         .clipShape(Capsule())
                     }
-                    .buttonStyle(PlainButtonStyle())
+                    .buttonStyle(GnoixPressButtonStyle())
 
                     Spacer()
 
                     Button(role: .destructive) {
                         showingLogoutConfirm = true
                     } label: {
-                        Text("退出")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundColor(.red)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(Color.red.opacity(0.1))
-                            .clipShape(Capsule())
+                        HStack(spacing: 5) {
+                            Image(systemName: "rectangle.portrait.and.arrow.right")
+                                .font(.system(size: 11.5, weight: .semibold))
+                            Text("退出账号")
+                                .font(.system(size: 12.5, weight: .medium))
+                        }
+                        .foregroundColor(.red)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(Color.red.opacity(0.10))
+                        .clipShape(Capsule())
                     }
-                    .buttonStyle(PlainButtonStyle())
+                    .buttonStyle(GnoixPressButtonStyle())
                 }
             }
         }
-        .padding(.vertical, 4)
+        .padding(16)
+        .gnoixCard(
+            radius: GnoixDS.heroRadius,
+            accentBorder: heroAccent.opacity(0.24),
+            tintWash: heroAccent
+        )
     }
 
     private func loadTeamChoicesForSettings() {
@@ -1149,6 +1332,8 @@ struct AutoSignAdvancedSettingsView: View {
             }
         }
         .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
+        .gnoixAmbientBackground(tint: .indigo)
         .navigationTitle("开发者工具")
         .navigationBarTitleDisplayMode(.inline)
         .alert("恢复默认设置", isPresented: $showingResetMultitaskAlert) {

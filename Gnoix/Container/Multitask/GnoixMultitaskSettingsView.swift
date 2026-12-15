@@ -15,20 +15,13 @@ fileprivate struct MultitaskSettingsIconBadge: View {
     let colors: [Color]
 
     var body: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .fill(
-                    LinearGradient(
-                        colors: colors,
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    )
-                )
-                .frame(width: 28, height: 28)
-            Image(systemName: systemName)
-                .font(.system(size: 13.5, weight: .semibold))
-                .foregroundColor(.white)
-        }
+        GnoixSoftIconBadge(
+            icon: systemName,
+            colors: colors,
+            size: 30,
+            iconSize: 13.5,
+            cornerRadius: 8.5
+        )
     }
 }
 
@@ -36,7 +29,7 @@ fileprivate func multitaskRowLabel(_ title: String, systemName: String, colors: 
     HStack(spacing: 12) {
         MultitaskSettingsIconBadge(systemName: systemName, colors: colors)
         Text(title)
-            .font(.system(size: 15))
+            .font(.system(size: 15, weight: .medium))
             .foregroundColor(.primary)
     }
 }
@@ -56,20 +49,25 @@ fileprivate func multitaskSummaryRow(
                 .font(.system(size: 15, weight: .medium))
                 .foregroundColor(.primary)
             Text(subtitle)
-                .font(.system(size: 12))
+                .font(.system(size: 11.5))
                 .foregroundColor(.secondary)
                 .lineLimit(1)
         }
         Spacer(minLength: 6)
         Text(badge)
-            .font(.system(size: 11.5, weight: .semibold))
+            .font(.system(size: 11, weight: .semibold))
             .foregroundColor(badgeTint)
             .padding(.horizontal, 8)
-            .padding(.vertical, 3)
-            .background((badgeTint == .secondary ? Color(UIColor.tertiarySystemFill) : badgeTint.opacity(0.12)))
+            .padding(.vertical, 3.5)
+            .background((badgeTint == .secondary ? GnoixDS.elevatedFill : badgeTint.opacity(0.12)))
             .clipShape(Capsule())
+        Image(systemName: "chevron.right")
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundColor(Color(UIColor.tertiaryLabel))
     }
-    .padding(.vertical, 2)
+    .padding(.horizontal, 14)
+    .padding(.vertical, 12)
+    .contentShape(Rectangle())
 }
 
 public struct GnoixMultitaskSettingsView: View {
@@ -101,6 +99,7 @@ public struct GnoixMultitaskSettingsView: View {
             if showsDoneButton {
                 NavigationStack {
                     settingsList
+                        .gnoixAmbientBackground(tint: .indigo)
                         .navigationTitle("沙盒与多任务")
                         .navigationBarTitleDisplayMode(.inline)
                         .toolbar {
@@ -179,250 +178,346 @@ public struct GnoixMultitaskSettingsView: View {
         )
     }
 
-    // MARK: - 精简后单页主体列表
+    // MARK: - 精简后单页卡片布局
+
+    private var currentScaleTitle: String {
+        scalePresets.first(where: { abs($0.value - multitaskManager.defaultScaleRatio) < 0.01 })?.title
+            ?? "\(Int(round(multitaskManager.defaultScaleRatio * 100)))%"
+    }
+
+    private func keepAliveLabel(for value: Int) -> String {
+        switch value {
+        case -1: return "关闭"
+        case 15: return "15 分钟"
+        case 30: return "30 分钟（推荐）"
+        case 60: return "60 分钟"
+        case 0: return "永久不关闭"
+        default: return "\(value) 分钟"
+        }
+    }
+
+    private var keepAliveShortLabel: String {
+        let current = keepAliveSelectionBinding.wrappedValue
+        switch current {
+        case -1: return "关闭"
+        case 0: return "永久"
+        default: return "\(current) 分钟"
+        }
+    }
 
     private var settingsList: some View {
-        List {
-            // 0. 顶部状态仪表盘（2 列精致状态卡）
-            Section {
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(spacing: 16) {
+                // 0. 顶部 Bento 状态仪表盘
                 topStatusDashboard
-                    .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
-                    .listRowBackground(Color.clear)
-            }
 
-            // 1. 启动模式（三格视觉模式卡片 + 最核心布局选项）
-            Section {
-                launchModeSelectorCards
-                    .listRowInsets(EdgeInsets(top: 12, leading: 12, bottom: 12, trailing: 12))
+                // 1. 启动模式（直接悬浮的三格视觉模式卡片 + 相关精细项）
+                VStack(alignment: .leading, spacing: 10) {
+                    GnoixSectionHeader("启动模式")
 
-                if multitaskManager.preferMultitaskLaunch && !isActiveNativeCardMode {
-                    if multitaskManager.supportsNativeWindowMode {
-                        HStack {
-                            MultitaskSettingsIconBadge(systemName: "rectangle.expand.vertical", colors: [.blue, .cyan])
-                            Text("窗口初始形态")
-                            Spacer()
-                            Picker("", selection: $multitaskManager.defaultLaunchFullscreen) {
-                                Text("悬浮窗").tag(false)
-                                Text("全屏").tag(true)
+                    launchModeSelectorCards
+
+                    if multitaskManager.preferMultitaskLaunch && !isActiveNativeCardMode {
+                        VStack(spacing: 0) {
+                            if multitaskManager.supportsNativeWindowMode {
+                                HStack {
+                                    multitaskRowLabel("窗口初始形态", systemName: "rectangle.expand.vertical", colors: [.blue, .cyan])
+                                    Spacer()
+                                    GnoixCompactPillToggle(
+                                        options: [("悬浮窗", false), ("全屏", true)],
+                                        selection: $multitaskManager.defaultLaunchFullscreen,
+                                        accent: .blue
+                                    )
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 12)
+
+                                GnoixRowDivider(leadingInset: 56)
                             }
-                            .pickerStyle(.segmented)
-                            .frame(width: 148)
+
+                            HStack {
+                                multitaskRowLabel("画面缩放", systemName: "aspectratio", colors: [.purple, .indigo])
+                                Spacer()
+                                Menu {
+                                    ForEach(scalePresets, id: \.value) { preset in
+                                        Button {
+                                            multitaskManager.defaultScaleRatio = preset.value
+                                        } label: {
+                                            if abs(multitaskManager.defaultScaleRatio - preset.value) < 0.01 {
+                                                Label(preset.title, systemImage: "checkmark")
+                                            } else {
+                                                Text(preset.title)
+                                            }
+                                        }
+                                    }
+                                } label: {
+                                    GnoixMenuValueChip(text: currentScaleTitle, tint: .purple)
+                                }
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 12)
                         }
+                        .gnoixCard(radius: GnoixDS.cardRadius)
                     }
 
-                    Picker(selection: $multitaskManager.defaultScaleRatio) {
-                        ForEach(scalePresets, id: \.value) { preset in
-                            Text(preset.title).tag(preset.value)
+                    Text(launchModeFooterDescription)
+                        .font(.system(size: 11.5))
+                        .foregroundColor(.secondary)
+                        .padding(.horizontal, 6)
+                }
+
+                // 2. 运行中任务（有活跃进程时置顶呈现）
+                if !multitaskManager.sessions.isEmpty {
+                    GnoixGroupedCard(title: "运行中任务") {
+                        ForEach(multitaskManager.sessions) { session in
+                            Button {
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                dismiss()
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+                                    if isActiveNativeCardMode {
+                                        multitaskManager.openInNativeWindow(sessionID: session.id)
+                                    } else {
+                                        multitaskManager.restoreAndFocus(sessionID: session.id)
+                                    }
+                                }
+                            } label: {
+                                HStack(spacing: 12) {
+                                    ZStack {
+                                        RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+                                            .fill(Color.blue.opacity(0.12))
+                                            .frame(width: 30, height: 30)
+                                        Circle()
+                                            .fill(session.errorMessage != nil ? Color.red : (session.isLoading ? Color.orange : Color.green))
+                                            .frame(width: 9, height: 9)
+                                    }
+
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(session.app.name)
+                                            .font(.system(size: 15, weight: .medium))
+                                            .foregroundColor(.primary)
+                                        if session.sceneVC.pid > 0 {
+                                            Text("PID \(session.sceneVC.pid)")
+                                                .font(.system(size: 11, design: .monospaced))
+                                                .foregroundColor(.secondary)
+                                        }
+                                    }
+
+                                    Spacer()
+
+                                    Text(sessionStatusLabel(session))
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundColor(session.isInPiP ? .blue : .secondary)
+                                        .padding(.horizontal, 8.5)
+                                        .padding(.vertical, 3.5)
+                                        .background(GnoixDS.elevatedFill)
+                                        .clipShape(Capsule())
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 12)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(GnoixPressButtonStyle())
+
+                            GnoixRowDivider(leadingInset: 56)
                         }
-                    } label: {
-                        multitaskRowLabel("画面缩放", systemName: "aspectratio", colors: [.purple, .indigo])
+
+                        Button(role: .destructive) {
+                            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                            multitaskManager.terminateAllSessions()
+                        } label: {
+                            HStack(spacing: 12) {
+                                MultitaskSettingsIconBadge(systemName: "xmark.circle.fill", colors: [.red, .pink])
+                                Text("结束全部运行中进程 (\(multitaskManager.sessions.count))")
+                                    .font(.system(size: 15, weight: .medium))
+                                    .foregroundColor(.red)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 12)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(GnoixPressButtonStyle())
                     }
                 }
-            } header: {
-                Text("启动模式")
-            } footer: {
-                Text(launchModeFooterDescription)
-            }
 
-            // 2. 运行中任务（有活跃进程时置顶呈现）
-            if !multitaskManager.sessions.isEmpty {
-                Section {
-                    ForEach(multitaskManager.sessions) { session in
-                        Button {
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                            dismiss()
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
-                                if isActiveNativeCardMode {
-                                    multitaskManager.openInNativeWindow(sessionID: session.id)
-                                } else {
-                                    multitaskManager.restoreAndFocus(sessionID: session.id)
+                // 3. 后台与侧边栏（统一一页配齐，不跳二级页）
+                GnoixGroupedCard(title: "后台与侧边栏", footer: multitaskManager.sidebarTriggerGuard.detail) {
+                    HStack {
+                        multitaskRowLabel("后台保活", systemName: "bolt.fill", colors: [.green, .mint])
+                        Spacer()
+                        Menu {
+                            ForEach([-1, 15, 30, 60, 0], id: \.self) { value in
+                                Button {
+                                    keepAliveSelectionBinding.wrappedValue = value
+                                } label: {
+                                    if keepAliveSelectionBinding.wrappedValue == value {
+                                        Label(keepAliveLabel(for: value), systemImage: "checkmark")
+                                    } else {
+                                        Text(keepAliveLabel(for: value))
+                                    }
                                 }
                             }
                         } label: {
-                            HStack(spacing: 12) {
-                                ZStack {
-                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                        .fill(Color.blue.opacity(0.12))
-                                        .frame(width: 30, height: 30)
-                                    Circle()
-                                        .fill(session.errorMessage != nil ? Color.red : (session.isLoading ? Color.orange : Color.green))
-                                        .frame(width: 9, height: 9)
-                                }
+                            GnoixMenuValueChip(text: keepAliveShortLabel, tint: .green)
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
 
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(session.app.name)
-                                        .font(.system(size: 15, weight: .medium))
-                                        .foregroundColor(.primary)
-                                    if session.sceneVC.pid > 0 {
-                                        Text("PID \(session.sceneVC.pid)")
-                                            .font(.system(size: 11, design: .monospaced))
-                                            .foregroundColor(.secondary)
+                    GnoixRowDivider(leadingInset: 56)
+
+                    HStack {
+                        multitaskRowLabel("多任务形态", systemName: "rectangle.3.group.fill", colors: [.blue, .indigo])
+                        Spacer()
+                        GnoixCompactPillToggle(
+                            options: GnoixMultitaskSwitcherForm.allCases.map { ($0.shortTitle, $0) },
+                            selection: $multitaskManager.switcherForm,
+                            accent: .indigo
+                        )
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
+
+                    GnoixRowDivider(leadingInset: 56)
+
+                    HStack {
+                        multitaskRowLabel("呼出方式", systemName: "sidebar.right", colors: [.indigo, .purple])
+                        Spacer()
+                        GnoixCompactPillToggle(
+                            options: GnoixMultitaskSidebarStyle.allCases.map { ($0.shortTitle, $0) },
+                            selection: $multitaskManager.sidebarStyle,
+                            accent: .indigo
+                        )
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
+
+                    GnoixRowDivider(leadingInset: 56)
+
+                    HStack {
+                        multitaskRowLabel("呼出防误触", systemName: "hand.raised.fill", colors: [.orange, .pink])
+                        Spacer()
+                        Menu {
+                            ForEach(GnoixSidebarTriggerGuard.allCases) { mode in
+                                Button {
+                                    multitaskManager.sidebarTriggerGuard = mode
+                                } label: {
+                                    if multitaskManager.sidebarTriggerGuard == mode {
+                                        Label(mode.title, systemImage: "checkmark")
+                                    } else {
+                                        Text(mode.title)
                                     }
                                 }
-
-                                Spacer()
-
-                                Text(sessionStatusLabel(session))
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundColor(session.isInPiP ? .blue : .secondary)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 3)
-                                    .background(Color(UIColor.tertiarySystemFill))
-                                    .clipShape(Capsule())
                             }
-                            .padding(.vertical, 2)
+                        } label: {
+                            GnoixMenuValueChip(text: multitaskManager.sidebarTriggerGuard.title, tint: .orange)
                         }
                     }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
 
-                    Button(role: .destructive) {
-                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                        multitaskManager.terminateAllSessions()
-                    } label: {
+                    if multitaskManager.sidebarStyle == .floatingBead {
+                        GnoixRowDivider(leadingInset: 56)
+
                         HStack {
-                            MultitaskSettingsIconBadge(systemName: "xmark.circle.fill", colors: [.red, .pink])
-                            Text("结束全部运行中进程 (\(multitaskManager.sessions.count))")
-                                .font(.system(size: 15, weight: .medium))
-                        }
-                    }
-                } header: {
-                    Text("运行中任务")
-                }
-            }
-
-            // 3. 后台与侧边栏（统一一页配齐，不跳二级页）
-            Section {
-                HStack {
-                    MultitaskSettingsIconBadge(systemName: "bolt.fill", colors: [.green, .mint])
-                    Text("后台保活")
-                    Spacer()
-                    Picker("后台保活", selection: keepAliveSelectionBinding) {
-                        Text("关闭").tag(-1)
-                        Text("15 分钟").tag(15)
-                        Text("30 分钟（推荐）").tag(30)
-                        Text("60 分钟").tag(60)
-                        Text("永久不关闭").tag(0)
-                    }
-                    .pickerStyle(.menu)
-                    .labelsHidden()
-                }
-
-                HStack {
-                    MultitaskSettingsIconBadge(systemName: "rectangle.3.group.fill", colors: [.blue, .indigo])
-                    Text("多任务形态")
-                    Spacer()
-                    Picker("多任务形态", selection: $multitaskManager.switcherForm) {
-                        ForEach(GnoixMultitaskSwitcherForm.allCases) { form in
-                            Text(form.shortTitle).tag(form)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .frame(width: 150)
-                    .labelsHidden()
-                }
-
-                HStack {
-                    MultitaskSettingsIconBadge(systemName: "sidebar.right", colors: [.indigo, .purple])
-                    Text("呼出方式")
-                    Spacer()
-                    Picker("呼出方式", selection: $multitaskManager.sidebarStyle) {
-                        ForEach(GnoixMultitaskSidebarStyle.allCases) { style in
-                            Text(style.shortTitle).tag(style)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .frame(width: 150)
-                    .labelsHidden()
-                }
-
-                HStack {
-                    MultitaskSettingsIconBadge(systemName: "hand.raised.fill", colors: [.orange, .pink])
-                    Text("呼出防误触")
-                    Spacer()
-                    Picker("呼出防误触", selection: $multitaskManager.sidebarTriggerGuard) {
-                        ForEach(GnoixSidebarTriggerGuard.allCases) { mode in
-                            Text(mode.title).tag(mode)
-                        }
-                    }
-                    .pickerStyle(.menu)
-                    .labelsHidden()
-                }
-
-                if multitaskManager.sidebarStyle == .floatingBead {
-                    HStack {
-                        MultitaskSettingsIconBadge(systemName: "sparkles", colors: [.cyan, .indigo])
-                        Text("液态边框质感")
-                        Spacer()
-                        Picker("液态边框质感", selection: $multitaskManager.beadStyle) {
-                            ForEach(GnoixBeadStyle.allCases) { style in
-                                Text(style.title).tag(style)
-                            }
-                        }
-                        .pickerStyle(.menu)
-                        .labelsHidden()
-                    }
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            multitaskRowLabel("液态边框透明度", systemName: "circle.lefthalf.filled", colors: [.gray, .secondary])
+                            multitaskRowLabel("液态边框质感", systemName: "sparkles", colors: [.cyan, .indigo])
                             Spacer()
-                            Text("\(Int(round(multitaskManager.collapsedDockOpacity * 100)))%")
-                                .font(.system(size: 13, weight: .semibold, design: .rounded))
-                                .foregroundColor(.secondary)
+                            Menu {
+                                ForEach(GnoixBeadStyle.allCases) { style in
+                                    Button {
+                                        multitaskManager.beadStyle = style
+                                    } label: {
+                                        if multitaskManager.beadStyle == style {
+                                            Label(style.title, systemImage: "checkmark")
+                                        } else {
+                                            Text(style.title)
+                                        }
+                                    }
+                                }
+                            } label: {
+                                GnoixMenuValueChip(text: multitaskManager.beadStyle.title, tint: .cyan)
+                            }
                         }
-                        Slider(value: $multitaskManager.collapsedDockOpacity, in: 0.4...1.0, step: 0.05)
-                            .tint(.blue)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 12)
+
+                        GnoixRowDivider(leadingInset: 56)
+
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                multitaskRowLabel("液态边框透明度", systemName: "circle.lefthalf.filled", colors: [.gray, .secondary])
+                                Spacer()
+                                Text("\(Int(round(multitaskManager.collapsedDockOpacity * 100)))%")
+                                    .font(.system(size: 12.5, weight: .semibold, design: .rounded))
+                                    .foregroundColor(.secondary)
+                            }
+                            Slider(value: $multitaskManager.collapsedDockOpacity, in: 0.4...1.0, step: 0.05)
+                                .tint(.indigo)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 12)
                     }
-                    .padding(.vertical, 2)
+
+                    GnoixRowDivider(leadingInset: 56)
+
+                    Toggle(isOn: $multitaskManager.enableSingleTaskQuickSwitcher) {
+                        multitaskRowLabel("单任务侧边快捷切换栏", systemName: "arrow.left.arrow.right", colors: [.blue, .teal])
+                    }
+                    .tint(.indigo)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 11)
+
+                    GnoixRowDivider(leadingInset: 56)
+
+                    Toggle(isOn: $multitaskManager.hideStatusBarInFullscreen) {
+                        multitaskRowLabel("全屏隐藏状态栏", systemName: "eye.slash.fill", colors: [.indigo, .blue])
+                    }
+                    .tint(.indigo)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 11)
                 }
 
-                Toggle(isOn: $multitaskManager.enableSingleTaskQuickSwitcher) {
-                    multitaskRowLabel("单任务侧边快捷切换栏", systemName: "arrow.left.arrow.right", colors: [.blue, .teal])
-                }
-                .tint(.blue)
+                // 4. 沙盒工具
+                GnoixGroupedCard(title: "沙盒工具") {
+                    NavigationLink {
+                        ContainerSharedTweakManagerView()
+                    } label: {
+                        let sharedCount = containerManager.getSharedTweaks().count
+                        multitaskSummaryRow(
+                            title: "公共沙盒插件库",
+                            subtitle: "注入沙盒应用 · 按应用勾选启用",
+                            badge: sharedCount == 0 ? "未添加" : "\(sharedCount) 个",
+                            badgeTint: sharedCount == 0 ? .secondary : .orange,
+                            systemName: "tray.full.fill",
+                            colors: [.indigo, .purple]
+                        )
+                    }
+                    .buttonStyle(GnoixPressButtonStyle())
 
-                Toggle(isOn: $multitaskManager.hideStatusBarInFullscreen) {
-                    multitaskRowLabel("全屏隐藏状态栏", systemName: "eye.slash.fill", colors: [.indigo, .blue])
+                    GnoixRowDivider(leadingInset: 56)
+
+                    NavigationLink {
+                        MultitaskBackupMigrationView()
+                    } label: {
+                        multitaskSummaryRow(
+                            title: "沙盒数据备份与迁移",
+                            subtitle: "导出导入实例存档 (.zip) · 宿主 ID 迁移",
+                            badge: "导入 / 导出",
+                            badgeTint: .secondary,
+                            systemName: "externaldrive.fill.badge.timemachine",
+                            colors: [.blue, .cyan]
+                        )
+                    }
+                    .buttonStyle(GnoixPressButtonStyle())
                 }
-                .tint(.blue)
-            } header: {
-                Text("后台与侧边栏")
-            } footer: {
-                Text(multitaskManager.sidebarTriggerGuard.detail)
             }
-
-            // 4. 沙盒工具
-            Section {
-                NavigationLink {
-                    ContainerSharedTweakManagerView()
-                } label: {
-                    let sharedCount = containerManager.getSharedTweaks().count
-                    multitaskSummaryRow(
-                        title: "公共沙盒插件库",
-                        subtitle: "注入沙盒应用 · 按应用勾选启用",
-                        badge: sharedCount == 0 ? "未添加" : "\(sharedCount) 个",
-                        badgeTint: sharedCount == 0 ? .secondary : .orange,
-                        systemName: "tray.full.fill",
-                        colors: [.indigo, .purple]
-                    )
-                }
-
-                NavigationLink {
-                    MultitaskBackupMigrationView()
-                } label: {
-                    multitaskSummaryRow(
-                        title: "沙盒数据备份与迁移",
-                        subtitle: "导出导入实例存档 (.zip) · 宿主 ID 迁移",
-                        badge: "导入 / 导出",
-                        badgeTint: .secondary,
-                        systemName: "externaldrive.fill.badge.timemachine",
-                        colors: [.blue, .cyan]
-                    )
-                }
-            } header: {
-                Text("沙盒工具")
-            }
+            .frame(maxWidth: 720)
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 16)
+            .padding(.top, 4)
+            .padding(.bottom, 32)
         }
-        .listStyle(.insetGrouped)
+        .gnoixSoftTopScrollEdge()
         .sheet(isPresented: $showingDiagnosisDetail) {
             diagnosisDetailSheet
         }
@@ -451,7 +546,7 @@ public struct GnoixMultitaskSettingsView: View {
                     isLoading: false
                 )
             }
-            .buttonStyle(.plain)
+            .buttonStyle(GnoixPressButtonStyle())
 
             if showCertCard {
                 let isJITReady = certDiag.isConfigured && certDiag.isCertMatched
@@ -482,7 +577,7 @@ public struct GnoixMultitaskSettingsView: View {
                         isLoading: containerManager.isProcessing
                     )
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(GnoixPressButtonStyle())
                 .disabled(containerManager.isProcessing || autoSignManager.isProcessing)
             }
         }
@@ -491,9 +586,9 @@ public struct GnoixMultitaskSettingsView: View {
     private func statusMiniCard(icon: String, tint: Color, title: String, subtitle: String, isLoading: Bool) -> some View {
         HStack(spacing: 10) {
             ZStack {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
                     .fill(tint.opacity(0.14))
-                    .frame(width: 36, height: 36)
+                    .frame(width: 38, height: 38)
                 if isLoading {
                     ProgressView().controlSize(.small)
                 } else {
@@ -503,13 +598,13 @@ public struct GnoixMultitaskSettingsView: View {
                 }
             }
 
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 2.5) {
                 Text(title)
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.system(size: 13.5, weight: .semibold))
                     .foregroundColor(.primary)
                     .lineLimit(1)
                 Text(subtitle)
-                    .font(.system(size: 11, weight: .medium))
+                    .font(.system(size: 11.5, weight: .medium))
                     .foregroundColor(tint)
                     .lineLimit(1)
             }
@@ -517,14 +612,17 @@ public struct GnoixMultitaskSettingsView: View {
             Spacer(minLength: 0)
 
             Image(systemName: "chevron.right")
-                .font(.system(size: 10, weight: .semibold))
+                .font(.system(size: 10.5, weight: .semibold))
                 .foregroundColor(Color(UIColor.tertiaryLabel))
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 11)
+        .padding(.vertical, 12)
         .frame(maxWidth: .infinity)
-        .background(Color(UIColor.secondarySystemGroupedBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .gnoixCard(
+            radius: GnoixDS.cardRadius,
+            accentBorder: tint.opacity(0.22),
+            tintWash: tint
+        )
     }
 
     // MARK: - 三格视觉启动模式卡片
@@ -607,17 +705,17 @@ public struct GnoixMultitaskSettingsView: View {
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
-            VStack(spacing: 8) {
+            VStack(spacing: 9) {
                 ZStack {
-                    Circle()
-                        .fill(isSelected ? accent : accent.opacity(0.12))
-                        .frame(width: 38, height: 38)
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(isSelected ? accent : accent.opacity(0.13))
+                        .frame(width: 40, height: 40)
                     Image(systemName: icon)
-                        .font(.system(size: 16, weight: .semibold))
+                        .font(.system(size: 17, weight: .semibold))
                         .foregroundColor(isSelected ? .white : accent)
                 }
 
-                VStack(spacing: 2) {
+                VStack(spacing: 2.5) {
                     Text(title)
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundColor(isSelected ? accent : .primary)
@@ -630,27 +728,24 @@ public struct GnoixMultitaskSettingsView: View {
                         .minimumScaleFactor(0.85)
                 }
             }
-            .padding(.vertical, 12)
+            .padding(.vertical, 14)
             .padding(.horizontal, 6)
             .frame(maxWidth: .infinity)
-            .background(
-                RoundedRectangle(cornerRadius: 13, style: .continuous)
-                    .fill(isSelected ? accent.opacity(0.10) : Color(UIColor.tertiarySystemGroupedBackground))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 13, style: .continuous)
-                    .strokeBorder(isSelected ? accent : Color.primary.opacity(0.06), lineWidth: isSelected ? 1.6 : 0.6)
+            .gnoixCard(
+                radius: GnoixDS.rowCardRadius,
+                accentBorder: isSelected ? accent.opacity(0.65) : nil,
+                tintWash: isSelected ? accent : nil
             )
             .overlay(alignment: .topTrailing) {
                 if isSelected {
                     Image(systemName: "checkmark.circle.fill")
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundColor(accent)
-                        .padding(6)
+                        .padding(7)
                 }
             }
         }
-        .buttonStyle(.plain)
+        .buttonStyle(GnoixPressButtonStyle())
     }
 
     private var launchModeFooterDescription: String {
@@ -793,6 +888,8 @@ struct MultitaskBackupMigrationView: View {
             }
         }
         .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
+        .gnoixAmbientBackground(tint: .indigo)
         .navigationTitle("沙盒数据备份与迁移")
         .navigationBarTitleDisplayMode(.inline)
         .alert("导出当前实例备份", isPresented: $showingExportNameAlert) {
@@ -1028,6 +1125,8 @@ struct SingleTaskJITScriptSettingsView: View {
             }
         }
         .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
+        .gnoixAmbientBackground(tint: .indigo)
         .navigationTitle("单开 JIT 启动脚本")
         .navigationBarTitleDisplayMode(.inline)
     }
