@@ -144,7 +144,7 @@ extension AutoSignManager {
                     self.coolingHistoryAppIDs = self.loadActiveCoolingHistoryAppIDs(for: self.config.appleID)
                     UserDefaults.standard.set(true, forKey: self.isLoggedInAppleKey)
                     self.progress = 1.0
-                    let msg = "🎉 Apple ID 认证成功！已建立开发者签名会话，并自动为您同步配置沙盒容器免 JIT 证书。"
+                    let msg = "Apple ID 登录成功，已保存开发者会话，正在后台同步账号配额与证书。"
                     self.alertMessage = msg
                     self.showingAlert = true
                     completion?(true, msg)
@@ -197,15 +197,15 @@ extension AutoSignManager {
                     var friendlyMsg = rawErr
                     
                     if rawErr.contains("-29004") {
-                        friendlyMsg = "Apple 认证环境未授权 (-29004)\n\n【成因分析】:\n当前 Apple ID 命中苹果设备合法性校验，或 Anisette 节点未完成 V3 设备激活。\n\n💡 解决建议：\n1. 切换至其他可用的 Anisette 服务器节点 (例如 https://new.ani.sidestore.io)；\n2. 点击「重置指纹」后重新登录，留意系统弹出的 6 位验证码推送。"
+                        friendlyMsg = "Apple 认证未授权 (-29004)\n\n设备指纹校验未通过或节点未就绪。请前往「容器 → 设置 → Anisette 引擎」切换模式或节点，必要时重置设备身份后重新登录。"
                     } else if rawErr.contains("-80045") {
-                        friendlyMsg = "Apple 认证被拒绝 (-80045)\n\n【成因分析】:\n客户端 Client-Info / User-Agent 与当前 Anisette 节点特征不匹配，或残留旧指纹缓存。\n\n💡 解决建议：\n1. 点击下方「自动获取节点特征」按钮，自动对齐特征；\n2. 点击「重置缓存」清理本地旧指纹残留；\n3. 推荐使用专用穿透服务器 (https://ani3.stikstore.app) 获得最佳稳定性；\n4. 切勿连续频繁点击重试，避免被苹果锁定 IP。"
+                        friendlyMsg = "Apple 认证被拒绝 (-80045)\n\n设备特征与当前 Anisette 节点不匹配，或存在旧凭证残留。请前往「容器 → 设置 → Anisette 引擎」切换为「端内优先」或更换节点后重试，切勿短时间连续重试。"
                     } else if rawErr.contains("-80046") {
-                        friendlyMsg = "Apple 认证会话不同步 (-80046)\n\n【成因分析】:\nAnisette 机器凭证状态与 Apple 服务器临时失步，或 2FA 会话超时。\n\n💡 解决建议：\n1. 推荐使用专用穿透服务器 (https://ani3.stikstore.app) 稳定直登；\n2. 留意屏幕弹出的官方「Apple ID 登录请求」验证码并填入；\n3. 切勿频繁清空重置设备缓存，保持机器凭据稳定。"
+                        friendlyMsg = "Apple 认证会话不同步 (-80046)\n\nAnisette 凭证失步或 2FA 会话超时。请稍候重试并及时填入系统弹出的 6 位验证码；如反复出现，可在「容器 → 设置 → Anisette 引擎」切换模式或节点。"
                     } else if rawErr.contains("22411") {
-                        friendlyMsg = "Apple 认证被拒绝 (22411)\n\n原因: 客户端设备类型未被授权，或存在未同意的 Apple ID 协议条款。\n💡 解决建议: 请先在浏览器登录 appleid.apple.com 同意最新条款后重试。"
+                        friendlyMsg = "Apple 认证被拒绝 (22411)\n\n请先在浏览器登录 appleid.apple.com 同意最新条款，或确认账号状态正常后再试。"
                     } else if rawErr.contains("GrandSlam error") {
-                        friendlyMsg = "Apple 认证被拒绝\n\n【服务端原始报错】:\n\(rawErr)\n\n💡 排查建议：\n1. 若包含 -22406 或 503，通常为多次失败触发苹果临时安全风控，需静置 15~30 分钟或切换手机 4G/5G 热点；\n2. 自建 Anisette 容器可尝试重启/重建容器以刷新硬件设备指纹；\n3. 亦可在界面切换其他官方或备用节点重试。"
+                        friendlyMsg = "Apple 认证被拒绝\n\n\(rawErr)\n\n若出现 -22406 或 503，通常为多次尝试触发临时风控，建议静置 15~30 分钟或切换网络后再试；也可在「容器 → 设置 → Anisette 引擎」切换模式或节点。"
                     }
                     
                     self.statusMessage = "登录失败: \(rawErr)"
@@ -358,7 +358,7 @@ extension AutoSignManager {
                     self.showingTwoFactorInput = false
                     self.twoFactorCode = ""
                     self.progress = 1.0
-                    self.alertMessage = "🎉 验证成功！已持久化保存开发者会话，并自动为您同步配置沙盒容器免 JIT 证书。"
+                    self.alertMessage = "双重认证通过，已保存开发者会话，正在后台同步账号配额与证书。"
                     self.showingAlert = true
                 }
                 _ = await self.fetchAccountAppIDs()

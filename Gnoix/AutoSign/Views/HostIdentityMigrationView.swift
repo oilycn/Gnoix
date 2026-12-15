@@ -116,16 +116,9 @@ public enum GnoixHostIdentity {
     public static func alertMessageForNewAppInstall(targetBundleID: String? = nil) -> String {
         let targetID = targetBundleID ?? canonicalBundleID ?? "cn.oily.gnoix.<TeamID>"
         return """
-        当前运行 ID (\(currentBundleID)) 与规范 ID (\(targetID)) 不一致，iOS 将判定为全新应用，无法直接就地覆盖旧版本。
+        当前运行 ID（\(currentBundleID)）与规范 ID（\(targetID)）不同，iOS 会将其作为新应用安装，无法原地覆盖旧版。
 
-        ⚠️【特别提醒：桌面 3 个自签名额限制】
-        免费 Apple ID 最多只允许在主屏幕同时安装 3 个自签应用！如果您的桌面上此时已经安装了 3 个自签应用（含当前旧版本），iOS 会因名额超限直接拒绝安装新应用，导致安装失败！
-
-        💡【您应该怎么做】：
-        1. 请先检查手机桌面自签应用数量；
-        2. 若桌面已有 3 个自签应用，请先在桌面上手动卸载一个（如卸载旧版应用或其它不常用自签应用，重要数据请提前导出备份）；
-        3. 确保桌面自签应用少于 3 个后，再继续执行安装；
-        4. 安装成功后桌面上会出现规范版图标，打开新版本即可使用。
+        免费 Apple ID 最多同时激活 3 个桌面自签应用。若桌面已满 3 个（含当前旧版），请先备份重要数据并在桌面卸载一个自签应用，腾出名额后再继续安装。
         """
     }
 }

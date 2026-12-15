@@ -1445,7 +1445,7 @@ public struct ExportCertificateCard: View {
                         certBase64 = res.certBase64
                         password = res.password
                     } catch {
-                        throw NSError(domain: "GnoixExport", code: 404, userInfo: [NSLocalizedDescriptionKey: "本地未找到可导出的免 JIT 证书，请先在容器界面导入 P12 证书文件"])
+                        throw NSError(domain: "GnoixExport", code: 404, userInfo: [NSLocalizedDescriptionKey: "本地未找到可导出的免 JIT 证书，请前往「容器 → 设置」登录 Apple ID 或导入独立 P12 证书。"])
                     }
                 }
                 
@@ -1472,7 +1472,7 @@ public struct ExportCertificateCard: View {
                 }
                 
                 await MainActor.run {
-                    self.statusMessage = "🎉 证书就绪，正在唤回 LiveContainer..."
+                    self.statusMessage = "证书已就绪，正在返回 LiveContainer..."
                     self.isError = false
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
                         UIApplication.shared.open(callbackURL, options: [:]) { success in

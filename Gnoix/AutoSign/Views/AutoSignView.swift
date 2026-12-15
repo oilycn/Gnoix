@@ -639,7 +639,7 @@ struct AutoSignView: View {
                                         withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
                                             activeModal = .alert(
                                                 title: "缺少配对文件",
-                                                message: "未检测到有效设备配对文件！\n\nApple ID 签名安装到桌面需要与本地 iOS 核心通信。请先在【自动签名】中导入您的设备配对文件 (.mobiledevicepairing 或 .plist) 后再进行安装。",
+                                                message: "未检测到设备配对文件，请前往「容器 → 设置 → 设备配对凭证」导入后再安装。",
                                                 isSuccess: false
                                             )
                                         }
@@ -651,7 +651,7 @@ struct AutoSignView: View {
                                         withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
                                             activeModal = .alert(
                                                 title: "本地 VPN 未开启",
-                                                message: "未检测到本地通信 VPN 通道！\n\nApple ID 签名安装需要本地设备回环通道 (10.7.0.1)。请前往「系统设置 - VPN」开启回环 VPN (如 LocalDevVPN / WireGuard) 后再尝试安装，避免造成超时卡死假象。",
+                                                message: "未检测到 10.7.0.1 本地回环通道，请开启 LocalDevVPN / WireGuard（或确认软路由回流规则生效）后再安装。",
                                                 isSuccess: false
                                             )
                                         }
@@ -916,7 +916,7 @@ struct AutoSignView: View {
                             appToUninstall = nil
                         }
                     } message: { _ in
-                        Text("卸载后将自动清理本地描述文件并释放 7 天签名槽位配额。")
+                        Text("卸载后将清理本地记录并释放该应用的 7 天签名名额。")
                     }
 
                 Color.clear
@@ -937,7 +937,7 @@ struct AutoSignView: View {
                             appToDeactivate = nil
                         }
                     } message: { _ in
-                        Text("休眠前将自动通过本地通道备份该应用的沙盒数据（Documents / Library），再卸载桌面图标以释放 1 个免费签名名额。\n\n恢复时会自动重签装回并还原数据（注：系统钥匙串 Keychain 中的敏感登录凭据受 iOS 限制无法跨卸载保留）。")
+                        Text("休眠前会尝试备份应用沙盒数据（Documents / Library）并卸载桌面图标以释放 1 个名额；恢复时会自动重签并还原数据（系统钥匙串 Keychain 凭据受 iOS 限制无法保留）。")
                     }
 
                 Color.clear
@@ -979,8 +979,8 @@ struct AutoSignView: View {
                         Button("取消", role: .cancel) {}
                     } message: {
                         Text(manager.config.anisetteMode == .remoteOnly
-                             ? "检测到当前账号尚未保存新版无密码长效续签票据，或票据已与当前设备指纹不匹配，直接续签容易触发 1100 会话过期。\n\n点击「立即重登」将自动重置 Anisette 指纹、退出当前账号并跳转登录页面，重新登录一次即可保存长效票据。"
-                             : "检测到当前账号尚未保存新版无密码长效续签票据，或票据已与当前端内设备指纹不匹配。\n\n点击「立即重登」将保留已激活的端内设备指纹、退出当前账号并跳转登录页面，重新登录一次即可绑定长效票据。")
+                             ? "当前账号尚未保存长效续签票据，或与当前设备指纹不匹配。\n\n点击「立即重登」将重置远程指纹并跳转登录页，重新登录一次即可。"
+                             : "当前账号尚未保存长效续签票据，或与当前端内设备指纹不匹配。\n\n点击「立即重登」将保留端内设备指纹并跳转登录页，重新登录一次即可。")
                     }
             }
             .allowsHitTesting(false)
@@ -2193,7 +2193,7 @@ struct AutoSignView: View {
         guard !isRenewingAll else { return }
         isRenewingAll = true
         Task {
-            let res = await manager.renewAllManagedAppsInBackground()
+            let res = await manager.renewAllManagedAppsInBackground(isManual: true)
             await MainActor.run {
                 isRenewingAll = false
                 manager.refreshCertInfo()
@@ -2475,12 +2475,12 @@ struct AutoSignView: View {
         let (pairing, sourceDesc, _) = DocumentPickerHelper.importPairingFromSandboxOrClipboard()
         if let pairing = pairing {
             manager.savePairingFile(pairing)
-            manager.alertMessage = "🎉 已免弹窗从「\(sourceDesc)」自动导入设备配对文件！\n设备 UDID: \(pairing.udid)"
+            manager.alertMessage = "已从「\(sourceDesc)」导入设备配对文件（UDID: \(pairing.udid)）。"
             manager.showingAlert = true
             return
         }
         
-        manager.alertMessage = "未在「文件 App -> 我的 iPhone -> Gnoix」目录中发现待导入的 .ipa 或 .mobiledevicepairing 文件。\n\n💡 技巧：如果您在打开系统文件选择器时遇到卡死，只需在系统「文件 App」中把 IPA、证书或配对文件粘贴到「我的 iPhone -> Gnoix」文件夹内，再点此按钮即可零弹窗秒级导入！"
+        manager.alertMessage = "未在「文件 → 我的 iPhone → Gnoix」目录中发现 .ipa 或 .mobiledevicepairing 文件。\n\n可将文件放入该目录后再点击快速导入。"
         manager.showingAlert = true
     }
 }

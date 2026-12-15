@@ -439,7 +439,7 @@ public struct AppDetailSheetView: View {
             .alert(isPresented: $showingUninstallConfirm) {
                 Alert(
                     title: Text("确认卸载《\(currentApp.appName)》？"),
-                    message: Text("卸载后将自动清理本地描述文件并释放 7 天签名槽位配额。"),
+                    message: Text("卸载后将清理本地记录并释放该应用的 7 天签名名额。"),
                     primaryButton: .destructive(Text("确认卸载")) {
                         presentationMode.wrappedValue.dismiss()
                         Task {
@@ -459,7 +459,7 @@ public struct AppDetailSheetView: View {
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("休眠前将自动通过本地通道备份该应用的沙盒数据（Documents / Library），再卸载桌面图标以释放 1 个免费签名名额。\n\n恢复时会自动重签装回并还原数据（注：系统钥匙串 Keychain 中的敏感登录凭据受 iOS 限制无法跨卸载保留）。")
+            Text("休眠前会尝试备份应用沙盒数据（Documents / Library）并卸载桌面图标以释放 1 个名额；恢复时会自动重签并还原数据（系统钥匙串 Keychain 凭据受 iOS 限制无法保留）。")
         }
         .confirmationDialog(
             "免费账号已达 3 个活跃应用上限",

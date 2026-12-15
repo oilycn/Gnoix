@@ -1,6 +1,22 @@
 import Foundation
 import GnoixPluginKit
 import Security
+import Darwin
+
+/// `SecIdentityCreate` 虽然自 iOS 11.2 起就存在于 Security.framework，
+/// 但直到 iOS 26 SDK 才在 iPhoneOS 的公开头文件里声明。
+/// CI 使用 Xcode 16.4 / iOS 18.5 SDK，直接调用会报 "cannot find in scope"。
+/// 这里改为运行时 dlsym 获取符号：旧 SDK 能编译，新老系统都能正常调用。
+private typealias SecIdentityCreateFunction =
+    @convention(c) (CFAllocator?, SecCertificate, SecKey) -> Unmanaged<SecIdentity>?
+
+private let gnoixSecIdentityCreateFunction: SecIdentityCreateFunction? = {
+    guard let handle = dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_LAZY),
+          let symbol = dlsym(handle, "SecIdentityCreate") else {
+        return nil
+    }
+    return unsafeBitCast(symbol, to: SecIdentityCreateFunction.self)
+}()
 
 /// 设备配对文件模型 (.mobiledevicepairing / .plist)
 public struct PairingFile: Codable, Equatable {
@@ -404,7 +420,8 @@ public struct PairingFile: Codable, Equatable {
         }
         
         // 5. 优先使用 iOS 11.2+ 原生 SecIdentityCreate 直接生成内存 SecIdentity
-        if let identity = SecIdentityCreate(kCFAllocatorDefault, cert, secKey) {
+        if let createIdentity = gnoixSecIdentityCreateFunction,
+           let identity = createIdentity(kCFAllocatorDefault, cert, secKey)?.takeRetainedValue() {
             return identity
         }
         

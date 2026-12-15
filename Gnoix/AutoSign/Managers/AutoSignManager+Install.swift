@@ -102,7 +102,7 @@ extension AutoSignManager {
             if pairingFile == nil || !pairingFile!.hasValidCredentials {
                 isProcessing = false
                 progress = 0.0
-                let msg = "⚠️ 未导入设备配对文件！\n\n免费 Apple ID 签名安装需要与本地 iOS 核心通信。请先在【自动签名】中导入您的设备配对文件 (.mobiledevicepairing 或 .plist) 后再进行安装。"
+                let msg = "未导入设备配对文件，请前往「容器 → 设置 → 设备配对凭证」导入后再安装。"
                 statusMessage = msg
                 logSigning(">>> ❌ \(msg)")
                 return (false, nil, msg)
@@ -110,7 +110,7 @@ extension AutoSignManager {
             if !LoopbackVPNManager.shared.is10_7_LoopbackActive {
                 isProcessing = false
                 progress = 0.0
-                let msg = "⚠️ 本地回环通道未就绪！\n\n免费 Apple ID 签名安装需要 10.7.0.1 回环通道。两种方式任选其一：\n• 已配置软路由/路由器回流的用户：确认 10.7.0.1 反射规则生效即可，无需 VPN；\n• 其他用户：前往「系统设置 - VPN」开启 LocalDevVPN / WireGuard。\n\n可在「通道体检」中一键确认当前命中的通道。"
+                let msg = "本地回环通道 (10.7.0.1) 未就绪。\n• 已配置软路由回流：确认 10.7.0.1 反射规则生效即可；\n• 其他用户：开启 LocalDevVPN / WireGuard。\n\n可在「容器 → 设置 → 服务链路体检」查看通道状态。"
                 statusMessage = msg
                 logSigning(">>> ❌ \(msg)")
                 return (false, nil, msg)
@@ -208,9 +208,9 @@ extension AutoSignManager {
                 progress = 0.0
                 let limitMsg: String = {
                     if isHostNonStandardNewInstall {
-                        return "⚠️ 检测到当前运行的 Gnoix 为非规范 Bundle ID (\(hostBundleID))，本次安装将采用规范 ID (\(GnoixHostIdentity.canonicalBundleID ?? "cn.oily.gnoix.<TeamID>")) 作为全新应用写入桌面。\n\n由于免费 Apple ID 最多同时激活 3 个桌面自签应用（当前已达 \(activeNonBootstrapCount)/3 上限），必须先在手机桌面上卸载一个自签应用（可先长按卸载旧版 Gnoix 或其它未使用的应用），腾出名额后才能成功安装，否则 iOS 将拒绝安装！"
+                        return "当前运行的 Gnoix（\(hostBundleID)）与规范 ID（\(GnoixHostIdentity.canonicalBundleID ?? "cn.oily.gnoix.<TeamID>")）不同，本次将作为新应用安装到桌面。\n\n免费 Apple ID 最多同时激活 3 个桌面应用（当前 \(activeNonBootstrapCount)/3），请先在桌面卸载一个自签应用腾出名额后再试。"
                     }
-                    return "免费 Apple ID 最多同时激活 3 个 App ID（当前已达 \(activeNonBootstrapCount)/3 槽位上限）。请先在下方应用列表「...」菜单中点击「从列表中移除 (释放配额)」，或在安装弹窗选择复用已占用的 App ID 后再导入新应用。"
+                    return "免费 Apple ID 最多同时激活 3 个桌面应用（当前 \(activeNonBootstrapCount)/3）。请先长按已安装应用选择「休眠」或「卸载」释放名额，或在安装时复用已有 App ID。"
                 }()
                 statusMessage = limitMsg
                 logSigning(">>> ❌ \(limitMsg)")
@@ -244,7 +244,7 @@ extension AutoSignManager {
                 let hasPassword = !(SecureStore.value(for: "gnoix_apple_password") ?? SecureStore.value(for: "wftv_apple_password") ?? applePassword).isEmpty
                 
                 guard (isLoggedInApple || hasSavedSession || hasPassword) && !config.appleID.isEmpty else {
-                    let noIDMsg = "请先在「设置」中登录 Apple ID 获取官方签名配额"
+                    let noIDMsg = "请先前往「容器 → 设置」登录 Apple ID。"
                     self.statusMessage = noIDMsg
                     self.isProcessing = false
                     logSigning(">>> ❌ \(noIDMsg)")
@@ -415,7 +415,7 @@ extension AutoSignManager {
                 persistentIPAPath = repackedURL.path
                 try? await Task.sleep(nanoseconds: 80_000_000)
             } else {
-                let noCertMsg = "尚未配置签名方式：请在设置中登录 Apple ID 或导入独立 P12 证书"
+                let noCertMsg = "尚未配置签名方式，请前往「容器 → 设置」登录 Apple ID 或导入独立 P12 证书。"
                 self.statusMessage = noCertMsg
                 self.isProcessing = false
                 logSigning(">>> ❌ \(noCertMsg)")
@@ -587,7 +587,7 @@ extension AutoSignManager {
                     
                     if installedSuccessfully {
                         signingCompletedSuccessfully = true
-                        installSuccessMessage = "🎉 《\(metadata.appName)》已成功安装到桌面！请返回主屏幕查看。"
+                        installSuccessMessage = "《\(metadata.appName)》已安装到桌面，请返回主屏幕查看。"
                         cleanupSignedOutputAfterInstall(
                             signedIPAURL: packageToInstall,
                             appBundleID: finalBundleID,
@@ -597,7 +597,7 @@ extension AutoSignManager {
                     } else {
                         // 保持控制台打开且底部操作栏可用（不直接触发 showingAlert 顶掉 SigningConsoleCard），让用户可在控制台直接重试写入桌面或导出已签名 IPA
                         logSigning(">>> ❌ 写入桌面受阻：\n\(lastInstallErrorDesc)")
-                        installSuccessMessage = "⚠️ 签名已完成，但写入桌面受阻：\n\(lastInstallErrorDesc)\n\n可在控制台点击【写入桌面】重试，或直接点击【导出已签名 IPA】。"
+                        installSuccessMessage = "签名已完成，但写入桌面失败：\n\(lastInstallErrorDesc)\n\n可在控制台点击「写入桌面」重试，或点击「导出已签名 IPA」。"
                         isProcessing = false
                         progress = 0.0
                         statusMessage = installSuccessMessage
@@ -605,7 +605,7 @@ extension AutoSignManager {
                     }
                 } else {
                     logSigning(">>> 💡 提示：IPA 签名已完成！尚未导入设备配对文件 (.mobiledevicepairing)，可点击下方【写入桌面】导入配对文件后安装，或点击【导出已签名 IPA】。")
-                    installSuccessMessage = "⚠️ IPA 签名已完成，但尚未导入设备配对文件（.mobiledevicepairing），无法直接写入主屏幕。"
+                    installSuccessMessage = "签名已完成，但尚未导入设备配对文件，无法写入桌面。请先前往「容器 → 设置 → 设备配对凭证」导入。"
                     isProcessing = false
                     progress = 0.0
                     statusMessage = installSuccessMessage
@@ -870,17 +870,17 @@ extension AutoSignManager {
                     GnoixContainerManager.shared.saveJITLessCertificate(p12Data: p12Data, password: pass)
                     GnoixContainerManager.shared.invalidateAllContainerSignatures()
                 }
-                let okMsg = "🎉 宿主应用《\(app.appName)》已全量重签并覆盖安装！内部描述文件已物理更新为全新 7 天。请从后台上滑退出后重新打开以全面生效。"
+                let okMsg = "《\(app.appName)》已重签并覆盖安装，请从后台上滑退出后重新打开以生效。"
                 statusMessage = okMsg
                 return (true, okMsg)
             } else {
-                let okMsg = "🎉 《\(app.appName)》已成功安装到桌面！请返回主屏幕查看。"
+                let okMsg = "《\(app.appName)》已安装到桌面，请返回主屏幕查看。"
                 statusMessage = okMsg
                 return (true, okMsg)
             }
         } else {
             progress = 0.0
-            let failMsg = "❌ 写入桌面受阻：\n\n\(installErrorMessage)\n\n💡 快速排查与解决：\n1. 【VPN / 代理】：若开启了小火箭/Clash/Surge，请在代理软件中添加 127.0.0.1 直连或暂时关闭 VPN；\n2. 【配对失效】：若手机近期重启过，请重新导入最新配对文件；\n3. 【Bundle ID 冲突】：若桌面上已存在旧应用，请先删除后重试；\n4. 【免配对直装】：亦可直接在设置中点击【本地 OTA 直装】，彻底免 VPN、免配对直接秒装！"
+            let failMsg = "写入桌面失败：\(installErrorMessage)\n\n排查建议：\n1. 确认已开启 10.7.0.1 回环 VPN（LocalDevVPN / WireGuard），且未同时开启会抢占 VPN 位的代理软件；\n2. 确认设备配对文件有效（系统大版本升级或抹除后需重新生成）；\n3. 若桌面已有同 Bundle ID 的旧版应用，请先卸载后重试。"
             statusMessage = failMsg
             if showAlertOnFailure {
                 alertMessage = failMsg
@@ -934,7 +934,7 @@ extension AutoSignManager {
         // 2. 免费 Apple ID (7天签名)：若配置了本地配对凭证，走局域网/RemotePairing 原生隧道连接系统 installation_proxy
         if let pairing = pairingFile, pairing.hasValidCredentials {
             if !LoopbackVPNManager.shared.is10_7_LoopbackActive {
-                let tipMsg = "⚠️ 本地回环通道未就绪！\n\n将应用安装写入桌面需要 10.7.0.1 回环通道。\n• 软路由用户：确认 10.7.0.1 反射规则生效，无需 VPN；\n• 其他用户：前往「系统设置 - VPN」开启 LocalDevVPN / WireGuard。"
+                let tipMsg = "本地回环通道 (10.7.0.1) 未就绪。\n• 软路由用户：确认 10.7.0.1 反射规则生效；\n• 其他用户：开启 LocalDevVPN / WireGuard。"
                 await MainActor.run {
                     self.alertMessage = tipMsg
                     self.showingAlert = true
@@ -963,7 +963,7 @@ extension AutoSignManager {
             self.showingPairingPicker = true
         }
         
-        let tipMsg = "未检测到本机「设备配对文件」(.mobiledevicepairing)。\n\nApple ID 7天签名应用无法通过 OTA 安装，必须依赖设备配对通道写入桌面。请先导入配对文件；亦可点击【导出 IPA】通过电脑助手或系统“文件”直接安装。"
+        let tipMsg = "未导入设备配对文件（.mobiledevicepairing）。\n\nApple ID 7 天签名应用无法通过 OTA 安装，必须使用设备配对通道写入桌面。请前往「容器 → 设置 → 设备配对凭证」导入。"
         await MainActor.run {
             self.alertMessage = tipMsg
             self.showingAlert = true
@@ -1008,23 +1008,23 @@ extension AutoSignManager {
                     group.cancelAll()
                 }
                 uninstallSuccess = true
-                detailMsg = "🎉 已成功从 iOS 设备桌面彻底卸载《\(app.appName)》，并已清理描述文件释放槽位配额！"
+                detailMsg = "已从桌面卸载《\(app.appName)》并释放签名名额。"
             } catch {
                 NSLog("[AutoSignManager] 卸载应用异常/超时: %@", error.localizedDescription)
                 let errStr = error.localizedDescription.lowercased()
                 
                 if errStr.contains("not found") || errStr.contains("notfound") || errStr.contains("不存在") {
                     uninstallSuccess = true
-                    detailMsg = "✅ 检测到《\(app.appName)》已在手机桌面删除，已为您同步清理应用记录并释放槽位配额！"
+                    detailMsg = "检测到《\(app.appName)》已在桌面删除，已清理本地记录并释放名额。"
                 } else {
-                    detailMsg = "🎉 已从应用列表中移除《\(app.appName)》并释放 7 天配额！\n\n💡 提示：未能自动抹除桌面图标。请前往手机桌面长按该图标选择「删除 App」即可彻底清除。"
+                    detailMsg = "已从列表移除《\(app.appName)》，但未能自动删除桌面图标，请回到桌面手动长按删除。"
                 }
             }
         } else if !isLoopbackActive {
             // 未开 VPN 时 0 延迟秒级移除，绝不卡死
-            detailMsg = "🎉 已从应用管理列表中移除《\(app.appName)》并释放槽位配额！\n\n💡 提示：当前未开启回环 VPN，端内无法自动抹除桌面图标。请前往手机桌面长按该图标选择「删除 App」即可彻底清除。"
+            detailMsg = "已从列表移除《\(app.appName)》。当前未开启回环 VPN，无法自动删除桌面图标，请回到桌面手动长按删除。"
         } else {
-            detailMsg = "🎉 已从应用管理列表中移除《\(app.appName)》并释放槽位配额！\n\n💡 提示：当前未导入「设备配对文件」，无法自动抹除桌面图标。请前往手机桌面长按该图标选择「删除 App」即可彻底清除。"
+            detailMsg = "已从列表移除《\(app.appName)》。当前未导入设备配对文件，无法自动删除桌面图标，请回到桌面手动长按删除。"
         }
         
         await MainActor.run {
@@ -1126,7 +1126,7 @@ extension AutoSignManager {
                 )
             } catch {
                 NSLog("[AutoSignManager] 休眠前备份《%@》数据失败: %@", app.appName, error.localizedDescription)
-                backupWarning = "\n⚠️ 应用数据备份未完成（\(error.localizedDescription)），已继续执行休眠。"
+                backupWarning = "\n应用数据备份未完成（\(error.localizedDescription)），已继续休眠。"
             }
 
             // 2. 备份完毕后再卸载桌面图标以释放 1 个免费签名名额
@@ -1151,11 +1151,11 @@ extension AutoSignManager {
                 if errStr.contains("not found") || errStr.contains("notfound") || errStr.contains("不存在") {
                     uninstalledFromSpringboard = true
                 } else {
-                    note = "\n\n💡 提示：未能自动抹除桌面图标（\(error.localizedDescription)），请回桌面长按该图标删除即可真正释放名额。"
+                    note = "\n\n未能自动删除桌面图标（\(error.localizedDescription)），请回桌面手动删除以释放名额。"
                 }
             }
         } else {
-            note = "\n\n💡 提示：当前未开启回环 VPN 或未导入配对文件，无法自动备份应用数据或卸载桌面图标。请开启本地回环 VPN 后再使用休眠功能。"
+            note = "\n\n未开启回环 VPN 或未导入配对文件，无法自动备份数据与删除桌面图标，请开启后重试。"
         }
 
         await MainActor.run {
@@ -1167,10 +1167,10 @@ extension AutoSignManager {
             }
         }
 
-        let backupSummary = backedUpFiles > 0 ? "已完整备份 \(backedUpFiles) 个应用数据文件" : "已保留本地安装包"
+        let backupSummary = backedUpFiles > 0 ? "已备份 \(backedUpFiles) 个数据文件" : "已保留本地安装包"
         let msg = uninstalledFromSpringboard
-            ? "🌙 已将《\(app.appName)》设为休眠并释放 1 个签名名额（\(backupSummary)）！\n\n随时可点击「恢复」一键重签装回桌面并自动还原数据。\(backupWarning)"
-            : "🌙 已将《\(app.appName)》标记为休眠（\(backupSummary)）。\(backupWarning)\(note)"
+            ? "已将《\(app.appName)》设为休眠并释放 1 个名额（\(backupSummary)），随时可点击「恢复」装回。\(backupWarning)"
+            : "已将《\(app.appName)》标记为休眠（\(backupSummary)）。\(backupWarning)\(note)"
         await MainActor.run {
             self.statusMessage = msg
         }
@@ -1238,9 +1238,9 @@ extension AutoSignManager {
                 }
             }
             if let swapOut = swapOutApp {
-                return (true, "🎉 已休眠《\(swapOut.appName)》并成功恢复《\(app.appName)》至桌面\(restoreNote)！")
+                return (true, "已休眠《\(swapOut.appName)》并恢复《\(app.appName)》至桌面\(restoreNote)。")
             }
-            return (true, "🎉 已成功恢复《\(app.appName)》至桌面\(restoreNote)！")
+            return (true, "已恢复《\(app.appName)》至桌面\(restoreNote)。")
         }
         return installRes
     }
@@ -1278,7 +1278,7 @@ extension AutoSignManager {
                     DispatchQueue.main.async {
                         NotificationCenter.default.post(name: NSNotification.Name("SwitchToContainerTab"), object: nil)
                         self.savePairingFile(pairing)
-                        self.alertMessage = "🎉 已通过外部共享直接导入设备配对文件！\n设备 UDID: \(pairing.udid)"
+                        self.alertMessage = "已导入设备配对文件（UDID: \(pairing.udid)）。"
                         self.showingAlert = true
                     }
                 } catch {
@@ -1303,7 +1303,7 @@ extension AutoSignManager {
                     }
                     DispatchQueue.main.async {
                         NotificationCenter.default.post(name: NSNotification.Name("SwitchToContainerTab"), object: nil)
-                        self.alertMessage = "🎉 已接收《\(url.lastPathComponent)》并存入 Gnoix 文件夹！\n\n现在打开「设置 -> 独立 P12 证书」，系统将自动免弹窗为您预填该文件。"
+                        self.alertMessage = "已保存《\(url.lastPathComponent)》至 Gnoix 目录，前往「容器 → 设置 → 导入独立 P12 证书」即可自动预填。"
                         self.showingAlert = true
                     }
                 } catch {
@@ -1324,7 +1324,7 @@ extension AutoSignManager {
                 DispatchQueue.main.async {
                     NotificationCenter.default.post(name: NSNotification.Name("SwitchToContainerTab"), object: nil)
                     self.savePairingFile(pairing)
-                    self.alertMessage = "🎉 已自动识别并导入设备配对文件！\n设备 UDID: \(pairing.udid)"
+                    self.alertMessage = "已自动识别并导入设备配对文件（UDID: \(pairing.udid)）。"
                     self.showingAlert = true
                 }
             }
@@ -1411,7 +1411,7 @@ extension AutoSignManager {
                     GnoixContainerManager.shared.saveJITLessCertificate(p12Data: p12Data, password: password)
                     GnoixContainerManager.shared.invalidateAllContainerSignatures()
                     DispatchQueue.main.async {
-                        self.presentModernModalTopmost(.alert(title: "免 JIT 证书导入成功", message: "🎉 成功从外部工具导入免 JIT 签名证书，沙盒容器运行环境已就绪！", isSuccess: true))
+                        self.presentModernModalTopmost(.alert(title: "免 JIT 证书导入成功", message: "已导入免 JIT 签名证书，沙盒容器运行环境已就绪。", isSuccess: true))
                     }
                     return
                 }
@@ -1561,7 +1561,7 @@ extension AutoSignManager {
                 guard let validP12Data = p12Data, validP12Data.count >= 500 else {
                     self.presentModernModalTopmost(.alert(
                         title: "未找到免 JIT 证书",
-                        message: "本地未检测到可用的免 JIT 签名证书。\n\n💡 建议操作：\n1. 在【自签】页面登录 Apple ID，系统将自动生成并同步；\n2. 或在容器界面点击【导入 P12 证书】选取您的证书文件。",
+                        message: "本地未检测到可用的免 JIT 证书。\n\n请前往「容器 → 设置」登录 Apple ID，或导入独立 P12 证书后再试。",
                         isSuccess: false
                     ))
                     return
@@ -1711,14 +1711,14 @@ extension AutoSignManager {
             return InstallPreflightCheckResult(
                 canProceed: false,
                 warningMessage: nil,
-                errorMessage: "未导入设备配对文件 (.mobiledevicepairing)。\n💡 建议：请先在「设置 - 自动签名」中导入配对文件，或直接在设置中点击【本地 OTA 直装】免配对安装。"
+                errorMessage: "未导入设备配对文件，请前往「容器 → 设置 → 设备配对凭证」导入。"
             )
         }
         guard pairing.hasValidCredentials else {
             return InstallPreflightCheckResult(
                 canProceed: false,
                 warningMessage: nil,
-                errorMessage: "当前配对文件缺少有效的 RemotePairing 或 Lockdown 凭证，无法与系统通信。\n💡 解决：请在「设置 - 自动签名」中重新通过电脑或无线配对生成并导入最新配对文件。"
+                errorMessage: "当前配对文件缺少有效凭证，请前往「容器 → 设置 → 设备配对凭证」重新导入。"
             )
         }
         
@@ -1754,10 +1754,10 @@ extension AutoSignManager {
             let ip = utunInfo.ipAddress ?? ""
             if !ip.hasPrefix("10.7.") {
                 // 检测到非 10.7 专用回环的第三方代理 VPN (如小火箭、Clash、Surge、Loon 等)
-                warning = "检测到第三方代理 VPN 正在运行 (\(utunInfo.interfaceName ?? "utun") / \(ip))。若安装遇到 Connection reset by peer，说明代理软件拦截了 127.0.0.1 或 49152 端口。请在代理软件中添加直连规则或暂时断开 VPN。"
+                warning = "检测到第三方 VPN 正在运行（\(utunInfo.interfaceName ?? "utun") / \(ip)），可能会抢占 10.7.0.1 回环通道；若安装失败，请切换为 LocalDevVPN / WireGuard。"
             }
         } else if CellularNetworkChecker.shared.isNoWiFi && !LoopbackVPNManager.shared.is10_7_LoopbackActive {
-            warning = "当前处于纯蜂窝移动网络且未开启 LocalDevVPN (10.7.0.1)。若隧道连接超时，推荐直接点击【本地 OTA 直装】免配对秒装。"
+            warning = "当前处于蜂窝网络且未开启 10.7.0.1 回环 VPN，若隧道连接失败，请开启 LocalDevVPN / WireGuard 或连接 Wi-Fi 后重试。"
         }
         
         return InstallPreflightCheckResult(

@@ -301,7 +301,7 @@ static BOOL GnoixMachOIsObjectFile(NSString *path) {
     if (!initOk) {
         NSLog(@"[ZSignBridge] ❌ 初始化 P12 开发者签名凭证失败 (p12Data=%lu 字节)", (unsigned long)(p12Data ? p12Data.length : 0));
         if (error) {
-            *error = [NSError errorWithDomain:@"ZSignError" code:1 userInfo:@{NSLocalizedDescriptionKey: @"未找到有效的免 JIT 签名证书(P12)或密码错误！请先在【自动签名】中登录 Apple ID，或导入 P12 证书后再启动容器。"}];
+            *error = [NSError errorWithDomain:@"ZSignError" code:1 userInfo:@{NSLocalizedDescriptionKey: @"未找到有效的免 JIT 签名证书 (P12) 或密码错误，请前往「容器 → 设置」登录 Apple ID 或导入独立 P12 证书后再启动容器。"}];
         }
         return NO;
     }

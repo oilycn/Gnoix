@@ -195,27 +195,27 @@ public final class SideRemoteInstallerService {
         
         public var errorDescription: String? {
             if isConnectionResetOrVPNInterference {
-                return "本地/局域网连接被强制重置 (Connection reset by peer)。\n🔍 常见原因与排查方案：\n1. 【VPN / 代理软件拦截】：若当前手机开启了小火箭 (Shadowrocket)、Clash、Surge、Loon、Stash 等代理软件，其虚拟网卡会拦截或篡改 127.0.0.1 / 10.7.0.1 回环流量，导致与系统安装服务握手被掐断。请在代理软件中将 127.0.0.1、10.7.0.1 设为「直连/绕过代理」，或暂时关闭 VPN 后重试；\n2. 【配对凭证在系统端失效】：若手机刚刚重启或更新，系统 RemotePairing 守护进程会直接重置连接，请在设置中重新生成并导入配对文件；\n3. 【推荐免配对直装】：亦可直接在设置中点击【本地 OTA 直装】，免 VPN、免配对文件直接安装到桌面！"
+                return "本地连接被重置 (Connection reset by peer)。\n\n排查建议：\n1. 确认已开启 10.7.0.1 回环 VPN（LocalDevVPN / WireGuard），且未同时开启会抢占 VPN 位的代理软件；\n2. 确认设备配对文件有效（系统大版本升级或抹除后需重新生成）。"
             }
             if isPairVerifyExpiredOrMismatched {
-                return "RemotePairing 配对凭证被系统拒绝对接 (early eof)。\n🔍 常见原因与排查方案：\n1. 【配对失效】：手机刚刚重启、系统更新或配对时间过长，导致系统端作废了旧配对凭证；\n2. 【UDID 不匹配】：导入的配对文件非当前真机生成。\n💡 解决办法：请在「设置 - 自动签名」中重新通过无线或电脑配对生成并导入最新配对文件即可！"
+                return "设备配对凭证校验未通过 (early eof)。\n\n可能原因：系统大版本升级或抹除后旧配对失效，或导入的配对文件非当前设备生成。请前往「容器 → 设置 → 设备配对凭证」重新导入。"
             }
             if isConnectionRefused {
-                return "本地安装服务端口连接被拒绝 (Connection refused)。\n🔍 常见原因与排查方案：\n1. 【无线同步未开启】：系统尚未开放 49152 调试同步服务。请确保手机已连接 Wi-Fi，且此前在电脑 iTunes/Finder 中开启过「通过 Wi-Fi 与此 iPhone 同步」；\n2. 【设备锁屏】：请保持手机解锁状态；\n3. 【备选通道】：可使用【本地 OTA 直装】免配对秒装。"
+                return "本地安装服务连接被拒绝 (Connection refused)。\n\n请保持屏幕解锁，确认已开启 10.7.0.1 回环 VPN（LocalDevVPN / WireGuard）或连接可用 Wi-Fi 后重试。"
             }
             if isTimeoutOrUnreachable {
-                return "连接目标端口超时或网络不可达。\n🔍 建议确认：手机已连接有效 Wi-Fi 且局域网未开启 AP 隔离；蜂窝网络下请开启 LocalDevVPN (10.7.0.1) 回环或使用【本地 OTA 直装】。"
+                return "连接本地安装服务超时或不可达。\n\n请确认已开启 10.7.0.1 回环 VPN（LocalDevVPN / WireGuard），或检查当前 Wi-Fi 局域网未开启 AP 隔离。"
             }
             if isBundleIDConflictOrInvalid {
-                return "Bundle ID 标识符冲突或不匹配。\n🔍 常见原因与排查方案：\n1. 桌面上已存在相同 Bundle ID 但证书不同的旧应用，请先在桌面上长按删除该应用后重试；\n2. 或在签名设置中修改 Bundle ID（例如增加随机后缀）后重新签名安装。"
+                return "Bundle ID 冲突或无效。\n\n若桌面已存在同 Bundle ID 但不同签名的旧版应用，请先在桌面卸载该应用后重试。"
             }
             if isProvisioningProfileOrEntitlementsError {
-                return "应用签名或描述文件校验未通过 (0xe8008015 / 0xe8008016)。\n🔍 建议排查：当前真机 UDID 是否在证书设备列表中，或应用包含了个人免费证书不支持的权限（可在设置中开启「权限自动清洗」后重试）。"
+                return "应用签名或描述文件校验未通过 (0xe8008015 / 0xe8008016)。\n\n请检查当前设备 UDID 是否匹配，或该应用是否包含免费个人证书不支持的权限。"
             }
             if isInvalidService {
-                return "当前 iOS 系统不支持该远程隧道子服务 (InvalidService)，常见于 iOS 17.0 ~ 17.3 未开放 CoreDeviceProxy，系统将自动降级至兼容通道完成续签或安装。"
+                return "当前 iOS 系统不支持该远程隧道子服务 (InvalidService)，系统将自动尝试兼容通道。"
             }
-            return "系统安装通信异常 (状态码: \(code), 子码: \(subCode)): \(message)。\n💡 建议排查：1. 检查是否开启了第三方 VPN 代理；2. 重新导入配对文件；3. 尝试【本地 OTA 直装】。"
+            return "系统安装通信异常 (状态码: \(code), 子码: \(subCode))：\(message)。\n\n建议检查 10.7.0.1 回环 VPN 状态或重新导入设备配对文件。"
         }
         public var description: String { errorDescription ?? "" }
     }
@@ -1211,7 +1211,7 @@ public final class SideRemoteInstallerService {
         onProgress("🎉 安装成功！已成功写入主屏幕桌面！", 1.0)
         
         if isHostApp {
-            AutoSignManager.log(">>> [桌面安装] 🎉 宿主重签覆盖写入完成！即将退出旧实例，请从 iPad 桌面重新打开 Gnoix。")
+            AutoSignManager.log(">>> [桌面安装] 🎉 宿主重签覆盖写入完成！即将退出旧实例，请从设备桌面重新打开 Gnoix。")
             try? await Task.sleep(nanoseconds: 1_200_000_000)
             exit(0)
         }

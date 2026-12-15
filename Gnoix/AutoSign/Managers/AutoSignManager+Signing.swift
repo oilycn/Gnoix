@@ -72,7 +72,7 @@ extension AutoSignManager {
             }
             
             if renewErrors.isEmpty {
-                let msg = renewedCount > 1 ? "🎉 已安装应用全部续签成功！共 \(renewedCount) 个应用均已延长 7 天有效期" : "🎉 《Gnoix》续签成功！证书有效期已延长 7 天"
+                let msg = renewedCount > 1 ? "全部续签成功，共 \(renewedCount) 个应用已延长 7 天有效期。" : "《Gnoix》续签成功，有效期已延长 7 天。"
                 self.statusMessage = msg
                 // 全部续签成功静默完成，不弹窗打扰用户
                 if self.config.sendNotificationOnComplete {
@@ -97,21 +97,21 @@ extension AutoSignManager {
     }
     
     /// 后台一键续签全部在管应用 (专供原生快捷指令 AppIntents / 自动化调用，静默刷新不跳转 App)
-    public func renewAllManagedAppsInBackground(phase: RenewExecutionPhase = .full) async -> (success: Bool, message: String, renewedCount: Int) {
+    public func renewAllManagedAppsInBackground(phase: RenewExecutionPhase = .full, isManual: Bool = false) async -> (success: Bool, message: String, renewedCount: Int) {
         if isProcessing {
             try? await Task.sleep(nanoseconds: 1_200_000_000)
             if isProcessing {
-                return (false, "后台续签跳过：当前有前台任务正在进行中", 0)
+                return (false, isManual ? "当前有任务正在执行，请稍候..." : "后台续签跳过：当前有前台任务正在进行中", 0)
             }
         }
         
         // 核心前置门禁：若未导入配对文件或未开 VPN，直接 0 秒退出，绝不造成假死或耗时超时
         if phase != .preFetchOnly && !SigningEngine.shared.hasCustomCertificate() {
             if pairingFile == nil || !pairingFile!.hasValidCredentials {
-                return (false, "⚠️ 后台续签未执行：未导入设备配对文件 (.mobiledevicepairing)", 0)
+                return (false, isManual ? "未导入设备配对文件，请前往「容器 → 设置 → 设备配对凭证」导入。" : "后台续签未执行：未导入设备配对文件", 0)
             }
             if !LoopbackVPNManager.shared.is10_7_LoopbackActive {
-                return (false, "⚠️ 后台续签未执行：本地回环 VPN (10.7.0.1) 未开启", 0)
+                return (false, isManual ? "本地回环通道 (10.7.0.1) 未开启，请先开启 LocalDevVPN / WireGuard。" : "后台续签未执行：本地回环 VPN (10.7.0.1) 未开启", 0)
             }
         }
         
@@ -137,7 +137,7 @@ extension AutoSignManager {
                         teams.contains(where: { $0.identifier.trimmingCharacters(in: .whitespacesAndNewlines) == slot })
                     } ?? false
                     if !slotHit {
-                        return (false, "账号下有多个开发者 Team 且尚未选择签名 Team，本次自动续签已跳过。请打开 Gnoix，在自动签名的签名 Team 设置中选择后重试。", 0)
+                        return (false, "账号下有多个开发者 Team 且尚未选定，本次自动续签已跳过。请打开 Gnoix，在「容器 → 设置 → 签名 Team」中选择后重试。", 0)
                     }
                 }
             }
@@ -220,16 +220,26 @@ extension AutoSignManager {
             case .full:
                 if renewedCount == 0 && !skippedNotes.isEmpty {
                     // 全部应用都被阈值门禁跳过时，不能再宣称「已延长 7 天」
-                    okMsg = "✅ 快捷指令后台检查完成：所有在管应用均未进入续签窗口（阈值 \(config.renewThresholdDays) 天），本次无需续签。"
+                    okMsg = isManual
+                        ? "检查完成：所有在管应用均未进入续签窗口（阈值 \(config.renewThresholdDays) 天），本次无需续签。"
+                        : "后台检查完成：所有在管应用均未进入续签窗口（阈值 \(config.renewThresholdDays) 天），本次无需续签。"
                 } else if renewedCount > 1 {
-                    okMsg = "🎉 快捷指令后台全部续签成功！共 \(renewedCount) 个应用均已延长 7 天有效期。"
+                    okMsg = isManual
+                        ? "全部续签成功，共 \(renewedCount) 个应用已延长 7 天有效期。"
+                        : "后台全部续签成功，共 \(renewedCount) 个应用已延长 7 天有效期。"
                 } else {
-                    okMsg = "🎉 快捷指令后台续签成功！《Gnoix》证书有效期已延长 7 天。"
+                    okMsg = isManual
+                        ? "《Gnoix》续签成功，有效期已延长 7 天。"
+                        : "后台续签成功，《Gnoix》有效期已延长 7 天。"
                 }
             case .preFetchOnly:
-                okMsg = "✅ 快捷指令已成功预下载 \(renewedCount) 个应用的 7 天描述文件！请关闭蜂窝数据后继续执行第二步。"
+                okMsg = isManual
+                    ? "已预下载 \(renewedCount) 个应用的 7 天描述文件，请关闭蜂窝数据后执行第二步。"
+                    : "快捷指令已预下载 \(renewedCount) 个应用的 7 天描述文件，请关闭蜂窝数据后继续执行第二步。"
             case .injectOnly:
-                okMsg = "🎉 快捷指令已成功将 7 天描述文件趁隙注入 \(renewedCount) 个应用！"
+                okMsg = isManual
+                    ? "已将 7 天描述文件注入 \(renewedCount) 个应用。"
+                    : "快捷指令已将 7 天描述文件注入 \(renewedCount) 个应用。"
             }
             // 有被门禁跳过的应用时，把跳过明细附在结果里（用户需能区分「已续」与「未到期跳过」）
             let finalOkMsg = skippedNotes.isEmpty ? okMsg : okMsg + "\n未到期跳过 \(skippedNotes.count) 个应用：\n" + skippedNotes.joined(separator: "\n")
@@ -437,13 +447,13 @@ extension AutoSignManager {
         // 核心前置门禁：非独立证书模式下，必须具备配对文件与活跃回环 VPN，绝不盲目发起超时连接造成卡死假象
         if phase != .preFetchOnly && !SigningEngine.shared.hasCustomCertificate() {
             if pairingFile == nil || !pairingFile!.hasValidCredentials {
-                let err = "⚠️ 未导入设备配对文件！\n\n应用续签注入 7 天描述文件需要与本地 iOS 核心通信。请先在上方导入设备配对文件 (.mobiledevicepairing 或 .plist) 后再执行续签。"
+                let err = "未导入设备配对文件，请前往「容器 → 设置 → 设备配对凭证」导入后再续签。"
                 self.statusMessage = err
                 self.progress = 0.0
                 return (false, err)
             }
             if !LoopbackVPNManager.shared.is10_7_LoopbackActive {
-                let err = "⚠️ 本地回环通道未就绪！\n\n续签注入 7 天描述文件需要 10.7.0.1 回环通道。\n• 软路由用户：确认 10.7.0.1 反射规则生效，无需 VPN；\n• 其他用户：前往「系统设置 - VPN」开启 LocalDevVPN / WireGuard。"
+                let err = "本地回环通道 (10.7.0.1) 未就绪。\n• 软路由用户：确认 10.7.0.1 反射规则生效；\n• 其他用户：开启 LocalDevVPN / WireGuard。"
                 self.statusMessage = err
                 self.progress = 0.0
                 return (false, err)
@@ -460,7 +470,7 @@ extension AutoSignManager {
                     saveSideloadedApps()
                 }
                 progress = 1.0
-                let successMsg = "🎉 《\(app.appName)》独立证书更新成功！(有效期至: \(parsedCert.formattedExpirationDate))"
+                let successMsg = "《\(app.appName)》独立证书已更新（有效期至 \(parsedCert.formattedExpirationDate)）。"
                 statusMessage = successMsg
                 NSLog("[AutoSignManager] %@", successMsg)
                 return (true, successMsg)
@@ -475,14 +485,14 @@ extension AutoSignManager {
                     NSLog("[AutoSignManager] 使用已导入的本地独立描述文件为《%@》注入刷新...", app.appName)
                     try await injectProfileOffMain(customData, pairing: pairing, skipWaitForNetworkRestore: false)
                     progress = 1.0
-                    let successMsg = "🎉 《\(app.appName)》续签成功！(已通过本地通道注入描述文件)"
+                    let successMsg = "《\(app.appName)》续签成功，已通过本地通道注入描述文件。"
                     statusMessage = successMsg
                     return (true, successMsg)
                 } catch {
                     NSLog("[AutoSignManager] 本地独立描述文件注入异常: %@", error.localizedDescription)
                 }
             } else {
-                let err = "第三方应用刷新需要设备配对凭证，请先在上方导入 .mobiledevicepairing 文件"
+                let err = "刷新第三方应用需要设备配对凭证，请前往「容器 → 设置 → 设备配对凭证」导入。"
                 self.statusMessage = err
                 return (false, err)
             }
@@ -495,20 +505,20 @@ extension AutoSignManager {
         }
         
         guard isUserLoggedIn else {
-            let err = "续签未执行：未登录 Apple ID 且未导入新证书。\n\n描述文件有效期限由苹果官方私钥加密签发，无法在本地随意篡改。若要续签延长 7 天，请先在上方「登录 Apple ID」向苹果官方申请新描述文件，或在下方「导入本地独立证书」。"
+            let err = "续签未执行：尚未登录 Apple ID 或导入独立 P12 证书。\n\n请前往「容器 → 设置」完成配置后重试。"
             self.statusMessage = err
             self.progress = 0.0
             return (false, err)
         }
         
         guard !config.anisetteServerURL.isEmpty else {
-            let err = "请先配置 Anisette 服务器地址"
+            let err = "请先前往「容器 → 设置 → Anisette 引擎」配置服务器地址。"
             self.statusMessage = err
             return (false, err)
         }
         
         guard let pairing = pairingFile, pairing.hasValidCredentials else {
-            let err = "请先在上方导入设备配对文件（.mobiledevicepairing）"
+            let err = "请先前往「容器 → 设置 → 设备配对凭证」导入配对文件。"
             self.statusMessage = err
             return (false, err)
         }
@@ -527,7 +537,7 @@ extension AutoSignManager {
                        baseTarget.lowercased().contains(baseReg.lowercased())
             })
             if !isAlreadyRegistered {
-                let err = "⚠️ 当前 Apple ID 的每周 10 个 App ID 配额已全满！《\(app.appName)》尚未在开发者平台登记，无法再申请新配额。请等待 7 天后旧 ID 释放。"
+                let err = "当前 Apple ID 每周 10 个 App ID 配额已满，《\(app.appName)》尚未登记，需等待 7 天后旧 ID 释放。"
                 self.statusMessage = err
                 return (false, err)
             }
@@ -687,9 +697,9 @@ extension AutoSignManager {
                 progress = 1.0
                 let successMsg: String
                 if app.isHostApp {
-                    successMsg = "🎉 宿主应用《\(app.appName)》续签成功！7 天描述文件已成功注入 iOS 系统 (原生秒级无感续签)！"
+                    successMsg = "《\(app.appName)》续签成功，7 天描述文件已注入系统。"
                 } else {
-                    successMsg = "🎉 《\(app.appName)》续签成功！7 天描述文件已成功注入 iOS 系统 (有效期已延长 7 天)！"
+                    successMsg = "《\(app.appName)》续签成功，有效期已延长 7 天。"
                 }
                 statusMessage = successMsg + teamMismatchNote
                 NSLog("[AutoSignManager] %@", successMsg + teamMismatchNote)
@@ -712,9 +722,9 @@ extension AutoSignManager {
                     if installSuccess {
                         let successMsg: String
                         if app.isHostApp {
-                            successMsg = "🎉 宿主应用《\(app.appName)》自愈续签成功！已全量重签并覆盖安装，新描述文件已全面生效。"
+                            successMsg = "《\(app.appName)》已全量重签并覆盖安装，新描述文件已生效。"
                         } else {
-                            successMsg = "🎉 《\(app.appName)》自愈续签成功！已全量重签并覆盖安装 (有效期延长 7 天)"
+                            successMsg = "《\(app.appName)》已全量重签并覆盖安装，有效期延长 7 天。"
                         }
                         statusMessage = successMsg + teamMismatchNote
                         NSLog("[AutoSignManager] %@", successMsg + teamMismatchNote)
@@ -728,7 +738,7 @@ extension AutoSignManager {
                 if app.isHostApp {
                     progress = 1.0
                     let reason = errorLogs.isEmpty ? "本地调试通信未能建立连接" : errorLogs.joined(separator: "\n")
-                    let failMsg = "⚠️ 《\(app.appName)》7 天官方描述文件已拉取，但未能写入系统底层！\n\n底层拦截报告：\n\(reason)\n\n💡 排查建议：\n1. 请确认手机已连接 Wi-Fi 局域网且处于活跃状态；\n2. 检查手机【设置 -> 无线局域网 -> 当前Wi-Fi (ℹ️)】已关闭「专用无线局域网地址」；\n3. 确认已在顶部导入有效配对文件，然后重试续签。"
+                    let failMsg = "《\(app.appName)》的 7 天描述文件已拉取，但本地注入失败。\n\n原因：\(reason)\n\n排查建议：\n1. 确认已开启 10.7.0.1 回环 VPN（LocalDevVPN / WireGuard）或连接可用 Wi-Fi；\n2. 确认已在「容器 → 设置 → 设备配对凭证」导入有效配对文件后重试。"
                     statusMessage = failMsg
                     return (false, failMsg)
                 }
@@ -746,7 +756,7 @@ extension AutoSignManager {
                 await self.syncMultitaskProcessProfileIfNeeded(for: app, pairing: pairing, phase: phase)
                 await self.syncShareExtensionProfileIfNeeded(for: app, pairing: pairing, phase: phase)
                 progress = 1.0
-                let successMsg = "🎉 官方 7 天描述文件已成功获取并备份！\n\n📌 提示：由于 iOS 17 沙盒限制，外部安装的应用请通过「安装新应用」导入其 IPA 覆盖安装一次即可固化源包。"
+                let successMsg = "已拉取《\(app.appName)》的 7 天描述文件，但本地注入未完成且未找到源 IPA。\n\n如需在端内完成重签覆盖，请点击右上角「+」导入该应用的 IPA 重新安装一次。"
                 statusMessage = successMsg + teamMismatchNote
                 return (true, successMsg + teamMismatchNote)
             }
@@ -1419,17 +1429,16 @@ extension AutoSignManager {
                 UserDefaults.standard.synchronize()
                 if hasCustomCertificate {
                     let hostSuccessMsg = """
-                    🎉 Gnoix 宿主已成功重签！
-                    
-                    已为您自动唤起 Safari 引导安装页面，请在 Safari 网页中点击【立即安装至桌面】并在弹出的系统提示中点击【安装】。软件将在后台持续为您传输安装包，完成后直接在桌面打开新图标即可！
+                    《Gnoix》重签完成。
+
+                    已打开 Safari 安装页，请点击安装并在系统弹窗确认；安装期间请保持应用在后台运行。
                     """
                     return (true, hostSuccessMsg)
                 } else {
                     let hostSuccessMsg = """
-                    🎉 Gnoix 宿主已成功重签并写入系统主屏幕！
-                    
-                    💡【系统核心机制说明】：
-                    当前应用仍运行在重签前的旧内存中。必须完全退出当前应用（点击确定后将自动关闭），然后从 iPad 桌面重新打开 Gnoix 即可全面生效！
+                    《Gnoix》已重签并覆盖安装。
+
+                    点击确定后应用将自动退出，请从设备桌面重新打开 Gnoix 以使新签名生效。
                     """
                     return (true, hostSuccessMsg)
                 }
@@ -1475,11 +1484,11 @@ extension AutoSignManager {
 
         let hasPersonalAppleID = !hasCustomCertificate && (!config.appleID.isEmpty || isLoggedInApple)
         if !hasPersonalAppleID && !hasCustomCertificate {
-            return (false, "请先在「设置」中登录你的 Apple ID（或导入独立 P12 证书），再执行一键转正。")
+            return (false, "请先前往「容器 → 设置」登录 Apple ID 或导入独立 P12 证书，再执行此操作。")
         }
 
         guard let pairing = pairingFile, pairing.hasValidCredentials else {
-            return (false, "请先在顶部导入当前设备的配对文件（.mobiledevicepairing），并保持与局域网或本机 VPN 隧道连接。")
+            return (false, "请先前往「容器 → 设置 → 设备配对凭证」导入配对文件，并保持 10.7.0.1 回环通道连接。")
         }
 
         await MainActor.run {
@@ -1513,13 +1522,10 @@ extension AutoSignManager {
         if success {
             let finalID = lastSignedApp?.bundleID ?? targetCanonicalID
             let msg = """
-            🎉 独立个人签名版《Gnoix》已成功安装到桌面！
+            独立个人签名版《Gnoix》已安装到桌面。
+            Bundle ID：\(finalID)
 
-            ✅ 新应用 Bundle ID：\(finalID)
-
-            📌 下一步操作：
-            1. 回到桌面打开新安装的《Gnoix》（可先确认哪一个是新装的，旧的跳板版可直接长按删除）；
-            2. 以后在新的个人签名版内即可直接 7 天自动/手动续签，不再受企业证书掉签或原地覆盖闪退影响。
+            请回到桌面打开新安装的《Gnoix》（确认正常后可删除旧跳板版），后续可直接 7 天续签。
             """
             return (true, msg)
         }
@@ -1537,7 +1543,7 @@ extension AutoSignManager {
             domain: "GnoixSigning",
             code: 7460,
             userInfo: [
-                NSLocalizedDescriptionKey: "Apple ID 的云端开发证书数量已达上限 (7460)。\n\n为避免影响其它设备或已安装应用正在使用的 7 天签名，Gnoix 不会自动吊销云端证书。\n\n请在弹出的「云端证书」列表中按需选择撤销旧证书后重试。"
+                NSLocalizedDescriptionKey: "Apple ID 云端开发证书已达上限 (7460)。为避免影响其他设备或已装应用，Gnoix 不会自动吊销证书，请在「云端证书」列表中手动撤销旧证书后重试。"
             ]
         )
     }

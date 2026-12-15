@@ -1105,7 +1105,7 @@ NS_ASSUME_NONNULL_END
                     break;
                 case 3250:
                 case 7460:
-                    friendlyHint = [NSString stringWithFormat:@"云端开发证书配额已满 (%ld：免费账号最多 2 张活跃证书)，请在自动签名设置中点击「撤销云端开发证书」后重试。", (long)resultCode];
+                    friendlyHint = [NSString stringWithFormat:@"云端开发证书配额已满 (%ld：免费账号最多 2 张活跃证书)，请前往「容器 → 设置 → 云端证书」手动撤销旧证书后重试。", (long)resultCode];
                     break;
                 case 3410:
                     friendlyHint = @"描述文件已失效或与当前开发证书不匹配 (3410)，请重新签发描述文件。";
