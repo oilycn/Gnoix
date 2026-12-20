@@ -155,7 +155,7 @@ public final class ContainerShortcutManager {
             let cleanName = (fallbackName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let mgr = GnoixContainerManager.shared
             if mgr.installedApps.isEmpty {
-                mgr.scanInstalledApps()
+                GnoixContainerService.shared.scanInstalledApps()
             }
             if let matched = mgr.installedApps.first(where: {
                 (!cleanFolder.isEmpty && $0.folderName.caseInsensitiveCompare(cleanFolder) == .orderedSame) ||
@@ -164,7 +164,7 @@ public final class ContainerShortcutManager {
             }), mgr.shouldUseMultitask(for: matched) {
                 Task { @MainActor in
                     NSLog("[ContainerShortcut] 🪟 多任务模式免重启直达启动/聚焦: %@", matched.name)
-                    mgr.launchApp(matched)
+                    GnoixContainerService.shared.launchApp(matched)
                 }
                 return
             }
@@ -211,10 +211,10 @@ public final class ContainerShortcutManager {
             return
         }
         
-        // 2. 解析 LCAppInfo.plist 获取真实 LCDataUUID 与配置
+        // 2. 解析 LCAppInfo.plist 获取真实 LCDataUUID 与配置（统一经容器服务 / 官方 LCAppInfo 模型）
         let lcAppInfoURL = appBundleURL.appendingPathComponent("LCAppInfo.plist")
-        guard let lcData = try? Data(contentsOf: lcAppInfoURL),
-              var lcInfo = (try? PropertyListSerialization.propertyList(from: lcData, options: [], format: nil)) as? [String: Any] else {
+        guard fm.fileExists(atPath: lcAppInfoURL.path),
+              var lcInfo = GnoixContainerService.shared.readAppInfo(folderName: resolvedFolderName) else {
             NSLog("[ContainerShortcut] ❌ LCAppInfo.plist 缺失")
             return
         }
@@ -244,20 +244,9 @@ public final class ContainerShortcutManager {
             try? fm.createSymbolicLink(at: tweakLoaderSymlink, withDestinationURL: bundleTweakLoader)
         }
         
-        // 注入 pass.txt、cert.p12 与 embedded.mobileprovision
-        var certPassword = defaults.string(forKey: UDKey.Container.certificatePassword) ?? ""
-        if certPassword.isEmpty {
-            certPassword = "password"
-            defaults.set("password", forKey: UDKey.Container.certificatePassword)
-        }
-        let passTxtURL = docs.appendingPathComponent("pass.txt")
-        try? certPassword.data(using: .utf8)?.write(to: passTxtURL)
-        
-        if let p12Data = defaults.data(forKey: UDKey.Container.certificateData) {
-            let certP12URL = docs.appendingPathComponent("cert.p12")
-            try? p12Data.write(to: certP12URL)
-        }
-        
+        // 第 3 批 hotd0g：停写 Documents/pass.txt 与 Documents/cert.p12 明文双文件轨（证书保留 UD/Keychain 轨），
+        // 仅同步非秘密的 embedded.mobileprovision。
+        GnoixContainerManager.cleanupLegacyCertificateFiles()
         let provPath = GnoixContainerManager.shared.getEffectiveContainerProvisionPath()
         let docProv = docs.appendingPathComponent("embedded.mobileprovision")
         try? fm.removeItem(at: docProv)
@@ -307,9 +296,7 @@ public final class ContainerShortcutManager {
             lcInfo["fixFilePickerNew"] = true
         }
         lcInfo["doSymlinkInbox"] = true
-        if let newData = try? PropertyListSerialization.data(fromPropertyList: lcInfo, format: .xml, options: 0) {
-            try? newData.write(to: lcAppInfoURL, options: .atomic)
-        }
+        _ = GnoixContainerService.shared.writeAppInfo(folderName: resolvedFolderName, info: lcInfo)
         
         // 6. 记录最近启动应用以持续优化桌面菜单排序
         recordAppLaunch(folderName: resolvedFolderName)

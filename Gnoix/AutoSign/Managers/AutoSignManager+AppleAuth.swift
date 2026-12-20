@@ -446,8 +446,8 @@ extension AutoSignManager {
     
     /// 后台静默同步 Apple ID 开发证书至内置沙盒容器 (免去用户手动点击“同步至容器免 JIT”)
     public func silentSyncAppleCertificateToContainer() async {
-        // 若用户已配置独立 P12 证书，优先尊重独立证书，不覆盖
-        guard !hasCustomCertificate else { return }
+        // 仅当宿主本身为分发证书直签模式时跳过 Apple ID 容器同步；ID 签名宿主即使导入了独立 P12 也要保留沙盒免 JIT 证书同步
+        guard !isAdHocDirectSignMode else { return }
         do {
             let randomP12Pass = GnoixContainerManager.getOrCreateRandomJITLessPassword()
             let (p12Data, p12Password, _) = try await AppleAuthService.shared.fetchOrCreateDevelopmentCertificateP12(

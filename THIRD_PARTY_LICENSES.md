@@ -4,7 +4,7 @@ Gnoix is built on top of several outstanding open-source projects. We gratefully
 
 | Component | Purpose | License | Upstream |
 | :--- | :--- | :--- | :--- |
-| **LiveContainer** (`LiveContainerShared`, `LiveContainerSwiftUI`, `LiveProcess`, `TweakLoader`) | iOS on-device app container & multitask execution core | GNU AGPL-3.0 | https://github.com/LiveContainer/LiveContainer |
+| **LiveContainer** (`LiveContainerShared`, `LiveContainerSwiftUI` → `LCContainerModule`, `LiveProcess`, `TweakLoader`) | iOS on-device app container & multitask execution core | GNU AGPL-3.0 | https://github.com/LiveContainer/LiveContainer |
 | **SideStore** (Anisette V3 / on-device refresh protocol concepts) | On-device sideloading & renewal protocol | GNU AGPL-3.0 | https://github.com/SideStore/SideStore |
 | **AltSign** (`Gnoix/AutoSign/AltSign`) | Apple Developer API & GrandSlam SRP authentication | MIT | https://github.com/rileytestut/AltSign |
 | **LCSwitcher** (`Frameworks/LCSwitcher.dylib`) | Single-task & multitask quick app switcher tweak | MIT | https://github.com/oilycn/LCSwitcher |
@@ -16,6 +16,8 @@ Gnoix is built on top of several outstanding open-source projects. We gratefully
 | **Kingfisher** | Asynchronous image downloading & caching | MIT | https://github.com/onevcat/Kingfisher |
 | **ZIPFoundation** | Pure-Swift ZIP archive creation & extraction | MIT | https://github.com/weichsel/ZIPFoundation |
 | **GnoixPluginKit SDK** (`PluginKit/`) | Public plugin ABI, contracts & entry-point protocols | MIT | This repository (`PluginKit/LICENSE`) |
+| **libbox (SagerNet/sing-box)** (`Frameworks/Libbox.xcframework`) | Built-in iOS network proxy Packet Tunnel core | GNU GPL-3.0 (+ §7 Terms) | https://github.com/SagerNet/sing-box |
+| **sing-geosite / sing-geoip (.srs)** (`GnoixProxyTunnel/Resources/`) | Lightweight binary routing rule-sets (`geosite-cn.srs`, `geoip-cn.srs`) | GNU GPL-3.0 | https://github.com/SagerNet/sing-geosite |
 | **lvguo-core** (`HongGuoPlugin/Vendor/lvguo`) | 红果独立插件的本地分集、取流与本地媒体服务（不包含在开源宿主与官方 IPA 中） | GNU GPL-3.0 | https://github.com/Amor5207/lvguo-core |
 
 ## License Summary
@@ -27,5 +29,6 @@ Gnoix is built on top of several outstanding open-source projects. We gratefully
   - [`Licenses/BSD-3-Clause.txt`](./Licenses/BSD-3-Clause.txt)
   - [`Licenses/Apache-2.0.txt`](./Licenses/Apache-2.0.txt)
   - [`Licenses/LGPL-2.1.txt`](./Licenses/LGPL-2.1.txt)
+  - [`Licenses/GPL-3.0-sing-box.txt`](./Licenses/GPL-3.0-sing-box.txt)
   - [`Licenses/NOTICE.txt`](./Licenses/NOTICE.txt)
 - External `.gnoixplugin` modules communicate with the host exclusively through the public ABI-stable `GnoixPluginKit` interface (`PluginKit/`).

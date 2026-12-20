@@ -161,7 +161,7 @@ struct SettingsView: View {
                     icon: "folder.fill",
                     iconColor: .blue
                 ) {
-                    DocumentPickerHelper.pickDocument(contentTypes: [.json, .plainText, .text, .data, .item]) { fileURL in
+                    DocumentPickerHelper.pickDocument(contentTypes: [.json, .plainText], asCopy: true) { fileURL in
                         handleConfigFilePicked(fileURL)
                     }
                 },
@@ -559,9 +559,9 @@ struct SettingsView: View {
     private var tabBarCustomizationSummary: String {
         let visibleCount = ShellTabLayout.allTabs(hasCustomPages: !preferencesManager.enabledCustomWebPages.isEmpty).count
         let defaultPage = preferencesManager.effectiveLaunchPage
-        let defaultName = (defaultPage == .container && AutoSignManager.shared.hasCustomCertificate) ? "自签" : defaultPage.displayName
+        let defaultName = (defaultPage == .container && AutoSignManager.shared.isAdHocDirectSignMode) ? "自签" : defaultPage.displayName
         if UserPreferencesManager.isDetachedTabSupported, let detached = preferencesManager.preferences.detachedTab {
-            let detachedName = (detached == .container && AutoSignManager.shared.hasCustomCertificate) ? "自签" : detached.displayName
+            let detachedName = (detached == .container && AutoSignManager.shared.isAdHocDirectSignMode) ? "自签" : detached.displayName
             return "已显示 \(visibleCount) 项 · 默认：\(defaultName) · 独立：\(detachedName)"
         }
         let capNote = visibleCount > 5 ? " · 其余收进文件夹" : ""
@@ -1439,7 +1439,7 @@ struct TabBarCustomizationView: View {
                 Text("不单独设置（全部在导航栏内）")
                     .tag(AppLaunchPage?.none)
                 ForEach(availableTabs) { page in
-                    Label(displayTitle(for: page), systemImage: page.unselectedIcon(isCustomCert: autoSignManager.hasCustomCertificate))
+                    Label(displayTitle(for: page), systemImage: page.unselectedIcon(isCustomCert: autoSignManager.isAdHocDirectSignMode))
                         .tag(Optional(page))
                 }
             } label: {
@@ -1500,7 +1500,7 @@ struct TabBarCustomizationView: View {
                 let isLastVisibleContent = (!isHidden && page != .settings && visibleNonSettingsCount <= 1)
 
                 HStack(spacing: 10) {
-                    Image(systemName: page.unselectedIcon(isCustomCert: autoSignManager.hasCustomCertificate))
+                    Image(systemName: page.unselectedIcon(isCustomCert: autoSignManager.isAdHocDirectSignMode))
                         .font(.system(size: 16, weight: .medium))
                         .foregroundColor(isHidden ? .secondary : themeManager.getAccentColor())
                         .frame(width: 26)
@@ -1603,7 +1603,7 @@ struct TabBarCustomizationView: View {
                             Label {
                                 Text(displayTitle(for: page))
                             } icon: {
-                                Image(systemName: page.unselectedIcon(isCustomCert: autoSignManager.hasCustomCertificate))
+                                Image(systemName: page.unselectedIcon(isCustomCert: autoSignManager.isAdHocDirectSignMode))
                             }
                         }
                     }
@@ -1647,7 +1647,7 @@ struct TabBarCustomizationView: View {
     private func displayTitle(for page: AppLaunchPage) -> String {
         switch page {
         case .container:
-            return autoSignManager.hasCustomCertificate ? "自签" : "容器"
+            return autoSignManager.isAdHocDirectSignMode ? "自签" : "容器"
         default:
             return page.displayName
         }
@@ -1670,7 +1670,7 @@ private enum GnoixAppIconOption: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .primary: return "绕路 G 经典（默认）"
+        case .primary: return "绕路 G 经典"
         case .classicBlue: return "经典钴蓝"
         case .whiteCobalt: return "极简白瓷"
         case .obsidianDark: return "暗夜黑曜"
@@ -1759,7 +1759,9 @@ private struct GnoixAppIconPickerView: View {
                                     .foregroundColor(.blue)
                             }
                         }
-                        .padding(.vertical, 4)
+                        .padding(.vertical, 6)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                 }

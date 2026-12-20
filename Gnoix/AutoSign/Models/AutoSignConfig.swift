@@ -43,6 +43,45 @@ public enum AnisetteMode: String, Codable, CaseIterable {
     }
 }
 
+/// 签名通道选择：
+/// - automatic：按当前可用凭据自动选择（默认优先独立 P12 证书，没有则 Apple ID 7 天签名）
+/// - appleID：Apple ID 7 天签名（AltSign + ZSign 签名，配对 + 回环写入桌面，类似 SideInstaller）
+/// - customCertificate：已导入的独立 P12 证书（本地 OTA 直装，无需配对/回环）
+public enum SigningRoute: String, Codable, CaseIterable, Identifiable {
+    case automatic
+    case appleID
+    case customCertificate
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .automatic: return "自动选择"
+        case .appleID: return "Apple ID 7 天签名"
+        case .customCertificate: return "独立 P12 证书"
+        }
+    }
+
+    public var shortTitle: String {
+        switch self {
+        case .automatic: return "自动"
+        case .appleID: return "Apple ID"
+        case .customCertificate: return "P12 证书"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .automatic:
+            return "有独立 P12 证书时优先用 P12，否则用 Apple ID 7 天签名"
+        case .appleID:
+            return "走 Apple 官方开发者通道签名，需要配对文件与 10.7.0.1 回环通道写入桌面"
+        case .customCertificate:
+            return "使用已导入 P12 证书签名，走本地 OTA 直装，无需配对/回环"
+        }
+    }
+}
+
 /// 自动自签与续签全局配置
 public struct AutoSignConfig: Codable, Equatable {
     public static let defaultAnisetteURL = "https://new.ani.sidestore.io"
@@ -75,8 +114,22 @@ public struct AutoSignConfig: Codable, Equatable {
     /// 自动续签触发阈值（0 = 不限制，每次触发都无感更新描述文件；> 0 时仅在剩余天数 <= 该值时续签）
     public var renewThresholdDays: Int
     
-    /// 快捷指令安全密钥 (可选，防止未授权调用 URL Scheme)
-    public var shortcutsSecretKey: String
+    /// 快捷指令安全密钥 (可选，防止未授权调用 URL Scheme)。
+    /// 第 4 批 hotd0g 防御：明文不入 UserDefaults，唯一存储为 Keychain 私有组（SecureStore）。
+    public static let shortcutsSecretKeychainKey = "gnoix_shortcuts_secret_key"
+    public var shortcutsSecretKey: String {
+        get {
+            SecureStore.value(for: Self.shortcutsSecretKeychainKey) ?? ""
+        }
+        set {
+            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                SecureStore.removeValue(for: Self.shortcutsSecretKeychainKey)
+            } else {
+                SecureStore.set(trimmed, for: Self.shortcutsSecretKeychainKey)
+            }
+        }
+    }
     
     /// 按 Apple ID (小写) 记录用户选定的签名 Team (key = appleID 小写, value = Team identifier)；空 = 未选过
     public var selectedTeamIDByAppleID: [String: String]
@@ -111,7 +164,21 @@ public struct AutoSignConfig: Codable, Equatable {
     
     /// 自签安装时是否自动注册并注入 App Group 应用组权限（类似 SideStore / AltStore，兼容 GestaltX / WQFiles 等需要 App Group 的应用）
     public var enableAppGroupsOnSign: Bool
+
+    /// 默认签名通道偏好（每个应用实际使用的通道仍单独记录在 appSigningRoutes）
+    public var preferredSigningRoute: SigningRoute
+
+    /// 每个已安装应用实际使用的签名通道（key = 最终 Bundle ID）
+    public var appSigningRoutes: [String: SigningRoute]
     
+    private enum CodingKeys: String, CodingKey {
+        case anisetteMode, anisetteServerURL, appleID, renewThresholdDays
+        case shortcutsSecretKey // 仅用于兼容读取旧 UD 字段，encode 时不再写出
+        case selectedTeamIDByAppleID, sendNotificationOnComplete, targetBundleID
+        case clientInfo, userAgent, keepLiveContainerExtensions, enableAppGroupsOnSign
+        case preferredSigningRoute, appSigningRoutes
+    }
+
     public init(
         anisetteMode: AnisetteMode = .smartHybrid,
         anisetteServerURL: String = defaultAnisetteURL,
@@ -124,13 +191,14 @@ public struct AutoSignConfig: Codable, Equatable {
         clientInfo: String = defaultClientInfo,
         userAgent: String = defaultUserAgent,
         keepLiveContainerExtensions: Bool = true,
-        enableAppGroupsOnSign: Bool = true
+        enableAppGroupsOnSign: Bool = true,
+        preferredSigningRoute: SigningRoute = .automatic,
+        appSigningRoutes: [String: SigningRoute] = [:]
     ) {
         self.anisetteMode = anisetteMode
         self.anisetteServerURL = anisetteServerURL
         self.appleID = appleID
         self.renewThresholdDays = renewThresholdDays
-        self.shortcutsSecretKey = shortcutsSecretKey
         self.selectedTeamIDByAppleID = selectedTeamIDByAppleID
         self.sendNotificationOnComplete = sendNotificationOnComplete
         self.targetBundleID = targetBundleID
@@ -138,6 +206,11 @@ public struct AutoSignConfig: Codable, Equatable {
         self.userAgent = userAgent
         self.keepLiveContainerExtensions = keepLiveContainerExtensions
         self.enableAppGroupsOnSign = enableAppGroupsOnSign
+        self.preferredSigningRoute = preferredSigningRoute
+        self.appSigningRoutes = appSigningRoutes
+        if !shortcutsSecretKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            self.shortcutsSecretKey = shortcutsSecretKey
+        }
     }
     
     public init(from decoder: Decoder) throws {
@@ -146,7 +219,11 @@ public struct AutoSignConfig: Codable, Equatable {
         self.anisetteServerURL = try container.decodeIfPresent(String.self, forKey: .anisetteServerURL) ?? Self.defaultAnisetteURL
         self.appleID = try container.decodeIfPresent(String.self, forKey: .appleID) ?? ""
         self.renewThresholdDays = try container.decodeIfPresent(Int.self, forKey: .renewThresholdDays) ?? 0
-        self.shortcutsSecretKey = try container.decodeIfPresent(String.self, forKey: .shortcutsSecretKey) ?? ""
+        let legacySecret = try container.decodeIfPresent(String.self, forKey: .shortcutsSecretKey)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !legacySecret.isEmpty, (SecureStore.value(for: Self.shortcutsSecretKeychainKey) ?? "").isEmpty {
+            // 升级迁移：旧 UD 配置里的明文 secret 迁入 Keychain；随后 loadCurrent 会重写配置删除该字段
+            SecureStore.set(legacySecret, for: Self.shortcutsSecretKeychainKey)
+        }
         self.selectedTeamIDByAppleID = try container.decodeIfPresent([String: String].self, forKey: .selectedTeamIDByAppleID) ?? [:]
         self.sendNotificationOnComplete = try container.decodeIfPresent(Bool.self, forKey: .sendNotificationOnComplete) ?? true
         self.targetBundleID = try container.decodeIfPresent(String.self, forKey: .targetBundleID) ?? (Bundle.main.bundleIdentifier ?? "cn.oily.Gnoix")
@@ -154,6 +231,28 @@ public struct AutoSignConfig: Codable, Equatable {
         self.userAgent = try container.decodeIfPresent(String.self, forKey: .userAgent) ?? Self.defaultUserAgent
         self.keepLiveContainerExtensions = try container.decodeIfPresent(Bool.self, forKey: .keepLiveContainerExtensions) ?? true
         self.enableAppGroupsOnSign = try container.decodeIfPresent(Bool.self, forKey: .enableAppGroupsOnSign) ?? true
+        self.preferredSigningRoute = try container.decodeIfPresent(SigningRoute.self, forKey: .preferredSigningRoute) ?? .automatic
+        let rawRoutes = try container.decodeIfPresent([String: SigningRoute].self, forKey: .appSigningRoutes) ?? [:]
+        // 过滤历史/异常值：只持久化明确通道
+        self.appSigningRoutes = rawRoutes.filter { $0.value != .automatic }
+    }
+
+    /// 编码时绝不写出 shortcutsSecretKey，确保 UD 配置不残留明文 secret。
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(anisetteMode, forKey: .anisetteMode)
+        try container.encode(anisetteServerURL, forKey: .anisetteServerURL)
+        try container.encode(appleID, forKey: .appleID)
+        try container.encode(renewThresholdDays, forKey: .renewThresholdDays)
+        try container.encode(selectedTeamIDByAppleID, forKey: .selectedTeamIDByAppleID)
+        try container.encode(sendNotificationOnComplete, forKey: .sendNotificationOnComplete)
+        try container.encode(targetBundleID, forKey: .targetBundleID)
+        try container.encode(clientInfo, forKey: .clientInfo)
+        try container.encode(userAgent, forKey: .userAgent)
+        try container.encode(keepLiveContainerExtensions, forKey: .keepLiveContainerExtensions)
+        try container.encode(enableAppGroupsOnSign, forKey: .enableAppGroupsOnSign)
+        try container.encode(preferredSigningRoute, forKey: .preferredSigningRoute)
+        try container.encode(appSigningRoutes, forKey: .appSigningRoutes)
     }
     
     /// 默认配置
@@ -178,6 +277,13 @@ public struct AutoSignConfig: Codable, Equatable {
             }
             if saved.anisetteServerURL == "https://win.ani.sidestore.io" || saved.anisetteServerURL.isEmpty || saved.anisetteServerURL == "https://ani3.stikstore.app" {
                 saved.anisetteServerURL = Self.defaultAnisetteURL
+            }
+            // 第 4 批：旧配置中的明文 shortcutsSecretKey 已迁入 Keychain，重写 UD 配置清除该字段
+            if let rawData = savedData, rawData.range(of: Data("shortcutsSecretKey".utf8)) != nil,
+               let cleaned = try? JSONEncoder().encode(saved) {
+                UserDefaults.standard.set(cleaned, forKey: storageKey)
+                UserDefaults.standard.removeObject(forKey: legacyStorageKey)
+                NSLog("[AutoSignConfig] ✅ 已从 UD 配置移除明文 shortcutsSecretKey")
             }
             return saved
         }

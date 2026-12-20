@@ -1,0 +1,14 @@
+upstream_repo=https://github.com/SagerNet/sing-box.git
+upstream_tag=v1.13.21
+upstream_commit=628cb31ffa79cffffd34c2f9cde6cae044e4fc12
+license=GNU GPL-3.0-or-later (with Additional Terms under Section 7)
+gomobile=github.com/sagernet/gomobile/cmd/gomobile@v0.1.12
+gobind=github.com/sagernet/gomobile/cmd/gobind@v0.1.12
+go_version=go version go1.27.5 darwin/arm64
+target=ios/arm64
+build_tags=with_quic,with_utls,with_clash_api,with_low_memory,badlinkname,tfogo_checklinkname0,grpcnotrace
+libbox_binary_sha256=3633be42e00310d7d9e98f6ef7d94237e864daca9af6c27691182c8a3c61577f
+geosite_cn_commit=b3225c8972815c6cb619d25bee3886332cdeb859
+geosite_cn_sha256=8b2890500fe029846c30f1e58f594ddd6fc75f75c4e887b04a52ef113a3f47fd
+geoip_cn_commit=c948ee42f8a031c96bda72b172dc97a9906083d5
+geoip_cn_sha256=d6e50145ad38551756968453daa4477a4b8446870db93d4720fe1a2e5a390592

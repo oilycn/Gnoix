@@ -3,6 +3,9 @@ import UniformTypeIdentifiers
 
 /// 苹果开发者平台已注册 App ID 配额与明细详情视图
 struct RegisteredAppIDsDetailView: View {
+    /// 仅作为根 Sheet 展示时需要左上角「关闭」；被设置页 NavigationLink 推入时让系统显示唯一返回按钮。
+    let showsCloseButton: Bool
+
     @ObservedObject private var manager = AutoSignManager.shared
     @Environment(\.presentationMode) var presentationMode
     
@@ -11,6 +14,10 @@ struct RegisteredAppIDsDetailView: View {
     @State private var resultAlertTitle: String = ""
     @State private var resultAlertMessage: String = ""
     @State private var showingResultAlert: Bool = false
+
+    init(showsCloseButton: Bool = false) {
+        self.showsCloseButton = showsCloseButton
+    }
     
     var body: some View {
         ScrollView {
@@ -156,9 +163,11 @@ struct RegisteredAppIDsDetailView: View {
         .navigationTitle("App ID 配额")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .navigationBarLeading) {
-                Button("关闭") {
-                    presentationMode.wrappedValue.dismiss()
+            if showsCloseButton {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button("关闭") {
+                        presentationMode.wrappedValue.dismiss()
+                    }
                 }
             }
             ToolbarItem(placement: .navigationBarTrailing) {

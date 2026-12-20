@@ -531,7 +531,7 @@ public struct GnoixMultitaskSettingsView: View {
     private var topStatusDashboard: some View {
         let diag = multitaskManager.multitaskDiagnosis
         let certDiag = containerManager.diagnoseCertificate()
-        let showCertCard = !autoSignManager.hasCustomCertificate
+        let showCertCard = !autoSignManager.isAdHocDirectSignMode
 
         return HStack(spacing: 10) {
             Button {
@@ -1072,8 +1072,12 @@ struct SingleTaskJITScriptSettingsView: View {
                     }
 
                     Button {
-                        let jsType = UTType(filenameExtension: "js") ?? .plainText
-                        DocumentPickerHelper.pickDocument(contentTypes: [jsType, .plainText, .data], asCopy: true) { url in
+                        let scriptTypes = [
+                            UTType.javaScript,
+                            UTType(filenameExtension: "js"),
+                            UTType.plainText
+                        ].compactMap { $0 }
+                        DocumentPickerHelper.pickDocument(contentTypes: scriptTypes, asCopy: true) { url in
                             let access = url.startAccessingSecurityScopedResource()
                             defer { if access { url.stopAccessingSecurityScopedResource() } }
                             if let content = try? String(contentsOf: url, encoding: .utf8), !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {

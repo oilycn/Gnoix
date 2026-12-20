@@ -1,5 +1,6 @@
 import SwiftUI
 import GnoixPluginKit
+import NetworkExtension
 import UniformTypeIdentifiers
 
 /// 统一管理的 Sheet 枚举，彻底杜绝控制器冲突和 Alert 丢弃问题
@@ -67,6 +68,380 @@ struct ShareSheetView: UIViewControllerRepresentable {
 
 
 
+/// 导航栏自定义微徽章按钮样式：防止 UIBarButtonItem 强制单色模板化或按压裁剪角标，提供细腻触感缩放
+private struct AutoSignToolbarIconButtonStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(!reduceMotion && configuration.isPressed ? 0.92 : 1.0)
+            .opacity(configuration.isPressed ? 0.72 : 1.0)
+            .animation(reduceMotion ? .linear(duration: 0.1) : GnoixDS.press, value: configuration.isPressed)
+    }
+}
+
+/// 工具栏应用商店按钮：双层通透微晶购物袋 + 星芒设计，自适应 iOS 26 原生 Liquid Glass 与旧版柔和同心圆底座
+private struct AutoSignStoreToolbarButton: View {
+    let updateCount: Int
+    let action: () -> Void
+    @Environment(\.colorScheme) private var scheme
+
+    private var showsSoftPill: Bool {
+        if #available(iOS 26.0, *) {
+            return false
+        }
+        return true
+    }
+
+    private var storeGradient: LinearGradient {
+        LinearGradient(
+            colors: scheme == .dark
+                ? [Color(red: 0.40, green: 0.70, blue: 1.0), Color(red: 0.56, green: 0.46, blue: 1.0)]
+                : [Color(red: 0.12, green: 0.48, blue: 0.96), Color(red: 0.38, green: 0.28, blue: 0.92)],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+    }
+
+    var body: some View {
+        let boxSize: CGFloat = showsSoftPill ? 34 : 32
+        let iconFontSize: CGFloat = showsSoftPill ? 14.5 : 16.0
+        let sparkleSize: CGFloat = showsSoftPill ? 5.8 : 6.4
+
+        Button {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            action()
+        } label: {
+            ZStack {
+                if showsSoftPill {
+                    Circle()
+                        .fill(
+                            LinearGradient(
+                                colors: [
+                                    Color.blue.opacity(scheme == .dark ? 0.16 : 0.085),
+                                    Color.indigo.opacity(scheme == .dark ? 0.11 : 0.05)
+                                ],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                        .overlay(
+                            Circle()
+                                .strokeBorder(
+                                    Color.blue.opacity(scheme == .dark ? 0.26 : 0.14),
+                                    lineWidth: 0.65
+                                )
+                        )
+                        .frame(width: 28, height: 28)
+                }
+
+                ZStack {
+                    Image(systemName: "bag.fill")
+                        .font(.system(size: iconFontSize, weight: .regular))
+                        .foregroundStyle(storeGradient)
+                        .opacity(scheme == .dark ? 0.24 : 0.16)
+
+                    Image(systemName: "bag")
+                        .font(.system(size: iconFontSize, weight: .semibold))
+                        .foregroundStyle(storeGradient)
+
+                    Image(systemName: "sparkle")
+                        .font(.system(size: sparkleSize, weight: .black))
+                        .foregroundStyle(storeGradient)
+                        .offset(y: showsSoftPill ? 2.1 : 2.4)
+                }
+            }
+            .frame(width: boxSize, height: boxSize)
+            .overlay(alignment: .topTrailing) {
+                if updateCount > 0 {
+                    Text(updateCount > 99 ? "99+" : (updateCount > 9 ? "9+" : "\(updateCount)"))
+                        .font(.system(size: 8.5, weight: .bold, design: .rounded))
+                        .foregroundColor(.white)
+                        .lineLimit(1)
+                        .padding(.horizontal, updateCount > 9 ? 3.5 : 3.8)
+                        .frame(minWidth: 13.5, minHeight: 13.5)
+                        .background(
+                            Capsule()
+                                .fill(
+                                    LinearGradient(
+                                        colors: [
+                                            Color(red: 1.0, green: 0.30, blue: 0.36),
+                                            Color(red: 0.90, green: 0.14, blue: 0.24)
+                                        ],
+                                        startPoint: .top,
+                                        endPoint: .bottom
+                                    )
+                                )
+                        )
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(Color(UIColor.systemBackground), lineWidth: 1.3)
+                        )
+                        .fixedSize()
+                        .offset(x: updateCount > 9 ? 3 : 0.5, y: showsSoftPill ? -0.5 : 0.5)
+                        .transition(.scale.combined(with: .opacity))
+                }
+            }
+            .compositingGroup()
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(AutoSignToolbarIconButtonStyle())
+        .accessibilityLabel(updateCount > 0 ? "应用商店，\(updateCount) 项可更新" : "应用商店")
+    }
+}
+
+/// 轻量级工具栏 VPN / 回环状态按钮：独立订阅状态管理器，避免高频重绘整页 AutoSignView；
+/// - P12 宿主模式：显示内置 VPN 开关状态，点击进入代理/回环总控面板
+/// - ID 签名宿主模式：显示 10.7.0.1 回环通道是否打通，点击进入「回环 VPN」检测面板
+/// - 图标正下方使用高对比 ON / OFF 标签替代不明显的小圆点角标
+private struct AutoSignVPNToolbarButton: View {
+    private enum VisualState: Equatable {
+        case standby
+        case transitioning
+        case loopbackConnected
+        case proxyConnected
+    }
+
+    @ObservedObject private var proxyVPN = ProxyVPNManager.shared
+    @ObservedObject private var proxyEligibility = ProxyVPNEligibility.shared
+    @ObservedObject private var loopbackVPN = LoopbackVPNManager.shared
+    @Environment(\.colorScheme) private var scheme
+    let onOpenVPN: () -> Void
+    let onOpenLoopbackCheck: () -> Void
+
+    private var showsSoftPill: Bool {
+        if #available(iOS 26.0, *) {
+            return false
+        }
+        return true
+    }
+
+    /// P12 分发宿主或当前安装包具备 Packet Tunnel 能力时，显示内置 VPN 开关；否则显示 ID 宿主回环通道状态
+    private var isP12VPNHostMode: Bool {
+        SigningEngine.shared.isHostDistributionSigned || proxyEligibility.isAvailable
+    }
+
+    private var visualState: VisualState {
+        if !isP12VPNHostMode {
+            return loopbackVPN.isLoopbackChannelReady ? .loopbackConnected : .standby
+        }
+        if proxyVPN.isBusy {
+            return .transitioning
+        }
+        switch proxyVPN.connectionStatus {
+        case .connecting, .reasserting, .disconnecting:
+            return .transitioning
+        case .connected:
+            return proxyVPN.settings.mode == .loopback ? .loopbackConnected : .proxyConnected
+        case .disconnected, .invalid:
+            if proxyVPN.isEnabled {
+                return proxyVPN.settings.mode == .loopback ? .loopbackConnected : .proxyConnected
+            }
+            return .standby
+        @unknown default:
+            return proxyVPN.isEnabled ? .proxyConnected : .standby
+        }
+    }
+
+    private var isActive: Bool {
+        visualState == .loopbackConnected || visualState == .proxyConnected
+    }
+
+    private var activeColors: [Color] {
+        switch visualState {
+        case .proxyConnected:
+            return scheme == .dark
+                ? [Color(red: 0.14, green: 0.86, blue: 0.70), Color(red: 0.06, green: 0.64, blue: 0.78)]
+                : [Color(red: 0.04, green: 0.72, blue: 0.60), Color(red: 0.03, green: 0.52, blue: 0.72)]
+        case .loopbackConnected:
+            if !isP12VPNHostMode {
+                return scheme == .dark
+                    ? [Color(red: 0.18, green: 0.88, blue: 0.64), Color(red: 0.08, green: 0.70, blue: 0.56)]
+                    : [Color(red: 0.05, green: 0.72, blue: 0.48), Color(red: 0.04, green: 0.56, blue: 0.46)]
+            }
+            return scheme == .dark
+                ? [Color(red: 0.24, green: 0.78, blue: 1.0), Color(red: 0.20, green: 0.52, blue: 0.96)]
+                : [Color(red: 0.06, green: 0.62, blue: 0.92), Color(red: 0.12, green: 0.42, blue: 0.88)]
+        case .transitioning:
+            return [Color.orange, Color(red: 0.95, green: 0.48, blue: 0.12)]
+        case .standby:
+            return [Color.primary.opacity(0.78), Color.primary.opacity(0.58)]
+        }
+    }
+
+    private var badgeText: String {
+        switch visualState {
+        case .proxyConnected, .loopbackConnected:
+            return "ON"
+        case .transitioning:
+            return "..."
+        case .standby:
+            return "OFF"
+        }
+    }
+
+    private var badgeFillColor: Color {
+        switch visualState {
+        case .proxyConnected:
+            return Color(red: 0.10, green: 0.76, blue: 0.48)
+        case .loopbackConnected:
+            return isP12VPNHostMode
+                ? Color(red: 0.08, green: 0.62, blue: 0.94)
+                : Color(red: 0.10, green: 0.76, blue: 0.48)
+        case .transitioning:
+            return .orange
+        case .standby:
+            return scheme == .dark ? Color.white.opacity(0.14) : Color.black.opacity(0.08)
+        }
+    }
+
+    private var badgeTextColor: Color {
+        switch visualState {
+        case .proxyConnected, .loopbackConnected, .transitioning:
+            return .white
+        case .standby:
+            return Color.secondary
+        }
+    }
+
+    private var accessibilityText: String {
+        if isP12VPNHostMode {
+            return "内置 VPN，\(proxyVPN.statusDisplayText)"
+        }
+        return loopbackVPN.isLoopbackChannelReady
+            ? "回环 VPN 通道已打通"
+            : "回环 VPN 通道未打通，点击检测"
+    }
+
+    var body: some View {
+        let shieldSize: CGFloat = showsSoftPill ? 13.0 : 14.2
+        let centerGlyphName: String = isP12VPNHostMode ? "bolt.fill" : "infinity"
+
+        Button {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            if isP12VPNHostMode {
+                onOpenVPN()
+            } else {
+                onOpenLoopbackCheck()
+            }
+        } label: {
+            VStack(spacing: 1.5) {
+                ZStack {
+                    switch visualState {
+                    case .proxyConnected, .loopbackConnected:
+                        Image(systemName: "shield.fill")
+                            .font(.system(size: shieldSize, weight: .semibold))
+                            .foregroundStyle(
+                                LinearGradient(
+                                    colors: activeColors,
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                )
+                            )
+
+                        if visualState == .loopbackConnected {
+                            Image(systemName: "infinity")
+                                .font(.system(size: showsSoftPill ? 5.2 : 5.8, weight: .bold))
+                                .foregroundColor(.white)
+                                .offset(y: -0.2)
+                        } else {
+                            Image(systemName: "bolt.fill")
+                                .font(.system(size: showsSoftPill ? 6.4 : 7.0, weight: .black))
+                                .foregroundColor(.white)
+                                .offset(y: -0.2)
+                        }
+
+                    case .transitioning:
+                        Image(systemName: "shield.fill")
+                            .font(.system(size: shieldSize, weight: .regular))
+                            .foregroundColor(Color.orange.opacity(scheme == .dark ? 0.22 : 0.14))
+                        Image(systemName: "shield")
+                            .font(.system(size: shieldSize, weight: .semibold))
+                            .foregroundStyle(
+                                LinearGradient(
+                                    colors: activeColors,
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                )
+                            )
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: showsSoftPill ? 5.6 : 6.2, weight: .black))
+                            .foregroundColor(.orange)
+
+                    case .standby:
+                        Image(systemName: "shield.fill")
+                            .font(.system(size: shieldSize, weight: .regular))
+                            .foregroundColor(scheme == .dark ? Color.white.opacity(0.14) : Color.black.opacity(0.08))
+                        Image(systemName: "shield")
+                            .font(.system(size: shieldSize, weight: .semibold))
+                            .foregroundColor(Color.primary.opacity(0.78))
+                        Image(systemName: centerGlyphName)
+                            .font(.system(size: isP12VPNHostMode ? (showsSoftPill ? 5.8 : 6.4) : (showsSoftPill ? 4.8 : 5.4), weight: .bold))
+                            .foregroundColor(Color.primary.opacity(0.68))
+                            .offset(y: -0.2)
+                    }
+                }
+
+                Text(badgeText)
+                    .font(.system(size: 7.5, weight: .heavy, design: .rounded))
+                    .tracking(0.3)
+                    .foregroundColor(badgeTextColor)
+                    .lineLimit(1)
+                    .fixedSize()
+                    .padding(.horizontal, 4.5)
+                    .padding(.vertical, 0.8)
+                    .background(badgeFillColor, in: Capsule())
+            }
+            .padding(.horizontal, showsSoftPill ? 5 : 2)
+            .padding(.vertical, showsSoftPill ? 2.5 : 1)
+            .frame(minWidth: showsSoftPill ? 36 : 32, minHeight: 32)
+            .background {
+                if showsSoftPill {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(
+                            isActive
+                                ? LinearGradient(
+                                    colors: [
+                                        activeColors[0].opacity(scheme == .dark ? 0.20 : 0.12),
+                                        activeColors[1].opacity(scheme == .dark ? 0.12 : 0.06)
+                                    ],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                )
+                                : LinearGradient(
+                                    colors: [
+                                        scheme == .dark ? Color.white.opacity(0.075) : Color.black.opacity(0.04),
+                                        scheme == .dark ? Color.white.opacity(0.045) : Color.black.opacity(0.025)
+                                    ],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                )
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(
+                                    isActive
+                                        ? activeColors[0].opacity(scheme == .dark ? 0.36 : 0.24)
+                                        : (scheme == .dark ? Color.white.opacity(0.11) : Color.black.opacity(0.07)),
+                                    lineWidth: 0.65
+                                )
+                        )
+                }
+            }
+            .animation(GnoixDS.select, value: visualState)
+            .compositingGroup()
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(AutoSignToolbarIconButtonStyle())
+        .accessibilityLabel(accessibilityText)
+        .onAppear {
+            if !isP12VPNHostMode {
+                loopbackVPN.refreshStatus()
+            }
+        }
+    }
+}
+
 /// 现代化极简高质感自签与沙盒应用管理主界面
 struct AutoSignView: View {
     @ObservedObject private var manager = AutoSignManager.shared
@@ -74,6 +449,7 @@ struct AutoSignView: View {
     @ObservedObject private var multitaskManager = GnoixMultitaskManager.shared
     @ObservedObject private var marketDownloadManager = IPAMarketDownloadManager.shared
     @ObservedObject private var categoryManager = ContainerCategoryManager.shared
+    @ObservedObject private var minimuxerPluginInstaller = MinimuxerPluginInstaller.shared
     @AppStorage("gnoix_container_minimal_mode_v1") private var isMinimalMode: Bool = false
     
     @State private var activeSheet: AutoSignActiveSheet? = nil
@@ -109,9 +485,11 @@ struct AutoSignView: View {
     @State private var showingContainerCertImport: Bool = false
     @State private var hasAttemptedJITLessCertSyncOnAppear: Bool = false
     @State private var showingIPAMarket: Bool = false
+    @State private var showingProxyVPN: Bool = false
     @State private var showingDownloadCenter: Bool = false
     @State private var showingSponsorSheet: Bool = false
     @AppStorage("gnoix_onboarding_completed_v1") private var hasCompletedOnboarding: Bool = false
+    @AppStorage("gnoix_external_cert_onboarding_skipped_profile_v1") private var skippedExternalCertProfileKey: String = ""
     @State private var hasSkippedExternalCertOnboarding: Bool = false
     @State private var showingFullScreenOnboarding: Bool = false
     @AppStorage("gnoix_host_id_migration_seen_v1") private var hasSeenHostIdMigration: Bool = false
@@ -167,6 +545,57 @@ struct AutoSignView: View {
         .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
     }
     
+    private var minimuxerPluginRequiredBanner: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                Image(systemName: "puzzlepiece.extension.fill")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.orange)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("iOS 17.4 以下需要 MinimuxerPlugin")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                    Text(minimuxerPluginInstallerStatusText)
+                        .font(.system(size: 11))
+                        .foregroundStyle(minimuxerPluginInstaller.lastError == nil ? Color.secondary : Color.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 6)
+                Button {
+                    Task { @MainActor in
+                        _ = await minimuxerPluginInstaller.downloadAndImport()
+                    }
+                } label: {
+                    if minimuxerPluginInstaller.isWorking {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Text("下载并导入")
+                            .font(.system(size: 11.5, weight: .semibold))
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(minimuxerPluginInstaller.isWorking)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private var minimuxerPluginInstallerStatusText: String {
+        if minimuxerPluginInstaller.isWorking {
+            return "正在下载并导入..."
+        }
+        if let err = minimuxerPluginInstaller.lastError, !err.isEmpty {
+            return err
+        }
+        if let msg = minimuxerPluginInstaller.statusMessage, !msg.isEmpty {
+            return msg.replacingOccurrences(of: "\n", with: " ")
+        }
+        return "安装与续签旧版应用需要该组件"
+    }
+
     private func refreshCachedCertDiagnosis() {
         cachedCertDiagnosis = containerManager.diagnoseCertificate()
     }
@@ -186,8 +615,24 @@ struct AutoSignView: View {
         }
     }
 
+    private var currentHostProfileSkipKey: String {
+        guard let provData = SigningEngine.shared.loadHostEmbeddedProvisionData(),
+              let plistData = SigningEngine.shared.extractPlistFromMobileProvision(provData),
+              let plist = (try? PropertyListSerialization.propertyList(from: plistData, options: [], format: nil)) as? [String: Any] else {
+            return ""
+        }
+        let uuid = (plist["UUID"] as? String) ?? ""
+        let team = (plist["TeamIdentifier"] as? [String])?.first ?? ""
+        return "\(uuid)|\(team)"
+    }
+
     private var requiresForcedOnboarding: Bool {
-        if manager.isHostRunningUnderExternalBootstrapCert && !hasSkippedExternalCertOnboarding {
+        if manager.isAdHocDirectSignMode {
+            return false
+        }
+        if manager.isHostRunningUnderExternalBootstrapCert,
+           !hasSkippedExternalCertOnboarding,
+           currentHostProfileSkipKey.isEmpty || skippedExternalCertProfileKey != currentHostProfileSkipKey {
             return true
         }
         if !hasCompletedOnboarding && (manager.pairingFile == nil || (!manager.isLoggedInApple && manager.config.appleID.isEmpty)) {
@@ -207,8 +652,8 @@ struct AutoSignView: View {
     private var displayedSideloadedApps: [SideloadedApp] {
         let selectedCat = categoryManager.selectedFilterCategory
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        // 搜索非空时自动跨分类检索桌面自签；无搜索词时仅在"ID签名"分类展示
-        guard selectedCat == "ID签名" || !q.isEmpty else {
+        // 分发/独立证书模式或搜索非空时展示全部桌面自签应用；无搜索词的沙盒混合模式仅在"ID签名"分类展示
+        guard manager.isAdHocDirectSignMode || selectedCat == "ID签名" || !q.isEmpty else {
             return []
         }
         var apps = manager.sideloadedApps
@@ -224,6 +669,9 @@ struct AutoSignView: View {
     }
     
     private var displayedContainerApps: [ContainerAppItem] {
+        if manager.isAdHocDirectSignMode {
+            return []
+        }
         let selectedCat = categoryManager.selectedFilterCategory
         // 选中"ID签名"，则不显示沙盒容器应用
         if selectedCat == "ID签名" {
@@ -249,12 +697,6 @@ struct AutoSignView: View {
                     containerScrollBody
                 }
                 .scrollDismissesKeyboard(.interactively)
-                .refreshable {
-                    manager.refreshCertInfo()
-                    manager.cleanAndDeduplicateApps()
-                    containerManager.scanInstalledApps(force: true)
-                    refreshCachedCertDiagnosis()
-                }
                 .gnoixSoftTopScrollEdge()
             }
         }
@@ -294,27 +736,22 @@ struct AutoSignView: View {
             .animation(.spring(response: 0.38, dampingFraction: 0.8), value: manager.isProcessing || containerManager.isProcessing || marketDownloadManager.isAnyTaskRunning)
         }
         .gnoixAmbientBackground(tint: .blue)
-        .navigationTitle(manager.hasCustomCertificate ? LocalizedStringKey("自签") : LocalizedStringKey("容器"))
+        .navigationTitle(manager.isAdHocDirectSignMode ? LocalizedStringKey("自签") : LocalizedStringKey("容器"))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .navigationBarLeading) {
-                Button {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            ToolbarItemGroup(placement: .navigationBarLeading) {
+                AutoSignStoreToolbarButton(updateCount: marketUpdateCount) {
                     showingIPAMarket = true
-                } label: {
-                    Image(systemName: "storefront")
-                        .font(.system(size: 15, weight: .semibold))
-                        .overlay(alignment: .topTrailing) {
-                            if marketUpdateCount > 0 {
-                                Circle()
-                                    .fill(Color.red)
-                                    .frame(width: 7, height: 7)
-                                    .overlay(Circle().stroke(Color(UIColor.systemBackground), lineWidth: 1.2))
-                                    .offset(x: 3, y: -2)
-                            }
-                        }
                 }
-                .accessibilityLabel("应用商店")
+
+                AutoSignVPNToolbarButton(
+                    onOpenVPN: {
+                        showingProxyVPN = true
+                    },
+                    onOpenLoopbackCheck: {
+                        activeSheet = .healthCheck
+                    }
+                )
             }
             
             ToolbarItemGroup(placement: .navigationBarTrailing) {
@@ -410,14 +847,14 @@ struct AutoSignView: View {
                 CustomCertImportSheetView()
             case .settingsSheet:
                 ContainerSettingsHubView(
-                    initialTab: (!manager.isLoggedInApple && !manager.hasCustomCertificate) ? .signing : .sandbox,
+                    initialTab: (manager.isAdHocDirectSignMode || !manager.isLoggedInApple) ? .signing : .sandbox,
                     activeSheet: $activeSheet,
                     activeModal: $activeModal,
                     onTestAnisette: performServerConnectionTest
                 )
             case .registeredAppIDs:
                 NavigationStack {
-                    RegisteredAppIDsDetailView()
+                    RegisteredAppIDsDetailView(showsCloseButton: true)
                 }
             case .cloudCertificates:
                 CloudCertificatesSheetView()
@@ -551,12 +988,13 @@ struct AutoSignView: View {
                 onInstallToSpringboard: {
                     if let app = manager.lastSignedApp {
                         Task {
-                            if manager.hasCustomCertificate {
-                                manager.logSigning(">>> [本地 OTA] 检测到 1 年独立证书，启动本地极速 OTA 写入主屏幕...")
+                            let route = manager.signingRoute(for: app)
+                            if route == .customCertificate {
+                                manager.logSigning(">>> [本地 OTA] 该应用使用独立 P12 证书签名，启动本地极速 OTA 写入主屏幕...")
                                 let res = manager.installExistingAppViaOTA(app)
                                 manager.logSigning(res.success ? ">>> 🎉 \(res.message)" : ">>> ⚠️ \(res.message)")
                             } else {
-                                manager.logSigning(">>> 正在启动通道准备写入《\(app.appName)》...")
+                                manager.logSigning(">>> 正在启动 Apple ID 7 天签名通道写入《\(app.appName)》...")
                                 let res = await manager.installExistingAppToSpringboard(app)
                                 manager.logSigning(res.success ? ">>> 🎉 安装完成！应用已成功写入主屏幕！" : ">>> ⚠️ \(res.message)")
                             }
@@ -621,25 +1059,30 @@ struct AutoSignView: View {
                         manager.pendingInstallLocalIPA = nil
                         manager.pendingInstallLocalMetadata = nil
                         
+                        let requestedDisplayName = manager.pendingInstallDisplayName
+                        manager.pendingInstallDisplayName = nil
+
                         switch target {
                         case .sandbox:
                             Task {
-                                let (success, message) = await containerManager.installIPAIntoContainer(ipaURL: targetURL)
+                                let (success, message) = await GnoixContainerService.shared.installIPAIntoContainer(ipaURL: targetURL, overrideDisplayName: requestedDisplayName)
                                 await MainActor.run {
                                     containerManager.alertMessage = message
                                     containerManager.showingAlert = true
-                                    containerManager.scanInstalledApps(force: true)
+                                    GnoixContainerService.shared.scanInstalledApps(force: true)
                                 }
                             }
                         case .springboard:
-                            // 核心前置拦截：若未导入配对文件或未开 VPN，直接弹出明确提示弹窗，绝不进入控制台转圈造成卡死假象
-                            if !manager.hasCustomCertificate {
+                            manager.pendingInstallDisplayName = requestedDisplayName
+                            // 核心前置拦截：仅本次实际走 Apple ID 7 天签名通道时才要求设备配对文件与本地回环
+                            let preflightRoute = manager.resolveInstallSigningRoute(consumePending: false).route
+                            if preflightRoute == .appleID {
                                 if manager.pairingFile == nil || !manager.pairingFile!.hasValidCredentials {
                                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
                                         withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
                                             activeModal = .alert(
                                                 title: "缺少配对文件",
-                                                message: "未检测到设备配对文件，请前往「容器 → 设置 → 设备配对凭证」导入后再安装。",
+                                                message: "未检测到设备配对文件，请前往「设置 → 设备配对凭证」导入后再使用 Apple ID 7 天签名安装。",
                                                 isSuccess: false
                                             )
                                         }
@@ -650,8 +1093,8 @@ struct AutoSignView: View {
                                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
                                         withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
                                             activeModal = .alert(
-                                                title: "本地 VPN 未开启",
-                                                message: "未检测到 10.7.0.1 本地回环通道，请开启 LocalDevVPN / WireGuard（或确认软路由回流规则生效）后再安装。",
+                                                title: "本地回环未开启",
+                                                message: "Apple ID 7 天签名需要 10.7.0.1 本地回环通道，请在设置开启「内置回环 VPN」，或开启 LocalDevVPN / WireGuard 后再安装。",
                                                 isSuccess: false
                                             )
                                         }
@@ -662,7 +1105,7 @@ struct AutoSignView: View {
                             
                             DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
                                 withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
-                                    activeModal = .signingConsole(appName: meta?.appName ?? targetURL.lastPathComponent)
+                                    activeModal = .signingConsole(appName: requestedDisplayName ?? meta?.appName ?? targetURL.lastPathComponent)
                                 }
                                 Task {
                                     let res = await manager.installExternalIPA(url: targetURL)
@@ -712,6 +1155,7 @@ struct AutoSignView: View {
                         }
                     },
                     onSelectTarget: { target in
+                        manager.pendingInstallDisplayName = nil
                         withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
                             manager.showingURLInstallTargetPicker = false
                         }
@@ -744,10 +1188,15 @@ struct AutoSignView: View {
         .onAppear {
             handleOnAppear()
         }
+        .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("GnoixOpenImportIPA"))) { _ in
+            if !requiresForcedOnboarding {
+                pickLocalIPAForInstall()
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
             manager.refreshCertInfo()
             manager.reloadSideloadedAppsFromStorage()
-            containerManager.scanInstalledApps(force: true)
+            GnoixContainerService.shared.scanInstalledApps(force: true)
             containerManager.diagnoseCertificate()
         }
         .sheet(isPresented: $showingHostIdMigration) {
@@ -755,6 +1204,11 @@ struct AutoSignView: View {
         }
         .sheet(isPresented: $showingIPAMarket) {
             IPAMarketView()
+        }
+        .sheet(isPresented: $showingProxyVPN) {
+            NavigationStack {
+                ProxyHomeView(showsCloseButton: true)
+            }
         }
         .sheet(isPresented: $showingDownloadCenter) {
             DownloadCenterSheet()
@@ -777,6 +1231,9 @@ struct AutoSignView: View {
                     hasCompletedOnboarding = true
                     if manager.isHostRunningUnderExternalBootstrapCert {
                         hasSkippedExternalCertOnboarding = true
+                        if !currentHostProfileSkipKey.isEmpty {
+                            skippedExternalCertProfileKey = currentHostProfileSkipKey
+                        }
                     }
                     showingFullScreenOnboarding = false
                 }
@@ -943,22 +1400,26 @@ struct AutoSignView: View {
                 Color.clear
                     .frame(width: 0, height: 0)
                     .alert(
-                        "确认删除《\(containerAppToDelete?.name ?? "")》？",
+                        "删除《\(containerAppToDelete?.name ?? "")》",
                         isPresented: Binding(
                             get: { containerAppToDelete != nil },
                             set: { if !$0 { containerAppToDelete = nil } }
                         ),
                         presenting: containerAppToDelete
                     ) { app in
-                        Button("删除", role: .destructive) {
+                        Button("删除应用和数据", role: .destructive) {
                             containerAppToDelete = nil
-                            containerManager.deleteApp(app)
+                            GnoixContainerService.shared.deleteApp(app, deleteData: true)
+                        }
+                        Button("仅删除应用（保留数据）") {
+                            containerAppToDelete = nil
+                            GnoixContainerService.shared.deleteApp(app, deleteData: false)
                         }
                         Button("取消", role: .cancel) {
                             containerAppToDelete = nil
                         }
                     } message: { _ in
-                        Text("此操作将清除该应用的包文件及沙盒数据，无法恢复。")
+                        Text("请选择是否同时清除该应用的沙盒数据（存档、登录状态与本地缓存）。保留数据后，后续重新安装同款应用将自动继承原数据。")
                     }
 
                 Color.clear
@@ -1018,11 +1479,15 @@ struct AutoSignView: View {
         let certDiag = cachedCertDiagnosis ?? containerManager.diagnoseCertificate()
         let activeCats = categoryManager.activeCategories(in: containerManager.installedApps)
         let hasAnyApps = !containerManager.installedApps.isEmpty || !manager.sideloadedApps.isEmpty
-        let shouldShowCategoryBar = !manager.hasCustomCertificate && hasAnyApps
+        let shouldShowCategoryBar = !manager.isAdHocDirectSignMode && hasAnyApps
 
         VStack(spacing: 12) {
             if GnoixHostIdentity.needsMigration && !dismissHostIdentityMigration {
                 hostIdentityBanner
+            }
+
+            if MinimuxerPluginInstaller.needsPlugin {
+                minimuxerPluginRequiredBanner
             }
 
             containerHeaderSection(certDiag: certDiag)
@@ -1054,7 +1519,7 @@ struct AutoSignView: View {
         )
         
         VStack(spacing: 12) {
-            if !manager.hasCustomCertificate {
+            if !manager.isAdHocDirectSignMode {
                 if containerManager.installedApps.isEmpty && manager.sideloadedApps.isEmpty {
                     containerEmptyStateView(
                         icon: "square.grid.2x2",
@@ -1131,9 +1596,9 @@ struct AutoSignView: View {
                                     onTap: {
                                         guard containerManager.launchingAppId == nil else { return }
                                         if app.dataDirectoryError != nil {
-                                            containerManager.repairContainerDataDirectory(for: app)
+                                            GnoixContainerService.shared.repairContainerDataDirectory(for: app)
                                         } else {
-                                            containerManager.launchApp(app)
+                                            GnoixContainerService.shared.launchApp(app)
                                         }
                                     }
                                 )
@@ -1164,7 +1629,8 @@ struct AutoSignView: View {
                     }
                 }
             } else {
-                // Ad-Hoc 独立证书模式（无沙盒板块）下同样提供开放式纯图标画布
+                // Ad-Hoc / 分发证书直签模式（无沙盒板块）下同样提供开放式纯图标画布与搜索支持
+                let sideloadedApps = displayedSideloadedApps
                 if manager.sideloadedApps.isEmpty {
                     containerEmptyStateView(
                         icon: "app.dashed",
@@ -1174,9 +1640,17 @@ struct AutoSignView: View {
                         primaryIcon: "bag",
                         primaryAction: { showingIPAMarket = true }
                     )
+                } else if sideloadedApps.isEmpty && !searchText.isEmpty {
+                    containerEmptyStateView(
+                        icon: "magnifyingglass",
+                        title: "未搜索到「\(searchText)」相关的应用",
+                        primaryTitle: "清除搜索",
+                        primaryIcon: nil,
+                        primaryAction: { searchText = "" }
+                    )
                 } else {
                     LazyVGrid(columns: gridColumns, spacing: 20) {
-                        ForEach(manager.sideloadedApps) { app in
+                        ForEach(sideloadedApps) { app in
                             MinimalSideloadedIconTile(
                                 app: app,
                                 hasUpdate: updatable.sideloadedBundleIDs.contains(app.bundleID),
@@ -1196,7 +1670,7 @@ struct AutoSignView: View {
                     .padding(.horizontal, 4)
                     .padding(.top, 6)
                     
-                    if manager.sideloadedApps.count <= 3 {
+                    if sideloadedApps.count <= 3 {
                         HStack(spacing: 5) {
                             Image(systemName: "hand.tap")
                                 .font(.system(size: 10))
@@ -1213,9 +1687,12 @@ struct AutoSignView: View {
     
     @ViewBuilder
     private func containerHeaderSection(certDiag: ContainerCertDiagnosis) -> some View {
-        let days = max(0, manager.certInfo.daysRemaining)
+        let days = manager.isAdHocDirectSignMode
+            ? max(0, manager.certInfo.daysRemaining)
+            : max(0, SigningEngine.shared.inspectHostEmbeddedCertificate()?.daysRemaining ?? manager.certInfo.daysRemaining)
+        let pillColor = appDaysColor(days)
         let ringProgress = min(1.0, max(0.08, Double(days) / 7.0))
-        let isJITReady = manager.hasCustomCertificate || (certDiag.isConfigured && certDiag.isCertMatched)
+        let isJITReady = manager.isAdHocDirectSignMode || (certDiag.isConfigured && certDiag.isCertMatched)
         let jitIconColor: Color = !certDiag.isConfigured ? .blue : .orange
         let runningCount = multitaskManager.sessions.count
 
@@ -1265,9 +1742,14 @@ struct AutoSignView: View {
                     .foregroundColor(.accentColor)
                     .transition(.move(edge: .trailing).combined(with: .opacity))
                 } else {
+                    let canRenewAppleIDApps = !manager.isAdHocDirectSignMode || manager.hasAnyAppleIDRoutedApp
                     Button {
                         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        showingRenewAllConfirm = true
+                        if canRenewAppleIDApps {
+                            showingRenewAllConfirm = true
+                        } else {
+                            activeSheet = .settingsSheet
+                        }
                     } label: {
                         HStack(spacing: 5.5) {
                             if isRenewingAll {
@@ -1280,45 +1762,49 @@ struct AutoSignView: View {
                             } else {
                                 ZStack {
                                     Circle()
-                                        .stroke(statusColor.opacity(0.22), lineWidth: 2)
+                                        .stroke(pillColor.opacity(0.22), lineWidth: 2)
                                     Circle()
                                         .trim(from: 0, to: ringProgress)
-                                        .stroke(statusColor, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                                        .stroke(pillColor, style: StrokeStyle(lineWidth: 2, lineCap: .round))
                                         .rotationEffect(.degrees(-90))
                                 }
                                 .frame(width: 14, height: 14)
 
                                 Text(days > 0 ? "\(days)天" : "已过期")
                                     .font(.system(size: 12.5, weight: .semibold, design: .rounded))
-                                    .foregroundColor(statusColor)
+                                    .foregroundColor(pillColor)
                                     .monospacedDigit()
 
-                                Image(systemName: "arrow.clockwise")
-                                    .font(.system(size: 10, weight: .bold))
-                                    .foregroundColor(statusColor.opacity(0.85))
+                                if canRenewAppleIDApps {
+                                    Image(systemName: "arrow.clockwise")
+                                        .font(.system(size: 10, weight: .bold))
+                                        .foregroundColor(pillColor.opacity(0.85))
+                                }
                             }
                         }
                         .padding(.horizontal, 10)
                         .frame(height: 36)
                         .background(
-                            statusColor.opacity(isRenewingAll ? 0.08 : 0.12),
+                            pillColor.opacity(isRenewingAll ? 0.08 : 0.12),
                             in: RoundedRectangle(cornerRadius: GnoixDS.controlRadius, style: .continuous)
                         )
                         .overlay(
                             RoundedRectangle(cornerRadius: GnoixDS.controlRadius, style: .continuous)
-                                .strokeBorder(statusColor.opacity(0.22), lineWidth: 0.6)
+                                .strokeBorder(pillColor.opacity(0.22), lineWidth: 0.6)
                         )
                     }
                     .buttonStyle(GnoixPressButtonStyle())
                     .disabled(isRenewingAll)
-                    .accessibilityLabel(days > 0 ? "证书剩余 \(days) 天，轻点一键续签" : "证书已过期，轻点一键续签")
+                    .accessibilityLabel(canRenewAppleIDApps
+                        ? (days > 0 ? "证书剩余 \(days) 天，轻点一键续签" : "证书已过期，轻点一键续签")
+                        : "证书剩余 \(days) 天，轻点查看设置")
                     .transition(.opacity)
                 }
             }
             .animation(.spring(response: 0.25, dampingFraction: 0.85), value: isSearchFocused)
 
-            // 仅当多任务真实存在活跃运行会话时展示切换/管理条
-            if runningCount > 0 {
+            // 仅当多任务真实存在活跃运行会话且非直签无沙盒模式时展示切换/管理条
+            if runningCount > 0 && !manager.isAdHocDirectSignMode {
                 HStack(spacing: 8) {
                     Circle()
                         .fill(Color.green)
@@ -1364,8 +1850,8 @@ struct AutoSignView: View {
                 )
             }
 
-            // 仅在免 JIT 证书未配置或与当前签名证书不匹配时显示同步提醒
-            if !isJITReady && !manager.hasCustomCertificate {
+            // 仅在免 JIT 证书未配置或与当前签名证书不匹配（且非直签无沙盒模式）时显示同步提醒
+            if !isJITReady && !manager.isAdHocDirectSignMode {
                 HStack(spacing: 10) {
                     Image(systemName: !certDiag.isConfigured ? "bolt.shield.fill" : "exclamationmark.triangle.fill")
                         .font(.system(size: 15, weight: .semibold))
@@ -1435,7 +1921,7 @@ struct AutoSignView: View {
                         showingHostIdMigration = true
                     }
                 }
-                containerManager.scanInstalledApps(force: false)
+                GnoixContainerService.shared.scanInstalledApps(force: false)
                 
                 if manager.isLoggedInApple && !manager.config.appleID.isEmpty && manager.registeredAppIDs.isEmpty {
                     _ = await manager.fetchAccountAppIDs()
@@ -1558,6 +2044,7 @@ struct AutoSignView: View {
                     // 桌面自签快捷分类标签（列表模式与简洁网格模式均支持）
                     if !manager.sideloadedApps.isEmpty {
                         let isSideloadedSelected = selectedCat == "ID签名"
+                        let hasMixedDesktopRoutes = manager.hasCustomCertificate || manager.sideloadedApps.contains { manager.signingRoute(for: $0) == .customCertificate }
                         Button {
                             UIImpactFeedbackGenerator(style: .light).impactOccurred()
                             withAnimation(GnoixDS.select) {
@@ -1565,7 +2052,7 @@ struct AutoSignView: View {
                             }
                         } label: {
                             HStack(spacing: 3) {
-                                Text("ID签名")
+                                Text(hasMixedDesktopRoutes ? "桌面自签" : "ID签名")
                                 Text("\(manager.sideloadedApps.count)")
                                     .font(.system(size: 9.5, weight: .bold))
                                     .opacity(0.85)
@@ -1698,7 +2185,7 @@ struct AutoSignView: View {
                 } else {
                     containerEmptyStateView(
                         icon: "shippingbox",
-                        title: "暂无沙盒或自签应用",
+                        title: manager.isAdHocDirectSignMode ? "暂无自签应用" : "暂无沙盒或自签应用",
                         subtitle: "右上角「+」可导入 IPA，或前往商店精选获取",
                         primaryTitle: "前往商店挑选应用",
                         primaryIcon: "bag.fill",
@@ -1969,14 +2456,14 @@ struct AutoSignView: View {
             }
         }
         Button {
-            containerManager.launchApp(app, forceClassic: true)
+            GnoixContainerService.shared.launchApp(app, forceClassic: true)
         } label: {
             Label("单启动", systemImage: "play.fill")
         }
         if app.isJITEnabled {
             Button {
                 Task {
-                    await containerManager.launchAppWithExternalJIT(app, type: "stikjit")
+                    await GnoixContainerService.shared.launchAppWithExternalJIT(app, type: "stikjit")
                 }
             } label: {
                 Label("JIT启动", systemImage: "bolt.fill")
@@ -1989,7 +2476,7 @@ struct AutoSignView: View {
         }
         Button {
             Task {
-                let res = await containerManager.resignApp(app)
+                let res = await GnoixContainerService.shared.resignApp(app)
                 containerManager.alertMessage = res.message
                 containerManager.showingAlert = true
             }
@@ -2143,11 +2630,11 @@ struct AutoSignView: View {
                 guard containerManager.launchingAppId == nil else { return }
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 if app.dataDirectoryError != nil {
-                    containerManager.repairContainerDataDirectory(for: app)
+                    GnoixContainerService.shared.repairContainerDataDirectory(for: app)
                 } else if let session = activeSession {
                     multitaskManager.restoreAndFocus(sessionID: session.id)
                 } else {
-                    containerManager.launchApp(app)
+                    GnoixContainerService.shared.launchApp(app)
                 }
             } label: {
                 if isLaunching {
@@ -2302,7 +2789,7 @@ struct AutoSignView: View {
                 Label("重签", systemImage: "signature")
             }
             
-            if !manager.hasCustomCertificate {
+            if manager.signingRoute(for: app) == .appleID {
                 Button(action: {
                     renewSingleApp(app)
                 }) {
@@ -2312,7 +2799,7 @@ struct AutoSignView: View {
         }
         
         if let ipaURL = manager.getAvailableIPAURL(for: app) {
-            if manager.hasCustomCertificate && !app.isInactive {
+            if manager.signingRoute(for: app) == .customCertificate && !app.isInactive {
                 Button(action: {
                     let res = manager.installExistingAppViaOTA(app)
                     manager.alertMessage = res.message
@@ -2450,7 +2937,7 @@ struct AutoSignView: View {
     private func pickLocalIPAForSandbox(overwriteTarget: ContainerAppItem?) {
         DocumentPickerHelper.pickIPA { selectedURL in
             Task {
-                let result = await containerManager.installIPAIntoContainer(ipaURL: selectedURL, overwriteTargetApp: overwriteTarget)
+                let result = await GnoixContainerService.shared.installIPAIntoContainer(ipaURL: selectedURL, overwriteTargetApp: overwriteTarget)
                 await MainActor.run {
                     containerManager.alertMessage = result.message
                     containerManager.showingAlert = true
@@ -2557,6 +3044,10 @@ struct AppRowCard: View {
     private var action: AppRenewalAction {
         manager.checkRenewalAction(for: app)
     }
+
+    private var isCustomCertificateRoute: Bool {
+        manager.signingRoute(for: app) == .customCertificate
+    }
     
     var body: some View {
         HStack(spacing: 14) {
@@ -2594,6 +3085,15 @@ struct AppRowCard: View {
                             .padding(.horizontal, 5)
                             .padding(.vertical, 1.5)
                             .background(Color.purple.opacity(0.12))
+                            .clipShape(Capsule())
+                    } else if isCustomCertificateRoute {
+                        Text("P12签名")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundColor(.green)
+                            .lineLimit(1)
+                            .padding(.horizontal, 5.5)
+                            .padding(.vertical, 1.5)
+                            .background(Color.green.opacity(0.12))
                             .clipShape(Capsule())
                     } else {
                         Text("ID签名")
@@ -2664,8 +3164,10 @@ struct AppRowCard: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
         .gnoixCard(
             radius: GnoixDS.rowCardRadius,
-            accentBorder: app.isInactive ? Color.indigo.opacity(0.22) : Color.blue.opacity(0.22),
-            tintWash: app.isInactive ? .indigo : .blue
+            accentBorder: app.isInactive
+                ? Color.indigo.opacity(0.22)
+                : (isCustomCertificateRoute ? Color.green.opacity(0.22) : Color.blue.opacity(0.22)),
+            tintWash: app.isInactive ? .indigo : (isCustomCertificateRoute ? .green : .blue)
         )
     }
     

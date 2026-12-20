@@ -1,5 +1,6 @@
 import Foundation
 import Security
+import GnoixPluginKit
 import apple_auth
 
 /// 端内 Anisette 设备指纹提供方（基于 apple-auth v0.1.4 C API）。
@@ -86,14 +87,16 @@ public final class OnDeviceAnisetteProvider: @unchecked Sendable {
                         throw ProviderError.invalidResponse("端内派生头缺少必要字段（MID/OTP）")
                     }
 
-                    // 每次激活或任一持久化轨道缺失时同步双轨加密状态快照
+                    // 第 0 批 hotd0g：Keychain 单轨；若设备处于锁定状态（errSecInteractionNotAllowed）绝不当作缺失重建
+                    if SecureStore.readStatus(for: KeychainBridge.stateStoreKey) == errSecInteractionNotAllowed
+                        || SecureStore.readStatus(for: KeychainBridge.keyStoreKey) == errSecInteractionNotAllowed {
+                        throw ProviderError.keychainError(errSecInteractionNotAllowed)
+                    }
                     if KeychainBridge.load(account: KeychainBridge.stateAccount) == nil
-                        || KeychainBridge.load(account: KeychainBridge.keyAccount) == nil
-                        || SandboxBackup.load() == nil {
+                        || KeychainBridge.load(account: KeychainBridge.keyAccount) == nil {
                         try self.persistEncryptedStateOnQueue(handle: handle, midPrefix: String(mid.prefix(8)))
                     } else if KeychainBridge.loadMidPrefix() == nil {
-                        let prefix = SandboxBackup.loadMidPrefix() ?? String(mid.prefix(8))
-                        KeychainBridge.saveMidPrefix(prefix)
+                        KeychainBridge.saveMidPrefix(String(mid.prefix(8)))
                     }
 
                     continuation.resume(returning: dict)
@@ -104,11 +107,11 @@ public final class OnDeviceAnisetteProvider: @unchecked Sendable {
         }
     }
 
-    /// 读取当前端内身份持久化状态（不触发联网，Keychain 缺失时自动探测沙盒加密备份）。
+    /// 读取当前端内身份持久化状态（Keychain 单轨；不触发联网）。
     public func identityStatus() -> IdentityStatus {
-        let data = KeychainBridge.load(account: KeychainBridge.stateAccount) ?? SandboxBackup.load()?.state
+        let data = KeychainBridge.load(account: KeychainBridge.stateAccount)
         let bytes = data?.count ?? 0
-        let prefix = KeychainBridge.loadMidPrefix() ?? SandboxBackup.loadMidPrefix()
+        let prefix = KeychainBridge.loadMidPrefix()
         return IdentityStatus(
             isProvisioned: bytes > 0,
             midPrefix: prefix,
@@ -116,7 +119,7 @@ public final class OnDeviceAnisetteProvider: @unchecked Sendable {
         )
     }
 
-    /// 彻底重置端内身份（释放内存句柄 + 删除 Keychain 与沙盒加密快照），下次使用时重新激活。
+    /// 彻底重置端内身份（释放内存句柄 + 删除 Keychain 与旧版沙盒残留），下次使用时重新激活。
     public func resetIdentity() async {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             workQueue.async { [self] in
@@ -125,7 +128,7 @@ public final class OnDeviceAnisetteProvider: @unchecked Sendable {
                 KeychainBridge.delete(account: KeychainBridge.keyAccount)
                 KeychainBridge.deleteMidPrefix()
                 SandboxBackup.deleteAll()
-                NSLog("[OnDeviceAnisette] 🧹 已重置端内设备身份快照（Keychain + 沙盒备份）")
+                NSLog("[OnDeviceAnisette] 🧹 已重置端内设备身份快照（Keychain 单轨）")
                 continuation.resume()
             }
         }
@@ -146,54 +149,24 @@ public final class OnDeviceAnisetteProvider: @unchecked Sendable {
             return existing
         }
 
-        // 1. 优先尝试从 Keychain 加密快照恢复
+        // 第 0 批 hotd0g：Keychain 单轨；锁定状态绝不当成缺失而重新激活
+        let stateStatus = SecureStore.readStatus(for: KeychainBridge.stateStoreKey)
+        if stateStatus == errSecInteractionNotAllowed {
+            throw ProviderError.keychainError(errSecInteractionNotAllowed)
+        }
+
+        // 1. 仅从 Keychain 加密快照恢复（不再有沙盒双备份轨）
         if let encryptedState = KeychainBridge.load(account: KeychainBridge.stateAccount) {
             let keychainKey = KeychainBridge.load(account: KeychainBridge.keyAccount)
-            let resolvedKey = (keychainKey?.count == 32) ? keychainKey : SandboxBackup.load()?.key
             do {
-                let plainState = try decryptState(encryptedState, key: resolvedKey)
+                let plainState = try decryptState(encryptedState, key: keychainKey)
                 let restored = try Self.createNativeClient(initialState: plainState)
                 self.clientHandle = restored
                 self.isProvisionedInMemory = true
                 NSLog("[OnDeviceAnisette] 🔐 已从 Keychain 加密快照恢复端内身份（%d 字节）", encryptedState.count)
-                // 老版本升级或沙盒缺失时自动补齐沙盒双备份
-                if SandboxBackup.load() == nil, let validKey = resolvedKey {
-                    try? SandboxBackup.save(
-                        encryptedState: encryptedState,
-                        key: validKey,
-                        midPrefix: KeychainBridge.loadMidPrefix()
-                    )
-                }
                 return restored
             } catch {
-                NSLog("[OnDeviceAnisette] ⚠️ Keychain 加密快照恢复失败（%@），尝试回退沙盒加密备份...", error.localizedDescription)
-                KeychainBridge.delete(account: KeychainBridge.stateAccount)
-                KeychainBridge.deleteMidPrefix()
-            }
-        }
-
-        // 2. 回退尝试从应用沙盒加密备份恢复（免疫自签重装 / Team 变更导致的 Keychain -34018 断层）
-        if let backup = SandboxBackup.load() {
-            do {
-                let plainState = try decryptState(backup.state, key: backup.key)
-                let restored = try Self.createNativeClient(initialState: plainState)
-                self.clientHandle = restored
-                self.isProvisionedInMemory = true
-                let prefix = SandboxBackup.loadMidPrefix() ?? KeychainBridge.loadMidPrefix()
-                do {
-                    try KeychainBridge.save(backup.key, account: KeychainBridge.keyAccount)
-                    try KeychainBridge.save(backup.state, account: KeychainBridge.stateAccount)
-                    if let prefix, !prefix.isEmpty {
-                        KeychainBridge.saveMidPrefix(prefix)
-                    }
-                } catch {
-                    NSLog("[OnDeviceAnisette] ⚠️ 回填 Keychain 端内快照失败（%@），将继续使用沙盒加密备份", error.localizedDescription)
-                }
-                NSLog("[OnDeviceAnisette] 🔐 Keychain 快照不可用，已从沙盒加密备份恢复端内身份（%d 字节，MID 恒定未丢失）", backup.state.count)
-                return restored
-            } catch {
-                NSLog("[OnDeviceAnisette] ⚠️ 沙盒加密备份恢复失败（%@），已清理坏快照并准备重建身份", error.localizedDescription)
-                SandboxBackup.deleteAll()
+                NSLog("[OnDeviceAnisette] ⚠️ Keychain 加密快照恢复失败（%@），清理损坏快照并重建身份", error.localizedDescription)
                 KeychainBridge.delete(account: KeychainBridge.stateAccount)
                 KeychainBridge.delete(account: KeychainBridge.keyAccount)
                 KeychainBridge.deleteMidPrefix()
@@ -213,38 +186,13 @@ public final class OnDeviceAnisetteProvider: @unchecked Sendable {
         let key = try Self.loadOrCreateEncryptionKey()
         let encrypted = try Self.encryptState(plainState, key: key)
 
-        var keychainSaved = false
-        var keychainError: Error?
-        do {
-            try KeychainBridge.save(key, account: KeychainBridge.keyAccount)
-            try KeychainBridge.save(encrypted, account: KeychainBridge.stateAccount)
-            KeychainBridge.saveMidPrefix(midPrefix)
-            keychainSaved = true
-        } catch {
-            keychainError = error
-            NSLog("[OnDeviceAnisette] ⚠️ 端内快照写入 Keychain 失败（%@），将依靠沙盒加密备份保底", error.localizedDescription)
-        }
-
-        var sandboxSaved = false
-        var sandboxError: Error?
-        do {
-            try SandboxBackup.save(encryptedState: encrypted, key: key, midPrefix: midPrefix)
-            sandboxSaved = true
-        } catch {
-            sandboxError = error
-            NSLog("[OnDeviceAnisette] ⚠️ 端内快照写入沙盒备份失败: %@", error.localizedDescription)
-        }
-
-        guard keychainSaved || sandboxSaved else {
-            throw sandboxError ?? keychainError ?? ProviderError.invalidResponse("端内状态快照持久化失败")
-        }
-        NSLog(
-            "[OnDeviceAnisette] 💾 端内加密状态快照已双轨持久化（%d 字节，MID 前缀: %@…，Keychain=%d，沙盒=%d）",
-            encrypted.count,
-            midPrefix,
-            keychainSaved ? 1 : 0,
-            sandboxSaved ? 1 : 0
-        )
+        // 第 0 批 hotd0g：Keychain 单轨持久化（state + key + midPrefix），不再写沙盒 state.enc/state.key
+        try KeychainBridge.save(key, account: KeychainBridge.keyAccount)
+        try KeychainBridge.save(encrypted, account: KeychainBridge.stateAccount)
+        KeychainBridge.saveMidPrefix(midPrefix)
+        // 清理旧版沙盒残留
+        SandboxBackup.deleteAll()
+        NSLog("[OnDeviceAnisette] 💾 端内加密状态快照已写入 Keychain 唯一轨（%d 字节，MID 前缀: %@…）", encrypted.count, midPrefix)
     }
 
     private static func createNativeClient(initialState: Data?) throws -> OpaquePointer {
@@ -316,17 +264,16 @@ public final class OnDeviceAnisetteProvider: @unchecked Sendable {
     // MARK: - 静态加密（AES-256-GCM，使用 apple_auth 原生实现）
 
     private static func loadOrCreateEncryptionKey() throws -> Data {
+        if SecureStore.readStatus(for: KeychainBridge.keyStoreKey) == errSecInteractionNotAllowed {
+            throw ProviderError.keychainError(errSecInteractionNotAllowed)
+        }
         if let existing = KeychainBridge.load(account: KeychainBridge.keyAccount), existing.count == 32 {
             return existing
-        }
-        if let backupKey = SandboxBackup.load()?.key, backupKey.count == 32 {
-            try? KeychainBridge.save(backupKey, account: KeychainBridge.keyAccount)
-            return backupKey
         }
         let key = try readClientBuffer { out in
             aauth_client_generate_session_key(out)
         }
-        try? KeychainBridge.save(key, account: KeychainBridge.keyAccount)
+        try KeychainBridge.save(key, account: KeychainBridge.keyAccount)
         return key
     }
 
@@ -354,7 +301,7 @@ public final class OnDeviceAnisetteProvider: @unchecked Sendable {
             if let kcKey = KeychainBridge.load(account: KeychainBridge.keyAccount), kcKey.count == 32 {
                 return kcKey
             }
-            return SandboxBackup.load()?.key
+            return nil
         }()
         guard let key = resolvedKey, key.count == 32 else {
             throw ProviderError.invalidResponse("缺少端内快照解密密钥")
@@ -570,46 +517,93 @@ private enum RestrictedAppleTransport {
     }
 }
 
-// MARK: - Keychain 原子存取（ThisDeviceOnly，不同步 iCloud）
+// MARK: - Keychain 单轨存取（第 0/1 批 hotd0g：统一走 SecureStore 私有组，AFU-ThisDeviceOnly）
 
 private enum KeychainBridge {
-    private static let service = "cn.oily.gnoix.anisette.ondevice"
     static let stateAccount = "device-state-v1"
     static let keyAccount = "device-state-key-v1"
+    static let stateStoreKey = "gnoix_ondevice_anisette_state_v1"
+    static let keyStoreKey = "gnoix_ondevice_anisette_key_v1"
+    private static let midPrefixStoreKey = "gnoix_ondevice_mid_prefix_v1"
     private static let midPrefixDefaultsKey = "gnoix_ondevice_anisette_mid_prefix"
 
+    // 旧版直写 Keychain（默认组、固定 service）仅用于升级迁移读取，迁移后删除
+    private static let legacyService = "cn.oily.gnoix.anisette.ondevice"
+
+    private static func storeKey(for account: String) -> String {
+        if account == stateAccount { return stateStoreKey }
+        if account == keyAccount { return keyStoreKey }
+        return "gnoix_ondevice_\(account)"
+    }
+
     static func save(_ data: Data, account: String) throws {
-        let baseQuery: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecAttrSynchronizable as String: false
-        ]
-        let attributesToUpdate: [String: Any] = [
-            kSecValueData as String: data,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        ]
-        let updateStatus = SecItemUpdate(baseQuery as CFDictionary, attributesToUpdate as CFDictionary)
-        if updateStatus == errSecSuccess {
-            return
+        let key = storeKey(for: account)
+        let b64 = data.base64EncodedString()
+        let ok = SecureStore.setVerified(b64, for: key)
+        guard ok, let readBack = SecureStore.value(for: key), readBack == b64 else {
+            // 若设备锁定，保留旧值并上抛 interactionNotAllowed
+            let status = SecureStore.readStatus(for: key)
+            throw OnDeviceAnisetteProvider.ProviderError.keychainError(status == errSecSuccess ? errSecNotAvailable : status)
         }
-        if updateStatus == errSecItemNotFound {
-            var addQuery = baseQuery
-            addQuery[kSecValueData as String] = data
-            addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-            let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
-            guard addStatus == errSecSuccess else {
-                throw OnDeviceAnisetteProvider.ProviderError.keychainError(addStatus)
-            }
-            return
-        }
-        throw OnDeviceAnisetteProvider.ProviderError.keychainError(updateStatus)
+        deleteLegacy(account: account)
     }
 
     static func load(account: String) -> Data? {
+        let key = storeKey(for: account)
+        if let b64 = SecureStore.value(for: key), let data = Data(base64Encoded: b64) {
+            return data
+        }
+        // 升级迁移：读取旧版直写 Keychain 条目，写入私有组并回读验证后删旧
+        if let legacy = loadLegacy(account: account) {
+            let b64 = legacy.base64EncodedString()
+            let ok = SecureStore.setVerified(b64, for: key)
+            if ok, let rb = SecureStore.value(for: key), rb == b64 {
+                deleteLegacy(account: account)
+                NSLog("[OnDeviceAnisette] ✅ 旧端内快照已迁移至 Keychain 私有组")
+                return legacy
+            }
+            // 迁移失败保留旧读回退，绝不丢凭据
+            NSLog("[OnDeviceAnisette] ⚠️ 旧端内快照迁移私有组失败，保留旧条目回退读")
+            return legacy
+        }
+        return nil
+    }
+
+    static func delete(account: String) {
+        SecureStore.removeValue(for: storeKey(for: account))
+        deleteLegacy(account: account)
+    }
+
+    static func saveMidPrefix(_ prefix: String) {
+        SecureStore.set(prefix, for: midPrefixStoreKey)
+        UserDefaults.standard.removeObject(forKey: midPrefixDefaultsKey)
+    }
+
+    static func loadMidPrefix() -> String? {
+        if let v = SecureStore.value(for: midPrefixStoreKey), !v.isEmpty {
+            if UserDefaults.standard.object(forKey: midPrefixDefaultsKey) != nil {
+                UserDefaults.standard.removeObject(forKey: midPrefixDefaultsKey)
+            }
+            return v
+        }
+        if let legacy = UserDefaults.standard.string(forKey: midPrefixDefaultsKey), !legacy.isEmpty {
+            if SecureStore.setVerified(legacy, for: midPrefixStoreKey) {
+                UserDefaults.standard.removeObject(forKey: midPrefixDefaultsKey)
+            }
+            return legacy
+        }
+        return nil
+    }
+
+    static func deleteMidPrefix() {
+        SecureStore.removeValue(for: midPrefixStoreKey)
+        UserDefaults.standard.removeObject(forKey: midPrefixDefaultsKey)
+    }
+
+    private static func loadLegacy(account: String) -> Data? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
+            kSecAttrService as String: legacyService,
             kSecAttrAccount as String: account,
             kSecAttrSynchronizable as String: false,
             kSecReturnData as String: true,
@@ -617,34 +611,26 @@ private enum KeychainBridge {
         ]
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
+        if status == errSecInteractionNotAllowed {
+            NSLog("[OnDeviceAnisette] ⚠️ Keychain 锁定，跳过旧端内快照迁移读取")
+            return nil
+        }
         guard status == errSecSuccess else { return nil }
         return item as? Data
     }
 
-    static func delete(account: String) {
+    private static func deleteLegacy(account: String) {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
+            kSecAttrService as String: legacyService,
             kSecAttrAccount as String: account,
             kSecAttrSynchronizable as String: false
         ]
         SecItemDelete(query as CFDictionary)
     }
-
-    static func saveMidPrefix(_ prefix: String) {
-        UserDefaults.standard.set(prefix, forKey: midPrefixDefaultsKey)
-    }
-
-    static func loadMidPrefix() -> String? {
-        UserDefaults.standard.string(forKey: midPrefixDefaultsKey)
-    }
-
-    static func deleteMidPrefix() {
-        UserDefaults.standard.removeObject(forKey: midPrefixDefaultsKey)
-    }
 }
 
-// MARK: - 沙盒加密备份（与 grandslam_ticket.json 同目录共生死，免疫重装/跨证书 Keychain -34018 断层）
+// MARK: - 旧版沙盒备份清理（第 0 批 hotd0g：删除 state.enc/state.key 轨，不再读写）
 
 private enum SandboxBackup {
     private static var directoryURL: URL? {
@@ -656,48 +642,14 @@ private enum SandboxBackup {
             .appendingPathComponent("ondevice_anisette", isDirectory: true)
     }
 
-    private static var stateFileURL: URL? { directoryURL?.appendingPathComponent("state.enc") }
-    private static var keyFileURL: URL? { directoryURL?.appendingPathComponent("state.key") }
-    private static var midPrefixFileURL: URL? { directoryURL?.appendingPathComponent("mid_prefix.txt") }
-
-    static func save(encryptedState: Data, key: Data, midPrefix: String?) throws {
-        guard let dir = directoryURL,
-              let stateURL = stateFileURL,
-              let keyURL = keyFileURL else {
-            throw OnDeviceAnisetteProvider.ProviderError.invalidResponse("无法定位沙盒加密备份目录")
-        }
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let writeOptions: Data.WritingOptions = [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
-        try key.write(to: keyURL, options: writeOptions)
-        try encryptedState.write(to: stateURL, options: writeOptions)
-        if let midPrefix, !midPrefix.isEmpty, let prefixURL = midPrefixFileURL {
-            try Data(midPrefix.utf8).write(to: prefixURL, options: writeOptions)
-        }
-    }
-
-    static func load() -> (state: Data, key: Data)? {
-        guard let stateURL = stateFileURL,
-              let keyURL = keyFileURL,
-              let state = try? Data(contentsOf: stateURL), !state.isEmpty,
-              let key = try? Data(contentsOf: keyURL), key.count == 32 else {
-            return nil
-        }
-        return (state, key)
-    }
-
-    static func loadMidPrefix() -> String? {
-        guard let prefixURL = midPrefixFileURL,
-              let data = try? Data(contentsOf: prefixURL),
-              let raw = String(data: data, encoding: .utf8) else {
-            return nil
-        }
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
-    }
-
     static func deleteAll() {
-        if let stateURL = stateFileURL { try? FileManager.default.removeItem(at: stateURL) }
-        if let keyURL = keyFileURL { try? FileManager.default.removeItem(at: keyURL) }
-        if let prefixURL = midPrefixFileURL { try? FileManager.default.removeItem(at: prefixURL) }
+        guard let dir = directoryURL else { return }
+        let fm = FileManager.default
+        if fm.fileExists(atPath: dir.path) {
+            try? fm.removeItem(at: dir)
+        }
+        for name in ["state.enc", "state.key", "mid_prefix.txt"] {
+            try? fm.removeItem(at: dir.appendingPathComponent(name))
+        }
     }
 }

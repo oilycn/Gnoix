@@ -625,8 +625,12 @@ struct JITLessP12ImportSheetView: View {
             Form {
                 Section {
                     Button {
-                        let p12Type = UTType(filenameExtension: "p12") ?? .data
-                        DocumentPickerHelper.pickDocument(contentTypes: [p12Type, .data]) { url in
+                        let p12Types = [
+                            UTType.pkcs12,
+                            UTType(filenameExtension: "p12"),
+                            UTType(filenameExtension: "pfx")
+                        ].compactMap { $0 }
+                        DocumentPickerHelper.pickDocument(contentTypes: p12Types, asCopy: true) { url in
                             self.selectedP12URL = url
                             self.selectedFileName = url.lastPathComponent
                             self.errorMessage = nil

@@ -2277,6 +2277,56 @@ static void lc_installDocumentPickerCompatibilityHooks(void) {
 }
 @end
 
+static BOOL LCScanLinkeditMismatchInSlice(const uint8_t *slice, uint64_t sliceSize) {
+    if (!slice || sliceSize < sizeof(struct mach_header_64)) return NO;
+    const struct mach_header_64 *header = (const struct mach_header_64 *)slice;
+    if (header->magic != MH_MAGIC_64 || header->sizeofcmds == 0 ||
+        sizeof(struct mach_header_64) > sliceSize ||
+        header->sizeofcmds > sliceSize - sizeof(struct mach_header_64)) {
+        return NO;
+    }
+
+    const uint8_t *commandsStart = slice + sizeof(struct mach_header_64);
+    uint32_t commandOffset = 0;
+    uint32_t loadCommandSegCount = 0;
+    BOOL mismatch = NO;
+    BOOL symtabMisaligned = NO;
+    for (uint32_t i = 0; i < header->ncmds && commandOffset + sizeof(struct load_command) <= header->sizeofcmds; i++) {
+        const struct load_command *command = (const struct load_command *)(commandsStart + commandOffset);
+        if (command->cmdsize < sizeof(struct load_command) || command->cmdsize > header->sizeofcmds - commandOffset) break;
+
+        if (command->cmd == LC_SEGMENT_64) {
+            loadCommandSegCount++;
+        } else if (command->cmd == LC_DYLD_CHAINED_FIXUPS && command->cmdsize >= sizeof(struct linkedit_data_command)) {
+            const struct linkedit_data_command *fixupsCommand = (const struct linkedit_data_command *)command;
+            if (fixupsCommand->datasize >= sizeof(struct dyld_chained_fixups_header) &&
+                fixupsCommand->dataoff <= sliceSize &&
+                fixupsCommand->datasize <= sliceSize - fixupsCommand->dataoff) {
+                const struct dyld_chained_fixups_header *fixups =
+                    (const struct dyld_chained_fixups_header *)(slice + fixupsCommand->dataoff);
+                if (fixups->starts_offset <= fixupsCommand->datasize &&
+                    fixupsCommand->datasize - fixups->starts_offset >= sizeof(uint32_t)) {
+                    uint32_t chainedSegmentCount = *(const uint32_t *)((const uint8_t *)fixups + fixups->starts_offset);
+                    if (loadCommandSegCount != chainedSegmentCount) {
+                        mismatch = YES;
+                    }
+                }
+            }
+        } else if (command->cmd == LC_SYMTAB && command->cmdsize >= sizeof(struct symtab_command)) {
+            // 对齐官方 LiveContainer iOS 27 修复 (upstream #1743)：
+            // 旧 IPA 的 LC_SYMTAB.stroff 可能未按 8 字节对齐，iOS 27 dyld validStructureLinkedit 会拒绝加载；
+            // 必须在 LCBootstrap 走 bypass_linkedit_checks 通道放行，否则客态 dlopen 阶段即崩溃。
+            const struct symtab_command *symtab = (const struct symtab_command *)command;
+            if ((symtab->stroff & 7u) != 0) {
+                symtabMisaligned = YES;
+            }
+        }
+        commandOffset += command->cmdsize;
+    }
+    return mismatch || symtabMisaligned;
+}
+
+
 @implementation LCMachOHelper
 
 + (void *)getLiveContainerSharedHandle {
@@ -2337,12 +2387,16 @@ static struct dylib_command *lc_findTweakLoaderCommand(struct mach_header_64 *hd
     for (uint32_t i = 0; i < hdr->ncmds; i++) {
         struct load_command *cmd = (struct load_command *)cmdPtr;
         if ((uint8_t *)cmd + sizeof(struct load_command) > (uint8_t *)hdr + sliceLimit) return NULL;
-        if (cmd->cmd == LC_LOAD_DYLIB || cmd->cmd == LC_LOAD_WEAK_DYLIB) {
+        // 0x114515 为 Gnoix 临时停用 TweakLoader 静态依赖的占位命令号：
+        // 保留原 load command 槽位与路径，后续启用插件时可原地恢复为 LC_LOAD_WEAK_DYLIB，避免反复追加耗尽头部空间。
+        if (cmd->cmd == LC_LOAD_DYLIB || cmd->cmd == LC_LOAD_WEAK_DYLIB || cmd->cmd == 0x114515) {
             struct dylib_command *dylib = (struct dylib_command *)cmd;
-            const char *name = (const char *)dylib + dylib->dylib.name.offset;
-            if (strcmp(name, kGnoixTweakLoaderLoadPath) == 0 ||
-                strcmp(name, kGnoixLegacyTweakLoaderLoadPath) == 0) {
-                return dylib;
+            if (dylib->dylib.name.offset < cmd->cmdsize) {
+                const char *name = (const char *)dylib + dylib->dylib.name.offset;
+                if (strcmp(name, kGnoixTweakLoaderLoadPath) == 0 ||
+                    strcmp(name, kGnoixLegacyTweakLoaderLoadPath) == 0) {
+                    return dylib;
+                }
             }
         }
         if (cmd->cmdsize == 0) return NULL;
@@ -2744,6 +2798,58 @@ static BOOL lc_patchTweakDylibSlice(struct mach_header_64 *hdr, uint64_t sliceLi
     if (didChange) {
         msync(map, (size_t)st.st_size, MS_SYNC);
         NSLog(@"[LCMachOHelper] 🔧 已自动修补插件越狱路径依赖: %@", dylibPath.lastPathComponent);
+    }
+    munmap(map, (size_t)st.st_size);
+    close(fd);
+    return didChange;
+}
+
++ (BOOL)neutralizeTweakLoaderLoadCommandInExecutable:(NSString *)executablePath {
+    if (executablePath.length == 0 || ![[NSFileManager defaultManager] fileExistsAtPath:executablePath]) {
+        return NO;
+    }
+    int fd = open(executablePath.fileSystemRepresentation, O_RDWR);
+    if (fd < 0) return NO;
+    struct stat st;
+    if (fstat(fd, &st) < 0 || st.st_size < (off_t)sizeof(struct mach_header_64)) {
+        close(fd);
+        return NO;
+    }
+    void *map = mmap(NULL, (size_t)st.st_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (map == MAP_FAILED) {
+        close(fd);
+        return NO;
+    }
+    BOOL didChange = NO;
+    uint32_t magic = *(uint32_t *)map;
+    if (magic == MH_MAGIC_64) {
+        struct dylib_command *existing = lc_findTweakLoaderCommand((struct mach_header_64 *)map, (uint64_t)st.st_size);
+        if (existing && existing->cmd != 0x114515) {
+            existing->cmd = 0x114515;
+            didChange = YES;
+        }
+    } else if (magic == FAT_MAGIC || magic == FAT_CIGAM) {
+        struct fat_header *fat = (struct fat_header *)map;
+        uint32_t nfat = (magic == FAT_CIGAM) ? OSSwapInt32(fat->nfat_arch) : fat->nfat_arch;
+        struct fat_arch *archs = (struct fat_arch *)((uint8_t *)map + sizeof(struct fat_header));
+        for (uint32_t i = 0; i < nfat; i++) {
+            uint32_t cputype = (magic == FAT_CIGAM) ? OSSwapInt32(archs[i].cputype) : archs[i].cputype;
+            uint32_t offset = (magic == FAT_CIGAM) ? OSSwapInt32(archs[i].offset) : archs[i].offset;
+            uint32_t size = (magic == FAT_CIGAM) ? OSSwapInt32(archs[i].size) : archs[i].size;
+            if (cputype != CPU_TYPE_ARM64 || offset + sizeof(struct mach_header_64) > (uint64_t)st.st_size) continue;
+            if (offset + size > (uint64_t)st.st_size) continue;
+            struct mach_header_64 *slice = (struct mach_header_64 *)((uint8_t *)map + offset);
+            if (slice->magic != MH_MAGIC_64) continue;
+            struct dylib_command *existing = lc_findTweakLoaderCommand(slice, size);
+            if (existing && existing->cmd != 0x114515) {
+                existing->cmd = 0x114515;
+                didChange = YES;
+            }
+        }
+    }
+    if (didChange) {
+        msync(map, (size_t)st.st_size, MS_SYNC);
+        NSLog(@"[LCMachOHelper] 🧹 已停用静态 TweakLoader 加载命令（由 LCBootstrap 在客态 dlopen 完成后动态加载 UI 兼容层）: %@", executablePath.lastPathComponent);
     }
     munmap(map, (size_t)st.st_size);
     close(fd);
@@ -3401,13 +3507,17 @@ static NSString *s_realHostBundleID = nil;
         }
     }
 
+extern void GnoixLCContainerSetInternalRelaunch(bool active);
+
     // 方案 1：调用 LiveContainer 官方原生自启唤醒实现 (LCSharedUtils launchToGuestAppWithClassicMode:)
     // 关键保障：通过上面锁定 lcMainBundle 为宿主真实 Bundle，彻底杜绝唤醒外部 LiveContainer
     Class sharedUtils = NSClassFromString(@"LCSharedUtils");
     SEL launchSel = NSSelectorFromString(@"launchToGuestAppWithClassicMode:");
     if (sharedUtils && [sharedUtils respondsToSelector:launchSel]) {
         NSLog(@"[GnoixContainer] 🚀 正在通过 LCSharedUtils 官方通道重启唤醒宿主...");
+        GnoixLCContainerSetInternalRelaunch(true);
         BOOL ok = ((BOOL (*)(id, SEL, NSUInteger))[sharedUtils methodForSelector:launchSel])(sharedUtils, launchSel, 0);
+        GnoixLCContainerSetInternalRelaunch(false);
         if (ok) {
             NSLog(@"[GnoixContainer] ✅ LCSharedUtils 官方通道调度成功");
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(200 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
@@ -3575,54 +3685,47 @@ static NSString *s_realHostBundleID = nil;
 }
 
 + (BOOL)hasChainedFixupsSegmentCountMismatch:(NSString *)path {
+    // 方法名保留兼容：实际同时检测 chained fixups 段数不匹配与 LC_SYMTAB 字符串池未 8 字节对齐，
+    // 二者任一命中都需要 LCBootstrap 在 iOS 27 上启用 bypass_linkedit_checks。
     if (path.length == 0 || ![[NSFileManager defaultManager] fileExistsAtPath:path]) {
         return NO;
     }
 
     int fd = open([path UTF8String], O_RDONLY);
     if (fd < 0) return NO;
-    
+
     struct stat st;
     if (fstat(fd, &st) != 0 || st.st_size < sizeof(struct mach_header_64)) {
         close(fd);
         return NO;
     }
-    
-    void *map = mmap(NULL, st.st_size, PROT_READ, MAP_SHARED, fd, 0);
+
+    const uint8_t *map = (const uint8_t *)mmap(NULL, st.st_size, PROT_READ, MAP_SHARED, fd, 0);
     close(fd);
     if (map == MAP_FAILED) return NO;
-    
-    BOOL mismatch = NO;
-    struct mach_header_64 *header = (struct mach_header_64 *)map;
-    if (header->magic == MH_MAGIC_64 && header->sizeofcmds > 0 && sizeof(struct mach_header_64) + header->sizeofcmds <= st.st_size) {
-        uint8_t *commandsStart = (uint8_t *)(header + 1);
-        uint32_t commandOffset = 0;
-        uint32_t segmentCount = 0;
-        for (uint32_t i = 0; i < header->ncmds && commandOffset + sizeof(struct load_command) <= header->sizeofcmds; i++) {
-            struct load_command *command = (struct load_command *)(commandsStart + commandOffset);
-            if (command->cmdsize < sizeof(struct load_command) || command->cmdsize > header->sizeofcmds - commandOffset) break;
 
-            if (command->cmd == LC_SEGMENT_64) {
-                segmentCount++;
-            } else if (command->cmd == LC_DYLD_CHAINED_FIXUPS && command->cmdsize >= sizeof(struct linkedit_data_command)) {
-                struct linkedit_data_command *fixupsCommand = (struct linkedit_data_command *)command;
-                if (fixupsCommand->datasize >= sizeof(struct dyld_chained_fixups_header) &&
-                    fixupsCommand->dataoff + fixupsCommand->datasize <= st.st_size) {
-                    struct dyld_chained_fixups_header *fixups = (struct dyld_chained_fixups_header *)((uint8_t *)map + fixupsCommand->dataoff);
-                    if (fixups->starts_offset <= fixupsCommand->datasize &&
-                        fixupsCommand->datasize - fixups->starts_offset >= sizeof(uint32_t)) {
-                        uint32_t chainedSegmentCount = *(uint32_t *)((uint8_t *)fixups + fixups->starts_offset);
-                        if (segmentCount != chainedSegmentCount) {
-                            mismatch = YES;
-                        }
-                    }
+    BOOL mismatch = NO;
+    uint32_t magic = *(const uint32_t *)map;
+    if (magic == MH_MAGIC_64) {
+        mismatch = LCScanLinkeditMismatchInSlice(map, (uint64_t)st.st_size);
+    } else if (magic == FAT_MAGIC || magic == FAT_CIGAM) {
+        const struct fat_header *fat = (const struct fat_header *)map;
+        uint32_t nfat = (magic == FAT_CIGAM) ? OSSwapInt32(fat->nfat_arch) : fat->nfat_arch;
+        uint64_t archsEnd = sizeof(struct fat_header) + (uint64_t)nfat * sizeof(struct fat_arch);
+        if (archsEnd <= (uint64_t)st.st_size) {
+            const struct fat_arch *archs = (const struct fat_arch *)(map + sizeof(struct fat_header));
+            for (uint32_t i = 0; i < nfat && !mismatch; i++) {
+                uint32_t offset = (magic == FAT_CIGAM) ? OSSwapInt32(archs[i].offset) : archs[i].offset;
+                uint32_t size = (magic == FAT_CIGAM) ? OSSwapInt32(archs[i].size) : archs[i].size;
+                if (offset > (uint64_t)st.st_size || size > (uint64_t)st.st_size - offset) continue;
+                if (LCScanLinkeditMismatchInSlice(map + offset, size)) {
+                    mismatch = YES;
                 }
             }
-            commandOffset += command->cmdsize;
         }
     }
-    
-    munmap(map, st.st_size);
+
+    munmap((void *)map, st.st_size);
     return mismatch;
 }
 
@@ -4771,20 +4874,7 @@ static NSCache<NSString *, UIImage *> *_lcAppIconCache = nil;
         return cached;
     }
     
-    // 阶段 0: 动态加载内置的 LiveContainerSwiftUI.framework (若存在)
-    static dispatch_once_t loadFwToken;
-    dispatch_once(&loadFwToken, ^{
-        NSBundle *mainBundle = [NSBundle mainBundle];
-        NSURL *fwURL = [mainBundle.bundleURL URLByAppendingPathComponent:@"Frameworks/LiveContainerSwiftUI.framework/LiveContainerSwiftUI"];
-        if (![[NSFileManager defaultManager] fileExistsAtPath:fwURL.path]) {
-            fwURL = [mainBundle.privateFrameworksURL URLByAppendingPathComponent:@"LiveContainerSwiftUI.framework/LiveContainerSwiftUI"];
-        }
-        if (fwURL && [[NSFileManager defaultManager] fileExistsAtPath:fwURL.path]) {
-            dlopen(fwURL.path.fileSystemRepresentation, RTLD_NOW | RTLD_GLOBAL);
-        }
-    });
-    
-    // 阶段 1: 优先尝试 LiveContainer 原生 +[UIImage(LiveContainer) generateIconForBundleURL:style:hasBorder:]
+    // 优先尝试内置 LCContainerModule 提供的 +[UIImage(LiveContainer) generateIconForBundleURL:style:hasBorder:]
     SEL lcSel = NSSelectorFromString(@"generateIconForBundleURL:style:hasBorder:");
     if ([UIImage respondsToSelector:lcSel]) {
         @try {

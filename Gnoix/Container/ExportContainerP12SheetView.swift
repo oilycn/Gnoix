@@ -1,5 +1,6 @@
 import SwiftUI
 import UniformTypeIdentifiers
+import Security
 
 /// 现代化沙盒容器免 JIT 证书 P12 导出面板
 /// 允许用户自定义证书解密密码，并支持自由挑选系统“文件”保存路径或隔空投送
@@ -8,7 +9,7 @@ public struct ExportContainerP12SheetView: View {
     @ObservedObject private var manager = AutoSignManager.shared
     @ObservedObject private var containerManager = GnoixContainerManager.shared
     
-    @State private var exportPassword: String = "password"
+    @State private var exportPassword: String = ""
     @State private var isPasswordVisible: Bool = true
     @State private var isGenerating: Bool = false
     @State private var statusTip: String? = nil
@@ -127,7 +128,7 @@ public struct ExportContainerP12SheetView: View {
             
             HStack(spacing: 10) {
                 if isPasswordVisible {
-                    TextField("设置解密密码 (如 password)", text: $exportPassword)
+                    TextField("设置高熵解密密码", text: $exportPassword)
                         .font(.system(size: 15, design: .monospaced))
                         .autocapitalization(.none)
                         .disableAutocorrection(true)
@@ -250,10 +251,19 @@ public struct ExportContainerP12SheetView: View {
     // MARK: - 内部生成与导出逻辑
     
     private func initDefaultPassword() {
-        if let storedPass = UserDefaults.standard.string(forKey: UDKey.Container.certificatePassword), !storedPass.isEmpty {
-            self.exportPassword = storedPass
+        let stored = GnoixContainerManager.loadJITLessCertificatePassword()
+        let udPass = UserDefaults.standard.string(forKey: UDKey.Container.certificatePassword) ?? ""
+        let existing = stored.isEmpty ? udPass : stored
+        if !existing.isEmpty && existing != "password" && existing != "123456" {
+            self.exportPassword = existing
         } else {
-            self.exportPassword = "password"
+            // 第 3 批 hotd0g：导出默认密码改为随机高熵生成，不再使用 "password"/"123456"
+            var bytes = [UInt8](repeating: 0, count: 16)
+            if SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess {
+                self.exportPassword = bytes.map { String(format: "%02x", $0) }.joined()
+            } else {
+                self.exportPassword = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+            }
         }
     }
     
@@ -262,7 +272,8 @@ public struct ExportContainerP12SheetView: View {
         
         // 1. 获取原始 P12 数据与当前密码
         var rawP12Data: Data? = UserDefaults.standard.data(forKey: UDKey.Container.certificateData)
-        var currentPass = UserDefaults.standard.string(forKey: UDKey.Container.certificatePassword) ?? ""
+        let kcPass = GnoixContainerManager.loadJITLessCertificatePassword()
+        var currentPass = kcPass.isEmpty ? (UserDefaults.standard.string(forKey: UDKey.Container.certificatePassword) ?? "") : kcPass
         
         if rawP12Data == nil || rawP12Data!.count < 500 {
             // 尝试通过 SideSigner 或 AppleAuthService 获取
@@ -272,7 +283,7 @@ public struct ExportContainerP12SheetView: View {
                 rawP12Data = d
                 currentPass = pass
             } else {
-                let (d, pass, _) = try await AppleAuthService.shared.fetchOrCreateDevelopmentCertificateP12(password: "password", anisetteServerURL: manager.config.anisetteServerURL)
+                let (d, pass, _) = try await AppleAuthService.shared.fetchOrCreateDevelopmentCertificateP12(password: GnoixContainerManager.getOrCreateRandomJITLessPassword(), anisetteServerURL: manager.config.anisetteServerURL)
                 rawP12Data = d
                 currentPass = pass
             }

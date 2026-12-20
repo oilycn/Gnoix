@@ -68,7 +68,7 @@ post_install do |installer|
   if File.exist?(frameworks_script)
     content = File.read(frameworks_script)
     custom_fws = %w[
-      OpenSSL IDevice LiveContainerShared LiveContainerSwiftUI CydiaSubstrate
+      OpenSSL IDevice LiveContainerShared CydiaSubstrate
     ]
 
     # 清掉历史版本注入的重复行
@@ -177,3 +177,50 @@ post_install do |installer|
     user_project.save
   end
 end 
+
+post_integrate do |installer|
+  # 主 App 可执行文件必须保持为极简 ObjC 启动壳：
+  # GnoixHostUI.framework 在宿主界面模式下才 dlopen；客态模式绝不能在 main() 之前被
+  # Pods xcconfig 自动拖入 SwiftUI / UIKit / Kingfisher / ZIPFoundation 等宿主业务库，
+  # 否则会提前初始化 Swift 运行时并启动后台线程，客态 dlopen 阶段易触发 dyld/libdispatch 竞态崩溃。
+  user_project = installer.aggregate_targets.map(&:user_project).compact.uniq.first
+  if user_project
+    app_target = user_project.native_targets.find { |t| t.name == 'Gnoix' }
+    if app_target
+      app_target.build_configurations.each do |config|
+        base_ref = config.base_configuration_reference
+        if base_ref && base_ref.path.to_s.include?('Pods-Gnoix')
+          config.base_configuration_reference = nil
+        end
+        # 不随主壳自动嵌入 Swift 标准库；SwiftUI/Kingfisher/ZIPFoundation 仅由 GnoixHostUI 与嵌入脚本管理
+        config.build_settings['ALWAYS_EMBED_SWIFT_STANDARD_LIBRARIES'] = 'NO'
+        # 只链接极简壳自身真正需要的系统框架，显式覆盖 Pods-Gnoix 的 -framework 注入
+        config.build_settings['OTHER_LDFLAGS'] = [
+          '$(inherited)',
+          '-Wl,-framework,Foundation',
+          '-Wl,-framework,Security'
+        ]
+        config.build_settings['LD_RUNPATH_SEARCH_PATHS'] = [
+          '$(inherited)',
+          '@executable_path/Frameworks'
+        ]
+        # 清空 base xcconfig 后仍保留 CocoaPods 嵌入脚本所需的构建变量
+        config.build_settings['PODS_ROOT'] = '${SRCROOT}/Pods'
+        config.build_settings['PODS_BUILD_DIR'] = '${BUILD_DIR}'
+        config.build_settings['PODS_CONFIGURATION_BUILD_DIR'] = '${PODS_BUILD_DIR}/$(CONFIGURATION)$(EFFECTIVE_PLATFORM_NAME)'
+        config.build_settings['PODS_PODFILE_DIR_PATH'] = '${SRCROOT}/.'
+      end
+      fw_phase = app_target.build_phases.find { |phase| phase.isa == 'PBXFrameworksBuildPhase' }
+      if fw_phase
+        fw_phase.files.to_a.each do |build_file|
+          ref = build_file.file_ref
+          ref_name = ref ? ref.display_name.to_s : ''
+          if ref_name.include?('Pods_') || ref_name.include?('Pods-')
+            fw_phase.files.delete(build_file)
+          end
+        end
+      end
+      user_project.save
+    end
+  end
+end

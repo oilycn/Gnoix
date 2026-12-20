@@ -123,10 +123,9 @@ public final class DocumentPickerHelper: NSObject, UIDocumentPickerDelegate, UIA
         shared.onPickMultipleHandler = nil
         shared.onCancelHandler = onCancel
         
-        // 始终确保包含基础通用类型，防止 iOS 27.2 下动态后缀 UTType 引发 XPC 异常或文件变灰无法点击
-        var safeTypes = contentTypes
-        if !safeTypes.contains(.item) { safeTypes.append(.item) }
-        if !safeTypes.contains(.data) { safeTypes.append(.data) }
+        // 严格按调用方传入的可用文件类型过滤（不再自动注入 .item / .data，确保无关文件在系统选择器中置灰不可选）；
+        // asCopy=true 时同步剔除 .folder / .directory，避免系统文件选择器变为选文件夹模式
+        let safeTypes = Self.normalizedPickerTypes(contentTypes, asCopy: asCopy)
         
         let picker = UIDocumentPickerViewController(forOpeningContentTypes: safeTypes, asCopy: asCopy)
         picker.delegate = shared
@@ -189,9 +188,7 @@ public final class DocumentPickerHelper: NSObject, UIDocumentPickerDelegate, UIA
         shared.onPickMultipleHandler = onPick
         shared.onCancelHandler = onCancel
         
-        var safeTypes = contentTypes
-        if !safeTypes.contains(.item) { safeTypes.append(.item) }
-        if !safeTypes.contains(.data) { safeTypes.append(.data) }
+        let safeTypes = Self.normalizedPickerTypes(contentTypes, asCopy: asCopy)
         
         let picker = UIDocumentPickerViewController(forOpeningContentTypes: safeTypes, asCopy: asCopy)
         picker.delegate = shared
@@ -415,13 +412,14 @@ public final class DocumentPickerHelper: NSObject, UIDocumentPickerDelegate, UIA
         onImported: @escaping (PairingFile) -> Void,
         onError: @escaping (String) -> Void
     ) {
-        var types: [UTType] = []
-        if let t1 = UTType(filenameExtension: "mobiledevicepairing") { types.append(t1) }
-        if let t2 = UTType(filenameExtension: "plist") { types.append(t2) }
-        types.append(.propertyList)
-        types.append(.xmlPropertyList)
-        types.append(.data)
-        types.append(.item)
+        var rawTypes: [UTType?] = [
+            UTType("com.apple.mobiledevicepairing"),
+            UTType(filenameExtension: "mobiledevicepairing"),
+            .propertyList,
+            .xmlPropertyList,
+            UTType(filenameExtension: "plist")
+        ]
+        let types = Self.deduplicatedTypes(rawTypes.compactMap { $0 })
         
         pickDocument(contentTypes: types, asCopy: true) { fileURL in
             DispatchQueue.global(qos: .userInitiated).async {
@@ -449,18 +447,21 @@ public final class DocumentPickerHelper: NSObject, UIDocumentPickerDelegate, UIA
         onPicked: @escaping (Data, String) -> Void,
         onError: @escaping (String) -> Void
     ) {
-        var types: [UTType] = []
+        let rawTypes: [UTType?]
         if isP12 {
-            if let t1 = UTType(filenameExtension: "p12") { types.append(t1) }
-            if let t2 = UTType(filenameExtension: "pfx") { types.append(t2) }
-            if let t3 = UTType("com.rsa.pkcs-12") { types.append(t3) }
+            rawTypes = [
+                .pkcs12,
+                UTType(filenameExtension: "p12"),
+                UTType(filenameExtension: "pfx")
+            ]
         } else {
-            if let t1 = UTType(filenameExtension: "mobileprovision") { types.append(t1) }
-            types.append(UTType(importedAs: "com.apple.mobileprovision"))
-            if let t3 = UTType(filenameExtension: "provisionprofile") { types.append(t3) }
+            rawTypes = [
+                UTType("com.apple.mobileprovision"),
+                UTType(filenameExtension: "mobileprovision"),
+                UTType(filenameExtension: "provisionprofile")
+            ]
         }
-        types.append(.data)
-        types.append(.item)
+        let types = Self.deduplicatedTypes(rawTypes.compactMap { $0 })
         
         pickDocument(contentTypes: types, asCopy: true) { fileURL in
             DispatchQueue.global(qos: .userInitiated).async {
@@ -486,17 +487,29 @@ public final class DocumentPickerHelper: NSObject, UIDocumentPickerDelegate, UIA
         onSelected: @escaping (URL) -> Void,
         onError: ((String) -> Void)? = nil
     ) {
-        var types: [UTType] = []
-        if let t1 = UTType(filenameExtension: "ipa") { types.append(t1) }
-        types.append(UTType(importedAs: "com.apple.itunes.ipa"))
-        types.append(.archive)
-        types.append(.data)
-        types.append(.item)
+        let types = Self.deduplicatedTypes([
+            UTType("com.apple.itunes.ipa"),
+            UTType(filenameExtension: "ipa")
+        ].compactMap { $0 })
         
         pickDocument(contentTypes: types, asCopy: true) { fileURL in
             // fileURL 已经由 pickDocument 安全转存/放行至沙盒目录，直接交由业务层处理，不再进行冗余二次大文件拷贝
             onSelected(fileURL)
         }
+    }
+
+    private static func deduplicatedTypes(_ types: [UTType]) -> [UTType] {
+        var result: [UTType] = []
+        for t in types where !result.contains(t) {
+            result.append(t)
+        }
+        return result
+    }
+
+    private static func normalizedPickerTypes(_ types: [UTType], asCopy: Bool) -> [UTType] {
+        let filtered = asCopy ? types.filter { $0 != .folder && $0 != .directory } : types
+        let deduped = deduplicatedTypes(filtered)
+        return deduped.isEmpty ? [.data] : deduped
     }
     
     // MARK: - 零弹窗沙盒直读与剪贴板兜底引擎 (100% 绕过 iOS 27.2 系统文件弹窗)

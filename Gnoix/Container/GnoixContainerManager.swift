@@ -84,17 +84,17 @@ public struct ContainerAppItem: Identifiable, Equatable {
     public let installedDate: Date
     public let dataDirectoryError: String?
     public let isJITEnabled: Bool
-    
+
     @MainActor
     public var category: String? {
         ContainerCategoryManager.shared.category(for: id)
     }
-    
+
     public var isPinned: Bool {
         let pinned = UserDefaults.standard.stringArray(forKey: GnoixContainerManager.pinnedAppsKey) ?? []
         return pinned.contains(id)
     }
-    
+
     @MainActor
     public var tweaksCount: Int {
         let localCount = GnoixContainerManager.shared.getTweaks(for: self).count
@@ -102,7 +102,7 @@ public struct ContainerAppItem: Identifiable, Equatable {
         let embeddedCount = GnoixContainerManager.shared.getEmbeddedTweaks(for: self).count
         return localCount + enabledSharedCount + embeddedCount
     }
-    
+
     @MainActor
     public var enabledTweaksCount: Int {
         let localEnabled = GnoixContainerManager.shared.getTweaks(for: self).filter { $0.isEnabled }.count
@@ -110,7 +110,7 @@ public struct ContainerAppItem: Identifiable, Equatable {
         let embeddedEnabled = GnoixContainerManager.shared.getEmbeddedTweaks(for: self).filter { $0.isEnabled }.count
         return localEnabled + enabledSharedCount + embeddedEnabled
     }
-    
+
     public init(
         id: String,
         name: String,
@@ -138,7 +138,7 @@ public struct ContainerAppItem: Identifiable, Equatable {
         self.dataDirectoryError = dataDirectoryError
         self.isJITEnabled = isJITEnabled
     }
-    
+
     public static func == (lhs: ContainerAppItem, rhs: ContainerAppItem) -> Bool {
         return lhs.id == rhs.id &&
                lhs.name == rhs.name &&
@@ -159,7 +159,7 @@ public struct ContainerTweakItem: Identifiable, Equatable {
     public let fileSizeString: String
     public let isEnabled: Bool
     public let modifiedDate: Date
-    
+
     public init(
         id: String,
         name: String,
@@ -184,7 +184,7 @@ public struct HostProfileCertItem: Equatable {
     public let sha1: String
     public let certData: Data
     public let expirationDate: Date?
-    
+
     public init(name: String, sha1: String, certData: Data, expirationDate: Date?) {
         self.name = name
         self.sha1 = sha1
@@ -200,19 +200,19 @@ public struct ContainerCertDiagnosis: Equatable {
     public let hostCertStatus: String
     public let hostCertCount: Int
     public let hostProfileRemainingText: String
-    
+
     public let p12TeamId: String?
     public let p12CertName: String?
     public let p12CertSHA1: String?
     public let p12CertStatus: String
     public let isPrivateKeyValid: Bool
-    
+
     public let isConfigured: Bool
     public let isTeamIdMatched: Bool
     public let isCertMatched: Bool
     public let summary: String
     public let crashError: String?
-    
+
     public init(
         hostTeamId: String? = nil,
         hostCertName: String? = nil,
@@ -275,18 +275,18 @@ public struct ContainerCertDiagnosis: Equatable {
 @MainActor
 public final class GnoixContainerManager: ObservableObject {
     public static let shared = GnoixContainerManager()
-    
+
     @Published public var installedApps: [ContainerAppItem] = []
     @Published public var isProcessing: Bool = false
     @Published public var progressText: String = ""
     @Published public var progressValue: Double = 0.0
     @Published public var alertMessage: String = ""
     @Published public var showingAlert: Bool = false
-    
+
     // 证书全息诊断弹窗与崩溃错误状态
     @Published public var showingCertDiagnosisSheet: Bool = false
     @Published public var lastContainerCrashError: String? = nil
-    
+
     // 应用置顶、安装日期与上次打开时间持久化
     public static let pinnedAppsKey = "GnoixContainer_PinnedAppIDs"
     private static let installDatesKey = "GnoixContainer_AppInstallDates"
@@ -299,21 +299,21 @@ public final class GnoixContainerManager: ObservableObject {
     @Published public private(set) var sortOrder: ContainerAppSortOrder = .installDateDesc
     @Published public private(set) var appLaunchModes: [String: String] = [:]
     private var lastOpenedDates: [String: Double] = [:]
-    
+
     // 正在启动中的沙盒应用 ID (用于在磁贴与启动按钮上展示过渡转圈动画)
     @Published public var launchingAppId: String? = nil
     /// 静默防双击锁：不触发 SwiftUI 图标转圈遮罩，仅防止 0.2s 内重复点击同一应用
     private var inFlightLaunchAppId: String? = nil
-    
+
     // JIT 启动相关状态
     @Published public var jitPromptApp: ContainerAppItem? = nil
     @Published public var showingJITPrompt: Bool = false
-    
+
     /// 检测当前宿主进程是否已具备真 JIT 权限 (RWX 内存可执行权限)
     nonisolated public static func isHostJITEnabled() -> Bool {
         return LCMachOHelper.isJITEnabled()
     }
-    
+
     /// 内嵌的 LC universal JIT 脚本 (base64 形态)。
     /// 来源: Vendor/LiveContainer/Resources/universal.js ("Universal JIT Script, last updated 2026-03-29",
     /// 9828 bytes, sha256 086fe817349c526b414a9e9fb04892544f1658d77abf31524311220a40c7f021),
@@ -623,13 +623,13 @@ public final class GnoixContainerManager: ObservableObject {
         let uniqueCandidates = candidates.filter { seen.insert($0).inserted }
         tryOpenNext(candidates: uniqueCandidates, index: 0, completion: completion)
     }
-    
+
     /// 日志脱敏: script-data 候选 URL 内嵌整份脚本的 base64, 打印时截断以免日志爆炸
     private static func redactedCandidateForLog(_ candidate: String) -> String {
         guard let range = candidate.range(of: "&script-data=") else { return candidate }
         return String(candidate[..<range.lowerBound]) + "&script-data=<redacted>"
     }
-    
+
     private static func tryOpenNext(candidates: [String], index: Int, completion: ((Bool) -> Void)?) {
         guard index < candidates.count else {
             NSLog("[JIT] ⚠️ 所有候选 JIT 调度地址均无法直接唤起")
@@ -643,7 +643,7 @@ public final class GnoixContainerManager: ObservableObject {
             return
         }
         let displayCandidate = redactedCandidateForLog(candidates[index])
-        
+
         NSLog("[JIT] 正在尝试唤起目标激活器: %@", displayCandidate)
         UIApplication.shared.open(url, options: [:]) { success in
             if success {
@@ -657,7 +657,7 @@ public final class GnoixContainerManager: ObservableObject {
             }
         }
     }
-    
+
     // MARK: - 一键激活 JIT
     public func enableJITSelf() async -> (success: Bool, message: String) {
         if Self.isHostJITEnabled() {
@@ -674,7 +674,7 @@ public final class GnoixContainerManager: ObservableObject {
         Self.openJITEnabler(type: "stikjit")
         return (true, "正在唤起 JIT 激活器进行挂载...")
     }
-    
+
     /// 容器应用安装主目录: ~/Documents/Applications/
     public var applicationsDirectory: URL {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -684,7 +684,7 @@ public final class GnoixContainerManager: ObservableObject {
         }
         return appsDir
     }
-    
+
     /// 容器应用沙盒数据存储目录: ~/Documents/Data/Application/
     public var dataDirectory: URL {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -694,15 +694,15 @@ public final class GnoixContainerManager: ObservableObject {
         }
         return dataDir
     }
-    
+
     // MARK: - JITLess 模式证书状态与配置
-    
+
     public var currentAppleID: String {
         let saved = SigningBackendRegistry.shared.current.getSavedAppleID() ?? ""
         if !saved.isEmpty { return saved }
         return AutoSignManager.shared.config.appleID
     }
-    
+
     public var hasJITLessCertificate: Bool {
         // 读取主存储前先自愈（证书专题第 4 步）：UD 被清但 Keychain 镜像还在时先恢复，避免误判「无证书」
         Self.ensureMainCertificateStoreHealed()
@@ -716,15 +716,33 @@ public final class GnoixContainerManager: ObservableObject {
                 UserDefaults.standard.removeObject(forKey: UDKey.Container.certificatePassword)
             }
         }
-        if let creds = SigningEngine.shared.getActiveCustomSigningCredentials(),
-           let cData = try? Data(contentsOf: URL(fileURLWithPath: creds.p12Path)),
-           cData.count >= 500 && cData.first == 0x30 {
-            saveJITLessCertificate(p12Data: cData, password: creds.password)
+        if let creds = SigningEngine.shared.getActiveCustomSigningCredentialsData(),
+           Self.isCustomP12CompatibleWithHost(p12Data: creds.p12Data, password: creds.password) {
+            saveJITLessCertificate(p12Data: creds.p12Data, password: creds.password)
             return true
         }
-        return SigningEngine.shared.hasCustomPrivateKeyP12()
+        return false
     }
-    
+
+    /// 检查用户导入的独立 P12 是否与当前宿主团队/签名证书匹配（避免将第三方桌面 P12 误当成沙盒免 JIT 证书）
+    private static func isCustomP12CompatibleWithHost(p12Data: Data, password: String) -> Bool {
+        guard p12Data.count >= 500, p12Data.first == 0x30,
+              ZSignBridge.verifyP12Data(p12Data, password: password) else {
+            return false
+        }
+        let (hostTeamId, _, hostCertSHA1s) = getHostProvisioningProfileInfo()
+        let (cTeam, _, cSHA1) = getP12CertificateInfo(p12Data: p12Data, password: password)
+        if let hTeam = hostTeamId, !hTeam.isEmpty {
+            guard cTeam == hTeam else { return false }
+        }
+        if !hostCertSHA1s.isEmpty {
+            let normalizedSet = Set(hostCertSHA1s.map { $0.uppercased().replacingOccurrences(of: ":", with: "") })
+            let normalizedCert = (cSHA1 ?? "").uppercased().replacingOccurrences(of: ":", with: "")
+            guard normalizedSet.contains(normalizedCert) else { return false }
+        }
+        return true
+    }
+
     // MARK: - 证书与描述文件诊断内存缓存 (消除高频主线程 OpenSSL / Keychain 重复 I/O)
     nonisolated(unsafe) private static let diagnosisCacheLock = NSLock()
     nonisolated(unsafe) private static var cachedHostProfileKey: String = ""
@@ -733,7 +751,7 @@ public final class GnoixContainerManager: ObservableObject {
     nonisolated(unsafe) private static var cachedDiagnosisKey: String = ""
     nonisolated(unsafe) private static var cachedDiagnosisResult: ContainerCertDiagnosis? = nil
     nonisolated(unsafe) private static var lastDiagnosisCalculationTime: TimeInterval = 0
-    
+
     nonisolated public static func invalidateDiagnosisCache() {
         diagnosisCacheLock.lock()
         cachedHostProfileKey = ""
@@ -749,7 +767,7 @@ public final class GnoixContainerManager: ObservableObject {
     nonisolated public static func getHostProvisioningProfileDetails() -> (teamId: String?, certItems: [HostProfileCertItem], profileExpirationDate: Date?) {
         let fm = FileManager.default
         var candidateURLs: [URL] = []
-        
+
         // 1. 优先读取 Bundle.main 内置描述文件 (宿主 App 当前运行所绑定的真实权威描述文件)
         if let bundleURL = Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision") {
             candidateURLs.append(bundleURL)
@@ -759,7 +777,7 @@ public final class GnoixContainerManager: ObservableObject {
         // 2. 检查输出缓存目录中的 embedded.mobileprovision
         let outputDir = SigningEngine.shared.getOutputIPADirectory()
         candidateURLs.append(outputDir.appendingPathComponent("embedded.mobileprovision"))
-        
+
         // 3. 检查沙盒内导出的描述文件
         if let docsDir = fm.urls(for: .documentDirectory, in: .userDomainMask).first {
             let pDir = docsDir.appendingPathComponent("ProvisioningProfiles")
@@ -774,7 +792,7 @@ public final class GnoixContainerManager: ObservableObject {
                 candidateURLs.append(contentsOf: sorted)
             }
         }
-        
+
         // 去重并提取候选列表
         var seenPaths = Set<String>()
         var validCandidates: [(url: URL, plist: [String: Any], expDate: Date)] = []
@@ -782,14 +800,14 @@ public final class GnoixContainerManager: ObservableObject {
             let normalized = url.resolvingSymlinksInPath().path
             if seenPaths.contains(normalized) { continue }
             seenPaths.insert(normalized)
-            
+
             guard let data = try? Data(contentsOf: url),
                   let plistData = SigningEngine.shared.extractPlistFromMobileProvision(data),
                   let plist = (try? PropertyListSerialization.propertyList(from: plistData, options: [], format: nil)) as? [String: Any],
                   let exp = plist["ExpirationDate"] as? Date else {
                 continue
             }
-            
+
             // 严格过滤：必须包含 application-identifier 且精确匹配当前宿主 Bundle ID，严禁其它应用的描述文件串扰！
             let hostBundleID = (Bundle.main.bundleIdentifier ?? "cn.oily.Gnoix").lowercased()
             guard let entitlements = plist["Entitlements"] as? [String: Any],
@@ -807,31 +825,31 @@ public final class GnoixContainerManager: ObservableObject {
             }
             validCandidates.append((url: url, plist: plist, expDate: exp))
         }
-        
+
         // 核心：若有多个描述文件，优先选取到期时间最晚（最新签发续签）的一份！
         validCandidates.sort { $0.expDate > $1.expDate }
-        
+
         guard let best = validCandidates.first else {
             return (nil, [], nil)
         }
-        
+
         let chosenURL = best.url
         let plist = best.plist
         let profileExpDate = best.expDate
         let teamId = (plist["TeamIdentifier"] as? [String])?.first
-        
+
         let attrs = try? fm.attributesOfItem(atPath: chosenURL.path)
         let modTime = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
         let fileSize = (attrs?[.size] as? Int) ?? 0
         let cacheKey = "\(chosenURL.path)|\(Int(modTime))|\(fileSize)|\(profileExpDate.timeIntervalSince1970)"
-        
+
         diagnosisCacheLock.lock()
         if cacheKey == cachedHostProfileKey, let hit = cachedHostProfileDetails {
             diagnosisCacheLock.unlock()
             return hit
         }
         diagnosisCacheLock.unlock()
-        
+
         var items: [HostProfileCertItem] = []
         if let devCerts = plist["DeveloperCertificates"] as? [Data] {
             for cData in devCerts {
@@ -861,7 +879,7 @@ public final class GnoixContainerManager: ObservableObject {
         let sha1s = Set(details.certItems.map { $0.sha1 })
         return (details.teamId, names, sha1s)
     }
-    
+
     /// 纯原生 Security 探测 P12 密码，完全无噪音，不触发 OpenSSL 报错
     nonisolated public static func findValidPassword(for p12Data: Data, preferredPass: String? = nil) -> String? {
         var candidates: [String] = []
@@ -885,7 +903,7 @@ public final class GnoixContainerManager: ObservableObject {
         }
         return nil
     }
-    
+
     /// 从 PKCS#12 数据中提取证书信息与 SHA1 指纹
     nonisolated public static func getP12CertificateInfo(p12Data: Data, password: String) -> (teamId: String?, certName: String?, certSHA1: String?) {
         var effectiveData = p12Data
@@ -907,7 +925,7 @@ public final class GnoixContainerManager: ObservableObject {
             }
             return (nil, nil, nil)
         }
-        
+
         var secCert: SecCertificate?
         if let identity = first[kSecImportItemIdentity as String] {
             // SecPKCS12Import 返回的 identity 一定是 SecIdentity，转换不会失败
@@ -916,7 +934,7 @@ public final class GnoixContainerManager: ObservableObject {
         } else if let chain = first[kSecImportItemCertChain as String] as? [SecCertificate], let firstCert = chain.first {
             secCert = firstCert
         }
-        
+
         guard let cert = secCert else {
             let fallbackTeam = ZSignBridge.getTeamId(fromP12Data: p12Data, password: password)
             let fallbackSHA1 = ZSignBridge.getCertSHA1(fromP12Data: p12Data, password: password)?.lowercased()
@@ -925,16 +943,16 @@ public final class GnoixContainerManager: ObservableObject {
         let certData = SecCertificateCopyData(cert) as Data
         let sha1 = Insecure.SHA1.hash(data: certData).map { String(format: "%02x", $0) }.joined().lowercased()
         let certName = SecCertificateCopySubjectSummary(cert) as String?
-        
+
         // 严格从 X.509 证书 Subject 的 Organizational Unit (OU) 提取真正的 Apple Developer Team ID (如 10 位大写字母数字)
         var teamId = extractTeamID(fromCertData: certData)
         if teamId == nil || teamId?.isEmpty == true {
             teamId = ZSignBridge.getTeamId(fromP12Data: p12Data, password: password)
         }
-        
+
         return (teamId, certName, sha1)
     }
-    
+
     /// 从原始 X.509 证书 DER 字节流中精准提取 Subject OU (Apple 开发者固定10位 Team ID)
     nonisolated public static func extractTeamID(fromCertData certData: Data) -> String? {
         let ouOID = Data([0x55, 0x04, 0x0B])
@@ -959,7 +977,7 @@ public final class GnoixContainerManager: ObservableObject {
         }
         return nil
     }
-    
+
     /// 核心诊断函数：比对宿主当前运行证书与沙盒免 JIT 证书的一致性 (带指纹级内存缓存，消除 UI 渲染卡顿)
     nonisolated public func diagnoseCertificate() -> ContainerCertDiagnosis {
         Self.diagnosisCacheLock.lock()
@@ -968,7 +986,7 @@ public final class GnoixContainerManager: ObservableObject {
             Self.diagnosisCacheLock.unlock()
             return cached
         }
-        
+
         // 关键性能守护：如果在主线程渲染中调用且尚未有诊断缓存，绝不在主线程做 OpenSSL P12 暴力解密和 ASN.1 探测！
         if Thread.isMainThread {
             if let cached = Self.cachedDiagnosisResult {
@@ -976,7 +994,7 @@ public final class GnoixContainerManager: ObservableObject {
                 return cached
             }
             Self.diagnosisCacheLock.unlock()
-            
+
             DispatchQueue.global(qos: .utility).async { [weak self] in
                 _ = self?.diagnoseCertificate()
                 DispatchQueue.main.async {
@@ -986,10 +1004,10 @@ public final class GnoixContainerManager: ObservableObject {
             return ContainerCertDiagnosis.placeholder()
         }
         Self.diagnosisCacheLock.unlock()
-        
+
         let (hostTeamId, hostCertItems, profileExpDate) = Self.getHostProvisioningProfileDetails()
         let hostCertSHA1s = Set(hostCertItems.map { $0.sha1.lowercased() })
-        
+
         let crashErr = UserDefaults.standard.string(forKey: UDKey.Container.lastReportedError)
             ?? UserDefaults.standard.string(forKey: "error")
 
@@ -1032,32 +1050,30 @@ public final class GnoixContainerManager: ObservableObject {
                 crashError: crashErr
             )
         }
-        
+
         let storedPass = Self.loadJITLessCertificatePassword()
         let diagCacheKey = "\(hostTeamId ?? "")|\(hostCertSHA1s.sorted().joined(separator: ","))|\(p12Data.count)|\(p12Data.prefix(32).base64EncodedString())|\(storedPass)|\(crashErr ?? "")"
-        
+
         Self.diagnosisCacheLock.lock()
         if diagCacheKey == Self.cachedDiagnosisKey, let cached = Self.cachedDiagnosisResult {
             Self.diagnosisCacheLock.unlock()
             return cached
         }
         Self.diagnosisCacheLock.unlock()
-        
+
         let validPass = Self.findValidPassword(for: p12Data, preferredPass: storedPass)
         let p12Pass = validPass ?? storedPass
         if let matched = validPass, matched != storedPass {
-            // 自动自愈密码差异，消除 OpenSSL PKCS12_parse:mac verify failure 报错
+            // 自动自愈密码差异，消除 OpenSSL PKCS12_parse:mac verify failure 报错（不再写 Documents/pass.txt）
             UserDefaults.standard.set(matched, forKey: UDKey.Container.certificatePassword)
-            let docsDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-            let passTxtURL = docsDir.appendingPathComponent("pass.txt")
-            try? matched.data(using: .utf8)?.write(to: passTxtURL)
+            Self.syncJITLessCertificatePasswordToKeychain(matched)
         }
-        
+
         let (p12TeamId, p12CertName, p12CertSHA1) = Self.getP12CertificateInfo(p12Data: p12Data, password: p12Pass)
-        
+
         // 关键防御：使用原生验证后的密码验证私钥可用性，防止密码错误降级为 Ad-Hoc 导致 dlopen 报 errno=1
         let isPrivateKeyValid = (validPass != nil) && ZSignBridge.verifyP12Data(p12Data, password: p12Pass)
-        
+
         let isTeamIdMatched: Bool
         if let hTeam = hostTeamId, let pTeam = p12TeamId, !hTeam.isEmpty, !pTeam.isEmpty {
             isTeamIdMatched = (hTeam == pTeam)
@@ -1066,9 +1082,9 @@ public final class GnoixContainerManager: ObservableObject {
         } else {
             isTeamIdMatched = true
         }
-        
+
         let isSHA1Matched = (p12CertSHA1 != nil && hostCertSHA1s.contains(p12CertSHA1!.lowercased()))
-        
+
         // 核心对齐：在宿主 Profile 的所有证书中，优先查找与沙盒 P12 指纹一致的证书项
         var matchedItem: HostProfileCertItem? = nil
         if let pSha = p12CertSHA1 {
@@ -1130,11 +1146,11 @@ public final class GnoixContainerManager: ObservableObject {
             }
             return "✅ 正常活跃 (未吊销)"
         }()
-        
+
         // 核心安全防御：不仅 Team ID 必须一致，私钥还必须能被有效解密，且证书指纹 (SHA1) 必须同源
         let isCertMatched: Bool
         let summary: String
-        
+
         if !isPrivateKeyValid {
             isCertMatched = false
             summary = "免 JIT 证书私钥无法解密 (密码错误或私钥缺失)"
@@ -1150,7 +1166,7 @@ public final class GnoixContainerManager: ObservableObject {
             let activeTeam = hostTeamId ?? p12TeamId ?? "已就绪"
             summary = "宿主与免 JIT 证书完全匹配 (Team: \(activeTeam))"
         }
-        
+
         // 避免在 UI 频繁刷新（如安装进度变动）时重复高频刷屏日志
         Self.logDiagnosisThrottled(
             hostTeamId: hostTeamId,
@@ -1160,7 +1176,7 @@ public final class GnoixContainerManager: ObservableObject {
             isPrivateKeyValid: isPrivateKeyValid,
             summary: summary
         )
-        
+
         let result = ContainerCertDiagnosis(
             hostTeamId: hostTeamId,
             hostCertName: hostCertName,
@@ -1186,9 +1202,9 @@ public final class GnoixContainerManager: ObservableObject {
         Self.diagnosisCacheLock.unlock()
         return result
     }
-    
+
     nonisolated(unsafe) private static var lastLogSummary: String = ""
-    
+
     nonisolated private static func logDiagnosisThrottled(
         hostTeamId: String?,
         p12TeamId: String?,
@@ -1203,7 +1219,7 @@ public final class GnoixContainerManager: ObservableObject {
         NSLog("[ContainerCertDiagnosis] 🔍 比对详情: 宿主TeamId=%@, 沙盒TeamId=%@, 宿主Profile-SHA1列表=[%@], 沙盒P12-SHA1=%@, 私钥有效=%d, 最终判定=%@",
               hostTeamId ?? "nil", p12TeamId ?? "nil", hostCertSHA1s.joined(separator: ", "), p12CertSHA1 ?? "nil", isPrivateKeyValid ? 1 : 0, summary)
     }
-    
+
     /// 核心检测：检查启动或恢复时是否有上次容器闪退报错（如 dlopen errno=1 代码签名无效），若有则自动呼出全息诊断面板
     public func checkAndShowDiagnosisIfNeeded() {
         guard !showingCertDiagnosisSheet else { return }
@@ -1225,12 +1241,12 @@ public final class GnoixContainerManager: ObservableObject {
             }
         }
     }
-    
+
     /// 从系统钥匙串中检索 SideStore / AltStore 或其他侧载工具写入的免 JIT 签名证书及私钥 (纯离线，零网络)
     public static func searchKeychainForSigningCertificate() -> (p12Data: Data, password: String)? {
         let candidateAccounts = ["signingCertificate", "ALTCertificate", "SideStoreSigningCertificate", "LiveContainerSigningCertificate"]
         let candidatePasswords = ["password", "", "123456", "sidestore", "altstore"]
-        
+
         for account in candidateAccounts {
             let query: [String: Any] = [
                 kSecClass as String: kSecClassGenericPassword,
@@ -1249,7 +1265,7 @@ public final class GnoixContainerManager: ObservableObject {
                 } else {
                     items = []
                 }
-                
+
                 for data in items {
                     guard data.count >= 500, data.first == 0x30 else { continue }
                     for pass in candidatePasswords {
@@ -1264,7 +1280,7 @@ public final class GnoixContainerManager: ObservableObject {
                 }
             }
         }
-        
+
         // 扩展扫描：遍历 Keychain 中的所有通用密码项，查找符合 PKCS#12 二进制规范且含私钥的凭证
         let broadQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -1291,7 +1307,7 @@ public final class GnoixContainerManager: ObservableObject {
         }
         return nil
     }
-    
+
     /// 从 SideStore 发起免 JIT 证书快速导入 (遵循 SideStore / LiveContainer 官方 URL Scheme 协议，纯本地零网络)
     @MainActor
     public func importCertificateFromSideStore() {
@@ -1299,7 +1315,7 @@ public final class GnoixContainerManager: ObservableObject {
         let encodedCallback = callbackTemplate.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
         let sidestoreURLString = "sidestore://certificate?callback_template=\(encodedCallback)"
         guard let url = URL(string: sidestoreURLString) else { return }
-        
+
         UIApplication.shared.open(url, options: [:]) { success in
             if !success {
                 self.alertMessage = "未检测到可用开发证书。\n\n请在【自签】页面登录 Apple ID 自动获取，或使用【导入 P12 证书】直接选取您的开发证书。".localized
@@ -1348,7 +1364,7 @@ public final class GnoixContainerManager: ObservableObject {
                 self.isProcessing = false
             }
         }
-        
+
         // 若用户主动触发强制刷新 (forceRefresh)，先清空旧缓存与所有容器应用的旧签名标签，防止死锁复用旧错误凭据
         if forceRefresh {
             Self.invalidateDiagnosisCache()
@@ -1361,7 +1377,7 @@ public final class GnoixContainerManager: ObservableObject {
             invalidateAllContainerSignatures()
             NSLog("[GnoixContainer] 🔄 用户主动触发强制对齐，已彻底清理本地免 JIT 旧缓存")
         }
-        
+
         let (hostTeamId, _, hostCertSHA1s) = Self.getHostProvisioningProfileInfo()
 
         // ── 关键：容器签名证书必须与「宿主描述文件里的证书」完全同源（SHA1 一致）──
@@ -1379,7 +1395,7 @@ public final class GnoixContainerManager: ObservableObject {
             guard !hostSHA1Set.isEmpty else { return true }   // 取不到宿主证书时保持旧行为
             return hostSHA1Set.contains(normalizedSHA1(sha1))
         }
-        
+
         // 1. 第一优先级：从系统 Keychain 检索 SideStore / AltStore 留存的真实签名证书 (纯本地，无需联网)
         if let (keychainData, keychainPass) = Self.searchKeychainForSigningCertificate() {
             if ZSignBridge.verifyP12Data(keychainData, password: keychainPass) {
@@ -1393,32 +1409,15 @@ public final class GnoixContainerManager: ObservableObject {
                 }
             }
         }
-        
-        // 2. 第二优先级：若非强制刷新，检查沙盒本地 Documents/cert.p12 与 Documents/pass.txt
-        if !forceRefresh {
-            let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-            let certURL = docs.appendingPathComponent("cert.p12")
-            let passURL = docs.appendingPathComponent("pass.txt")
-            if let diskData = try? Data(contentsOf: certURL), diskData.count >= 500 && diskData.first == 0x30 {
-                let diskPass = (try? String(contentsOf: passURL, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? (UserDefaults.standard.string(forKey: UDKey.Container.certificatePassword) ?? "")
-                if ZSignBridge.verifyP12Data(diskData, password: diskPass) {
-                    let (diskTeam, diskName, diskSHA1) = Self.getP12CertificateInfo(p12Data: diskData, password: diskPass)
-                    let isTeamMatch = (hostTeamId == nil || hostTeamId!.isEmpty || diskTeam == hostTeamId)
-                    if isTeamMatch && certMatchesHost(diskSHA1) {
-                        saveJITLessCertificate(p12Data: diskData, password: diskPass)
-                        invalidateAllContainerSignatures()
-                        self.progressValue = 1.0
-                        return (true, "🎉 成功就地校准并同步本地免 JIT 证书 (\(diskName ?? "开发证书") - Team: \(diskTeam ?? "就绪"))！")
-                    }
-                }
-            }
-        }
-        
+
+        // 第 3 批 hotd0g：Documents/cert.p12 + pass.txt 明文轨已停写并删除，不再读取。
+
         // 3. 第三优先级：若非强制刷新，检查 UserDefaults 中持久化的有效免 JIT 证书
         if !forceRefresh {
             if let cached = UserDefaults.standard.data(forKey: UDKey.Container.certificateData),
                cached.count >= 500 && cached.first == 0x30 {
-                let cachedPass = UserDefaults.standard.string(forKey: UDKey.Container.certificatePassword) ?? ""
+                let kcPass = Self.loadJITLessCertificatePassword()
+                let cachedPass = kcPass.isEmpty ? (UserDefaults.standard.string(forKey: UDKey.Container.certificatePassword) ?? "") : kcPass
                 if ZSignBridge.verifyP12Data(cached, password: cachedPass) {
                     let (cachedTeam, cachedName, cachedSHA1) = Self.getP12CertificateInfo(p12Data: cached, password: cachedPass)
                     let isTeamMatch = (hostTeamId == nil || hostTeamId!.isEmpty || cachedTeam == hostTeamId)
@@ -1431,10 +1430,11 @@ public final class GnoixContainerManager: ObservableObject {
                 }
             }
         }
-        
-        // 4. 第四优先级：检查 Gnoix 自定义证书库 (SigningEngine.shared)
-        if let creds = SigningEngine.shared.getActiveCustomSigningCredentials(),
-           let p12Data = try? Data(contentsOf: URL(fileURLWithPath: creds.p12Path)), p12Data.count >= 500 {
+
+        // 4. 第四优先级：检查 Gnoix 自定义证书库 (SigningEngine.shared / Vault 内存凭证)
+        if let creds = SigningEngine.shared.getActiveCustomSigningCredentialsData(),
+           creds.p12Data.count >= 500 {
+            let p12Data = creds.p12Data
             if ZSignBridge.verifyP12Data(p12Data, password: creds.password) {
                 let (cTeam, cName, cSHA1) = Self.getP12CertificateInfo(p12Data: p12Data, password: creds.password)
                 if (hostTeamId == nil || hostTeamId!.isEmpty || cTeam == hostTeamId) && certMatchesHost(cSHA1) {
@@ -1445,7 +1445,7 @@ public final class GnoixContainerManager: ObservableObject {
                 }
             }
         }
-        
+
         // 5. 第五优先级：如果用户在 AppleAuthService 中登录了会话，直接复用官方会话获取并严格验证
         if AppleAuthService.shared.getStoredSessionToken() != nil {
             if !silent {
@@ -1453,7 +1453,7 @@ public final class GnoixContainerManager: ObservableObject {
                 self.progressValue = 0.6
             }
             let anisetteURL = AutoSignConfig.loadCurrent().anisetteServerURL
-            if let (p12Data, pass, _) = try? await AppleAuthService.shared.fetchOrCreateDevelopmentCertificateP12(password: "password", anisetteServerURL: anisetteURL) {
+            if let (p12Data, pass, _) = try? await AppleAuthService.shared.fetchOrCreateDevelopmentCertificateP12(password: GnoixContainerManager.getOrCreateRandomJITLessPassword(), anisetteServerURL: anisetteURL) {
                 if ZSignBridge.verifyP12Data(p12Data, password: pass) {
                     let (eTeam, eName, eSHA1) = Self.getP12CertificateInfo(p12Data: p12Data, password: pass)
                     if (hostTeamId == nil || hostTeamId!.isEmpty || eTeam == hostTeamId) && certMatchesHost(eSHA1) {
@@ -1465,7 +1465,7 @@ public final class GnoixContainerManager: ObservableObject {
                 }
             }
         }
-        
+
         // 6. 第六优先级：如果存在本地已激活的 SideSigner 会话凭证
         let appleID = currentAppleID
         if !appleID.isEmpty {
@@ -1486,13 +1486,13 @@ public final class GnoixContainerManager: ObservableObject {
                 }
             }
         }
-        
+
         // 7. 若本地确实没有任何匹配证书，给出清晰友好的获取指引
         if !silent { self.progressValue = 1.0 }
         let hostInfo = hostTeamId != nil ? "宿主 Team ID: \(hostTeamId!)" : "宿主 Team ID 未知"
         return (false, "本地未检测到匹配当前宿主的免 JIT 开发者证书 (\(hostInfo))。\n\n💡 推荐获取方式：\n1. 在【自签】页面登录 Apple ID，系统将自动生成并同源对齐证书；\n2. 或点击【导入 P12 证书】选取您的开发证书文件 (.p12)。")
     }
-    
+
     nonisolated private static let jitLessCertPasswordKeychainKey = "gnoix_jitless_cert_password"
 
     /// 免 JIT 证书 P12 本体的 Keychain 镜像键（证书专题第 4 步）：存 P12 的 Base64 字符串。
@@ -1513,10 +1513,13 @@ public final class GnoixContainerManager: ObservableObject {
         return ""
     }
 
-    /// 生成或复用本机专属的随机高熵免 JIT P12 密码（持久化于 Keychain，替代硬编码 "password"）
+    /// 生成或复用本机专属的随机高熵免 JIT P12 密码（持久化于 Keychain，替代硬编码 "password"/"123456"）。
+    /// 对存量硬编码密码证书：仅在此迁移/重签路径尝试用已知旧密码验证并重加密为随机高熵密码；
+    /// 重加密失败则保留旧密码可读兼容，绝不破坏现有证书。
     nonisolated public static func getOrCreateRandomJITLessPassword() -> String {
         let existing = loadJITLessCertificatePassword()
-        if !existing.isEmpty && existing != "password" {
+        let legacyKnownPasswords: Set<String> = ["password", "123456", ""]
+        if !existing.isEmpty && !legacyKnownPasswords.contains(existing) {
             return existing
         }
         var bytes = [UInt8](repeating: 0, count: 16)
@@ -1527,8 +1530,158 @@ public final class GnoixContainerManager: ObservableObject {
         } else {
             generated = UUID().uuidString.replacingOccurrences(of: "-", with: "")
         }
+        // 若已有 UD 证书且密码为存量硬编码值（含空密码），尝试重加密迁移
+        if let udData = UserDefaults.standard.data(forKey: UDKey.Container.certificateData),
+           udData.count >= 500, udData.first == 0x30 {
+            let udPass = UserDefaults.standard.string(forKey: UDKey.Container.certificatePassword) ?? ""
+            // 注意：不要过滤空字符串，空密码也是合法的存量证书密码
+            let tryPasses = Array(Set([existing, udPass, "password", "123456", ""]))
+            for oldPass in tryPasses where ZSignBridge.verifyP12Data(udData, password: oldPass) {
+                if let repacked = try? ZSignBridge.repackP12Data(udData, oldPassword: oldPass, newPassword: generated) {
+                    UserDefaults.standard.set(repacked, forKey: UDKey.Container.certificateData)
+                    UserDefaults.standard.set(generated, forKey: UDKey.Container.certificatePassword)
+                    SecureStore.set(generated, for: jitLessCertPasswordKeychainKey)
+                    updateJITLessCertificateKeychainMirror(p12Data: repacked)
+                    UserDefaults.standard.synchronize()
+                    NSLog("[GnoixContainer] ✅ 存量硬编码/空密码免 JIT 证书已重加密为随机高熵密码")
+                    return generated
+                }
+                NSLog("[GnoixContainer] ⚠️ 存量硬编码/空密码证书重加密失败，保留旧密码兼容读取")
+                return oldPass
+            }
+            // 有证书但无法用已知旧密码解出：绝不能写入与 UD 证书不匹配的新密码，保留原密码槽
+            NSLog("[GnoixContainer] ⚠️ 现有 UD 证书无法用已知旧密码解析，保留原密码槽不生成新密码")
+            return existing
+        }
         SecureStore.set(generated, for: jitLessCertPasswordKeychainKey)
         return generated
+    }
+
+    nonisolated private static let prevCertificateVaultPurpose = "jitless.cert.prev.p12"
+    nonisolated private static let prevCertificatePasswordKeychainKey = "gnoix_jitless_cert_password_prev"
+
+    /// 第 3 批 hotd0g：清理旧版 Documents/cert.p12、pass.txt、custom.mobileprovision 明文双文件轨。
+    nonisolated public static func cleanupLegacyCertificateFiles() {
+        let fm = FileManager.default
+        guard let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
+        for name in ["cert.p12", "pass.txt", "custom.mobileprovision"] {
+            let url = docs.appendingPathComponent(name)
+            if fm.fileExists(atPath: url.path) {
+                try? fm.removeItem(at: url)
+                NSLog("[GnoixContainer] 🧹 已清理旧版明文文件 Documents/%@", name)
+            }
+        }
+    }
+
+    /// 第 2 批 hotd0g：.prev 备份槽迁入 Vault（加密），密码存 Keychain 私有组；旧 UD 明文字段迁移后删除。
+    nonisolated public static func migratePreviousCertificateIfNeeded() {
+        let ud = UserDefaults.standard
+        let legacyP12 = ud.data(forKey: UDKey.Container.certificateDataPrev)
+        let legacyPass = ud.string(forKey: UDKey.Container.certificatePasswordPrev) ?? ""
+        if GnoixVault.shared.exists(purpose: prevCertificateVaultPurpose) {
+            if ud.object(forKey: UDKey.Container.certificateDataPrev) != nil {
+                ud.removeObject(forKey: UDKey.Container.certificateDataPrev)
+            }
+            if ud.object(forKey: UDKey.Container.certificatePasswordPrev) != nil {
+                ud.removeObject(forKey: UDKey.Container.certificatePasswordPrev)
+            }
+            return
+        }
+        guard let p12 = legacyP12, p12.count >= 500, p12.first == 0x30 else { return }
+        do {
+            try GnoixVault.shared.store(purpose: prevCertificateVaultPurpose, data: p12)
+            if GnoixVault.shared.read(purpose: prevCertificateVaultPurpose) == p12 {
+                if !legacyPass.isEmpty {
+                    SecureStore.set(legacyPass, for: prevCertificatePasswordKeychainKey)
+                }
+                ud.removeObject(forKey: UDKey.Container.certificateDataPrev)
+                ud.removeObject(forKey: UDKey.Container.certificatePasswordPrev)
+                NSLog("[GnoixContainer] ✅ 已将 .prev 证书备份槽加密迁入 Vault 并删除 UD 明文")
+            }
+        } catch {
+            NSLog("[GnoixContainer] ⚠️ .prev 备份槽迁移 Vault 失败，保留旧数据等待重试: %@", error.localizedDescription)
+        }
+    }
+
+    /// 读取 .prev 备份槽（Vault 密文轨；commit 后不再回退读取 UD 明文）。
+    nonisolated public static func loadPreviousCertificate() -> (p12Data: Data, password: String)? {
+        migratePreviousCertificateIfNeeded()
+        if GnoixVault.shared.exists(purpose: prevCertificateVaultPurpose) {
+            guard let data = GnoixVault.shared.read(purpose: prevCertificateVaultPurpose),
+                  data.count >= 500, data.first == 0x30 else { return nil }
+            let pass = SecureStore.value(for: prevCertificatePasswordKeychainKey) ?? ""
+            return (data, pass)
+        }
+        // 尚未迁移成功（如设备锁定）时保留旧 UD 回退，仅用于避免丢失凭据
+        if let legacy = UserDefaults.standard.data(forKey: UDKey.Container.certificateDataPrev),
+           legacy.count >= 500, legacy.first == 0x30 {
+            let pass = UserDefaults.standard.string(forKey: UDKey.Container.certificatePasswordPrev) ?? ""
+            return (legacy, pass)
+        }
+        return nil
+    }
+
+    nonisolated public static func clearPreviousCertificateSlot() {
+        GnoixVault.shared.remove(purpose: prevCertificateVaultPurpose)
+        SecureStore.removeValue(for: prevCertificatePasswordKeychainKey)
+        UserDefaults.standard.removeObject(forKey: UDKey.Container.certificateDataPrev)
+        UserDefaults.standard.removeObject(forKey: UDKey.Container.certificatePasswordPrev)
+    }
+
+    /// 移除本地独立证书时按 SHA1 精确清理四层证书副本（UD/Documents/.prev/Keychain 镜像），不误删 Apple ID 证书。
+    public func removeCertificateCopiesMatchingCustomCertificate(sha1: String?, teamID: String?, passwordUsed: String) {
+        let targetSHA1 = sha1?.lowercased() ?? ""
+        let mainData = UserDefaults.standard.data(forKey: UDKey.Container.certificateData)
+        let storedPass = Self.loadJITLessCertificatePassword()
+        let udPass = UserDefaults.standard.string(forKey: UDKey.Container.certificatePassword) ?? ""
+        let passCandidates = Array(Set([passwordUsed, storedPass, udPass].filter { !$0.isEmpty }))
+
+        var matchedMain = false
+        if let data = mainData, data.count >= 500, data.first == 0x30, !targetSHA1.isEmpty {
+            for pass in passCandidates {
+                if let mainSHA1 = Self.getP12CertificateInfo(p12Data: data, password: pass).certSHA1?.lowercased() {
+                    if mainSHA1 == targetSHA1 {
+                        matchedMain = true
+                        break
+                    }
+                    break
+                }
+            }
+        }
+        if matchedMain {
+            Self.backupCurrentCertificateToPrevSlot()
+            UserDefaults.standard.removeObject(forKey: UDKey.Container.certificateData)
+            UserDefaults.standard.removeObject(forKey: UDKey.Container.certificatePassword)
+            SecureStore.removeValue(for: Self.jitLessCertPasswordKeychainKey)
+            SecureStore.removeValue(for: Self.jitLessCertP12MirrorKeychainKey)
+            UserDefaults.standard.synchronize()
+            NSLog("[GnoixContainer] 🧹 已按 SHA1 清理与 CustomCert 匹配的免 JIT 证书四层副本")
+        } else if !targetSHA1.isEmpty {
+            // 检查 Keychain 镜像是否匹配
+            if let b64 = SecureStore.value(for: Self.jitLessCertP12MirrorKeychainKey),
+               let mirrorData = Data(base64Encoded: b64),
+               let mirrorSHA1 = Self.getP12CertificateInfo(p12Data: mirrorData, password: storedPass.isEmpty ? udPass : storedPass).certSHA1?.lowercased(),
+               mirrorSHA1 == targetSHA1 {
+                SecureStore.removeValue(for: Self.jitLessCertP12MirrorKeychainKey)
+                SecureStore.removeValue(for: Self.jitLessCertPasswordKeychainKey)
+                NSLog("[GnoixContainer] 🧹 已清理与 CustomCert 匹配的 Keychain 镜像副本")
+            }
+        }
+        // .prev 槽若匹配 CustomCert 也一并清理
+        if let prev = Self.loadPreviousCertificate(), prev.p12Data.count >= 500 {
+            let prevPasses = Array(Set(([prev.password, passwordUsed, storedPass, udPass, ""]).filter { !$0.isEmpty }))
+            for pass in prevPasses {
+                if let prevSHA1 = Self.getP12CertificateInfo(p12Data: prev.p12Data, password: pass).certSHA1?.lowercased() {
+                    if !targetSHA1.isEmpty && prevSHA1 == targetSHA1 {
+                        Self.clearPreviousCertificateSlot()
+                        NSLog("[GnoixContainer] 🧹 已清理与 CustomCert 匹配的 Vault .prev 备份槽")
+                    }
+                    break
+                }
+            }
+        }
+        Self.cleanupLegacyCertificateFiles()
+        Self.invalidateDiagnosisCache()
     }
 
     /// 删证 / 覆写主存储前的安全网（证书专题第 2 步）：把当前主存储的免 JIT 证书与密码原样转存到 .prev 备份槽。
@@ -1539,12 +1692,20 @@ public final class GnoixContainerManager: ObservableObject {
     nonisolated public static func backupCurrentCertificateToPrevSlot() {
         guard let data = UserDefaults.standard.data(forKey: UDKey.Container.certificateData),
               data.count >= 500 && data.first == 0x30 else { return }
-        UserDefaults.standard.set(data, forKey: UDKey.Container.certificateDataPrev)
-        let pass = UserDefaults.standard.string(forKey: UDKey.Container.certificatePassword) ?? loadJITLessCertificatePassword()
-        if !pass.isEmpty {
-            UserDefaults.standard.set(pass, forKey: UDKey.Container.certificatePasswordPrev)
+        let kcPass = loadJITLessCertificatePassword()
+        let pass = kcPass.isEmpty ? (UserDefaults.standard.string(forKey: UDKey.Container.certificatePassword) ?? "") : kcPass
+        do {
+            try GnoixVault.shared.store(purpose: prevCertificateVaultPurpose, data: data)
+            if !pass.isEmpty {
+                SecureStore.set(pass, for: prevCertificatePasswordKeychainKey)
+            }
+            // commit 后清理旧 UD 明文 .prev 字段
+            UserDefaults.standard.removeObject(forKey: UDKey.Container.certificateDataPrev)
+            UserDefaults.standard.removeObject(forKey: UDKey.Container.certificatePasswordPrev)
+            NSLog("[GnoixContainer] 💾 已将当前免 JIT 证书加密转存到 Vault .prev 备份槽 (字节数: %ld)", data.count)
+        } catch {
+            NSLog("[GnoixContainer] ⚠️ .prev 备份槽写入 Vault 失败: %@", error.localizedDescription)
         }
-        NSLog("[GnoixContainer] 💾 已将当前免 JIT 证书转存到 .prev 备份槽 (字节数: %ld)", data.count)
     }
 
     /// 将当前免 JIT 证书密码同步写入 Keychain（供外部复用/恢复路径在更新 LCCertificatePassword 时保持 Keychain 一致）
@@ -1597,6 +1758,28 @@ public final class GnoixContainerManager: ObservableObject {
                     if pass != kcPassword {
                         syncJITLessCertificatePasswordToKeychain(pass)
                     }
+                    // 第 3 批 hotd0g：自愈同步进 Keychain 镜像前先校验 UD 证书 SHA1 与宿主 profile 一致，不一致不固化
+                    let hostSHA1s = Set(getHostProvisioningProfileInfo().certSHA1s.map {
+                        $0.uppercased().replacingOccurrences(of: ":", with: "")
+                    })
+                    let normalizedUD = udSHA1.uppercased().replacingOccurrences(of: ":", with: "")
+                    if !hostSHA1s.isEmpty && !hostSHA1s.contains(normalizedUD) {
+                        // ID 签名宿主下若 UD 被独立 P12 误覆盖，尝试从 .prev 备份槽或 Keychain 镜像无感恢复匹配宿主的 Apple ID 证书
+                        if !SigningEngine.shared.isHostDistributionSigned,
+                           let restored = findMatchingHostCertificate(inHostSHA1s: hostSHA1s, fallbackPasswords: candidatePasswords) {
+                            backupCurrentCertificateToPrevSlot()
+                            UserDefaults.standard.set(restored.p12Data, forKey: UDKey.Container.certificateData)
+                            UserDefaults.standard.set(restored.password, forKey: UDKey.Container.certificatePassword)
+                            syncJITLessCertificatePasswordToKeychain(restored.password)
+                            updateJITLessCertificateKeychainMirror(p12Data: restored.p12Data)
+                            UserDefaults.standard.synchronize()
+                            invalidateDiagnosisCache()
+                            NSLog("[GnoixContainer] ♻️ 检测到 ID 签宿主沙盒证书被误覆盖 (%@)，已自动从%@无感恢复宿主匹配证书 (%@)", normalizedUD, restored.source, restored.sha1)
+                            return
+                        }
+                        NSLog("[GnoixContainer] ⚠️ 自愈校验：UD 证书 SHA1 (%@) 与宿主 profile 不一致，跳过 Keychain 镜像固化", normalizedUD)
+                        return
+                    }
                     // 仅在镜像缺失 / 已过期（与 UD 不是同一张证）时刷新镜像
                     if validKeychainMirrorCertificate()?.sha1 != udSHA1.lowercased() {
                         updateJITLessCertificateKeychainMirror(p12Data: udData)
@@ -1606,6 +1789,14 @@ public final class GnoixContainerManager: ObservableObject {
             }
         }
         guard let mirror = validKeychainMirrorCertificate() else { return }
+        let hostSHA1s = Set(getHostProvisioningProfileInfo().certSHA1s.map {
+            $0.uppercased().replacingOccurrences(of: ":", with: "")
+        })
+        let normalizedMirror = mirror.sha1.uppercased().replacingOccurrences(of: ":", with: "")
+        if !hostSHA1s.isEmpty && !hostSHA1s.contains(normalizedMirror) {
+            NSLog("[GnoixContainer] ⚠️ 自愈校验：Keychain 镜像 SHA1 (%@) 与宿主 profile 不一致，拒绝固化回 UD", normalizedMirror)
+            return
+        }
         backupCurrentCertificateToPrevSlot()
         UserDefaults.standard.set(mirror.p12Data, forKey: UDKey.Container.certificateData)
         if !kcPassword.isEmpty {
@@ -1615,6 +1806,38 @@ public final class GnoixContainerManager: ObservableObject {
         NSLog("[GnoixContainer] ♻️ 主存储免 JIT 证书缺失/损坏，已从 Keychain 镜像自愈恢复 (SHA1: %@，字节数: %ld)", mirror.sha1, mirror.p12Data.count)
     }
 
+    /// 在 .prev 备份槽与 Keychain 镜像中查找与当前宿主描述文件 SHA1 一致的 P12 证书，供 ID 签宿主被误覆写时自动恢复。
+    nonisolated private static func findMatchingHostCertificate(
+        inHostSHA1s hostSHA1s: Set<String>,
+        fallbackPasswords: [String]
+    ) -> (p12Data: Data, password: String, sha1: String, source: String)? {
+        if let prev = loadPreviousCertificate(), prev.p12Data.count >= 500 && prev.p12Data.first == 0x30 {
+            let passes = Array(Set(([prev.password] + fallbackPasswords).filter { !$0.isEmpty })) + [""]
+            for pass in passes {
+                if let sha1 = getP12CertificateInfo(p12Data: prev.p12Data, password: pass).certSHA1 {
+                    let normalized = sha1.uppercased().replacingOccurrences(of: ":", with: "")
+                    if hostSHA1s.contains(normalized) {
+                        return (prev.p12Data, pass, normalized, ".prev 备份槽")
+                    }
+                }
+            }
+        }
+        if let b64 = SecureStore.value(for: jitLessCertP12MirrorKeychainKey),
+           let mirrorData = Data(base64Encoded: b64),
+           mirrorData.count >= 500 && mirrorData.first == 0x30 {
+            let passes = Array(Set(fallbackPasswords.filter { !$0.isEmpty })) + [""]
+            for pass in passes {
+                if let sha1 = getP12CertificateInfo(p12Data: mirrorData, password: pass).certSHA1 {
+                    let normalized = sha1.uppercased().replacingOccurrences(of: ":", with: "")
+                    if hostSHA1s.contains(normalized) {
+                        return (mirrorData, pass, normalized, "Keychain 镜像")
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
     public func saveJITLessCertificate(p12Data: Data, password: String) {
         guard p12Data.count >= 500 && p12Data.first == 0x30 else {
             NSLog("[GnoixContainer] ⚠️ 传入的证书数据不是合法的 PKCS#12 二进制，忽略写入")
@@ -1622,7 +1845,7 @@ public final class GnoixContainerManager: ObservableObject {
         }
         // 覆写主存储前先把旧证书转存备份槽（安全网纪律见 backupCurrentCertificateToPrevSlot）
         Self.backupCurrentCertificateToPrevSlot()
-        
+
         var effectiveData = p12Data
         // 自动兼容现代 OpenSSL 3 (AES-256-CBC) 格式
         var items: CFArray?
@@ -1633,27 +1856,23 @@ public final class GnoixContainerManager: ObservableObject {
                 effectiveData = legacyData
             }
         }
-        
+
         // 主存储写入 Keychain (SecureStore)；同步写入 UserDefaults 仅用于兼容 LiveContainerShared 预编译内核读取
         SecureStore.set(password, for: Self.jitLessCertPasswordKeychainKey)
         UserDefaults.standard.set(effectiveData, forKey: UDKey.Container.certificateData)
         UserDefaults.standard.set(password, forKey: UDKey.Container.certificatePassword)
         // 证书专题第 4 步：把同一份 P12 镜像写入 Keychain，作为 UD 主存储的跨域副本（静默失败，绝不影响主流程）
         Self.updateJITLessCertificateKeychainMirror(p12Data: effectiveData)
-        
+
         // 深度提取 Team ID 并持久化，供全系统严格比对
         let (extractedTeam, _, _) = Self.getP12CertificateInfo(p12Data: effectiveData, password: password)
         if let team = extractedTeam, !team.isEmpty {
             UserDefaults.standard.set(team, forKey: UDKey.Container.certificateTeamID)
         }
-        
-        // 严格对齐官方 LiveContainer：同时写入 Documents/pass.txt 与 Documents/cert.p12 双标准文件
-        let docsDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-        let passTxtURL = docsDir.appendingPathComponent("pass.txt")
-        try? password.data(using: .utf8)?.write(to: passTxtURL)
-        let certP12URL = docsDir.appendingPathComponent("cert.p12")
-        try? effectiveData.write(to: certP12URL, options: .atomic)
-        
+
+        // 第 3 批 hotd0g：停写 Documents/pass.txt 与 Documents/cert.p12 明文双文件轨，并清理存量文件
+        Self.cleanupLegacyCertificateFiles()
+
         UserDefaults.standard.synchronize()
         Self.invalidateDiagnosisCache()
 
@@ -1671,7 +1890,7 @@ public final class GnoixContainerManager: ObservableObject {
         }
         self.objectWillChange.send()
     }
-    
+
     public func importP12Certificate(url: URL, password: String) -> (success: Bool, message: String) {
         guard let p12Data = try? Data(contentsOf: url), p12Data.count >= 500 && p12Data.first == 0x30 else {
             return (false, "无效的 P12 证书文件，请确保文件格式正确且未损坏")
@@ -1683,7 +1902,7 @@ public final class GnoixContainerManager: ObservableObject {
         invalidateAllContainerSignatures()
         return (true, "🎉 成功导入免 JIT P12 证书！已重置所有容器应用的旧签名。")
     }
-    
+
     /// 清除所有已安装容器应用的旧签名标签缓存，仅在证书实质性变更时才按需调用
     public func invalidateAllContainerSignatures(force: Bool = false) {
         Self.invalidateDiagnosisCache()
@@ -1699,7 +1918,7 @@ public final class GnoixContainerManager: ObservableObject {
             NSLog("[GnoixContainer] 🧹 已清空所有容器应用的旧签名标签缓存")
         }
     }
-    
+
     nonisolated public static func createContainerDataDirectory(uuid: String, bundleId: String, baseDirectory: URL, fileManager: FileManager = .default) throws -> URL {
         guard UUID(uuidString: uuid) != nil else {
             throw NSError(domain: "GnoixContainer", code: 1, userInfo: [NSLocalizedDescriptionKey: "容器数据 UUID 无效"])
@@ -1746,33 +1965,138 @@ public final class GnoixContainerManager: ObservableObject {
         return appDataDir
     }
 
+    /// 收集容器应用关联的全部数据容器 UUID（含当前激活容器与多号数据容器，主容器排最前并去重）
+    nonisolated private static func collectDataProfileUUIDs(
+        fromAppBundleURL appBundleURL: URL,
+        fallbackUUID: String
+    ) -> [(uuid: String, name: String)] {
+        var result: [(uuid: String, name: String)] = []
+        var seen = Set<String>()
+
+        func appendProfile(uuid rawUUID: String?, name rawName: String?) {
+            let uuid = (rawUUID ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !uuid.isEmpty, seen.insert(uuid).inserted else { return }
+            let trimmedName = (rawName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            result.append((uuid: uuid, name: trimmedName.isEmpty ? "默认容器" : trimmedName))
+        }
+
+        let lcDict: [String: Any] = GnoixContainerService.shared.readAppInfo(folderName: appBundleURL.lastPathComponent) ?? [:]
+
+        let primaryUUID = (lcDict["LCDataUUID"] as? String)
+            ?? (lcDict[UDKey.Container.selectedContainer] as? String)
+            ?? fallbackUUID
+        let rawGnoixList = lcDict["GnoixDataContainers"] as? [[String: Any]] ?? []
+        let primaryGnoixName = rawGnoixList.first(where: { ($0["uuid"] as? String) == primaryUUID })?["name"] as? String
+        appendProfile(uuid: primaryUUID, name: primaryGnoixName)
+
+        appendProfile(uuid: lcDict["LCDataUUID"] as? String, name: nil)
+        appendProfile(uuid: lcDict[UDKey.Container.selectedContainer] as? String, name: nil)
+
+        for entry in rawGnoixList {
+            appendProfile(uuid: entry["uuid"] as? String, name: entry["name"] as? String)
+        }
+        if let rawLCList = lcDict["LCContainers"] as? [[String: Any]] {
+            for entry in rawLCList {
+                appendProfile(uuid: entry["folderName"] as? String, name: entry["name"] as? String)
+            }
+        }
+        appendProfile(uuid: fallbackUUID, name: nil)
+
+        return result
+    }
+
+    /// 查找指定 Bundle ID 在卸载时选择「保留数据」后遗留的未绑定数据容器目录（主容器优先、按保留时间降序）
+    nonisolated private static func findPreservedDataContainers(
+        forBundleId bundleId: String,
+        inDataDirectory dataDir: URL,
+        excludingReferencedAppsIn appsDir: URL,
+        fileManager fm: FileManager = .default
+    ) -> [(uuid: String, name: String, isPrimary: Bool, preservedAt: TimeInterval)] {
+        let targetBundle = bundleId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !targetBundle.isEmpty else { return [] }
+
+        var referencedUUIDs = Set<String>()
+        if let appBundles = try? fm.contentsOfDirectory(at: appsDir, includingPropertiesForKeys: nil) {
+            for bundleURL in appBundles where bundleURL.pathExtension.lowercased() == "app" {
+                for profile in collectDataProfileUUIDs(fromAppBundleURL: bundleURL, fallbackUUID: "") {
+                    referencedUUIDs.insert(profile.uuid)
+                }
+            }
+        }
+
+        guard let subDirs = try? fm.contentsOfDirectory(
+            at: dataDir,
+            includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey],
+            options: .skipsHiddenFiles
+        ) else {
+            return []
+        }
+
+        var matched: [(uuid: String, name: String, isPrimary: Bool, preservedAt: TimeInterval)] = []
+        for dir in subDirs {
+            let uuid = dir.lastPathComponent
+            guard !referencedUUIDs.contains(uuid) else { continue }
+            guard let isDir = (try? dir.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory, isDir else { continue }
+
+            let containerInfoURL = dir.appendingPathComponent("LCContainerInfo.plist")
+            let containerInfo: [String: Any]? = {
+                guard let data = try? Data(contentsOf: containerInfoURL),
+                      let dict = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] else {
+                    return nil
+                }
+                return dict
+            }()
+
+            var matchedBundle = (containerInfo?["bundleId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if matchedBundle?.isEmpty != false {
+                let mcmURL = dir.appendingPathComponent(".com.apple.mobile_container_manager.metadata.plist")
+                if let mcmData = try? Data(contentsOf: mcmURL),
+                   let mcm = try? PropertyListSerialization.propertyList(from: mcmData, options: [], format: nil) as? [String: Any],
+                   let mcmID = mcm["MCMMetadataIdentifier"] as? String {
+                    matchedBundle = mcmID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                }
+            }
+
+            guard matchedBundle == targetBundle else { continue }
+
+            let profileName = (containerInfo?["profileName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let isPrimary = (containerInfo?["isPrimary"] as? Bool) ?? false
+            let modTime = (try? dir.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate?.timeIntervalSince1970 ?? 0
+            let preservedAt = (containerInfo?["preservedAt"] as? TimeInterval) ?? modTime
+            matched.append((
+                uuid: uuid,
+                name: (profileName?.isEmpty == false) ? profileName! : "默认容器",
+                isPrimary: isPrimary,
+                preservedAt: preservedAt
+            ))
+        }
+
+        return matched.sorted { lhs, rhs in
+            if lhs.isPrimary != rhs.isPrimary {
+                return lhs.isPrimary
+            }
+            return lhs.preservedAt > rhs.preservedAt
+        }
+    }
+
     /// 获取当前容器代码签名使用的最有效描述文件路径 (严格对齐 LiveContainer 官方：第一优先使用宿主当前运行环境的 embedded.mobileprovision)
     public func getEffectiveContainerProvisionPath() -> String {
         let fm = FileManager.default
         let docsDir = fm.urls(for: .documentDirectory, in: .userDomainMask).first!
-        
+
         let hostTeamId = Self.getHostProvisioningProfileInfo().teamId
         let p12TeamId = diagnoseCertificate().p12TeamId
         let targetTeamId = p12TeamId ?? hostTeamId
-        
-        // 0. 第一优先：用户显式导入的独立配对描述文件 (严格前提：Team ID 必须与当前证书/宿主一致！)
-        let customProv = docsDir.appendingPathComponent("custom.mobileprovision")
-        if fm.fileExists(atPath: customProv.path) {
-            let info = SigningEngine.shared.parseMobileProvision(data: (try? Data(contentsOf: customProv)) ?? Data())
-            if targetTeamId == nil || info.teamID.isEmpty || info.teamID == targetTeamId {
-                return customProv.path
-            } else {
-                NSLog("[GnoixContainer] ⚠️ 检测到 custom.mobileprovision Team ID (%@) 与目标证书 (%@) 错配，自动忽略并清理", info.teamID, targetTeamId ?? "未知")
-                try? fm.removeItem(at: customProv)
-            }
-        }
+
+        // 0. 第 0/2 批 hotd0g：不再读取 Documents/custom.mobileprovision 明文副本；
+        // 独立证书描述文件统一从 Vault 读取，经 SigningEngine 临时物化路径提供。
         if let creds = SigningEngine.shared.getActiveCustomSigningCredentials(), fm.fileExists(atPath: creds.provisionPath) {
             let info = SigningEngine.shared.parseMobileProvision(data: (try? Data(contentsOf: URL(fileURLWithPath: creds.provisionPath))) ?? Data())
             if targetTeamId == nil || info.teamID.isEmpty || info.teamID == targetTeamId {
                 return creds.provisionPath
             }
         }
-        
+
         // 1. App Bundle 内置的描述文件 (宿主 App 当前运行所绑定的权威签名描述文件)
         if let embedded = Bundle.main.path(forResource: "embedded", ofType: "mobileprovision") {
             return embedded
@@ -1781,14 +2105,14 @@ public final class GnoixContainerManager: ObservableObject {
         if fm.fileExists(atPath: bundleProv) {
             return bundleProv
         }
-        
+
         // 2. 检查输出目录中的 embedded.mobileprovision
         let outputDir = SigningEngine.shared.getOutputIPADirectory()
         let outProv = outputDir.appendingPathComponent("embedded.mobileprovision")
         if fm.fileExists(atPath: outProv.path) {
             return outProv.path
         }
-        
+
         // 3. 检查最近续签拉取的官方描述文件
         let profilesDir = docsDir.appendingPathComponent("ProvisioningProfiles", isDirectory: true)
         let hostAppName = Bundle.main.infoDictionary?["CFBundleDisplayName"] as? String ?? "Gnoix"
@@ -1799,10 +2123,10 @@ public final class GnoixContainerManager: ObservableObject {
                 return candidate.path
             }
         }
-        
+
         return Bundle.main.bundleURL.appendingPathComponent("embedded.mobileprovision").path
     }
-    
+
     /// 计算应用当前应匹配的代码签名标签 (绑定宿主 Bundle ID、证书数据摘要与描述文件哈希，防止因证书更换导致签名失效)
     nonisolated public func generateContainerSignatureTag(p12Data: Data?, provisionPath: String) -> String {
         _ = provisionPath
@@ -1815,39 +2139,72 @@ public final class GnoixContainerManager: ObservableObject {
         // 去掉易变的 provDigest，确保覆盖安装新版 Gnoix 或 7 天续签后所有沙盒应用直接 0 延迟极速启动。
         return "\(hostBundleId)|\(p12Digest)|zsign-v10"
     }
-    
+
+    /// 第 3 批 hotd0g：启动时校验 UD 证书 SHA1 与宿主 profile 一致；不一致只警告日志，不自动删证。
+    /// 复用 init 内已解析的 P12/描述文件结果，避免启动阶段重复解密 P12 与解析描述文件造成首帧卡顿。
+    nonisolated private static func logHostProfileValidationIfNeeded(p12SHA1: String?, hostCertSHA1s: Set<String>) {
+        guard !hostCertSHA1s.isEmpty else { return }
+        let hostSet = Set(hostCertSHA1s.map {
+            $0.uppercased().replacingOccurrences(of: ":", with: "")
+        })
+        guard let sha1 = p12SHA1, !sha1.isEmpty else {
+            NSLog("[GnoixContainer] ⚠️ 启动校验：UD 免 JIT 证书无法解析出 SHA1，仅警告不自动删除")
+            return
+        }
+        let normalized = sha1.uppercased().replacingOccurrences(of: ":", with: "")
+        if !hostSet.contains(normalized) {
+            NSLog("[GnoixContainer] ⚠️ 启动校验：UD 免 JIT 证书 SHA1 (%@) 与宿主 profile 不一致，疑似外部植入；按策略仅警告，不自动删除", normalized)
+        }
+    }
+
     private init() {
+        Self.cleanupLegacyCertificateFiles()
+        Self.migratePreviousCertificateIfNeeded()
         if let data = UserDefaults.standard.data(forKey: UDKey.Container.certificateData) {
-            let (hostTeamId, _, _) = Self.getHostProvisioningProfileInfo()
+            let (hostTeamId, _, hostCertSHA1s) = Self.getHostProvisioningProfileInfo()
             var p12Pass = Self.loadJITLessCertificatePassword()
-            if p12Pass.isEmpty { p12Pass = "password" }
-            let (cachedTeamId, _, _) = Self.getP12CertificateInfo(p12Data: data, password: p12Pass)
-            
+            if p12Pass.isEmpty { p12Pass = UserDefaults.standard.string(forKey: UDKey.Container.certificatePassword) ?? "" }
+            let (cachedTeamId, _, cachedSHA1) = Self.getP12CertificateInfo(p12Data: data, password: p12Pass)
+
             let isStaleTeam = (hostTeamId != nil && cachedTeamId != nil && !hostTeamId!.isEmpty && !cachedTeamId!.isEmpty && hostTeamId != cachedTeamId)
+            if isStaleTeam {
+                // 第 3 批 hotd0g：仅警告日志，不因 Team 与宿主不一致自动删证
+                NSLog("[GnoixContainer] ⚠️ 检测到本地免 JIT 证书 Team (%@) 与宿主 Team (%@) 不一致，按策略保留证书不自动删除", cachedTeamId ?? "未知", hostTeamId ?? "未知")
+            }
             let isPasswordInvalid = !ZSignBridge.verifyP12Data(data, password: p12Pass)
-            
-            if data.count < 500 || data.first != 0x30 || isStaleTeam || isPasswordInvalid {
-                NSLog("[GnoixContainer] ⚠️ 检测到本地免 JIT 证书失效或密码错误 (mac verify failure)，自动彻底清理旧坏缓存...")
+            var stillInvalid = isPasswordInvalid
+            var finalSHA1 = cachedSHA1
+            if isPasswordInvalid, let legacyPass = Self.findValidPassword(for: data, preferredPass: p12Pass) {
+                // 存量硬编码密码证书读取兼容：仅在迁移/重签路径使用，成功验证后升级密码槽
+                p12Pass = legacyPass
+                SecureStore.set(legacyPass, for: Self.jitLessCertPasswordKeychainKey)
+                UserDefaults.standard.set(legacyPass, forKey: UDKey.Container.certificatePassword)
+                stillInvalid = !ZSignBridge.verifyP12Data(data, password: p12Pass)
+                finalSHA1 = Self.getP12CertificateInfo(p12Data: data, password: p12Pass).certSHA1 ?? finalSHA1
+            }
+            if data.count < 500 || data.first != 0x30 || stillInvalid {
+                NSLog("[GnoixContainer] ⚠️ 检测到本地免 JIT 证书数据损坏或无法解密，自动清理坏缓存...")
                 Self.backupCurrentCertificateToPrevSlot()
                 UserDefaults.standard.removeObject(forKey: UDKey.Container.certificateData)
                 UserDefaults.standard.removeObject(forKey: UDKey.Container.certificatePassword)
-                let docsDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-                try? FileManager.default.removeItem(at: docsDir.appendingPathComponent("cert.p12"))
-                try? FileManager.default.removeItem(at: docsDir.appendingPathComponent("pass.txt"))
                 UserDefaults.standard.synchronize()
+            } else {
+                Self.logHostProfileValidationIfNeeded(p12SHA1: finalSHA1, hostCertSHA1s: hostCertSHA1s)
+                if !SigningEngine.shared.isHostDistributionSigned {
+                    Self.ensureMainCertificateStoreHealed()
+                }
             }
         }
-        
-        // 自动排查并清理此前误写到全局 CustomCerts 的残留文件，确保用户纯正的 Apple ID 签不被篡改
-        let customP12 = SigningEngine.shared.customP12URL
-        if FileManager.default.fileExists(atPath: customP12.path) {
+
+        // 自动排查并清理此前误写入全局 CustomCerts 的非一年证书残留
+        if SigningEngine.shared.hasCustomCertificate() {
             if !SigningEngine.shared.isOneYearCustomCertificate {
                 SigningEngine.shared.removeCustomCertificate()
                 AutoSignManager.shared.refreshCertInfo()
-                NSLog("[GnoixContainer] 🧹 已自动清理误写入全局的证书残留，彻底恢复纯正 Apple ID 签状态")
+                NSLog("[GnoixContainer] 🧹 已自动清理误写入 Vault 的证书残留，彻底恢复纯正 Apple ID 签状态")
             }
         }
-        
+
         // 加载持久化的置顶应用 ID 列表、排序偏好与单应用启动方式
         self.pinnedAppIDs = UserDefaults.standard.stringArray(forKey: Self.pinnedAppsKey) ?? []
         self.customAppOrderIDs = UserDefaults.standard.stringArray(forKey: Self.customAppOrderKey) ?? []
@@ -1980,9 +2337,9 @@ public final class GnoixContainerManager: ObservableObject {
             try? FileManager.default.removeItem(at: file)
         }
     }
-    
+
     // MARK: - 应用置顶、单应用启动模式与稳定排序
-    
+
     public func recordAppOpened(_ app: ContainerAppItem) {
         lastOpenedDates[app.id] = Date().timeIntervalSince1970
         UserDefaults.standard.set(lastOpenedDates, forKey: Self.lastOpenedDatesKey)
@@ -1990,14 +2347,14 @@ public final class GnoixContainerManager: ObservableObject {
             self.installedApps = sortAppsList(self.installedApps)
         }
     }
-    
+
     public func launchMode(for app: ContainerAppItem) -> ContainerAppLaunchMode {
         if let raw = appLaunchModes[app.id], let mode = ContainerAppLaunchMode(rawValue: raw) {
             return mode
         }
         return .followGlobal
     }
-    
+
     public func setLaunchMode(_ mode: ContainerAppLaunchMode, for app: ContainerAppItem) {
         if mode == .followGlobal {
             appLaunchModes.removeValue(forKey: app.id)
@@ -2007,14 +2364,14 @@ public final class GnoixContainerManager: ObservableObject {
         UserDefaults.standard.set(appLaunchModes, forKey: Self.appLaunchModesKey)
         self.objectWillChange.send()
     }
-    
+
     public func setSortOrder(_ order: ContainerAppSortOrder) {
         self.sortOrder = order
         UserDefaults.standard.set(order.rawValue, forKey: Self.appSortOrderKey)
         self.installedApps = sortAppsList(self.installedApps)
         self.objectWillChange.send()
     }
-    
+
     private static func parseSizeMB(_ sizeString: String) -> Double {
         let trimmed = sizeString.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         let numString = trimmed
@@ -2027,19 +2384,19 @@ public final class GnoixContainerManager: ObservableObject {
         if trimmed.hasSuffix("KB") { return value / 1024.0 }
         return value
     }
-    
+
     public func isAppPinned(_ app: ContainerAppItem) -> Bool {
         return pinnedAppIDs.contains(app.id)
     }
-    
+
     public func isAppPinned(id: String) -> Bool {
         return pinnedAppIDs.contains(id)
     }
-    
+
     public func togglePinApp(_ app: ContainerAppItem) {
         togglePinApp(id: app.id)
     }
-    
+
     public func togglePinApp(id: String) {
         if let idx = pinnedAppIDs.firstIndex(of: id) {
             pinnedAppIDs.remove(at: idx)
@@ -2050,7 +2407,7 @@ public final class GnoixContainerManager: ObservableObject {
         self.installedApps = sortAppsList(self.installedApps)
         self.objectWillChange.send()
     }
-    
+
     public func setCustomAppOrder(_ ids: [String]) {
         self.customAppOrderIDs = ids
         UserDefaults.standard.set(ids, forKey: Self.customAppOrderKey)
@@ -2059,7 +2416,7 @@ public final class GnoixContainerManager: ObservableObject {
         self.installedApps = sortAppsList(self.installedApps)
         self.objectWillChange.send()
     }
-    
+
     public func moveCustomAppOrder(fromOffsets source: IndexSet, toOffset destination: Int) {
         var currentIDs = customAppOrderIDs
         // 如果 currentIDs 为空，以当前 installedApps 的顺序初始化
@@ -2074,7 +2431,7 @@ public final class GnoixContainerManager: ObservableObject {
         currentIDs.move(fromOffsets: source, toOffset: destination)
         setCustomAppOrder(currentIDs)
     }
-    
+
     public func moveAppUp(id: String) {
         var currentIDs = customAppOrderIDs
         if currentIDs.isEmpty {
@@ -2088,7 +2445,7 @@ public final class GnoixContainerManager: ObservableObject {
         currentIDs.swapAt(index, index - 1)
         setCustomAppOrder(currentIDs)
     }
-    
+
     public func moveAppDown(id: String) {
         var currentIDs = customAppOrderIDs
         if currentIDs.isEmpty {
@@ -2102,7 +2459,7 @@ public final class GnoixContainerManager: ObservableObject {
         currentIDs.swapAt(index, index + 1)
         setCustomAppOrder(currentIDs)
     }
-    
+
     public func resetCustomAppOrder() {
         self.customAppOrderIDs = []
         UserDefaults.standard.removeObject(forKey: Self.customAppOrderKey)
@@ -2111,12 +2468,12 @@ public final class GnoixContainerManager: ObservableObject {
         self.installedApps = sortAppsList(self.installedApps)
         self.objectWillChange.send()
     }
-    
+
     public func sortAppsList(_ list: [ContainerAppItem]) -> [ContainerAppItem] {
         return list.sorted { a, b in
             let aPinnedIndex = pinnedAppIDs.firstIndex(of: a.id)
             let bPinnedIndex = pinnedAppIDs.firstIndex(of: b.id)
-            
+
             if let aPin = aPinnedIndex, let bPin = bPinnedIndex {
                 // 两者均置顶，按置顶先后的顺序排列
                 return aPin < bPin
@@ -2190,29 +2547,29 @@ public final class GnoixContainerManager: ObservableObject {
             }
         }
     }
-    
+
     private func getOrRecordInstallDate(for appBundleURL: URL) -> Date {
         let appId = appBundleURL.lastPathComponent
         var dict = UserDefaults.standard.dictionary(forKey: Self.installDatesKey) as? [String: Double] ?? [:]
         if let savedTimestamp = dict[appId] {
             return Date(timeIntervalSince1970: savedTimestamp)
         }
-        
+
         let resourceValues = try? appBundleURL.resourceValues(forKeys: [.creationDateKey, .contentModificationDateKey])
         let date = resourceValues?.creationDate ?? resourceValues?.contentModificationDate ?? Date()
         dict[appId] = date.timeIntervalSince1970
         UserDefaults.standard.set(dict, forKey: Self.installDatesKey)
         return date
     }
-    
+
     // MARK: - 扫描已安装的沙盒容器应用
-    
+
     private var lastScannedAppsFingerprint: String = ""
-    
+
     public func scanInstalledApps(force: Bool = true) {
         let fm = FileManager.default
         let appsDir = applicationsDirectory
-        
+
         guard let subdirs = try? fm.contentsOfDirectory(at: appsDir, includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey], options: [.skipsHiddenFiles]) else {
             if !self.installedApps.isEmpty {
                 self.installedApps = []
@@ -2220,7 +2577,7 @@ public final class GnoixContainerManager: ObservableObject {
             lastScannedAppsFingerprint = "empty"
             return
         }
-        
+
         if !force {
             let currentFingerprint = subdirs
                 .sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
@@ -2233,7 +2590,7 @@ public final class GnoixContainerManager: ObservableObject {
                 return
             }
         }
-        
+
         // 自动平铺迁移：如果检测到旧版嵌套 Documents/Applications/<UUID>/*.app，自动平铺移动至 Documents/Applications/*.app
         for folderURL in subdirs {
             var isDir: ObjCBool = false
@@ -2248,31 +2605,31 @@ public final class GnoixContainerManager: ObservableObject {
                 }
             }
         }
-        
+
         // 检查是否有上次 LiveContainer 运行报错并仅消费一次
         let errKey = UserDefaults.standard.string(forKey: UDKey.Container.lastReportedError) != nil ? UDKey.Container.lastReportedError : "error"
         if let lastErr = UserDefaults.standard.string(forKey: errKey), !lastErr.isEmpty {
             NSLog("[GnoixContainer] ⚠️ 发现 LiveContainer 上次崩溃/错误信息: %@", lastErr)
             UserDefaults.standard.removeObject(forKey: errKey)
         }
-        
+
         // 重新扫描平铺后的标准应用包
         guard let validEntries = try? fm.contentsOfDirectory(at: appsDir, includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey], options: [.skipsHiddenFiles]) else {
             self.installedApps = []
             return
         }
-        
+
         var apps: [ContainerAppItem] = []
-        
+
         for appBundleURL in validEntries {
             guard appBundleURL.pathExtension.lowercased() == "app" else { continue }
-            
+
             let infoPlistURL = appBundleURL.appendingPathComponent("Info.plist")
             guard let infoData = try? Data(contentsOf: infoPlistURL),
                   var plist = (try? PropertyListSerialization.propertyList(from: infoData, options: [], format: nil)) as? [String: Any] else {
                 continue
             }
-            
+
             // 自动自愈：如果 Info.plist 的 CFBundleIdentifier 之前被误篡改为宿主包名，优先从 LCOrignalBundleIdentifier 恢复
             let hostBundleId = Bundle.main.bundleIdentifier ?? "cn.oily.Gnoix"
             if let curBundleId = plist["CFBundleIdentifier"] as? String,
@@ -2286,9 +2643,9 @@ public final class GnoixContainerManager: ObservableObject {
                     try? fm.removeItem(at: appBundleURL.appendingPathComponent(".gnoix_signed_tag"))
                 }
             }
-            
+
             var rawName = self.resolveAppOriginalName(bundleURL: appBundleURL, plist: plist)
-            
+
             // 清洗历史带括号的分身文案，去除括号与分身字样，保持名称纯粹干净
             if rawName.contains("分身") {
                 rawName = rawName.replacingOccurrences(of: #"\s*\(分身\s*(\d+)\)"#, with: " $1", options: .regularExpression)
@@ -2296,33 +2653,29 @@ public final class GnoixContainerManager: ObservableObject {
                 rawName = rawName.replacingOccurrences(of: "分身", with: "")
             }
             let displayName = rawName.trimmingCharacters(in: .whitespaces)
-            
+
             let bundleId = (plist["CFBundleIdentifier"] as? String) ?? "com.unknown.app"
             let version = (plist["CFBundleShortVersionString"] as? String) ?? "1.0"
-            
-            // 读取或初始化 LCAppInfo.plist
-            let lcAppInfoURL = appBundleURL.appendingPathComponent("LCAppInfo.plist")
+
+            // 读取或初始化 LCAppInfo.plist（统一经 GnoixContainerService -> 官方 LCAppInfo 模型）
+            let lcFolderName = appBundleURL.lastPathComponent
             let signTagURL = appBundleURL.appendingPathComponent(".gnoix_signed_tag")
             let hasSignedTag = fm.fileExists(atPath: signTagURL.path)
-            
+
             var dataUUID = ""
-            var lcDict: [String: Any] = [:]
+            var lcDict: [String: Any] = GnoixContainerService.shared.readAppInfo(folderName: lcFolderName) ?? [:]
             var isAlreadyProvisioned = false
-            if let lcData = try? Data(contentsOf: lcAppInfoURL),
-               let lcPlist = (try? PropertyListSerialization.propertyList(from: lcData, options: [], format: nil)) as? [String: Any] {
-                lcDict = lcPlist
-                if let uuid = lcPlist["LCDataUUID"] as? String, !uuid.isEmpty, UUID(uuidString: uuid) != nil {
-                    dataUUID = uuid
-                    if (lcPlist["LCPatchRevision"] as? Int) == 7 && hasSignedTag {
-                        isAlreadyProvisioned = true
-                    }
-                } else if let selected = lcPlist[UDKey.Container.selectedContainer] as? String, !selected.isEmpty {
-                    dataUUID = selected
-                } else if let containers = lcPlist["LCContainers"] as? [[String: Any]],
-                          let first = containers.first,
-                          let folder = first["folderName"] as? String, !folder.isEmpty {
-                    dataUUID = folder
+            if let uuid = lcDict["LCDataUUID"] as? String, !uuid.isEmpty, UUID(uuidString: uuid) != nil {
+                dataUUID = uuid
+                if (lcDict["LCPatchRevision"] as? Int) == 7 && hasSignedTag {
+                    isAlreadyProvisioned = true
                 }
+            } else if let selected = lcDict[UDKey.Container.selectedContainer] as? String, !selected.isEmpty {
+                dataUUID = selected
+            } else if let containers = lcDict["LCContainers"] as? [[String: Any]],
+                      let first = containers.first,
+                      let folder = first["folderName"] as? String, !folder.isEmpty {
+                dataUUID = folder
             }
 
             // 极速路径：仅对尚未完成初始化或缺少签名标签的应用执行主二进制 Mach-O 检查与 LCAppInfo.plist 重写，杜绝主线程重复打开二进制文件
@@ -2363,9 +2716,7 @@ public final class GnoixContainerManager: ObservableObject {
                     }
                 }
                 if needsUpdate {
-                    if let lcData = try? PropertyListSerialization.data(fromPropertyList: lcDict, format: .xml, options: 0) {
-                        try? lcData.write(to: lcAppInfoURL, options: .atomic)
-                    }
+                    _ = GnoixContainerService.shared.writeAppInfo(folderName: lcFolderName, info: lcDict)
                 }
             } else {
                 if let execName = plist["CFBundleExecutable"] as? String {
@@ -2403,9 +2754,7 @@ public final class GnoixContainerManager: ObservableObject {
                 lcDict["fixFilePickerNew"] = true
                 lcDict["doSymlinkInbox"] = true
 
-                if let lcData = try? PropertyListSerialization.data(fromPropertyList: lcDict, format: .xml, options: 0) {
-                    try? lcData.write(to: lcAppInfoURL, options: .atomic)
-                }
+                _ = GnoixContainerService.shared.writeAppInfo(folderName: lcFolderName, info: lcDict)
             }
 
             let isJITEnabled = (lcDict["isJITNeeded"] as? Bool) ?? (lcDict["isJITEnabled"] as? Bool) ?? false
@@ -2420,11 +2769,11 @@ public final class GnoixContainerManager: ObservableObject {
 
             // 提取应用图标
             let iconImage = extractAppIcon(bundleURL: appBundleURL, plist: plist)
-            
+
             // 计算占用空间大小 (优先从持久化缓存中读取，杜绝每次切页重复计算)
             let installDate = getOrRecordInstallDate(for: appBundleURL)
             let sizeStr = Self.getCachedSize(for: appBundleURL) ?? "计算中..."
-            
+
             let item = ContainerAppItem(
                 id: appBundleURL.lastPathComponent,
                 name: displayName,
@@ -2441,7 +2790,7 @@ public final class GnoixContainerManager: ObservableObject {
             )
             apps.append(item)
         }
-        
+
         self.installedApps = sortAppsList(apps)
         saveCachedInstalledApps(apps)
         DispatchQueue.main.async { [weak self] in
@@ -2455,7 +2804,7 @@ public final class GnoixContainerManager: ObservableObject {
                 return "\(url.lastPathComponent):\(Int(mod))"
             }
             .joined(separator: "|")
-        
+
         // 仅对从未计算过体积的全新应用在后台静默计算一次，随后永久持久化缓存
         let pendingApps = apps.filter { Self.getCachedSize(for: $0.appURL) == nil }
         if !pendingApps.isEmpty {
@@ -2495,25 +2844,15 @@ public final class GnoixContainerManager: ObservableObject {
             }
         }
     }
-    
+
     // MARK: - 设置应用 JIT 模式偏好
-    
+
     public func setJITEnabled(_ enabled: Bool, for app: ContainerAppItem) {
-        let appBundleURL = applicationsDirectory.appendingPathComponent(app.folderName, isDirectory: true)
-        let lcAppInfoURL = appBundleURL.appendingPathComponent("LCAppInfo.plist")
-        
-        var lcDict: [String: Any] = [:]
-        if let lcData = try? Data(contentsOf: lcAppInfoURL),
-           let lcPlist = (try? PropertyListSerialization.propertyList(from: lcData, options: [], format: nil)) as? [String: Any] {
-            lcDict = lcPlist
-        }
-        lcDict["isJITNeeded"] = enabled
-        lcDict["isJITEnabled"] = enabled
-        
-        if let newData = try? PropertyListSerialization.data(fromPropertyList: lcDict, format: .xml, options: 0) {
-            try? newData.write(to: lcAppInfoURL, options: .atomic)
-        }
-        
+        _ = GnoixContainerService.shared.updateAppInfo(
+            folderName: app.folderName,
+            updates: ["isJITNeeded": enabled, "isJITEnabled": enabled]
+        )
+
         if let index = self.installedApps.firstIndex(where: { $0.id == app.id }) {
             let old = self.installedApps[index]
             self.installedApps[index] = ContainerAppItem(
@@ -2533,12 +2872,24 @@ public final class GnoixContainerManager: ObservableObject {
             self.objectWillChange.send()
         }
     }
-    
+
     // MARK: - 统一解析容器签名凭证 (消除 install 与 resign 重复瀑布流)
-    
+
     private func resolveActiveSigningCredentials() async -> (p12Data: Data?, password: String, tempURL: URL?) {
         var p12Password = Self.loadJITLessCertificatePassword()
+        if p12Password.isEmpty {
+            p12Password = UserDefaults.standard.string(forKey: UDKey.Container.certificatePassword) ?? ""
+        }
         var p12Data: Data? = UserDefaults.standard.data(forKey: UDKey.Container.certificateData)
+        if let data = p12Data, data.count >= 500, data.first == 0x30 {
+            if !ZSignBridge.verifyP12Data(data, password: p12Password),
+               let legacyPass = Self.findValidPassword(for: data, preferredPass: p12Password) {
+                // 存量硬编码密码证书读取兼容（迁移到正确密码槽后继续重签）
+                p12Password = legacyPass
+                SecureStore.set(legacyPass, for: Self.jitLessCertPasswordKeychainKey)
+                UserDefaults.standard.set(legacyPass, forKey: UDKey.Container.certificatePassword)
+            }
+        }
         if let data = p12Data, (data.count < 500 || data.first != 0x30 || !ZSignBridge.verifyP12Data(data, password: p12Password)) {
             Self.backupCurrentCertificateToPrevSlot()
             UserDefaults.standard.removeObject(forKey: UDKey.Container.certificateData)
@@ -2546,23 +2897,23 @@ public final class GnoixContainerManager: ObservableObject {
             p12Data = nil
         }
         var tempP12URL: URL? = nil
-        
+
         if p12Data == nil, let (kcData, kcPass) = Self.searchKeychainForSigningCertificate() {
             p12Data = kcData
             p12Password = kcPass
             saveJITLessCertificate(p12Data: kcData, password: kcPass)
         }
-        
+
         if p12Data == nil && AppleAuthService.shared.getStoredSessionToken() != nil {
             let anisetteURL = AutoSignConfig.loadCurrent().anisetteServerURL
-            if let (fData, pass, _) = try? await AppleAuthService.shared.fetchOrCreateDevelopmentCertificateP12(password: "password", anisetteServerURL: anisetteURL),
+            if let (fData, pass, _) = try? await AppleAuthService.shared.fetchOrCreateDevelopmentCertificateP12(password: GnoixContainerManager.getOrCreateRandomJITLessPassword(), anisetteServerURL: anisetteURL),
                ZSignBridge.verifyP12Data(fData, password: pass) {
                 p12Data = fData
                 p12Password = pass
                 saveJITLessCertificate(p12Data: fData, password: pass)
             }
         }
-        
+
         if p12Data == nil {
             let targetAppleID = currentAppleID
             if !targetAppleID.isEmpty {
@@ -2575,15 +2926,14 @@ public final class GnoixContainerManager: ObservableObject {
                 }
             }
         }
-        
+
         if p12Data == nil,
-           let creds = SigningEngine.shared.getActiveCustomSigningCredentials(),
-           let cData = try? Data(contentsOf: URL(fileURLWithPath: creds.p12Path)),
-           cData.count >= 500 && cData.first == 0x30 {
-            p12Data = cData
+           let creds = SigningEngine.shared.getActiveCustomSigningCredentialsData(),
+           Self.isCustomP12CompatibleWithHost(p12Data: creds.p12Data, password: creds.password) {
+            p12Data = creds.p12Data
             p12Password = creds.password
         }
-        
+
         // 6. 五路皆空时的宿主证书自动捕获回退（对齐上游 LiveContainer 的宿主证书思路）：
         //    vendored 核心 LCSharedUtils 只暴露 certificatePassword / teamIdentifier，且宿主二进制的
         //    代码签名中只有证书、没有私钥，无法反推 P12；因此捕获面落在宿主证书的本地留存副本上——
@@ -2602,48 +2952,36 @@ public final class GnoixContainerManager: ObservableObject {
                 }
             }
         }
-        
+
         if p12Data == nil,
-           let prevData = UserDefaults.standard.data(forKey: UDKey.Container.certificateDataPrev),
-           prevData.count >= 500 && prevData.first == 0x30 {
+           let prev = Self.loadPreviousCertificate(),
+           prev.p12Data.count >= 500 && prev.p12Data.first == 0x30 {
             var prevPassCandidates: [String] = []
-            if let prevPass = UserDefaults.standard.string(forKey: UDKey.Container.certificatePasswordPrev), !prevPass.isEmpty {
-                prevPassCandidates.append(prevPass)
-            }
+            if !prev.password.isEmpty { prevPassCandidates.append(prev.password) }
             let kcPass = Self.loadJITLessCertificatePassword()
             if !kcPass.isEmpty && !prevPassCandidates.contains(kcPass) {
                 prevPassCandidates.append(kcPass)
             }
-            if !prevPassCandidates.contains("password") {
-                prevPassCandidates.append("password")
+            if !prevPassCandidates.contains("") {
+                prevPassCandidates.append("")
             }
-            for cand in prevPassCandidates where ZSignBridge.verifyP12Data(prevData, password: cand) {
-                p12Data = prevData
+            // 仅用于存量硬编码密码证书的迁移/重签读取兼容
+            if let legacyPass = Self.findValidPassword(for: prev.p12Data, preferredPass: prevPassCandidates.first) {
+                if !prevPassCandidates.contains(legacyPass) { prevPassCandidates.append(legacyPass) }
+            }
+            for cand in prevPassCandidates where ZSignBridge.verifyP12Data(prev.p12Data, password: cand) {
+                p12Data = prev.p12Data
                 p12Password = cand
-                saveJITLessCertificate(p12Data: prevData, password: cand)
-                NSLog("[GnoixContainer] 🔏 证书兜底命中: .prev 备份槽证书已恢复到容器证书槽")
+                saveJITLessCertificate(p12Data: prev.p12Data, password: cand)
+                NSLog("[GnoixContainer] 🔏 证书兜底命中: Vault .prev 备份槽证书已恢复到容器证书槽")
                 break
             }
         }
-        
-        if p12Data == nil {
-            let docsDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-            let diskCertURL = docsDir.appendingPathComponent("cert.p12")
-            let diskPassURL = docsDir.appendingPathComponent("pass.txt")
-            if let diskData = try? Data(contentsOf: diskCertURL), diskData.count >= 500 && diskData.first == 0x30 {
-                let diskPass = (try? String(contentsOf: diskPassURL, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                if ZSignBridge.verifyP12Data(diskData, password: diskPass) {
-                    p12Data = diskData
-                    p12Password = diskPass
-                    saveJITLessCertificate(p12Data: diskData, password: diskPass)
-                    NSLog("[GnoixContainer] 🔏 证书兜底命中: Documents/cert.p12 标准文件已同步到容器证书槽")
-                }
-            }
-        }
-        
+        // 第 3 批 hotd0g：不再读取 Documents/cert.p12 + pass.txt 明文双文件轨
+
         return (p12Data, p12Password, tempP12URL)
     }
-    
+
     /// 快速预检待导入的 IPA 是否与容器内已安装的应用同名或同 Bundle ID
     public func findMatchingInstalledApp(forIPA ipaURL: URL) -> ContainerAppItem? {
         guard !installedApps.isEmpty else { return nil }
@@ -2657,22 +2995,22 @@ public final class GnoixContainerManager: ObservableObject {
         }
         return nil
     }
-    
+
     // MARK: - 安装 IPA 到容器沙盒 (0 桌面名额消耗，导入同名/同 Bundle ID 应用自动原位覆盖升级并 100% 保留沙盒存档)
-    
-    public func installIPAIntoContainer(ipaURL: URL, overwriteTargetApp: ContainerAppItem? = nil) async -> (success: Bool, message: String) {
+
+    public func installIPAIntoContainer(ipaURL: URL, overwriteTargetApp: ContainerAppItem? = nil, overrideDisplayName: String? = nil) async -> (success: Bool, message: String) {
         isProcessing = true
         progressText = overwriteTargetApp != nil ? "正在准备覆盖升级《\(overwriteTargetApp!.name)》..." : "正在准备沙盒容器环境..."
         progressValue = 0.10
-        
+
         let targetAppsDir = applicationsDirectory
         let targetDataDir = dataDirectory
         let currentInstalledApps = self.installedApps
-        
+
         // 1. 统一提取签名所需的凭证与描述文件
         let (p12Data, p12Password, tempP12URL) = await resolveActiveSigningCredentials()
         let provisionPath = getEffectiveContainerProvisionPath()
-        
+
         // 2. 将耗时极大的解压、Mach-O 补丁、ZSign 签名移入后台线程执行，彻底避免主线程挂起导致系统将 UIDocumentPicker 判定超时而强制断开
         let result: (success: Bool, message: String) = await Task.detached(priority: .userInitiated) { [weak self] () -> (Bool, String) in
             let fm = FileManager.default
@@ -2682,6 +3020,7 @@ public final class GnoixContainerManager: ObservableObject {
             var backupAppURL: URL?
             var installCompleted = false
             var isOverwritingExisting = (overwriteTargetApp != nil)
+            var reusedPreservedData = false
 
             defer {
                 if !installCompleted {
@@ -2689,7 +3028,7 @@ public final class GnoixContainerManager: ObservableObject {
                     if let backup = backupAppURL, let target = destinationAppURL {
                         try? fm.moveItem(at: backup, to: target)
                     }
-                    if !isOverwritingExisting, let destinationDataURL {
+                    if !isOverwritingExisting && !reusedPreservedData, let destinationDataURL {
                         try? fm.removeItem(at: destinationDataURL)
                     }
                 } else if let backup = backupAppURL {
@@ -2703,20 +3042,20 @@ public final class GnoixContainerManager: ObservableObject {
                     try? fm.removeItem(at: ipaURL)
                 }
             }
-            
+
             do {
                 try fm.createDirectory(at: tempExtractDir, withIntermediateDirectories: true)
-                
+
                 // 非致命问题统一收集为警告，随安装结果消息一并提示（不新造 UI 通道）
                 var installWarnings: [String] = []
                 // 装签解耦标记：签名未完成时应用照常安装，LCAppInfo 写 GnoixPendingSign，首次启动补签
                 var pendingSign = false
-                
+
                 await MainActor.run {
                     self?.progressText = "正在后台解压应用安装包..."
                     self?.progressValue = 0.25
                 }
-                
+
                 // 1. 容错解压 IPA（对齐 IPAParserService：跳过 __MACOSX、兼容重复 ZIP 条目、skipCRC32 与软链，避免第三方重打包 IPA 报 Code=516）
                 guard let archive = Archive(url: ipaURL, accessMode: .read) else {
                     let msg = "无法读取 IPA 压缩包（文件可能损坏或尚未下载完成）"
@@ -2771,12 +3110,12 @@ public final class GnoixContainerManager: ObservableObject {
                 if entryWarnCount > 0 || extractedEntryCount == 0 {
                     NSLog("[GnoixContainer] ℹ️ IPA 解压完成: extracted=%d, warnings=%d, file=%@", extractedEntryCount, entryWarnCount, ipaURL.lastPathComponent)
                 }
-                
+
                 await MainActor.run {
                     self?.progressText = "正在解析应用二进制配置..."
                     self?.progressValue = 0.45
                 }
-                
+
                 // 兼容大小写 Payload / payload 目录以及单层嵌套目录
                 let topLevelItems = (try? fm.contentsOfDirectory(at: tempExtractDir, includingPropertiesForKeys: [.isDirectoryKey])) ?? []
                 let payloadDir: URL = topLevelItems.first(where: { $0.lastPathComponent.caseInsensitiveCompare("Payload") == .orderedSame })
@@ -2789,7 +3128,7 @@ public final class GnoixContainerManager: ObservableObject {
                     GnoixWriteContainerBootLog("❌ 容器安装失败: \(msg) (\(ipaURL.lastPathComponent))")
                     return (false, msg)
                 }
-                
+
                 let infoPlistURL = appFolder.appendingPathComponent("Info.plist")
                 guard let infoData = try? Data(contentsOf: infoPlistURL),
                       let plist = (try? PropertyListSerialization.propertyList(from: infoData, options: [], format: nil)) as? [String: Any] else {
@@ -2798,18 +3137,21 @@ public final class GnoixContainerManager: ObservableObject {
                     GnoixWriteContainerBootLog("❌ 容器安装失败: \(msg) (\(ipaURL.lastPathComponent))")
                     return (false, msg)
                 }
-                
+
                 let rawBundleId = (plist["CFBundleIdentifier"] as? String) ?? "com.unknown.app"
                 let ipaFileName = ipaURL.deletingPathExtension().lastPathComponent
-                let appName = Self.resolveAppOriginalName(bundleURL: appFolder, plist: plist, fallbackIPAFileName: ipaFileName)
-                
+                let cleanedOverrideName = overrideDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let appName = cleanedOverrideName.isEmpty
+                    ? Self.resolveAppOriginalName(bundleURL: appFolder, plist: plist, fallbackIPAFileName: ipaFileName)
+                    : cleanedOverrideName
+
                 guard let executableName = plist["CFBundleExecutable"] as? String else {
                     let msg = "应用未指定主可执行文件名 (CFBundleExecutable)"
                     NSLog("[GnoixContainer] ❌ %@ (file=%@)", msg, ipaURL.lastPathComponent)
                     GnoixWriteContainerBootLog("❌ 容器安装失败: \(msg) (\(ipaURL.lastPathComponent))")
                     return (false, msg)
                 }
-                
+
                 let executableURL = appFolder.appendingPathComponent(executableName)
                 guard fm.fileExists(atPath: executableURL.path) else {
                     let msg = "未找到应用主可执行二进制: \(executableName)"
@@ -2817,7 +3159,7 @@ public final class GnoixContainerManager: ObservableObject {
                     GnoixWriteContainerBootLog("❌ 容器安装失败: \(msg) (\(ipaURL.lastPathComponent))")
                     return (false, msg)
                 }
-                
+
                 // 2.-1 加密 / 架构预检（在 Mach-O 动态库化之前）：提前给出明确人话错误，
                 // 避免加密包在转换 / 签名阶段模糊失败、32 位包出现"装上即崩"
                 let preflightStatus = LCMachOHelper.containerPreflightStatus(forExecutable: executableURL.path)
@@ -2835,7 +3177,7 @@ public final class GnoixContainerManager: ObservableObject {
                         userInfo: [NSLocalizedDescriptionKey: "该应用为 32 位应用（无 arm64 切片），当前沙盒容器不支持运行 32 位应用"]
                     )
                 }
-                
+
                 // 2.0 在搬迁覆盖现有应用前，先在唯一临时目录检测越狱专属强依赖（避免命中旧路径缓存）
                 // 对齐上游 LiveContainer 并与启动侧统一口径：越狱专属依赖不再硬拒装——依赖缺失属于
                 // 启动 / 运行期问题，此处仅记录警告并随安装结果提示，安装照常继续。
@@ -2878,12 +3220,12 @@ public final class GnoixContainerManager: ObservableObject {
                 let finalDisplayName: String
                 let folderUUID: String
                 var preservedLCInfo: [String: Any]? = nil
-                
+
                 if let targetApp = resolvedOverwriteTarget {
                     isOverwritingExisting = true
                     bundleFolderName = targetApp.folderName
                     appDestination = targetAppsDir.appendingPathComponent(bundleFolderName, isDirectory: true)
-                    finalDisplayName = targetApp.name
+                    finalDisplayName = cleanedOverrideName.isEmpty ? targetApp.name : appName
                     folderUUID = targetApp.dataUUID
 
                     // 若目标应用正在多任务中运行，先结束其子进程释放文件句柄后再覆盖
@@ -2892,13 +3234,9 @@ public final class GnoixContainerManager: ObservableObject {
                             GnoixMultitaskManager.shared.terminateSession(running.id)
                         }
                     }
-                    
-                    let oldLCInfoURL = appDestination.appendingPathComponent("LCAppInfo.plist")
-                    if let oldData = try? Data(contentsOf: oldLCInfoURL),
-                       let oldDict = (try? PropertyListSerialization.propertyList(from: oldData, options: [], format: nil)) as? [String: Any] {
-                        preservedLCInfo = oldDict
-                    }
-                    
+
+                    preservedLCInfo = GnoixContainerService.shared.readAppInfo(folderName: bundleFolderName)
+
                     if fm.fileExists(atPath: appDestination.path) {
                         let backup = fm.temporaryDirectory.appendingPathComponent("ContainerBackup_\(UUID().uuidString).app")
                         try? fm.removeItem(at: backup)
@@ -2910,47 +3248,87 @@ public final class GnoixContainerManager: ObservableObject {
                     bundleFolderName = defaultCandidateFolder
                     appDestination = candidateDest
                     finalDisplayName = appName
-                    
+
                     // 若磁盘上已存在同名 .app 目录，同样执行原位覆盖并继承其 LCDataUUID，防止产生 _1 分身
                     if fm.fileExists(atPath: candidateDest.path) {
                         isOverwritingExisting = true
-                        let oldLCInfoURL = candidateDest.appendingPathComponent("LCAppInfo.plist")
                         var existingUUID: String? = nil
-                        if let oldData = try? Data(contentsOf: oldLCInfoURL),
-                           let oldDict = (try? PropertyListSerialization.propertyList(from: oldData, options: [], format: nil)) as? [String: Any] {
+                        if let oldDict = GnoixContainerService.shared.readAppInfo(folderName: candidateDest.lastPathComponent) {
                             preservedLCInfo = oldDict
                             existingUUID = (oldDict["LCDataUUID"] as? String) ?? (oldDict[UDKey.Container.selectedContainer] as? String)
                         }
                         folderUUID = (existingUUID?.isEmpty == false) ? existingUUID! : UUID().uuidString
-                        
+
                         let backup = fm.temporaryDirectory.appendingPathComponent("ContainerBackup_\(UUID().uuidString).app")
                         try? fm.removeItem(at: backup)
                         try fm.moveItem(at: candidateDest, to: backup)
                         backupAppURL = backup
                     } else {
-                        folderUUID = UUID().uuidString
+                        let preserved = Self.findPreservedDataContainers(
+                            forBundleId: rawBundleId,
+                            inDataDirectory: targetDataDir,
+                            excludingReferencedAppsIn: targetAppsDir,
+                            fileManager: fm
+                        )
+                        if !preserved.isEmpty {
+                            reusedPreservedData = true
+                            folderUUID = preserved[0].uuid
+                            let baseTimestamp = Date().timeIntervalSince1970
+                            let gnoixContainers: [[String: Any]] = preserved.enumerated().map { idx, item in
+                                [
+                                    "uuid": item.uuid,
+                                    "name": item.name,
+                                    "createdAt": item.preservedAt > 0 ? item.preservedAt : (baseTimestamp - Double(preserved.count - idx))
+                                ]
+                            }
+                            let lcContainers: [[String: Any]] = preserved.enumerated().map { idx, item in
+                                [
+                                    "folderName": item.uuid,
+                                    "name": (idx == 0 && item.name == "默认容器") ? "Default" : item.name
+                                ]
+                            }
+                            preservedLCInfo = [
+                                "GnoixDataContainers": gnoixContainers,
+                                "LCContainers": lcContainers
+                            ]
+                        } else {
+                            folderUUID = UUID().uuidString
+                        }
                     }
                 }
-                
+
                 try fm.moveItem(at: appFolder, to: appDestination)
                 destinationAppURL = appDestination
-                
+
+                // #26：容器安装前修改的应用名称写入客态 Info.plist（不改 Bundle ID）
+                if !cleanedOverrideName.isEmpty {
+                    let destInfoURL = appDestination.appendingPathComponent("Info.plist")
+                    if let d = try? Data(contentsOf: destInfoURL),
+                       var p = (try? PropertyListSerialization.propertyList(from: d, options: .mutableContainersAndLeaves, format: nil)) as? [String: Any] {
+                        p["CFBundleDisplayName"] = cleanedOverrideName
+                        p["CFBundleName"] = cleanedOverrideName
+                        if let out = try? PropertyListSerialization.data(fromPropertyList: p, format: .xml, options: 0) {
+                            try? out.write(to: destInfoURL)
+                        }
+                    }
+                }
+
                 let destExecutableURL = appDestination.appendingPathComponent(executableName)
-                
+
                 // 3. 执行 LiveContainer 核心转换：修改 Mach-O 头从 MH_EXECUTE -> MH_DYLIB
                 await MainActor.run {
                     self?.progressText = "正在进行 Mach-O 动态库化与指令集适配..."
                     self?.progressValue = 0.65
                 }
-                
+
                 LCMachOHelper.fixupAppBundleSlices(destinationAppURL!)
-                
+
                 do {
                     try LCMachOHelper.patchExecutable(forContainer: destExecutableURL.path)
                 } catch {
                     return (false, "Mach-O 动态库化转换失败: \(error.localizedDescription)")
                 }
-                
+
                 // 4. 清理旧签名；PlugIns 改为逐个 appex 处理（对齐上游 patchGuestExtensions）：
                 //    每个扩展的可执行文件单独走预检 + patchExecutable 动态库化，成功的保留
                 //    (后续整包签名会一并覆盖 PlugIns 内的 Mach-O)，失败的只剔除该扩展并警告。
@@ -2982,13 +3360,13 @@ public final class GnoixContainerManager: ObservableObject {
                         }
                     }
                 }
-                
+
                 // 5. 本地实时代码重签
                 await MainActor.run {
                     self?.progressText = "正在使用端内内核写入动态运行代码签名..."
                     self?.progressValue = 0.80
                 }
-                
+
                 let hostBundleId = Bundle.main.bundleIdentifier ?? "cn.oily.Gnoix"
                 do {
                     try ZSignBridge.signContainerMachOFiles(
@@ -3010,13 +3388,13 @@ public final class GnoixContainerManager: ObservableObject {
                     NSLog("[GnoixContainer] ⚠️ 安装签名未完成，应用保留待补签: %@ (%@)", bundleFolderName, error.localizedDescription)
                     try? fm.removeItem(at: destinationAppURL!.appendingPathComponent(".gnoix_signed_tag"))
                 }
-                
+
                 // 6. 写入 LCAppInfo.plist 配置
                 await MainActor.run {
                     self?.progressText = "正在生成沙盒数据隔离环境..."
                     self?.progressValue = 0.92
                 }
-                
+
                 var lcAppInfo: [String: Any] = preservedLCInfo ?? [:]
                 lcAppInfo["LCOrignalBundleIdentifier"] = rawBundleId
                 lcAppInfo["LCDataUUID"] = folderUUID
@@ -3045,27 +3423,28 @@ public final class GnoixContainerManager: ObservableObject {
                         ]
                     ]
                 }
-                
-                let lcAppInfoURL = destinationAppURL!.appendingPathComponent("LCAppInfo.plist")
-                let lcData = try PropertyListSerialization.data(fromPropertyList: lcAppInfo, format: .xml, options: 0)
-                try lcData.write(to: lcAppInfoURL, options: .atomic)
-                guard let writtenData = try? Data(contentsOf: lcAppInfoURL),
-                      let writtenLCInfo = (try? PropertyListSerialization.propertyList(from: writtenData, options: [], format: nil)) as? [String: Any],
-                      writtenLCInfo["LCDataUUID"] as? String == folderUUID else {
+
+                guard GnoixContainerService.shared.writeAppInfo(folderName: bundleFolderName, info: lcAppInfo),
+                      (GnoixContainerService.shared.readAppInfo(folderName: bundleFolderName)?["LCDataUUID"] as? String) == folderUUID else {
                     throw NSError(domain: "GnoixContainer", code: 2, userInfo: [NSLocalizedDescriptionKey: "安装元数据写入后校验不一致"])
                 }
 
                 // 7. 初始化沙盒隔离目录，并确认元数据与实际目录一致。
                 destinationDataURL = try Self.createContainerDataDirectory(uuid: folderUUID, bundleId: rawBundleId, baseDirectory: targetDataDir, fileManager: fm)
-                
+
                 installCompleted = true
                 Self.invalidateIconCache(for: appDestination)
-                
+
                 let warningSuffix = installWarnings.isEmpty ? "" : "\n\n⚠️ 注意事项：\n• " + installWarnings.joined(separator: "\n• ")
                 if isOverwritingExisting {
                     NSLog("[GnoixContainer] ✅ 沙盒覆盖升级完成: %@ (dataUUID=%@)", finalDisplayName, folderUUID)
                     GnoixWriteContainerBootLog("✅ 沙盒覆盖升级完成: app=\(bundleFolderName), dataUUID=\(folderUUID)")
                     return (true, "🎉 《\(finalDisplayName)》已成功覆盖升级，并沿用原沙盒数据目录。请启动应用确认存档和聊天记录正常。\(warningSuffix)")
+                }
+                if reusedPreservedData {
+                    NSLog("[GnoixContainer] ✅ 沙盒重装完成并自动继承保留数据: %@ (dataUUID=%@)", finalDisplayName, folderUUID)
+                    GnoixWriteContainerBootLog("✅ 沙盒重装并继承保留数据: app=\(bundleFolderName), dataUUID=\(folderUUID)")
+                    return (true, "🎉 《\(finalDisplayName)》已重新安装，并自动继承此前保留的沙盒数据！随时可直接运行。\(warningSuffix)")
                 }
                 NSLog("[GnoixContainer] ✅ 沙盒安装完成: %@ (dataUUID=%@)", finalDisplayName, folderUUID)
                 GnoixWriteContainerBootLog("✅ 沙盒安装完成: app=\(bundleFolderName), dataUUID=\(folderUUID)")
@@ -3076,13 +3455,13 @@ public final class GnoixContainerManager: ObservableObject {
                 return (false, "容器安装失败: \(error.localizedDescription)")
             }
         }.value
-        
+
         scanInstalledApps()
         isProcessing = false
         progressValue = 1.0
         return result
     }
-    
+
     /// 一键克隆已安装的容器应用为独立沙盒多开分身（无需重新选取 IPA）
     public func cloneInstalledApp(_ app: ContainerAppItem) async -> (success: Bool, message: String) {
         let fm = FileManager.default
@@ -3090,7 +3469,7 @@ public final class GnoixContainerManager: ObservableObject {
         guard fm.fileExists(atPath: sourceAppURL.path) else {
             return (false, "未找到源应用目录: \(app.folderName)")
         }
-        
+
         isProcessing = true
         progressText = "正在为《\(app.name)》创建独立多开分身..."
         progressValue = 0.3
@@ -3098,10 +3477,10 @@ public final class GnoixContainerManager: ObservableObject {
             isProcessing = false
             progressValue = 1.0
         }
-        
+
         let targetAppsDir = applicationsDirectory
         let targetDataDir = dataDirectory
-        
+
         let result: (Bool, String) = await Task.detached(priority: .userInitiated) { () -> (Bool, String) in
             let fm = FileManager.default
             let baseRawName = app.name.replacingOccurrences(of: #"\s+\d+$"#, with: "", options: .regularExpression)
@@ -3110,7 +3489,7 @@ public final class GnoixContainerManager: ObservableObject {
                 .replacingOccurrences(of: ":", with: "_")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             let baseFolder = cleanBase.isEmpty ? "App" : cleanBase
-            
+
             var cloneIndex = 2
             var candidateFolder = "\(baseFolder)_\(cloneIndex).app"
             var candidateDest = targetAppsDir.appendingPathComponent(candidateFolder, isDirectory: true)
@@ -3119,13 +3498,13 @@ public final class GnoixContainerManager: ObservableObject {
                 candidateFolder = "\(baseFolder)_\(cloneIndex).app"
                 candidateDest = targetAppsDir.appendingPathComponent(candidateFolder, isDirectory: true)
             }
-            
+
             let cloneDisplayName = "\(baseRawName) \(cloneIndex)"
             let newUUID = UUID().uuidString
-            
+
             do {
                 try fm.copyItem(at: sourceAppURL, to: candidateDest)
-                
+
                 // 更新分身显示名称
                 let infoPlistURL = candidateDest.appendingPathComponent("Info.plist")
                 if let infoData = try? Data(contentsOf: infoPlistURL),
@@ -3135,22 +3514,18 @@ public final class GnoixContainerManager: ObservableObject {
                         try? newData.write(to: infoPlistURL, options: .atomic)
                     }
                 }
-                
+
                 // 为分身分配全新独立的 LCDataUUID 隔离沙盒
-                let lcAppInfoURL = candidateDest.appendingPathComponent("LCAppInfo.plist")
-                var lcDict: [String: Any] = [:]
-                if let lcData = try? Data(contentsOf: lcAppInfoURL),
-                   let existing = (try? PropertyListSerialization.propertyList(from: lcData, options: [], format: nil)) as? [String: Any] {
-                    lcDict = existing
-                }
+                var lcDict = GnoixContainerService.shared.readAppInfo(folderName: candidateFolder) ?? [:]
                 lcDict["LCDataUUID"] = newUUID
                 lcDict[UDKey.Container.selectedContainer] = newUUID
                 lcDict["bundlePath"] = candidateFolder
                 lcDict["LCContainers"] = [["folderName": newUUID, "name": "Default"]]
-                
-                let newLCData = try PropertyListSerialization.data(fromPropertyList: lcDict, format: .xml, options: 0)
-                try newLCData.write(to: lcAppInfoURL, options: .atomic)
-                
+
+                guard GnoixContainerService.shared.writeAppInfo(folderName: candidateFolder, info: lcDict) else {
+                    throw NSError(domain: "GnoixContainer", code: 3, userInfo: [NSLocalizedDescriptionKey: "多开分身元数据写入失败"])
+                }
+
                 _ = try Self.createContainerDataDirectory(uuid: newUUID, bundleId: app.bundleId, baseDirectory: targetDataDir, fileManager: fm)
                 return (true, "🎉 已成功创建独立多开分身《\(cloneDisplayName)》！拥有完全独立的账号与沙盒空间。")
             } catch {
@@ -3158,11 +3533,11 @@ public final class GnoixContainerManager: ObservableObject {
                 return (false, "创建多开分身失败: \(error.localizedDescription)")
             }
         }.value
-        
+
         scanInstalledApps()
         return result
     }
-    
+
     // MARK: - 将沙盒应用打包导出为标准 IPA 安装包
     public func exportAppAsIPA(app: ContainerAppItem) async throws -> URL {
         return try await Task.detached(priority: .userInitiated) {
@@ -3170,19 +3545,19 @@ public final class GnoixContainerManager: ObservableObject {
             let tempDir = fm.temporaryDirectory.appendingPathComponent("export_container_\(UUID().uuidString)")
             let payloadDir = tempDir.appendingPathComponent("Payload")
             try fm.createDirectory(at: payloadDir, withIntermediateDirectories: true)
-            
+
             let appSourceURL = app.appURL
             guard fm.fileExists(atPath: appSourceURL.path) else {
                 throw NSError(domain: "GnoixContainer", code: 404, userInfo: [NSLocalizedDescriptionKey: "沙盒应用目录不存在: \(appSourceURL.path)"])
             }
-            
+
             let destAppURL = payloadDir.appendingPathComponent(appSourceURL.lastPathComponent)
             try fm.copyItem(at: appSourceURL, to: destAppURL)
-            
+
             // 1. 清除旧的内嵌签名和描述文件，留给签名器重新签署
             try? fm.removeItem(at: destAppURL.appendingPathComponent("_CodeSignature"))
             try? fm.removeItem(at: destAppURL.appendingPathComponent("embedded.mobileprovision"))
-            
+
             // 2. 清理指向宿主 Gnoix 或外部绝对路径的宿主专属软链接 (如 TweakLoader.dylib / CydiaSubstrate.framework)
             if let enumerator = fm.enumerator(at: destAppURL, includingPropertiesForKeys: [.isSymbolicLinkKey], options: [.skipsHiddenFiles]) {
                 var symlinksToRemove: [URL] = []
@@ -3200,7 +3575,7 @@ public final class GnoixContainerManager: ObservableObject {
                     NSLog("[GnoixContainer] 清理导出 App 中的宿主外部符号链接: %@", linkURL.lastPathComponent)
                 }
             }
-            
+
             // 3. 检查并还原主可执行文件为原生 MH_EXECUTE 独立启动结构 (消除 MH_DYLIB 与 __PAGEZERO 偏移)
             if let infoPlistData = try? Data(contentsOf: destAppURL.appendingPathComponent("Info.plist")),
                let infoPlist = try? PropertyListSerialization.propertyList(from: infoPlistData, options: [], format: nil) as? [String: Any],
@@ -3215,21 +3590,21 @@ public final class GnoixContainerManager: ObservableObject {
                     }
                 }
             }
-            
+
             let safeName = app.name.replacingOccurrences(of: " ", with: "_").filter { $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" }
             let cleanName = safeName.isEmpty ? "ContainerApp" : safeName
             let outputIPAURL = fm.temporaryDirectory.appendingPathComponent("\(cleanName)_\(UUID().uuidString.prefix(6)).ipa")
-            
+
             try fm.zipItem(at: tempDir, to: outputIPAURL, shouldKeepParent: false)
             try? fm.removeItem(at: tempDir)
-            
+
             NSLog("[GnoixContainer] 成功将沙盒应用打包为标准 IPA: %@", outputIPAURL.path)
             return outputIPAURL
         }.value
     }
-    
+
     // MARK: - 启动容器应用
-    
+
     public func repairContainerDataDirectory(for app: ContainerAppItem) {
         do {
             _ = try Self.createContainerDataDirectory(uuid: app.dataUUID, bundleId: app.bundleId, baseDirectory: dataDirectory)
@@ -3264,10 +3639,10 @@ public final class GnoixContainerManager: ObservableObject {
     public func handleLaunchURL(_ url: URL) -> Bool {
         let scheme = url.scheme?.lowercased() ?? ""
         let host = url.host?.lowercased() ?? ""
-        
+
         // 匹配 livecontainer:// 或 gnoix:// 外部路由
         guard scheme == "livecontainer" || scheme == "gnoix" || scheme == "cn.oily.gnoix" else { return false }
-        
+
         // 优先使用标准 URLComponents 解析 queryItems；若因未转义空格导致 components 为 nil，降级使用原生字符串解析
         let queryItems: [String: String] = {
             if let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems {
@@ -3287,7 +3662,7 @@ public final class GnoixContainerManager: ObservableObject {
             }
             return dict
         }()
-        
+
         // 🌟 1. 对齐 LiveContainer：处理 gnoix://open-url?url=<base64或编码URL>[&app=<名称>]
         if host == "open-url" || host == "openurl" || host == "share" {
             guard let rawURLParam = queryItems["url"] ?? queryItems["target"],
@@ -3298,26 +3673,44 @@ public final class GnoixContainerManager: ObservableObject {
             handleOpenExternalURL(rawURLParam, preferredAppName: preferredApp)
             return true
         }
-        
+
         guard host == "livecontainer-launch" || host == "launch" || host == "launch-container" else { return false }
-        
+
+        // 扩展已直接投递到宿主时转存文件书签并清理可能残留的冷启动请求，避免下次冷启动误消费陈旧请求
+        GnoixShareBridge.persistPendingFileBookmark()
+        GnoixShareBridge.clearLaunchRequests()
+
         guard let rawTargetName = (queryItems["folder-name"] ?? queryItems["folder"] ?? queryItems["bundle-name"] ?? queryItems["bundle-id"] ?? queryItems["container-folder-name"] ?? queryItems["bundle_name"] ?? queryItems["name"])?.removingPercentEncoding,
               !rawTargetName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return false
         }
-        
+
         let targetFolderName = rawTargetName.replacingOccurrences(of: "+", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
         NSLog("[GnoixContainer] 外部 URL 触发快速启动应用: %@", targetFolderName)
-        
+
         Task { @MainActor in
             if self.installedApps.isEmpty {
                 self.scanInstalledApps()
             }
-            
+
+            // 兼容 LC ShareExtension / 客态互跳：livecontainer-launch 可携带 open-url（base64）
+            var decodedOpenURL: String? = nil
+            if let rawOpen = queryItems["open-url"], !rawOpen.isEmpty {
+                if let data = Data(base64Encoded: rawOpen),
+                   let decoded = String(data: data, encoding: .utf8),
+                   !decoded.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    decodedOpenURL = decoded
+                } else if let decoded = self.decodeSharedURLParameter(rawOpen) as String?,
+                          !decoded.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                          decoded.contains("://") {
+                    decodedOpenURL = decoded
+                }
+            }
+
             let findApp = { (target: String) -> ContainerAppItem? in
                 let clean = target.trimmingCharacters(in: .whitespacesAndNewlines)
                 let noApp = clean.hasSuffix(".app") ? String(clean.dropLast(4)) : clean
-                
+
                 // 1. 精确匹配
                 if let matched = self.installedApps.first(where: {
                     $0.folderName.caseInsensitiveCompare(clean) == .orderedSame ||
@@ -3329,7 +3722,7 @@ public final class GnoixContainerManager: ObservableObject {
                 }) {
                     return matched
                 }
-                
+
                 // 2. 智能容错模糊/前缀匹配 (例如 URL 因未编码空格被截断为 "Pure"，自动匹配 "Pure Bili" / "Pure Tube")
                 if let prefixMatched = self.installedApps.first(where: {
                     $0.name.lowercased().hasPrefix(clean.lowercased()) ||
@@ -3338,16 +3731,24 @@ public final class GnoixContainerManager: ObservableObject {
                     NSLog("[GnoixContainer] 自动容错匹配到应用: %@ (原始参数: %@)", prefixMatched.name, clean)
                     return prefixMatched
                 }
-                
+
                 return nil
             }
-            
+
+            let performLaunch: (ContainerAppItem) -> Void = { targetApp in
+                if let openURL = decodedOpenURL, !openURL.isEmpty {
+                    NSLog("[GnoixContainer] 🔗 外部快速启动并转发链接: app=%@ url=%@", targetApp.name, openURL)
+                    self.openURL(openURL, in: targetApp)
+                } else {
+                    self.launchApp(targetApp)
+                }
+            }
             if let targetApp = findApp(targetFolderName) {
-                self.launchApp(targetApp)
+                performLaunch(targetApp)
             } else {
                 self.scanInstalledApps()
                 if let targetApp = findApp(targetFolderName) {
-                    self.launchApp(targetApp)
+                    performLaunch(targetApp)
                 } else {
                     self.alertMessage = "未在沙盒容器中找到应用《\(targetFolderName)》，请确认该应用是否已被卸载。"
                     self.showingAlert = true
@@ -3504,25 +3905,81 @@ public final class GnoixContainerManager: ObservableObject {
     }
 
     /// 将指定 URL 投递给目标容器应用（多任务优先聚焦/拉起并转发；单开则写入待投递 URL 后冷启动注入）
+    nonisolated private static func copySharedFileToGuestInbox(_ source: URL, appDataUUID: String, dataRoot: URL) -> URL? {
+        let fm = FileManager.default
+        let inbox = dataRoot
+            .appendingPathComponent(appDataUUID, isDirectory: true)
+            .appendingPathComponent("Documents", isDirectory: true)
+            .appendingPathComponent("Inbox", isDirectory: true)
+        do {
+            try fm.createDirectory(at: inbox, withIntermediateDirectories: true)
+        } catch { return nil }
+        var rawName = source.lastPathComponent
+        if rawName.count > 9 {
+            let prefix = rawName.prefix(8)
+            let rest = rawName.dropFirst(8)
+            if prefix.allSatisfy({ $0.isHexDigit }), rest.first == "-" {
+                rawName = String(rest.dropFirst())
+            }
+        }
+        let safeName = rawName.isEmpty ? "shared-file" : rawName
+        let dest = inbox.appendingPathComponent(safeName)
+        if source.standardizedFileURL.path == dest.standardizedFileURL.path { return dest }
+        do {
+            try? fm.removeItem(at: dest)
+            try fm.copyItem(at: source, to: dest)
+            return dest
+        } catch {
+            NSLog("[GnoixContainer] ⚠️ 分享文件拷贝至客态 Inbox 失败: %@", error.localizedDescription)
+            return nil
+        }
+    }
+
     public func openURL(_ urlString: String, in targetApp: ContainerAppItem) {
-        NSLog("[GnoixContainer] 🔗 投递外部链接到沙盒应用《%@》: %@", targetApp.name, urlString)
+        let originalURLString = urlString
+        let hasAnyURL = !originalURLString.isEmpty
+        NSLog("[GnoixContainer] 🔗 投递外部%@到沙盒应用《%@》: %@", hasAnyURL ? "链接/文件" : "启动请求", targetApp.name, originalURLString)
         Task { @MainActor in
+            // 分享文件：先将文件复制到客态自己的 Documents/Inbox，确保多任务子进程沙盒内可直接读取
+            var effectiveURLString = originalURLString
+            if let src = URL(string: originalURLString), src.isFileURL {
+                let dataRoot = self.dataDirectory
+                let uuid = targetApp.dataUUID
+                let staged = await Task.detached(priority: .userInitiated) {
+                    Self.copySharedFileToGuestInbox(src, appDataUUID: uuid, dataRoot: dataRoot)
+                }.value
+                if let staged {
+                    effectiveURLString = staged.absoluteString
+                    NSLog("[GnoixContainer] 📎 分享文件已复制到客态 Inbox: %@", staged.path)
+                } else {
+                    NSLog("[GnoixContainer] ⚠️ 分享文件无法复制到客态 Inbox，沿用原路径: %@", src.path)
+                }
+            }
+            let hasURL = !effectiveURLString.isEmpty
             let multitask = GnoixMultitaskManager.shared
             if let existing = multitask.activeSession(for: targetApp) {
                 multitask.restoreAndFocus(sessionID: existing.id)
-                multitask.forwardURLScheme(urlString, to: existing.id)
-            } else if multitask.isMultitaskSupported && self.shouldUseMultitask(for: targetApp) {
-                self.launchAppInMultitask(targetApp)
-                // 等待多任务子进程场景就绪后转发 URL（最多轮询 3 秒）
-                for _ in 0..<10 {
-                    try? await Task.sleep(nanoseconds: 300_000_000)
-                    if let launched = GnoixMultitaskManager.shared.activeSession(for: targetApp) {
-                        GnoixMultitaskManager.shared.forwardURLScheme(urlString, to: launched.id)
-                        break
-                    }
+                if hasURL {
+                    multitask.forwardURLScheme(effectiveURLString, to: existing.id)
                 }
+            } else if multitask.isMultitaskSupported && self.shouldUseMultitask(for: targetApp) {
+                // 对齐 LC AppSceneViewController / LCAppModel.runApp：
+                // 新会话启动前写入标准 defaults launchAppUrlScheme，由 SceneVC 作为 appInfo 传入 LiveProcess，
+                // LCBootstrap 再设置为 lcLaunchURL，客态 scene 首次 connect 时由 GuestHooks 消费并下发文件 URL。
+                if hasURL {
+                    UserDefaults.standard.set(effectiveURLString, forKey: "launchAppUrlScheme")
+                } else {
+                    UserDefaults.standard.removeObject(forKey: "launchAppUrlScheme")
+                }
+                UserDefaults.standard.synchronize()
+                self.launchAppInMultitask(targetApp)
             } else {
-                UserDefaults.standard.set(urlString, forKey: UDKey.Container.pendingGuestOpenURL)
+                UserDefaults.standard.removeObject(forKey: "launchAppUrlScheme")
+                if hasURL {
+                    UserDefaults.standard.set(effectiveURLString, forKey: UDKey.Container.pendingGuestOpenURL)
+                } else {
+                    UserDefaults.standard.removeObject(forKey: UDKey.Container.pendingGuestOpenURL)
+                }
                 UserDefaults.standard.synchronize()
                 self.launchApp(targetApp)
             }
@@ -3585,6 +4042,55 @@ public final class GnoixContainerManager: ObservableObject {
         case .classic:
             return false
         }
+    }
+
+    /// 官方 LiveContainer 容器模块（内置 LCContainerModule）的启动桥接入口。
+    /// 统一回到 Gnoix 现有签名 / 插件 / JIT / 多任务链路，避免两套启动逻辑分叉。
+    public func launchAppFromLCModule(
+        folderName: String,
+        dataUUID: String?,
+        multitask: Bool
+    ) -> (success: Bool, errorMessage: String?) {
+        guard hasJITLessCertificate else {
+            return (
+                false,
+                "尚未检测到有效的免 JIT 开发者证书。请先在容器页顶部同步 Apple ID 免 JIT 证书，或导入与宿主匹配的 P12 证书后再启动。"
+            )
+        }
+
+        func findTargetApp() -> ContainerAppItem? {
+            let uuid = dataUUID ?? ""
+            if !uuid.isEmpty,
+               let exact = installedApps.first(where: { $0.folderName == folderName && $0.dataUUID == uuid }) {
+                return exact
+            }
+            return installedApps.first(where: { $0.folderName == folderName })
+                ?? installedApps.first(where: { !uuid.isEmpty && $0.dataUUID == uuid })
+        }
+
+        if installedApps.isEmpty {
+            scanInstalledApps()
+        }
+        var targetApp = findTargetApp()
+        if targetApp == nil {
+            scanInstalledApps(force: true)
+            targetApp = findTargetApp()
+        }
+        guard let app = targetApp else {
+            return (false, "未在沙盒容器中找到应用《\(folderName)》，请确认应用是否已安装。")
+        }
+
+        if multitask {
+            if GnoixMultitaskManager.shared.isMultitaskSupported {
+                launchAppInMultitask(app)
+            } else {
+                // 当前安装包缺少多任务扩展时，平滑降级为经典单开，避免官方 LC 侧卡住。
+                launchApp(app, forceClassic: true)
+            }
+        } else {
+            launchApp(app, forceClassic: true)
+        }
+        return (true, nil)
     }
 
     public func launchApp(_ app: ContainerAppItem, withJIT: Bool? = nil, forceClassic: Bool = false) {
@@ -3659,24 +4165,22 @@ public final class GnoixContainerManager: ObservableObject {
             self.inFlightLaunchAppId = nil
         }
     }
-    
+
     /// 核心：使用 JIT 极速直达启动沙盒应用 (预设目标应用 + 挂载唤醒直达，开门即真 JIT，0 黑屏 0 卡顿)
     public func launchAppWithInternalJIT(_ app: ContainerAppItem) async {
         await launchAppWithExternalJIT(app, type: "stikjit")
     }
-    
+
     /// 核心：预设目标应用环境并唤起外部 JIT 激活器 (StikDebug/SideStore)
     /// 彻底解决“StikDebug 打开的是宿主而非容器、再次启动容器导致 JIT 丢失”的问题
     public func launchAppWithExternalJIT(_ app: ContainerAppItem, type: String = "stikjit") async {
         self.launchingAppId = app.id
         self.isProcessing = true
         self.progressText = "正在预设应用运行环境..."
-        
+
         let fm = FileManager.default
         let appBundleURL = applicationsDirectory.appendingPathComponent(app.folderName, isDirectory: true)
-        let lcAppInfoURL = appBundleURL.appendingPathComponent("LCAppInfo.plist")
-        guard let lcData = try? Data(contentsOf: lcAppInfoURL),
-              var lcInfo = (try? PropertyListSerialization.propertyList(from: lcData, options: [], format: nil)) as? [String: Any],
+        guard var lcInfo = GnoixContainerService.shared.readAppInfo(folderName: app.folderName),
               let diskUUID = lcInfo["LCDataUUID"] as? String, !diskUUID.isEmpty else {
             self.launchingAppId = nil
             self.isProcessing = false
@@ -3684,9 +4188,9 @@ public final class GnoixContainerManager: ObservableObject {
             self.showingAlert = true
             return
         }
-        
+
         _ = try? Self.createContainerDataDirectory(uuid: diskUUID, bundleId: app.bundleId, baseDirectory: dataDirectory, fileManager: fm)
-        
+
         // 去自锁存：此处不得再把 isJITNeeded/isJITEnabled 强写为 true 落盘。
         // 这两个键是用户在详情页显式设置的默认 JIT 偏好（唯一合法写入口是 setJITEnabled），
         // 一次性外部 JIT 启动若在此落盘，偏好会被永久锁存为 JIT，此后每次普通启动都被送去 StikDebug。
@@ -3697,11 +4201,14 @@ public final class GnoixContainerManager: ObservableObject {
         let guestExecName = (NSDictionary(contentsOf: appBundleURL.appendingPathComponent("Info.plist"))?["CFBundleExecutable"] as? String)
             ?? app.folderName.replacingOccurrences(of: ".app", with: "")
         let guestExecPath = appBundleURL.appendingPathComponent(guestExecName).path
+        if fm.fileExists(atPath: guestExecPath) {
+            lcInfo["segCountMismatch"] = LCMachOHelper.hasChainedFixupsSegmentCountMismatch(guestExecPath)
+        }
         // 安全模式（禁用插件注入）：仅认独立开关 GnoixUserSafeMode，避免被内部 dontInjectTweakLoader=true 误伤
         let userSafeMode = (lcInfo["GnoixUserSafeMode"] as? Bool) == true
         lcInfo["dontInjectTweakLoader"] = true
         lcInfo["dontLoadTweakLoader"] = userSafeMode
-        
+
         let appTweaksDir = getTweaksDirectory(for: app)
         let enabledTweaks = getTweaks(for: app).filter { $0.isEnabled }
         let sharedPaths = enabledSharedTweakPaths(for: app)
@@ -3717,10 +4224,8 @@ public final class GnoixContainerManager: ObservableObject {
         } else {
             lcInfo.removeValue(forKey: UDKey.Container.sharedTweaks)
         }
-        
-        if let newData = try? PropertyListSerialization.data(fromPropertyList: lcInfo, format: .xml, options: 0) {
-            try? newData.write(to: lcAppInfoURL, options: .atomic)
-        }
+
+        _ = GnoixContainerService.shared.writeAppInfo(folderName: app.folderName, info: lcInfo)
 
         // 关键防护（修复导入备份后 JIT 启动报 dlopen code signature invalid）：
         // 即使通过外部 JIT 激活器启动，iOS 内核 AMFI 仍要求客态 Mach-O 与当前宿主同 Team 签名。
@@ -3742,7 +4247,7 @@ public final class GnoixContainerManager: ObservableObject {
             let hadSignErr = lastCombinedErr.contains("code signature invalid") || lastCombinedErr.contains("errno=1")
             if wasPatchedForJIT || savedTag != expectedTag || hadSignErr {
                 var certPassword = Self.loadJITLessCertificatePassword()
-                if certPassword.isEmpty { certPassword = "password" }
+                if certPassword.isEmpty { certPassword = UserDefaults.standard.string(forKey: UDKey.Container.certificatePassword) ?? "" }
                 if ZSignBridge.verifyP12Data(p12Data, password: certPassword) {
                     self.progressText = "正在校准切片签名..."
                     let hostBundleId = Bundle.main.bundleIdentifier ?? "cn.oily.gnoix"
@@ -3758,9 +4263,7 @@ public final class GnoixContainerManager: ObservableObject {
                         // 补签成功：清除安装时写入的待签名标记
                         if (lcInfo["GnoixPendingSign"] as? Bool) == true {
                             lcInfo.removeValue(forKey: "GnoixPendingSign")
-                            if let outData = try? PropertyListSerialization.data(fromPropertyList: lcInfo, format: .xml, options: 0) {
-                                try? outData.write(to: lcAppInfoURL, options: .atomic)
-                            }
+                            _ = GnoixContainerService.shared.writeAppInfo(folderName: app.folderName, info: lcInfo)
                         }
                         UserDefaults.standard.removeObject(forKey: "error")
                         UserDefaults.standard.removeObject(forKey: UDKey.Container.lastReportedError)
@@ -3769,7 +4272,7 @@ public final class GnoixContainerManager: ObservableObject {
                 }
             }
         }
-        
+
         // 预设启动标记至 UserDefaults 与 next_launch_container.plist (时效放宽为 120 秒，为外部 JIT 工具激活预留充足时间)
         let defaults = UserDefaults.standard
         let requestID = UUID().uuidString
@@ -3782,12 +4285,12 @@ public final class GnoixContainerManager: ObservableObject {
                                          timestamp: launchTime,
                                          needInternalJIT: false,
                                          ignoreJIT: false)
-        
+
         self.isProcessing = false
         self.progressText = ""
-        
+
         GnoixWriteContainerBootLog("⚡️ [直达模式] 已预设直达容器应用 requestID=\(requestID), app=\(app.folderName), 即将调起 JIT 激活器直达启动...")
-        
+
         // 调起 JIT 激活器，并在成功跳转后主动退出当前宿主进程
         Self.openJITEnabler(type: type) { success in
             if !success {
@@ -3804,7 +4307,7 @@ public final class GnoixContainerManager: ObservableObject {
             }
         }
     }
-    
+
     private func launchAppInternal(_ app: ContainerAppItem, withJIT: Bool, multitask: Bool = false, overrideMaximized: Bool? = nil) async {
         let fm = FileManager.default
         guard !isProcessing else {
@@ -3812,7 +4315,7 @@ public final class GnoixContainerManager: ObservableObject {
             reportLaunchValidationFailure("正在执行其他容器操作，请稍后再试", appPath: app.folderName)
             return
         }
-        
+
         // 1. 启动前确保免 JIT 开发者签名证书就绪（纯本地读取，绝不在启动时网络请求或重新申请证书）
         guard hasJITLessCertificate else {
             self.launchingAppId = nil
@@ -3899,8 +4402,7 @@ public final class GnoixContainerManager: ObservableObject {
         }
 
         let lcAppInfoURL = appBundleURL.appendingPathComponent("LCAppInfo.plist")
-        guard let lcData = try? Data(contentsOf: lcAppInfoURL),
-              let lcInfo = (try? PropertyListSerialization.propertyList(from: lcData, options: [], format: nil)) as? [String: Any],
+        guard let lcInfo = GnoixContainerService.shared.readAppInfo(folderName: app.folderName),
               let diskUUID = lcInfo["LCDataUUID"] as? String,
               !diskUUID.isEmpty else {
             reportLaunchValidationFailure("LCAppInfo.plist 缺失或 LCDataUUID 无效", appPath: lcAppInfoURL.path)
@@ -3945,14 +4447,16 @@ public final class GnoixContainerManager: ObservableObject {
             GnoixWriteContainerBootLog("🚀 启动模式: 免 JIT 容器模式 (app=\(app.name))")
             NSLog("[GnoixContainer] 🚀 激活免 JIT 模式启动: %@", app.name)
         }
-        
+
         var certPassword = Self.loadJITLessCertificatePassword()
         if certPassword.isEmpty {
-            certPassword = "password"
+            certPassword = UserDefaults.standard.string(forKey: UDKey.Container.certificatePassword) ?? ""
         }
-        defaults.set(certPassword, forKey: UDKey.Container.certificatePassword)
+        if !certPassword.isEmpty {
+            defaults.set(certPassword, forKey: UDKey.Container.certificatePassword)
+        }
         defaults.removeObject(forKey: "error")
-        
+
         // 确保 Documents/Tweaks 目录存在并按需更新 TweakLoader 软链接（已指向当前宿主时 0 写盘）
         let docsDir = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let tweaksDir = docsDir.appendingPathComponent("Tweaks")
@@ -3968,18 +4472,35 @@ public final class GnoixContainerManager: ObservableObject {
                 try? fm.createSymbolicLink(at: tweakLoaderSymlink, withDestinationURL: bundleTweakLoader)
             }
         }
+        // TweakLoader 构造器会把 Documents/Tweaks 下任何非隐藏条目计入“存在插件”；
+        // 旧版本把签名缓存标签写在该目录内，导致零插件也误判并提前加载 CydiaSubstrate。
+        // 这里清理历史残留标签，新标签改存 Documents 根目录，避免污染 TweakLoader 扫描。
+        let legacyTweaksTag = tweaksDir.appendingPathComponent(".gnoix_signed_tag")
+        if fm.fileExists(atPath: legacyTweaksTag.path) {
+            try? fm.removeItem(at: legacyTweaksTag)
+            GnoixWriteContainerBootLog("🧹 已清理 Documents/Tweaks 内遗留签名标签，避免误触发 CydiaSubstrate 预加载")
+        }
 
         let appTweaksDir = getTweaksDirectory(for: app)
         let enabledTweaks = getTweaks(for: app).filter { $0.isEnabled }
         let sharedPaths = enabledSharedTweakPaths(for: app)
 
         var tweakLoaderInjectChanged = false
-        var tweakLoaderInjected = fastPathEligible
+        var tweakLoaderInjected = false
         var wasPatchedInThisLaunch = false
 
         var lcDict = lcInfo
         let isUserCustomCompat = (lcDict["GnoixUserCustomCompat"] as? Bool) == true
         let userSafeMode = (lcDict["GnoixUserSafeMode"] as? Bool) == true
+        // 仅当确实存在已启用插件时才把 TweakLoader 作为主程序静态依赖提前加载；
+        // 零插件/安全模式改为让官方 LCBootstrap 在客态 dlopen 初始化完成后再动态加载 TweakLoader，
+        // 保留 UIKit GuestHooks 兼容层同时避免 TweakLoader/CydiaSubstrate 在客态初始化前污染进程。
+        let needsStaticTweakLoader = !userSafeMode && (!enabledTweaks.isEmpty || !sharedPaths.isEmpty)
+
+        // 每次启动都重算（仅扫描 Mach-O load commands，极轻量）：
+        // 除 chained fixups 段数外，还检测 iOS 27 的 LC_SYMTAB 字符串池未 8 字节对齐，
+        // 避免旧安装数据里的 segCountMismatch=0 漏掉 bypass_linkedit_checks。
+        lcDict["segCountMismatch"] = LCMachOHelper.hasChainedFixupsSegmentCountMismatch(executableURL.path)
 
         if !fastPathEligible {
             // 仅在首次启动、证书切换或上次签名异常时执行深度清理与 Mach-O 校验（日常启动 0 毫秒跳过）
@@ -3996,22 +4517,6 @@ public final class GnoixContainerManager: ObservableObject {
                 try? fm.removeItem(at: guestTweakLoader)
                 tweakLoaderInjectChanged = true
             }
-
-            if !userSafeMode {
-                let injectRes = LCMachOHelper.injectTweakLoaderLoadCommand(intoExecutable: executableURL.path)
-                if injectRes == 2 {
-                    tweakLoaderInjectChanged = true
-                    tweakLoaderInjected = true
-                    GnoixWriteContainerBootLog("🧩 已按官方 LC 规范注入弱依赖 TweakLoader，本次启动将自动重签")
-                } else if injectRes == 1 {
-                    tweakLoaderInjected = true
-                }
-            }
-            if tweakLoaderInjectChanged {
-                try? fm.removeItem(at: signTagURL)
-            }
-
-            lcDict["segCountMismatch"] = LCMachOHelper.hasChainedFixupsSegmentCountMismatch(executableURL.path)
 
             // 自动校验并恢复客态原始 Info.plist 的 CFBundleIdentifier
             let guestInfoPlistURL = appBundleURL.appendingPathComponent("Info.plist")
@@ -4039,8 +4544,33 @@ public final class GnoixContainerManager: ObservableObject {
             chmod(executableURL.path, 0o755)
         }
 
-        lcDict["dontInjectTweakLoader"] = (userSafeMode || !tweakLoaderInjected)
-        lcDict["dontLoadTweakLoader"] = userSafeMode
+        // TweakLoader 加载策略（每次启动轻量校验，仅在状态变化时触发一次重签）：
+        if needsStaticTweakLoader {
+            let injectRes = LCMachOHelper.injectTweakLoaderLoadCommand(intoExecutable: executableURL.path)
+            if injectRes == 2 {
+                tweakLoaderInjectChanged = true
+                tweakLoaderInjected = true
+                GnoixWriteContainerBootLog("🧩 已启用插件：按官方 LC 规范注入弱依赖 TweakLoader，本次启动将自动重签")
+            } else if injectRes == 1 {
+                tweakLoaderInjected = true
+            } else {
+                tweakLoaderInjected = false
+                GnoixWriteContainerBootLog("⚠️ TweakLoader 注入失败（load command 空间不足），本次改由 LCBootstrap 在客态 dlopen 后动态加载兼容层（插件可能不生效）")
+            }
+        } else {
+            if LCMachOHelper.neutralizeTweakLoaderLoadCommand(inExecutable: executableURL.path) {
+                tweakLoaderInjectChanged = true
+                GnoixWriteContainerBootLog("🧩 未启用插件/安全模式：已停用静态 TweakLoader，改由 LCBootstrap 在客态 dlopen 完成后动态加载 UI 兼容层")
+            }
+            tweakLoaderInjected = false
+        }
+        if tweakLoaderInjectChanged {
+            try? fm.removeItem(at: signTagURL)
+        }
+        let tweakLoaderStaticActive = needsStaticTweakLoader && tweakLoaderInjected
+        lcDict["dontInjectTweakLoader"] = !tweakLoaderStaticActive
+        lcDict["dontLoadTweakLoader"] = false
+        GnoixWriteContainerBootLog("TweakLoader 策略: local=\(enabledTweaks.count) shared=\(sharedPaths.count) safe=\(userSafeMode) static=\(tweakLoaderStaticActive)")
         lcDict["hideLiveContainer"] = (lcDict["GnoixUserExplicitHideLC"] as? Bool) == true ? (lcDict["hideLiveContainer"] ?? false) : false
         lcDict["doUseLCBundleId"] = (isUserCustomCompat ? ((lcDict["doUseLCBundleId"] as? Bool) ?? false) : false)
         let userFixPicker = (isUserCustomCompat ? ((lcDict["fixFilePicker"] as? Bool) ?? true) : true)
@@ -4056,7 +4586,7 @@ public final class GnoixContainerManager: ObservableObject {
         if lcDict["LCOrignalBundleIdentifier"] == nil || (lcDict["LCOrignalBundleIdentifier"] as? String)?.isEmpty == true {
             lcDict["LCOrignalBundleIdentifier"] = app.bundleId
         }
-        
+
         // 将 Gnoix 专属插件与公共插件同步映射至官方 LC 标准目录 Documents/Tweaks/ 与 Documents/Tweaks/<app.folderName>/
         let syncResult = syncOfficialLCTweaksLayout(for: app, enabledAppTweaks: enabledTweaks, sharedPaths: sharedPaths)
         if let relativeFolder = syncResult.relativeFolder {
@@ -4070,28 +4600,20 @@ public final class GnoixContainerManager: ObservableObject {
             lcDict.removeValue(forKey: UDKey.Container.sharedTweaks)
         }
         if syncResult.changed {
+            try? fm.removeItem(at: docsDir.appendingPathComponent(".gnoix_global_tweaks_signed_tag"))
             try? fm.removeItem(at: docsDir.appendingPathComponent("Tweaks/.gnoix_signed_tag"))
         }
-        
-        if let newData = try? PropertyListSerialization.data(fromPropertyList: lcDict, format: .xml, options: 0),
-           newData != lcData {
-            try? newData.write(to: lcAppInfoURL, options: .atomic)
+
+        if !NSDictionary(dictionary: lcDict).isEqual(to: lcInfo) {
+            _ = GnoixContainerService.shared.writeAppInfo(folderName: app.folderName, info: lcDict)
         }
-        
-        // 仅在非极速路径或文件缺失时同步 pass.txt / cert.p12 / embedded.mobileprovision
-        if !fastPathEligible || !fm.fileExists(atPath: docsDir.appendingPathComponent("cert.p12").path) {
-            let passTxtURL = docsDir.appendingPathComponent("pass.txt")
-            if (try? String(contentsOf: passTxtURL, encoding: .utf8)) != certPassword {
-                try? certPassword.data(using: .utf8)?.write(to: passTxtURL, options: .atomic)
-            }
-            let certP12URL = docsDir.appendingPathComponent("cert.p12")
-            if (try? Data(contentsOf: certP12URL)) != p12Data {
-                try? p12Data.write(to: certP12URL, options: .atomic)
-            }
-            let docProv = docsDir.appendingPathComponent("embedded.mobileprovision")
-            if !fm.fileExists(atPath: docProv.path) {
-                try? fm.copyItem(atPath: provPath, toPath: docProv.path)
-            }
+
+        // 第 3 批 hotd0g：停写 Documents/pass.txt 与 Documents/cert.p12 明文双文件轨（并清理存量）；
+        // 仅保留非秘密的 embedded.mobileprovision 供容器启动使用。
+        Self.cleanupLegacyCertificateFiles()
+        let docProv = docsDir.appendingPathComponent("embedded.mobileprovision")
+        if !fm.fileExists(atPath: docProv.path) {
+            try? fm.copyItem(atPath: provPath, toPath: docProv.path)
         }
 
         if hadCrashLastError || wasPatchedInThisLaunch {
@@ -4115,9 +4637,9 @@ public final class GnoixContainerManager: ObservableObject {
                 self.launchingAppId = nil
                 alertMessage = """
                 ⚠️ 免 JIT 开发者证书私钥解密失败（密码不正确或私钥损坏）：
-                
+
                 若继续启动将导致系统内核拦截并闪退 (code signature invalid, errno=1)。
-                
+
                 【解决方法】：
                 请在容器顶部点击【重新对齐】重新从当前 Apple ID 会话拉取凭据，或点击【导入 P12 证书】输入正确的私钥密码。
                 """
@@ -4125,7 +4647,7 @@ public final class GnoixContainerManager: ObservableObject {
                 self.isProcessing = false
                 return
             }
-            
+
             self.isProcessing = true
             NSLog("[GnoixContainer] 内核代码签名无效或证书变迁，为《%@》执行切片独立代码签名...", app.folderName)
             self.progressText = "正在校准切片签名..."
@@ -4133,7 +4655,7 @@ public final class GnoixContainerManager: ObservableObject {
             do {
                 // 1. 深度对齐 LiveContainer 官方：重签前为全包补全 arm64e 切片 LIB64 标志
                 LCMachOHelper.fixupAppBundleSlices(appBundleURL)
-                
+
                 // 2. 执行所有 Mach-O 切片代码签名 (内部自动完成对主可执行文件的 UUID 更新与安全 inode 刷新)
                 try ZSignBridge.signContainerMachOFiles(
                     appBundleURL.path,
@@ -4145,17 +4667,16 @@ public final class GnoixContainerManager: ObservableObject {
 
                 // 3. 校准应用包整体执行权限
                 LCMachOHelper.ensureExecutablePermissions(forBundle: appBundleURL)
-                
+
                 try signatureTag.data(using: .utf8)?.write(to: signTagURL, options: .atomic)
                 // 补签成功：清除安装时写入的待签名标记
                 if pendingSign,
-                   let curData = try? Data(contentsOf: lcAppInfoURL),
-                   var curInfo = (try? PropertyListSerialization.propertyList(from: curData, options: [], format: nil)) as? [String: Any],
+                   let curInfo = GnoixContainerService.shared.readAppInfo(folderName: app.folderName),
                    curInfo["GnoixPendingSign"] != nil {
-                    curInfo.removeValue(forKey: "GnoixPendingSign")
-                    if let outData = try? PropertyListSerialization.data(fromPropertyList: curInfo, format: .xml, options: 0) {
-                        try? outData.write(to: lcAppInfoURL, options: .atomic)
-                    }
+                    _ = GnoixContainerService.shared.updateAppInfo(
+                        folderName: app.folderName,
+                        removeKeys: ["GnoixPendingSign"]
+                    )
                 }
                 GnoixWriteContainerBootLog("启动前签名完成 app=\(app.folderName)")
                 NSLog("[GnoixContainer] ✅ 切片签名完成并已写入当前证书加速缓存标签 (zsign-v9)")
@@ -4187,7 +4708,9 @@ public final class GnoixContainerManager: ObservableObject {
         }
         let globalTweaksDir = docsDir.appendingPathComponent("Tweaks")
         if fm.fileExists(atPath: globalTweaksDir.path) {
-            let globalTagURL = globalTweaksDir.appendingPathComponent(".gnoix_signed_tag")
+            // 签名标签严禁写入 Documents/Tweaks 目录内部：TweakLoader 会把该目录任何额外条目当成插件存在，
+            // 即使未启用任何插件也会提前加载 CydiaSubstrate，污染客态 dyld 初始化。
+            let globalTagURL = docsDir.appendingPathComponent(".gnoix_global_tweaks_signed_tag")
             let savedGlobalTag = (try? String(contentsOf: globalTagURL, encoding: .utf8)) ?? ""
             if savedGlobalTag != signatureTag {
                 resignTweaksDirectory(globalTweaksDir, label: "全局插件库(Documents/Tweaks)")
@@ -4243,7 +4766,7 @@ public final class GnoixContainerManager: ObservableObject {
         self.isProcessing = false
         self.progressText = ""
         self.launchingAppId = nil
-        
+
         // 采用 LiveContainer 官方原生 LSApplicationWorkspace 唤醒 SpringBoard 冷启动重新加载应用
         if needsSign {
             sync()
@@ -4254,17 +4777,66 @@ public final class GnoixContainerManager: ObservableObject {
             LCMachOHelper.relaunchHostApp()
         }
     }
-    
+
     // MARK: - 删除容器应用
-    
-    public func deleteApp(_ app: ContainerAppItem) {
+
+    public func deleteApp(_ app: ContainerAppItem, deleteData: Bool = true) {
         let fm = FileManager.default
         let appFolderURL = applicationsDirectory.appendingPathComponent(app.folderName)
-        let dataFolderURL = dataDirectory.appendingPathComponent(app.dataUUID)
-        
+
+        // 先读取完整数据容器列表（含多号小号容器），再移除 .app 目录
+        let allProfiles = Self.collectDataProfileUUIDs(fromAppBundleURL: appFolderURL, fallbackUUID: app.dataUUID)
+
+        // 统计其他仍安装应用的引用 UUID，避免误删共享数据容器
+        var otherReferencedUUIDs = Set<String>()
+        if let appBundles = try? fm.contentsOfDirectory(at: applicationsDirectory, includingPropertiesForKeys: nil) {
+            for bundleURL in appBundles where bundleURL.pathExtension.lowercased() == "app" && bundleURL.lastPathComponent != app.folderName {
+                for profile in Self.collectDataProfileUUIDs(fromAppBundleURL: bundleURL, fallbackUUID: "") {
+                    otherReferencedUUIDs.insert(profile.uuid)
+                }
+            }
+        }
+
+        // 先终止该应用在多任务中的所有活跃会话（含各数据容器会话）
+        if let running = GnoixMultitaskManager.shared.activeSession(for: app) {
+            GnoixMultitaskManager.shared.terminateSession(running.id)
+        }
+        let profileUUIDSet = Set(allProfiles.map(\.uuid))
+        for session in GnoixMultitaskManager.shared.sessions where profileUUIDSet.contains(session.id) || session.app.folderName == app.folderName {
+            GnoixMultitaskManager.shared.terminateSession(session.id)
+        }
+
         try? fm.removeItem(at: appFolderURL)
-        try? fm.removeItem(at: dataFolderURL)
-        
+        Self.invalidateIconCache(for: appFolderURL)
+
+        if deleteData {
+            for profile in allProfiles where !otherReferencedUUIDs.contains(profile.uuid) {
+                ContainerDataProfileManager.shared.clearIsolatedKeychain(for: profile.uuid, app: app)
+                let dataFolderURL = dataDirectory.appendingPathComponent(profile.uuid)
+                try? fm.removeItem(at: dataFolderURL)
+            }
+            NSLog("[GnoixContainer] 🗑️ 已删除《%@》及全部沙盒数据 (容器数=%d)", app.name, allProfiles.count)
+        } else {
+            let now = Date().timeIntervalSince1970
+            for profile in allProfiles {
+                let dataFolderURL = dataDirectory.appendingPathComponent(profile.uuid)
+                guard fm.fileExists(atPath: dataFolderURL.path) else { continue }
+                let infoURL = dataFolderURL.appendingPathComponent("LCContainerInfo.plist")
+                var info: [String: Any] = (try? Data(contentsOf: infoURL)).flatMap {
+                    (try? PropertyListSerialization.propertyList(from: $0, options: [], format: nil)) as? [String: Any]
+                } ?? [:]
+                info["bundleId"] = app.bundleId
+                info["appName"] = app.name
+                info["profileName"] = profile.name
+                info["isPrimary"] = (profile.uuid == app.dataUUID)
+                info["preservedAt"] = now
+                if let data = try? PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0) {
+                    try? data.write(to: infoURL, options: .atomic)
+                }
+            }
+            NSLog("[GnoixContainer] 📦 已卸载《%@》但保留沙盒数据 (容器数=%d)", app.name, allProfiles.count)
+        }
+
         if let idx = pinnedAppIDs.firstIndex(of: app.id) {
             pinnedAppIDs.remove(at: idx)
             UserDefaults.standard.set(pinnedAppIDs, forKey: Self.pinnedAppsKey)
@@ -4275,41 +4847,41 @@ public final class GnoixContainerManager: ObservableObject {
         if appLaunchModes.removeValue(forKey: app.id) != nil {
             UserDefaults.standard.set(appLaunchModes, forKey: Self.appLaunchModesKey)
         }
-        
+
         scanInstalledApps()
     }
-    
+
     // MARK: - 重置容器应用沙盒数据
-    
+
     public func resetAppData(_ app: ContainerAppItem) {
         let fm = FileManager.default
         let dataFolderURL = dataDirectory.appendingPathComponent(app.dataUUID)
         try? fm.removeItem(at: dataFolderURL)
-        
+
         try? fm.createDirectory(at: dataFolderURL.appendingPathComponent("Documents"), withIntermediateDirectories: true)
         try? fm.createDirectory(at: dataFolderURL.appendingPathComponent("Library/Preferences"), withIntermediateDirectories: true)
         try? fm.createDirectory(at: dataFolderURL.appendingPathComponent("Library/Caches"), withIntermediateDirectories: true)
         try? fm.createDirectory(at: dataFolderURL.appendingPathComponent("SystemData"), withIntermediateDirectories: true)
         try? fm.createDirectory(at: dataFolderURL.appendingPathComponent("tmp"), withIntermediateDirectories: true)
-        
+
         let containerInfoURL = dataFolderURL.appendingPathComponent("LCContainerInfo.plist")
         let containerInfo: [String: Any] = ["bundleId": app.bundleId]
         if let cData = try? PropertyListSerialization.data(fromPropertyList: containerInfo, format: .xml, options: 0) {
             try? cData.write(to: containerInfoURL)
         }
-        
+
         alertMessage = "🎉 已清空《\(app.name)》的所有本地沙盒缓存与偏好数据！"
         showingAlert = true
     }
-    
+
     // MARK: - 重新为容器应用写入签名 (清除内核签名缓存并刷新 Mach-O)
-    
+
     public func resignApp(_ app: ContainerAppItem) async -> (success: Bool, message: String) {
         let appFolderURL = applicationsDirectory.appendingPathComponent(app.folderName)
         guard FileManager.default.fileExists(atPath: appFolderURL.path) else {
             return (false, "未找到目标应用目录: \(app.folderName)")
         }
-        
+
         await MainActor.run {
             self.isProcessing = true
             self.progressText = "正在为《\(app.name)》写入独立切片签名...\n请稍候..."
@@ -4320,16 +4892,16 @@ public final class GnoixContainerManager: ObservableObject {
                 self.isProcessing = false
             }
         }
-        
+
         let (p12Data, p12Password, tempP12URL) = await resolveActiveSigningCredentials()
         let provisionPath = getEffectiveContainerProvisionPath()
-        
+
         defer {
             if let tempP = tempP12URL {
                 try? FileManager.default.removeItem(at: tempP)
             }
         }
-        
+
         // 确保主二进制已转为 MH_DYLIB
         let infoPlistURL = appFolderURL.appendingPathComponent("Info.plist")
         if let data = try? Data(contentsOf: infoPlistURL),
@@ -4342,7 +4914,7 @@ public final class GnoixContainerManager: ObservableObject {
             LCMachOHelper.fixupAppBundleSlices(appFolderURL)
             chmod(execURL.path, 0o755)
         }
-        
+
         let hostBundleId = Bundle.main.bundleIdentifier ?? "cn.oily.Gnoix"
         do {
             try ZSignBridge.signContainerMachOFiles(
@@ -4356,33 +4928,31 @@ public final class GnoixContainerManager: ObservableObject {
             let signatureTag = self.generateContainerSignatureTag(p12Data: p12Data, provisionPath: provisionPath)
             try? signatureTag.data(using: .utf8)?.write(to: appFolderURL.appendingPathComponent(".gnoix_signed_tag"))
             // 手动重签成功：清除安装时写入的待签名标记
-            let resignLCInfoURL = appFolderURL.appendingPathComponent("LCAppInfo.plist")
-            if let curData = try? Data(contentsOf: resignLCInfoURL),
-               var curInfo = (try? PropertyListSerialization.propertyList(from: curData, options: [], format: nil)) as? [String: Any],
+            if let curInfo = GnoixContainerService.shared.readAppInfo(folderName: app.folderName),
                curInfo["GnoixPendingSign"] != nil {
-                curInfo.removeValue(forKey: "GnoixPendingSign")
-                if let outData = try? PropertyListSerialization.data(fromPropertyList: curInfo, format: .xml, options: 0) {
-                    try? outData.write(to: resignLCInfoURL, options: .atomic)
-                }
+                _ = GnoixContainerService.shared.updateAppInfo(
+                    folderName: app.folderName,
+                    removeKeys: ["GnoixPendingSign"]
+                )
             }
             return (true, "🎉 成功为《\(app.name)》刷新并写入独立代码签名与全新 UUID！")
         } catch {
             return (false, "重签名失败: \(error.localizedDescription)")
         }
     }
-    
+
     // MARK: - 辅助函数与图标内存缓存
-    
+
     nonisolated private static func invalidateIconCache(for bundleURL: URL) {
         LCMachOHelper.invalidateAppIconCache(forBundleURL: bundleURL)
     }
-    
+
     private func extractAppIcon(bundleURL: URL, plist: [String: Any]) -> UIImage? {
         // 容器列表的圆角由 SwiftUI 统一裁切；这里取方形原图（不套系统 IconServices 圆角遮罩），
         // 否则遮罩外的区域会被合成为不透明白底，深色模式下图标四角会漏出白边。
         return LCMachOHelper.extractAppIcon(forBundleURL: bundleURL, preferredStyle: 0, hasBorder: false)
     }
-    
+
     // MARK: - 目录体积后台缓存 (持久化存储，杜绝每次切页重复递归遍历文件)
     private static let sizeCacheKey = "gnoix_container_persisted_app_sizes_v1"
     private static var appSizeCache: [String: String] = {
@@ -4407,7 +4977,7 @@ public final class GnoixContainerManager: ObservableObject {
     private static func setCachedSize(_ sizeString: String, for url: URL, modDate: Date? = nil) {
         appSizeCache[url.path] = sizeString
         appSizeCache[url.lastPathComponent] = sizeString
-        
+
         var dict = (UserDefaults.standard.dictionary(forKey: sizeCacheKey) as? [String: String]) ?? [:]
         dict[url.lastPathComponent] = sizeString
         UserDefaults.standard.set(dict, forKey: sizeCacheKey)
@@ -4443,7 +5013,7 @@ public final class GnoixContainerManager: ObservableObject {
         Self.setCachedSize(computed, for: url)
         return computed
     }
-    
+
     /// 智能解析 App 真实显示名称，优先读取本地化 InfoPlist.strings 与主配置，彻底杜绝显示 Runner 或空包名
     nonisolated public static func resolveAppOriginalName(bundleURL: URL, plist: [String: Any], fallbackIPAFileName: String? = nil) -> String {
         let lprojFolders = ["zh-Hans.lproj", "zh_CN.lproj", "zh-Hant.lproj", "Base.lproj", "en.lproj"]
@@ -4457,40 +5027,40 @@ public final class GnoixContainerManager: ObservableObject {
                 }
             }
         }
-        
+
         if let dispName = plist["CFBundleDisplayName"] as? String, !dispName.isEmpty && dispName != "Runner" && dispName != "App" {
             return dispName.trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        
+
         if let bundleName = plist["CFBundleName"] as? String, !bundleName.isEmpty && bundleName != "Runner" && bundleName != "App" {
             return bundleName.trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        
+
         if let ipaName = fallbackIPAFileName, !ipaName.isEmpty && ipaName != "Runner" {
             let clean = (ipaName as NSString).deletingPathExtension
             if !clean.isEmpty && clean != "Runner" {
                 return clean.trimmingCharacters(in: .whitespacesAndNewlines)
             }
         }
-        
+
         let folderBase = bundleURL.deletingPathExtension().lastPathComponent
         if folderBase != "Runner" && !folderBase.isEmpty {
             return folderBase
         }
-        
+
         if let bundleId = plist["CFBundleIdentifier"] as? String, let lastSegment = bundleId.split(separator: ".").last, !lastSegment.isEmpty && lastSegment != "Runner" {
             return String(lastSegment)
         }
-        
+
         return "应用"
     }
-    
+
     public func resolveAppOriginalName(bundleURL: URL, plist: [String: Any], fallbackIPAFileName: String? = nil) -> String {
         return Self.resolveAppOriginalName(bundleURL: bundleURL, plist: plist, fallbackIPAFileName: fallbackIPAFileName)
     }
-    
+
     // MARK: - 沙盒插件 (Dylib / Tweak) 与公共沙盒插件库
-    
+
     /// 沙盒公共插件目录 (Documents/SharedTweaks，自动创建)
     public var sharedTweaksDirectory: URL {
         let dir = applicationsDirectory.deletingLastPathComponent().appendingPathComponent("SharedTweaks", isDirectory: true)
@@ -4509,14 +5079,14 @@ public final class GnoixContainerManager: ObservableObject {
         }
         return tweaksDir
     }
-    
+
     /// 扫描指定插件目录中的所有动态库 (.dylib / .dylib.disabled)
     private func parseTweakItems(in tweaksDir: URL) -> [ContainerTweakItem] {
         let fm = FileManager.default
         guard let contents = try? fm.contentsOfDirectory(at: tweaksDir, includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey], options: [.skipsHiddenFiles]) else {
             return []
         }
-        
+
         var tweaks: [ContainerTweakItem] = []
         for url in contents {
             let fileName = url.lastPathComponent
@@ -4525,10 +5095,10 @@ public final class GnoixContainerManager: ObservableObject {
                   lowerName != "tweakloader.dylib",
                   lowerName != "gnoixtweakloader.dylib",
                   lowerName != "lcswitcher.dylib" else { continue }
-            
+
             let isEnabled: Bool
             let displayName: String
-            
+
             if fileName.lowercased().hasSuffix(".dylib") {
                 isEnabled = true
                 displayName = (fileName as NSString).deletingPathExtension
@@ -4539,12 +5109,12 @@ public final class GnoixContainerManager: ObservableObject {
             } else {
                 continue
             }
-            
+
             let attr = (try? fm.attributesOfItem(atPath: url.path)) ?? [:]
             let fileSize = (attr[.size] as? Int64) ?? 0
             let modDate = (attr[.modificationDate] as? Date) ?? Date()
             let sizeStr = ByteCountFormatter.string(fromByteCount: fileSize, countStyle: .file)
-            
+
             tweaks.append(ContainerTweakItem(
                 id: fileName,
                 name: displayName,
@@ -4555,7 +5125,7 @@ public final class GnoixContainerManager: ObservableObject {
                 modifiedDate: modDate
             ))
         }
-        
+
         return tweaks.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
@@ -4568,7 +5138,7 @@ public final class GnoixContainerManager: ObservableObject {
     public func getSharedTweaks() -> [ContainerTweakItem] {
         parseTweakItems(in: sharedTweaksDirectory).filter { $0.isEnabled }
     }
-    
+
     private var embeddedTweaksCache: [String: [ContainerTweakItem]] = [:]
 
     /// 排除系统/Swift/Hook 运行时基础库，避免误将运行依赖识别为可关闭的内置插件
@@ -4601,7 +5171,42 @@ public final class GnoixContainerManager: ObservableObject {
         return reserved.contains(base)
     }
 
-    /// 扫描安装包内自带的已注入插件（Frameworks/*.dylib 与 .app/*.dylib 中被主可执行文件引用的动态库）
+    /// 递归收集安装包内嵌的原始动态库文件（.dylib / .dylib.disabled），跳过框架目录/扩展/签名目录避免误扫；
+    /// 同时跳过 Gnoix 沙盒导入插件目录 Tweaks，避免导入插件被重复识别为应用内置插件并重复计数。
+    private func embeddedDylibCandidateURLs(in appBundleURL: URL) -> [URL] {
+        let fm = FileManager.default
+        var urls: [URL] = []
+        let skipDirNames: Set<String> = ["_codesignature", "plugins", "watch", "extensions", "tweaks"]
+        guard let enumerator = fm.enumerator(
+            at: appBundleURL,
+            includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else { return [] }
+        for case let url as URL in enumerator {
+            let lowerName = url.lastPathComponent.lowercased()
+            let rv = try? url.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey])
+            if rv?.isDirectory == true {
+                // 不进入框架/扩展/签名内部：框架内部二进制不是“可直接开关的内置 dylib 插件”
+                if skipDirNames.contains(lowerName) ||
+                    url.pathExtension.lowercased() == "framework" ||
+                    url.pathExtension.lowercased() == "appex" ||
+                    url.pathExtension.lowercased() == "app" {
+                    enumerator.skipDescendants()
+                }
+                continue
+            }
+            guard rv?.isRegularFile == true else { continue }
+            if lowerName.hasSuffix(".dylib") || lowerName.hasSuffix(".dylib.disabled") {
+                urls.append(url)
+            }
+        }
+        return urls.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+    }
+
+    /// 扫描安装包内自带的已注入插件（递归识别 .app 内的 .dylib / .dylib.disabled）
+    /// 说明：旧实现只认主可执行文件 LC_LOAD_DYLIB 中“路径最后一段文件名”的严格匹配，
+    /// 部分注入方式（@rpath / 别名 / 由子框架间接加载 / 已被签名工具重写 load command）会导致列表为空；
+    /// 这里改为优先匹配主程序加载表，同时兜底扫描安装包内所有原始 .dylib，确保内置插件稳定显示。
     public func getEmbeddedTweaks(for app: ContainerAppItem, forceRefresh: Bool = false) -> [ContainerTweakItem] {
         if !forceRefresh, let cached = embeddedTweaksCache[app.folderName] {
             return cached
@@ -4615,67 +5220,48 @@ public final class GnoixContainerManager: ObservableObject {
 
         let loadedPaths = LCMachOHelper.loadedDylibPaths(inExecutable: execPath)
         let loadedFileNames = Set(loadedPaths.map { ($0 as NSString).lastPathComponent.lowercased() })
-        guard !loadedFileNames.isEmpty else {
-            embeddedTweaksCache[app.folderName] = []
-            return []
-        }
 
-        let candidateDirs = [
-            appBundleURL.appendingPathComponent("Frameworks", isDirectory: true),
-            appBundleURL
-        ]
         var items: [ContainerTweakItem] = []
         var seenBaseNames: Set<String> = []
+        var scannedNames: [String] = []
 
-        for dir in candidateDirs {
-            guard let contents = try? fm.contentsOfDirectory(
-                at: dir,
-                includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey, .isDirectoryKey],
-                options: [.skipsHiddenFiles]
-            ) else { continue }
+        for url in embeddedDylibCandidateURLs(in: appBundleURL) {
+            let fileName = url.lastPathComponent
+            let lower = fileName.lowercased()
+            let isEnabled: Bool
+            let baseDylibName: String
+            let displayName: String
 
-            for url in contents {
-                let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
-                if isDir { continue }
-
-                let fileName = url.lastPathComponent
-                let lower = fileName.lowercased()
-                let isEnabled: Bool
-                let baseDylibName: String
-                let displayName: String
-
-                if lower.hasSuffix(".dylib") {
-                    isEnabled = true
-                    baseDylibName = fileName
-                    displayName = (fileName as NSString).deletingPathExtension
-                } else if lower.hasSuffix(".dylib.disabled") {
-                    isEnabled = false
-                    baseDylibName = (fileName as NSString).deletingPathExtension
-                    displayName = (baseDylibName as NSString).deletingPathExtension
-                } else {
-                    continue
-                }
-
-                if Self.isRuntimeOrSystemDylib(baseDylibName) { continue }
-                let baseLower = baseDylibName.lowercased()
-                guard loadedFileNames.contains(baseLower), !seenBaseNames.contains(baseLower) else { continue }
-                seenBaseNames.insert(baseLower)
-
-                let attr = (try? fm.attributesOfItem(atPath: url.path)) ?? [:]
-                let fileSize = (attr[.size] as? Int64) ?? 0
-                let modDate = (attr[.modificationDate] as? Date) ?? Date()
-                let sizeStr = ByteCountFormatter.string(fromByteCount: fileSize, countStyle: .file)
-
-                items.append(ContainerTweakItem(
-                    id: "embedded::\(url.path)",
-                    name: displayName,
-                    fileName: fileName,
-                    fileURL: url,
-                    fileSizeString: sizeStr,
-                    isEnabled: isEnabled,
-                    modifiedDate: modDate
-                ))
+            if lower.hasSuffix(".dylib.disabled") {
+                isEnabled = false
+                baseDylibName = String(fileName.dropLast(".disabled".count))
+                displayName = (baseDylibName as NSString).deletingPathExtension
+            } else {
+                isEnabled = true
+                baseDylibName = fileName
+                displayName = (fileName as NSString).deletingPathExtension
             }
+
+            if Self.isRuntimeOrSystemDylib(baseDylibName) { continue }
+            let baseLower = baseDylibName.lowercased()
+            guard !seenBaseNames.contains(baseLower) else { continue }
+            seenBaseNames.insert(baseLower)
+            scannedNames.append(fileName)
+
+            let attr = (try? fm.attributesOfItem(atPath: url.path)) ?? [:]
+            let fileSize = (attr[.size] as? Int64) ?? 0
+            let modDate = (attr[.modificationDate] as? Date) ?? Date()
+            let sizeStr = ByteCountFormatter.string(fromByteCount: fileSize, countStyle: .file)
+
+            items.append(ContainerTweakItem(
+                id: "embedded::\(url.path)",
+                name: displayName,
+                fileName: fileName,
+                fileURL: url,
+                fileSizeString: sizeStr,
+                isEnabled: isEnabled,
+                modifiedDate: modDate
+            ))
         }
 
         let sorted = items.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
@@ -4751,11 +5337,7 @@ public final class GnoixContainerManager: ObservableObject {
 
     /// 立即将指定应用的公共插件清单同步写入 LCAppInfo.plist（确保快捷方式与 LCSwitcher 秒切也能立即生效）
     private func syncSharedTweaksToLCAppInfo(for app: ContainerAppItem) {
-        let lcAppInfoURL = applicationsDirectory
-            .appendingPathComponent(app.folderName, isDirectory: true)
-            .appendingPathComponent("LCAppInfo.plist")
-        guard let data = try? Data(contentsOf: lcAppInfoURL),
-              var dict = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] else {
+        guard var dict = GnoixContainerService.shared.readAppInfo(folderName: app.folderName) else {
             return
         }
         let sharedPaths = enabledSharedTweakPaths(for: app)
@@ -4768,9 +5350,7 @@ public final class GnoixContainerManager: ObservableObject {
         } else {
             dict.removeValue(forKey: UDKey.Container.sharedTweaks)
         }
-        if let outData = try? PropertyListSerialization.data(fromPropertyList: dict, format: .xml, options: 0) {
-            try? outData.write(to: lcAppInfoURL, options: .atomic)
-        }
+        _ = GnoixContainerService.shared.writeAppInfo(folderName: app.folderName, info: dict)
     }
 
     /// 设置某个公共插件是否「适用所有应用」
@@ -4816,13 +5396,13 @@ public final class GnoixContainerManager: ObservableObject {
             .filter { enabledNames.contains($0.fileName) }
             .map { $0.fileURL.path }
     }
-    
+
     /// 切换插件启用或停用状态 (瞬时重命名，无需修改 Mach-O)
     public func toggleTweak(_ tweak: ContainerTweakItem, isEnabled: Bool, for app: ContainerAppItem) throws {
         let tweaksDir = getTweaksDirectory(for: app)
         let fm = FileManager.default
         let currentURL = tweak.fileURL
-        
+
         let targetFileName: String
         if isEnabled {
             if tweak.fileName.lowercased().hasSuffix(".disabled") {
@@ -4837,7 +5417,7 @@ public final class GnoixContainerManager: ObservableObject {
                 targetFileName = tweak.fileName
             }
         }
-        
+
         let targetURL = tweaksDir.appendingPathComponent(targetFileName)
         if currentURL != targetURL {
             if fm.fileExists(atPath: targetURL.path) {
@@ -4845,10 +5425,10 @@ public final class GnoixContainerManager: ObservableObject {
             }
             try fm.moveItem(at: currentURL, to: targetURL)
         }
-        
+
         invalidateSignatureTag(for: app)
     }
-    
+
     /// 删除单个插件
     public func deleteTweak(_ tweak: ContainerTweakItem, for app: ContainerAppItem) throws {
         let fm = FileManager.default
@@ -4864,7 +5444,7 @@ public final class GnoixContainerManager: ObservableObject {
         }
         invalidateSignatureTag(for: app)
     }
-    
+
     /// 一键清空所有已注入插件
     public func cleanAllTweaks(for app: ContainerAppItem) throws {
         let tweaksDir = getTweaksDirectory(for: app)
@@ -4875,7 +5455,7 @@ public final class GnoixContainerManager: ObservableObject {
         }
         invalidateSignatureTag(for: app)
     }
-    
+
     /// 提取外部插件文件 (.dylib / .deb / .zip) 至目标目录
     private func extractTweakFiles(from sourceURL: URL, into targetDir: URL) async throws -> [String] {
         let fm = FileManager.default
@@ -5155,7 +5735,7 @@ public final class GnoixContainerManager: ObservableObject {
         }
         var certPassword = Self.loadJITLessCertificatePassword()
         if certPassword.isEmpty {
-            certPassword = "password"
+            certPassword = UserDefaults.standard.string(forKey: UDKey.Container.certificatePassword) ?? ""
         }
         let provPath = getEffectiveContainerProvisionPath()
         let hostBundleId = Bundle.main.bundleIdentifier ?? "cn.oily.Gnoix"
@@ -5173,7 +5753,7 @@ public final class GnoixContainerManager: ObservableObject {
             NSLog("[GnoixContainer] ⚠️ 插件切片签名失败: %@", error.localizedDescription)
         }
     }
-    
+
     /// 清除签名缓存加速标签，使下次启动重新校验并签名
     public func invalidateSignatureTag(for app: ContainerAppItem) {
         let appBundleURL = applicationsDirectory.appendingPathComponent(app.folderName, isDirectory: true)

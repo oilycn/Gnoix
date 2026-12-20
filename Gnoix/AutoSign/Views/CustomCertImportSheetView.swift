@@ -11,6 +11,9 @@ public struct CustomCertImportSheetView: View {
     @State private var p12Password: String = ""
     @State private var provisionData: Data? = nil
     @State private var provisionFileName: String = ""
+    @State private var proxyExtProvisionData: Data? = nil
+    @State private var proxyExtProvisionFileName: String = ""
+    @State private var showOptionalProxyProvision: Bool = false
     
     @State private var isProcessing: Bool = false
     @State private var errorMessage: String? = nil
@@ -56,6 +59,7 @@ public struct CustomCertImportSheetView: View {
                             
                             Button(action: {
                                 manager.removeCustomCertificate()
+                                BuiltInLoopbackVPNManager.shared.refreshEligibility()
                                 successMessage = "已移除证书"
                             }) {
                                 HStack {
@@ -127,9 +131,75 @@ public struct CustomCertImportSheetView: View {
                         }
                         .padding(.horizontal, 16)
                         .padding(.vertical, 12)
+
+                        Divider()
+                            .padding(.leading, 16)
+
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                showOptionalProxyProvision.toggle()
+                            }
+                        } label: {
+                            HStack {
+                                Text("VPN 扩展描述文件 (可选)")
+                                    .font(.system(size: 14))
+                                    .foregroundColor(.primary)
+                                Spacer()
+                                Text(proxyExtProvisionFileName.isEmpty ? "单描述文件可留空" : proxyExtProvisionFileName)
+                                    .font(.system(size: 12))
+                                    .foregroundColor(proxyExtProvisionFileName.isEmpty ? .secondary : .teal)
+                                    .lineLimit(1)
+                                Image(systemName: showOptionalProxyProvision ? "chevron.up" : "chevron.down")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundColor(.secondary)
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 12)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        if showOptionalProxyProvision {
+                            Divider()
+                                .padding(.leading, 16)
+
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack {
+                                    Text("扩展描述文件 (.proxy)")
+                                        .font(.system(size: 14))
+                                    Spacer()
+                                    if !proxyExtProvisionFileName.isEmpty {
+                                        Button("清除") {
+                                            proxyExtProvisionData = nil
+                                            proxyExtProvisionFileName = ""
+                                            SigningEngine.shared.removeCustomProxyExtensionProvision()
+                                        }
+                                        .font(.system(size: 12))
+                                        .foregroundColor(.red)
+                                    }
+                                    Button(action: selectProxyExtProvision) {
+                                        Text(proxyExtProvisionFileName.isEmpty ? "选取扩展描述文件" : proxyExtProvisionFileName)
+                                            .font(.system(size: 12.5, weight: .medium))
+                                            .lineLimit(1)
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 5)
+                                            .background(proxyExtProvisionFileName.isEmpty ? Color(UIColor.tertiarySystemFill) : Color.teal.opacity(0.14))
+                                            .foregroundColor(proxyExtProvisionFileName.isEmpty ? .secondary : .teal)
+                                            .cornerRadius(8)
+                                    }
+                                }
+                                Text("若你的单份描述文件已含「网络扩展 (packet-tunnel-provider)」权限则无需额外选择；仅当开发者账号主应用与 .proxy 扩展分别导出了两份显式描述文件时再补充。")
+                                    .font(.system(size: 11.5))
+                                    .foregroundColor(.secondary)
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+                        }
                     }
                     .background(Color(UIColor.secondarySystemGroupedBackground))
                     .cornerRadius(14)
+
+                    provisionHealthSummaryCard
                     
                     // 免开系统文件弹窗：一键从「文件 App -> 我的 iPhone -> Gnoix」目录自动扫描读取证书
                     Button(action: scanSandboxCertsWithoutPicker) {
@@ -276,6 +346,61 @@ public struct CustomCertImportSheetView: View {
             self.errorMessage = err
         }
     }
+
+    private func selectProxyExtProvision() {
+        DocumentPickerHelper.pickCustomCertFile(isP12: false) { data, fileName in
+            self.proxyExtProvisionData = data
+            self.proxyExtProvisionFileName = fileName
+            self.errorMessage = nil
+        } onError: { err in
+            self.errorMessage = err
+        }
+    }
+
+    @ViewBuilder
+    private var provisionHealthSummaryCard: some View {
+        let activeMainProv = provisionData ?? SigningEngine.shared.getActiveCustomSigningCredentialsData()?.provisionData
+        let activeExtProv = proxyExtProvisionData ?? SigningEngine.shared.getCustomProxyExtensionProvisionData()
+        if let mainData = activeMainProv,
+           let mainMeta = SigningEngine.parseProvisionMetadata(from: mainData) {
+            let extMeta = activeExtProv.flatMap { SigningEngine.parseProvisionMetadata(from: $0) }
+            let vpnOK = mainMeta.hasVPN && (extMeta == nil || extMeta?.hasVPN == true)
+            let teamOK = extMeta == nil || mainMeta.teamID.isEmpty || extMeta?.teamID.isEmpty == true || extMeta?.teamID == mainMeta.teamID
+            let mainGroups = Set(SigningEngine.shared.extractApplicationGroups(from: mainData))
+            let extGroups = activeExtProv.map { Set(SigningEngine.shared.extractApplicationGroups(from: $0)) } ?? mainGroups
+            let sharedGroups = Array(mainGroups.intersection(extGroups))
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Image(systemName: vpnOK ? "checkmark.shield.fill" : "exclamationmark.triangle.fill")
+                        .foregroundColor(vpnOK ? .green : .orange)
+                    Text("VPN 扩展签名体检")
+                        .font(.system(size: 13, weight: .semibold))
+                    Spacer()
+                    Text(extMeta == nil ? "单描述文件" : "双描述文件")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(.secondary)
+                }
+                Text("• 团队: \(mainMeta.teamID.isEmpty ? "未识别" : mainMeta.teamID)\(teamOK ? "" : "（与扩展团队不一致）") · 模式: \(mainMeta.isWildcard ? "通配/全权" : mainMeta.bundleIDPattern)")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(.secondary)
+                Text(vpnOK
+                     ? "• 网络扩展权限 (packet-tunnel-provider): 已包含，支持签入内置回环与网络代理"
+                     : "• 网络扩展权限 (packet-tunnel-provider): 未包含，重签后 VPN 入口将提示权限缺失")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(vpnOK ? .green : .orange)
+                Text(sharedGroups.isEmpty
+                     ? "• App Group: 未声明（自动使用扩展独立沙盒 + IPC 通道运行）"
+                     : "• App Group: \(sharedGroups[0])")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(.secondary)
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color(UIColor.secondarySystemGroupedBackground))
+            .cornerRadius(12)
+        }
+    }
     
     private func performImport() {
         guard let p12 = p12Data, let prov = provisionData else { return }
@@ -283,13 +408,18 @@ public struct CustomCertImportSheetView: View {
         errorMessage = nil
         
         let trimmedPassword = p12Password.trimmingCharacters(in: .whitespacesAndNewlines)
+        let extraProxyProv = proxyExtProvisionData
         
         // 移至后台线程执行 Keychain 写入与证书解析，避免主线程卡顿
         DispatchQueue.global(qos: .userInitiated).async {
+            if let extraProxyProv {
+                try? SigningEngine.shared.saveCustomProxyExtensionProvision(extraProxyProv)
+            }
             let res = self.manager.importCustomCertificate(p12Data: p12, password: trimmedPassword, provisionData: prov)
             DispatchQueue.main.async {
                 self.isProcessing = false
                 if res.success {
+                    BuiltInLoopbackVPNManager.shared.refreshEligibility()
                     self.successMessage = res.message
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
                         self.presentationMode.wrappedValue.dismiss()

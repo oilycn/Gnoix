@@ -9,6 +9,7 @@ public final class MarketSourceManager: ObservableObject {
     public static let shared = MarketSourceManager()
     
     private let sourcesStorageKey = "gnoix_market_sources_v1"
+    private let sourcesConfigName = "market_sources_v1"
     private let cachedAppsStorageKey = "gnoix_market_source_apps_cache_v1"
     
     // 已订阅的源列表
@@ -97,7 +98,23 @@ public final class MarketSourceManager: ObservableObject {
     
     // MARK: - 存储与初始化
     private func loadSourcesFromStorage() {
-        if let data = UserDefaults.standard.data(forKey: sourcesStorageKey),
+        // 第 4 批 hotd0g 防御：商店源配置存文件 + HMAC，旧 UD 明文校验后迁移并删除。
+        let sourceData: Data?
+        if SignedConfigStore.hasFile(name: sourcesConfigName) {
+            sourceData = SignedConfigStore.read(name: sourcesConfigName)
+            if UserDefaults.standard.object(forKey: sourcesStorageKey) != nil {
+                UserDefaults.standard.removeObject(forKey: sourcesStorageKey)
+            }
+        } else {
+            sourceData = SignedConfigStore.loadMigratingLegacy(
+                name: sourcesConfigName,
+                legacyUserDefaultsKey: sourcesStorageKey,
+                validate: { raw in
+                    ((try? JSONDecoder().decode([MarketSource].self, from: raw))?.isEmpty == false)
+                }
+            )
+        }
+        if let data = sourceData,
            let saved = try? JSONDecoder().decode([MarketSource].self, from: data),
            !saved.isEmpty {
             
@@ -181,7 +198,11 @@ public final class MarketSourceManager: ObservableObject {
     
     public func saveSourcesToStorage() {
         if let data = try? JSONEncoder().encode(sources) {
-            UserDefaults.standard.set(data, forKey: sourcesStorageKey)
+            if SignedConfigStore.write(name: sourcesConfigName, data: data) {
+                UserDefaults.standard.removeObject(forKey: sourcesStorageKey)
+            } else {
+                NSLog("[MarketSource] ⚠️ 商店源配置 HMAC 签名写入失败，保留旧存储等待重试")
+            }
         }
     }
     

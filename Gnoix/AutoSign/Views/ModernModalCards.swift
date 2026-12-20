@@ -1430,11 +1430,8 @@ public struct ExportCertificateCard: View {
                 if let cached = UserDefaults.standard.data(forKey: "LCCertificateData"),
                    cached.count >= 500 && cached.first == 0x30 {
                     certBase64 = cached.base64EncodedString()
-                    password = UserDefaults.standard.string(forKey: "LCCertificatePassword") ?? ""
-                } else if let diskData = try? Data(contentsOf: FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!.appendingPathComponent("cert.p12")), diskData.count >= 500 && diskData.first == 0x30 {
-                    certBase64 = diskData.base64EncodedString()
-                    let passURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!.appendingPathComponent("pass.txt")
-                    password = (try? String(contentsOf: passURL, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    let stored = GnoixContainerManager.loadJITLessCertificatePassword()
+                    password = stored.isEmpty ? (UserDefaults.standard.string(forKey: "LCCertificatePassword") ?? "") : stored
                 } else if let (kcData, kcPass) = GnoixContainerManager.searchKeychainForSigningCertificate() {
                     certBase64 = kcData.base64EncodedString()
                     password = kcPass
@@ -1671,6 +1668,12 @@ public struct SigningConsoleCard: View {
                     .padding(.vertical, 8)
                 } else if manager.signingCompletedSuccessfully {
                     // 签名成功操作组
+                    let isLastSignCustomCert: Bool = {
+                        if let app = manager.lastSignedApp {
+                            return manager.signingRoute(for: app) == .customCertificate
+                        }
+                        return manager.hasCustomCertificate
+                    }()
                     HStack(spacing: 10) {
                         if let url = manager.lastSignedPackageURL {
                             Button(action: {
@@ -1697,7 +1700,7 @@ public struct SigningConsoleCard: View {
                             HStack(spacing: 6) {
                                 Image(systemName: "arrow.down.app.fill")
                                     .font(.system(size: 13, weight: .bold))
-                                Text(manager.hasCustomCertificate ? "本地 OTA 直装" : "写入桌面")
+                                Text(isLastSignCustomCert ? "本地 OTA 直装" : "写入桌面")
                                     .font(.system(size: 13.5, weight: .bold))
                             }
                             .frame(maxWidth: .infinity)
@@ -1709,7 +1712,7 @@ public struct SigningConsoleCard: View {
                         .buttonStyle(PlainButtonStyle())
                     }
                     
-                    if manager.hasCustomCertificate {
+                    if isLastSignCustomCert {
                         Button(action: {
                             OTAInstallerService.shared.openSafariInstallPage()
                         }) {

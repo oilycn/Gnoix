@@ -1,14 +1,9 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// 云端证书复用决策页（证书专题第 2 步）
-/// 触发条件：签名 / 续签 / 安装被云端预检拦截——选定 Team 下已有活跃开发证书，但本机没有任何一份
-/// P12 副本能与之匹配（私钥不在本机），系统已停止自动申请新证书以免浪费额度。
-/// 三个出口：
-/// ① 导入备份 P12：复用容器侧 importP12Certificate（选文件 + 密码的模式与 JITLessP12ImportSheetView 一致），成功后自动重试原操作；
-/// ② 吊销云端旧证书：逐张 revokeSingle 吊销选定 Team 下的活跃证书，成功后自动重试原操作；
-/// ③ 取消：关闭本页并给出状态文案，不重试。
-/// 呈现纪律：禁止手势下滑关闭（同 TeamPicker 先例），只能经三个出口离开，避免决策被绕过后操作悬空。
+/// Apple ID 云端证书重置决策弹窗：
+/// 当云端已有活跃的 7 天开发证书、但本机没有任何匹配的 P12 私钥副本时弹出。
+/// 以通俗文案引导用户「重置云端旧证书并自动继续签名」，并将「导入同账号备份 P12」折叠为高级选项。
 struct CertReuseDecisionSheetView: View {
     @ObservedObject var manager = AutoSignManager.shared
     @ObservedObject var containerManager = GnoixContainerManager.shared
@@ -17,16 +12,17 @@ struct CertReuseDecisionSheetView: View {
     @State private var isLoadingCerts: Bool = true
     @State private var loadError: String? = nil
 
-    // 导入备份 P12
+    // 重置云端旧证书（二次确认弹窗）
+    @State private var showingRevokeConfirm: Bool = false
+    @State private var isRevoking: Bool = false
+    @State private var revokeError: String? = nil
+
+    // 导入同账号备份 P12（折叠次级选项）
+    @State private var showBackupImport: Bool = false
     @State private var selectedP12URL: URL? = nil
     @State private var selectedFileName: String = ""
     @State private var p12Password: String = ""
     @State private var importError: String? = nil
-
-    // 吊销云端旧证书
-    @State private var revokeArmed: Bool = false
-    @State private var isRevoking: Bool = false
-    @State private var revokeError: String? = nil
 
     private var activeCerts: [CloudCertItem] {
         let now = Date()
@@ -42,69 +38,100 @@ struct CertReuseDecisionSheetView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     headerCard
+
                     if isLoadingCerts {
                         HStack(spacing: 8) {
                             ProgressView().scaleEffect(0.85)
-                            Text("正在拉取云端证书列表...")
+                            Text("正在查询 Apple ID 名下的云端证书...")
                                 .font(.system(size: 12.5))
                                 .foregroundColor(.secondary)
                         }
                         .padding(.horizontal, 4)
                     } else if let loadError = loadError {
-                        Text("云端证书列表拉取失败：\(loadError)")
+                        Text("无法读取云端证书详情：\(loadError)")
                             .font(.system(size: 12.5))
                             .foregroundColor(.orange)
                             .padding(.horizontal, 4)
                     } else if !activeCerts.isEmpty {
                         cloudCertList
                     }
-                    importCard
-                    revokeCard
-                    cancelButton
+
+                    revokeActionCard
+                    backupImportAccordion
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 14)
                 .padding(.bottom, 28)
             }
             .background(Color(UIColor.systemGroupedBackground).ignoresSafeArea())
-            .navigationTitle("证书需要处理")
+            .navigationTitle("重置 Apple ID 签名证书")
             .navigationBarTitleDisplayMode(.inline)
-            // 禁止手势下滑关闭：必须经三个出口明确结束决策，绕过收起会让被拦截的操作失去交代
-            .interactiveDismissDisabled(true)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") {
+                        manager.cancelCertReuseDecision()
+                    }
+                    .disabled(isRevoking)
+                }
+            }
+            .confirmationDialog(
+                "确认重置云端旧证书？",
+                isPresented: $showingRevokeConfirm,
+                titleVisibility: .visible
+            ) {
+                Button("确认重置并继续签名", role: .destructive) {
+                    performRevokeAll()
+                }
+                Button("暂不重置", role: .cancel) { }
+            } message: {
+                Text("将撤销该 Apple ID 云端现有的 7 天开发证书并立即重新生成一张。此前用旧证书签名的应用之后重新续签一次即可，不影响已导入的独立 P12 证书与本地应用数据。")
+            }
             .onAppear {
                 loadCloudCerts()
             }
         }
     }
 
-    // MARK: - 头部说明与拦截信息
+    // MARK: - 头部说明
 
     private var headerCard: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                Image(systemName: "exclamationmark.shield.fill")
-                    .font(.system(size: 18))
+                Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
+                    .font(.system(size: 19))
                     .foregroundColor(.orange)
-                Text("云端已有证书，但本机缺少对应的私钥")
-                    .font(.system(size: 15, weight: .bold))
+                Text("Apple ID 云端已有旧签名证书")
+                    .font(.system(size: 15.5, weight: .bold))
             }
-            Text("当前签名 Team 下已有 \(displayCount) 张活跃开发证书，但本机保存的证书副本都与它们对不上（私钥不在本机）。苹果的证书一旦签发，私钥无法从云端取回，所以系统已停止自动申请新证书——继续申请只会白白浪费证书额度（免费账号还会撞上 7460 上限）。")
-                .font(.system(size: 12.5))
+
+            Text("这个 Apple ID 之前在其他设备或签名工具生成过 \(max(1, displayCount)) 张 7 天开发证书，当前手机里没有保存它，所以无法直接继续签名。重置后 Gnoix 会重新生成一份新证书并自动继续刚才的操作。")
+                .font(.system(size: 13))
                 .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
             if let nearest = manager.pendingCertReuseInfo?.nearestExpiration {
-                Text("云端最近一张证书到期日：\(nearest)")
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundColor(.primary)
+                HStack(spacing: 6) {
+                    Image(systemName: "calendar")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(.secondary)
+                    Text("现有证书到期时间：\(nearest)")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundColor(.primary)
+                }
             }
-            Text("请选择处理方式：导入那张证书的备份 P12（私钥在备份里），或吊销云端旧证书后重新申请。处理完成后将自动重试刚才的操作。")
-                .font(.system(size: 12.5))
-                .foregroundColor(.secondary)
+
+            Text("仅重置该 Apple ID 的 7 天开发证书，不影响已导入的独立 P12 证书与已安装应用数据。")
+                .font(.system(size: 12))
+                .foregroundColor(.teal)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color(UIColor.secondarySystemGroupedBackground))
         .cornerRadius(14)
     }
+
+    // MARK: - 精简云端证书列表
 
     private var cloudCertList: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -112,135 +139,47 @@ struct CertReuseDecisionSheetView: View {
                 if index > 0 {
                     Divider().padding(.leading, 14)
                 }
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(cert.name)
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .lineLimit(1)
-                    Text("序列号 \(cert.serialNumber)")
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundColor(.secondary)
-                        .lineLimit(1)
-                    if let exp = cert.expirationDate {
-                        Text("到期日 \(Self.dateText(exp))")
-                            .font(.system(size: 11.5))
-                            .foregroundColor(.secondary)
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(cert.name)
+                            .font(.system(size: 13.5, weight: .medium))
+                            .lineLimit(1)
+                        if let exp = cert.expirationDate {
+                            Text("到期日：\(Self.dateText(exp))")
+                                .font(.system(size: 11.5))
+                                .foregroundColor(.secondary)
+                        }
                     }
+                    Spacer()
+                    Text("云端有效")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(.orange)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.orange.opacity(0.12), in: Capsule())
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
-                .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
         .background(Color(UIColor.secondarySystemGroupedBackground))
         .cornerRadius(14)
     }
 
-    // MARK: - 出口一：导入备份 P12
+    // MARK: - 主操作：重置云端旧证书
 
-    private var importCard: some View {
+    private var revokeActionCard: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("导入备份 P12")
-                .font(.system(size: 14, weight: .bold))
-            Text("如果你曾导出过这张证书的 .p12 备份（例如从 SideStore / 其它设备导出），导入后即可直接复用，无需吊销任何证书。")
-                .font(.system(size: 12.5))
-                .foregroundColor(.secondary)
-
-            Button {
-                let p12Type = UTType(filenameExtension: "p12") ?? .data
-                DocumentPickerHelper.pickDocument(contentTypes: [p12Type, .data]) { url in
-                    self.selectedP12URL = url
-                    self.selectedFileName = url.lastPathComponent
-                    self.importError = nil
-                }
-            } label: {
-                HStack {
-                    Label(selectedFileName.isEmpty ? "选取 .p12 证书文件" : selectedFileName, systemImage: "doc.badge.gearshape")
-                        .font(.system(size: 13.5))
-                        .foregroundColor(selectedFileName.isEmpty ? .accentColor : .primary)
-                        .lineLimit(1)
-                    Spacer()
-                    Text(selectedFileName.isEmpty ? "选取" : "更换")
-                        .font(.system(size: 13))
-                        .foregroundColor(.secondary)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 10)
-                .background(Color(UIColor.tertiarySystemGroupedBackground))
-                .cornerRadius(10)
-            }
-
-            SecureField("证书密码 (导出时未设密码可留空)", text: $p12Password)
-                .font(.system(size: 13.5))
-                .padding(.horizontal, 12)
-                .padding(.vertical, 10)
-                .background(Color(UIColor.tertiarySystemGroupedBackground))
-                .cornerRadius(10)
-                .autocapitalization(.none)
-                .disableAutocorrection(true)
-
-            if let importError = importError {
-                Text(importError)
-                    .font(.system(size: 12.5))
-                    .foregroundColor(.red)
-            }
-
-            Button {
-                performImport()
-            } label: {
-                HStack {
-                    Spacer()
-                    Text("导入并重试")
-                        .font(.system(size: 14.5, weight: .semibold))
-                        .foregroundColor(.white)
-                    Spacer()
-                }
-                .padding(.vertical, 12)
-                .background(selectedP12URL == nil ? Color.gray.opacity(0.5) : Color.accentColor)
-                .cornerRadius(12)
-            }
-            .disabled(selectedP12URL == nil)
-        }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(UIColor.secondarySystemGroupedBackground))
-        .cornerRadius(14)
-    }
-
-    private func performImport() {
-        guard let url = selectedP12URL else { return }
-        let trimmedPass = p12Password.trimmingCharacters(in: .whitespacesAndNewlines)
-        let res = containerManager.importP12Certificate(url: url, password: trimmedPass)
-        if res.success {
-            // 导入成功：新证书已落主存储，收起决策页并自动重试原操作一次
-            manager.retryAfterCertReuseResolution()
-        } else {
-            importError = res.message
-        }
-    }
-
-    // MARK: - 出口二：吊销云端旧证书并重试
-
-    private var revokeCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("吊销云端旧证书并重新申请")
-                .font(.system(size: 14, weight: .bold))
-                .foregroundColor(.red)
-            Text("⚠️ 吊销后，用这些证书签名的所有应用将立即无法打开，直到用新证书重新签名安装。如果那些应用还在其它设备上使用，请优先选上面的导入备份。")
-                .font(.system(size: 12.5))
-                .foregroundColor(.red.opacity(0.85))
-
             if let revokeError = revokeError {
                 Text(revokeError)
                     .font(.system(size: 12.5))
                     .foregroundColor(.red)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             Button {
-                if revokeArmed {
-                    performRevokeAll()
-                } else {
-                    revokeArmed = true
-                }
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                showingRevokeConfirm = true
             } label: {
                 HStack {
                     Spacer()
@@ -249,26 +188,21 @@ struct CertReuseDecisionSheetView: View {
                             .progressViewStyle(CircularProgressViewStyle(tint: .white))
                             .scaleEffect(0.85)
                             .padding(.trailing, 4)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 13.5, weight: .semibold))
                     }
-                    Text(isRevoking ? "正在吊销..." : (revokeArmed ? "再次点按确认吊销并重试" : "吊销云端旧证书并重试"))
-                        .font(.system(size: 14.5, weight: .semibold))
-                        .foregroundColor(.white)
+                    Text(isRevoking ? "正在重置证书..." : "重置旧证书并继续签名")
+                        .font(.system(size: 15, weight: .semibold))
                     Spacer()
                 }
-                .padding(.vertical, 12)
-                .background(Color.red.opacity(revokeArmed ? 1.0 : 0.75))
+                .foregroundColor(.white)
+                .padding(.vertical, 13)
+                .background(Color.accentColor)
                 .cornerRadius(12)
             }
             .disabled(isRevoking)
         }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.red.opacity(0.06))
-        .cornerRadius(14)
-        .overlay(
-            RoundedRectangle(cornerRadius: 14)
-                .stroke(Color.red.opacity(0.25), lineWidth: 0.8)
-        )
     }
 
     private func performRevokeAll() {
@@ -276,7 +210,6 @@ struct CertReuseDecisionSheetView: View {
         revokeError = nil
         Task {
             do {
-                // 以吊销当刻的云端列表为准（与预检同一来源），逐张吊销选定 Team 下的活跃证书
                 let latest = try await AppleAuthService.shared.fetchCloudCertificates(
                     anisetteServerURL: manager.config.anisetteServerURL
                 )
@@ -290,46 +223,132 @@ struct CertReuseDecisionSheetView: View {
                             anisetteServerURL: manager.config.anisetteServerURL
                         )
                     } catch {
-                        failures.append("\(cert.serialNumber)：\(error.localizedDescription)")
+                        failures.append("\(cert.name)：\(error.localizedDescription)")
                     }
                 }
                 await MainActor.run {
                     self.isRevoking = false
                     if failures.isEmpty {
-                        // 全部吊销成功：云端已腾空，收起决策页并自动重试原操作一次（重试将正常申请新证书）
                         self.manager.retryAfterCertReuseResolution()
                     } else {
-                        self.revokeArmed = false
-                        self.revokeError = "以下证书吊销失败，未执行重试：\n" + failures.joined(separator: "\n")
+                        self.revokeError = "部分证书重置失败：\n" + failures.joined(separator: "\n")
                         self.loadCloudCerts()
                     }
                 }
             } catch {
                 await MainActor.run {
                     self.isRevoking = false
-                    self.revokeArmed = false
-                    self.revokeError = "拉取云端证书列表失败：\(error.localizedDescription)"
+                    self.revokeError = "获取云端证书失败：\(error.localizedDescription)"
                 }
             }
         }
     }
 
-    // MARK: - 出口三：取消
+    // MARK: - 折叠高阶入口：导入同一 Apple ID 备份证书
 
-    private var cancelButton: some View {
-        Button {
-            manager.cancelCertReuseDecision()
-        } label: {
-            HStack {
-                Spacer()
-                Text("取消本次操作")
-                    .font(.system(size: 14.5, weight: .medium))
-                    .foregroundColor(.secondary)
-                Spacer()
+    private var backupImportAccordion: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    showBackupImport.toggle()
+                }
+            } label: {
+                HStack {
+                    Text("我曾导出过该 Apple ID 证书的备份 (.p12)")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(.secondary)
+                    Spacer()
+                    Image(systemName: showBackupImport ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(.secondary)
+                }
+                .contentShape(Rectangle())
             }
-            .padding(.vertical, 12)
-            .background(Color(UIColor.secondarySystemGroupedBackground))
-            .cornerRadius(12)
+            .buttonStyle(.plain)
+
+            if showBackupImport {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("仅限同一 Apple ID 导出的 7 天开发证书备份，请勿在此导入独立的 P12 分发证书。")
+                        .font(.system(size: 12))
+                        .foregroundColor(.secondary)
+
+                    Button {
+                        let p12Types = [
+                            UTType.pkcs12,
+                            UTType(filenameExtension: "p12"),
+                            UTType(filenameExtension: "pfx")
+                        ].compactMap { $0 }
+                        DocumentPickerHelper.pickDocument(contentTypes: p12Types, asCopy: true) { url in
+                            self.selectedP12URL = url
+                            self.selectedFileName = url.lastPathComponent
+                            self.importError = nil
+                        }
+                    } label: {
+                        HStack {
+                            Label(selectedFileName.isEmpty ? "选取 .p12 备份文件" : selectedFileName, systemImage: "doc.badge.gearshape")
+                                .font(.system(size: 13.5))
+                                .foregroundColor(selectedFileName.isEmpty ? .accentColor : .primary)
+                                .lineLimit(1)
+                            Spacer()
+                            Text(selectedFileName.isEmpty ? "选取" : "更换")
+                                .font(.system(size: 13))
+                                .foregroundColor(.secondary)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .background(Color(UIColor.tertiarySystemGroupedBackground))
+                        .cornerRadius(10)
+                    }
+
+                    SecureField("备份密码（未设密码可留空）", text: $p12Password)
+                        .font(.system(size: 13.5))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .background(Color(UIColor.tertiarySystemGroupedBackground))
+                        .cornerRadius(10)
+                        .autocapitalization(.none)
+                        .disableAutocorrection(true)
+
+                    if let importError = importError {
+                        Text(importError)
+                            .font(.system(size: 12.5))
+                            .foregroundColor(.red)
+                    }
+
+                    Button {
+                        performImport()
+                    } label: {
+                        HStack {
+                            Spacer()
+                            Text("导入备份并继续")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundColor(.white)
+                            Spacer()
+                        }
+                        .padding(.vertical, 11)
+                        .background(selectedP12URL == nil ? Color.gray.opacity(0.45) : Color.teal)
+                        .cornerRadius(10)
+                    }
+                    .disabled(selectedP12URL == nil || isRevoking)
+                }
+                .padding(.top, 4)
+                .transition(.opacity)
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(UIColor.secondarySystemGroupedBackground))
+        .cornerRadius(14)
+    }
+
+    private func performImport() {
+        guard let url = selectedP12URL else { return }
+        let trimmedPass = p12Password.trimmingCharacters(in: .whitespacesAndNewlines)
+        let res = containerManager.importP12Certificate(url: url, password: trimmedPass)
+        if res.success {
+            manager.retryAfterCertReuseResolution()
+        } else {
+            importError = res.message
         }
     }
 

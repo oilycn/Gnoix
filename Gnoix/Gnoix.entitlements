@@ -136,6 +136,7 @@
 		<string>$(AppIdentifierPrefix)com.kdt.livecontainer.shared.125</string>
 		<string>$(AppIdentifierPrefix)com.kdt.livecontainer.shared.126</string>
 		<string>$(AppIdentifierPrefix)com.kdt.livecontainer.shared.127</string>
+		<string>$(AppIdentifierPrefix)cn.oily.gnoix.private</string>
 	</array>
 </dict>
 </plist>

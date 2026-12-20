@@ -218,7 +218,7 @@ public final class SideSignerService {
                 SecureStore.set(token, for: "gnoix_apple_session_token")
                 SecureStore.removeValue(for: "wftv_apple_session_token")
             }
-            UserDefaults.standard.set(token, forKey: "gnoix_apple_session_token")
+            // 第 2 批 hotd0g：session token 不再写 UD 明文（Keychain 单轨）
         }
         
         // 多字段容错提取 DSID (支持 adsid, dsid, ds_id, prs_id, personId 等多种可能命名)
@@ -237,8 +237,7 @@ public final class SideSignerService {
                 SecureStore.set(adsid, for: "gnoix_apple_dsid")
                 SecureStore.removeValue(for: "wftv_apple_dsid")
             }
-            UserDefaults.standard.set(adsid, forKey: "gnoix_apple_dsid")
-            NSLog("[SideSignerService] 🔄 成功将开发者 DSID (%@) 同步至 SecureStore 与 UserDefaults", adsid)
+            NSLog("[SideSignerService] 🔄 成功将开发者 DSID (%@) 同步至 SecureStore（Keychain 单轨）", adsid)
         }
         
         if let aid = json["apple_id"] as? String, !aid.isEmpty {
@@ -285,12 +284,9 @@ public final class SideSignerService {
                 let targetSession = targetDir.appendingPathComponent("developer_session.json")
                 try? data.write(to: targetSession)
             }
-            DispatchQueue.main.async {
-                AutoSignManager.shared.syncSibootRescueBundle()
-            }
-            // 冗余同步至 UserDefaults 保证跨沙盒环境绝对可读取
-            UserDefaults.standard.set(token, forKey: "gnoix_apple_session_token")
-            UserDefaults.standard.set(dsid, forKey: "gnoix_apple_dsid")
+            // 第 0/2 批 hotd0g：不再自动同步 SibootRescue，也不再向 UD 双写 session token / DSID 明文
+            UserDefaults.standard.removeObject(forKey: "gnoix_apple_session_token")
+            UserDefaults.standard.removeObject(forKey: "gnoix_apple_dsid")
             UserDefaults.standard.set(cleanID, forKey: "gnoix_apple_id")
         }
         syncSessionToSecureStore(appleID: cleanID)
@@ -502,12 +498,19 @@ public final class SideSignerService {
         let storagePath = storageDirectory.path
         let udid = pairingFile?.udid ?? ""
         
-        // 准备配对文件供签名内部绑定
+        // 准备配对文件供签名内部绑定（第 0 批 hotd0g：用后即删，离开作用域 defer 清理）
         var pairingFilePath: String = ""
+        var tempPairingURL: URL? = nil
         if let pf = pairingFile, let raw = pf.rawData {
-            let tempPfURL = FileManager.default.temporaryDirectory.appendingPathComponent("signing_pairing.plist")
-            try? raw.write(to: tempPfURL)
+            let tempPfURL = FileManager.default.temporaryDirectory.appendingPathComponent("signing_pairing_\(UUID().uuidString).plist")
+            try? raw.write(to: tempPfURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            tempPairingURL = tempPfURL
             pairingFilePath = tempPfURL.path
+        }
+        defer {
+            if let url = tempPairingURL {
+                try? FileManager.default.removeItem(at: url)
+            }
         }
         
         // 1. 预处理与净化待签 IPA：按 SideStore 官方标准规避 9401 冲突并优先复用已有配额 (<BundleID>.<TeamID>)

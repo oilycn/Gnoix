@@ -925,17 +925,16 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     @MainActor
     private func handleExternalPluginFile(url: URL) {
         let fm = FileManager.default
-        let accessed = url.startAccessingSecurityScopedResource()
-        let stagedURL = fm.temporaryDirectory.appendingPathComponent("Incoming-\(UUID().uuidString)-\(url.lastPathComponent)")
+        let stageSubdir = "IncomingPlugin-\(UUID().uuidString)"
+        let stageDir = fm.temporaryDirectory.appendingPathComponent(stageSubdir, isDirectory: true)
+        let stagedURL: URL
         do {
-            try? fm.removeItem(at: stagedURL)
-            try fm.copyItem(at: url, to: stagedURL)
+            stagedURL = try DocumentPickerHelper.stageFileToSandboxSafely(from: url, subdirectory: stageSubdir)
         } catch {
-            if accessed { url.stopAccessingSecurityScopedResource() }
+            try? fm.removeItem(at: stageDir)
             presentPluginAlert(title: "无法读取插件文件", message: error.localizedDescription)
             return
         }
-        if accessed { url.stopAccessingSecurityScopedResource() }
 
         let filename = url.lastPathComponent
         let alert = UIAlertController(
@@ -944,15 +943,23 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
             preferredStyle: .alert
         )
         alert.addAction(UIAlertAction(title: "取消", style: .cancel) { _ in
-            try? fm.removeItem(at: stagedURL)
+            try? fm.removeItem(at: stageDir)
         })
         alert.addAction(UIAlertAction(title: "安装", style: .default) { [weak self] _ in
-            defer { try? fm.removeItem(at: stagedURL) }
+            defer { try? fm.removeItem(at: stageDir) }
             do {
                 let manifest = try ModulePluginLoader.shared.installPlugin(from: stagedURL)
+                var msg = ModulePluginLoader.shared.requiresBundleEmbedToLoadPlugins
+                    ? "已暂存 Gnoix 插件「\(manifest.name)」(v\(manifest.version))。\n由于当前为分发证书（无 get-task-allow），请前往「设置 → Gnoix 插件」，点击顶部的「内嵌插件并重签安装」将插件写入安装包并覆盖安装后加载。"
+                    : "已安装 Gnoix 插件「\(manifest.name)」(v\(manifest.version))。\n请彻底关闭并重新打开 Gnoix 以加载该插件。"
+                if let notice = ModulePluginLoader.shared.lastInstallResignNotice,
+                   !notice.isEmpty,
+                   !ModulePluginLoader.shared.requiresBundleEmbedToLoadPlugins {
+                    msg += "\n\n" + notice
+                }
                 self?.presentPluginAlert(
                     title: "插件导入成功",
-                    message: "已安装 Gnoix 插件「\(manifest.name)」(v\(manifest.version))。\n请彻底关闭并重新打开 Gnoix 以加载该插件。"
+                    message: msg
                 )
             } catch {
                 self?.presentPluginAlert(title: "插件导入失败", message: error.localizedDescription)

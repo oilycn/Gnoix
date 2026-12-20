@@ -14,6 +14,7 @@ public struct GnoixSetupWizardView: View {
 
     @ObservedObject private var autoSignManager = AutoSignManager.shared
     @ObservedObject private var loopbackVPN = LoopbackVPNManager.shared
+    @ObservedObject private var builtInLoopback = BuiltInLoopbackVPNManager.shared
 
     private let isExternalBootstrapMode: Bool
     private let onFinish: (() -> Void)?
@@ -143,6 +144,8 @@ public struct GnoixSetupWizardView: View {
         }
         .onAppear {
             loopbackVPN.refreshStatus()
+            builtInLoopback.refreshEligibility()
+            builtInLoopback.refreshStatus()
         }
         .onChange(of: scenePhase) { phase in
             if phase == .active {
@@ -293,8 +296,36 @@ public struct GnoixSetupWizardView: View {
                         goToNextStep()
                     }
                 } else {
-                    primaryActionButton(title: "打开 LocalDevVPN", color: .blue) {
-                        openLocalDevVPN()
+                    if builtInLoopback.canEnable {
+                        primaryActionButton(
+                            title: builtInLoopback.isBusy
+                                ? "正在处理内置回环..."
+                                : (builtInLoopback.isEnabled ? "关闭内置回环 VPN" : "开启内置回环 VPN"),
+                            color: .teal
+                        ) {
+                            Task {
+                                await builtInLoopback.setEnabled(!builtInLoopback.isEnabled)
+                                loopbackVPN.refreshStatus()
+                            }
+                        }
+
+                        if let reason = builtInLoopback.disabledReason {
+                            Text(reason)
+                                .font(.system(size: 12))
+                                .foregroundColor(.secondary)
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 24)
+                        } else if let err = builtInLoopback.lastError, !err.isEmpty {
+                            Text(err)
+                                .font(.system(size: 12))
+                                .foregroundColor(.orange)
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 24)
+                        }
+                    } else {
+                        primaryActionButton(title: "打开 LocalDevVPN", color: .blue) {
+                            openLocalDevVPN()
+                        }
                     }
 
                     HStack(spacing: 16) {

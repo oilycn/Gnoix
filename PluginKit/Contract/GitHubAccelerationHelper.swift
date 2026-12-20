@@ -98,14 +98,38 @@ public final class GitHubAccelerationHelper: ObservableObject {
     
     /// 上次从 HiWiki 镜像库同步的时间
     public static var lastSyncDate: Date? {
-        get { UserDefaults.standard.object(forKey: lastSyncTimeKey) as? Date }
-        set { UserDefaults.standard.set(newValue, forKey: lastSyncTimeKey) }
+        get {
+            guard let raw = UserDefaults.standard.object(forKey: lastSyncTimeKey) as? Double else { return nil }
+            return Date(timeIntervalSince1970: raw)
+        }
+        set {
+            if let newValue {
+                UserDefaults.standard.set(newValue.timeIntervalSince1970, forKey: lastSyncTimeKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: lastSyncTimeKey)
+            }
+        }
     }
     
     /// 当前所有可用节点 (内置 + 自定义)
+    /// 第 4 批 hotd0g 防御：节点 JSON 存文件 + HMAC，旧 UD 明文迁移后删除。
+    private static let nodesConfigName = "github_acceleration_nodes"
+    private static let activeNodeConfigName = "github_acceleration_active_node"
     public static var availableNodes: [AccelerationNode] {
         get {
-            if let data = UserDefaults.standard.data(forKey: nodesStorageKey),
+            let data: Data?
+            if SignedConfigStore.hasFile(name: nodesConfigName) {
+                data = SignedConfigStore.read(name: nodesConfigName)
+            } else {
+                data = SignedConfigStore.loadMigratingLegacy(
+                    name: nodesConfigName,
+                    legacyUserDefaultsKey: nodesStorageKey,
+                    validate: { raw in
+                        (try? JSONDecoder().decode([AccelerationNode].self, from: raw))?.isEmpty == false
+                    }
+                )
+            }
+            if let data,
                let nodes = try? JSONDecoder().decode([AccelerationNode].self, from: data),
                !nodes.isEmpty {
                 return nodes
@@ -114,7 +138,11 @@ public final class GitHubAccelerationHelper: ObservableObject {
         }
         set {
             if let data = try? JSONEncoder().encode(newValue) {
-                UserDefaults.standard.set(data, forKey: nodesStorageKey)
+                if SignedConfigStore.write(name: nodesConfigName, data: data) {
+                    UserDefaults.standard.removeObject(forKey: nodesStorageKey)
+                } else {
+                    NSLog("[GitHubAcceleration] ⚠️ 加速节点配置签名写入失败，保留旧配置等待重试")
+                }
             }
             NotificationCenter.default.post(name: .gnoixAccelerationNodesUpdated, object: nil)
         }
@@ -123,12 +151,31 @@ public final class GitHubAccelerationHelper: ObservableObject {
     /// 获取当前用户选中的加速节点
     public static var currentNode: AccelerationNode {
         get {
-            let savedId = UserDefaults.standard.string(forKey: activeNodeIdStorageKey) ?? "gh_proxy"
+            var savedId = "gh_proxy"
+            if SignedConfigStore.hasFile(name: activeNodeConfigName),
+               let data = SignedConfigStore.read(name: activeNodeConfigName),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let id = obj["id"] as? String, !id.isEmpty {
+                savedId = id
+            } else if let legacyId = UserDefaults.standard.string(forKey: activeNodeIdStorageKey), !legacyId.isEmpty {
+                // 旧明文配置迁移为签名文件后删除 UD 字段
+                if let data = try? JSONSerialization.data(withJSONObject: ["id": legacyId]),
+                   SignedConfigStore.write(name: activeNodeConfigName, data: data) {
+                    UserDefaults.standard.removeObject(forKey: activeNodeIdStorageKey)
+                }
+                savedId = legacyId
+            }
             let nodes = availableNodes
             return nodes.first { $0.id == savedId } ?? nodes.first ?? defaultNodes[0]
         }
         set {
-            UserDefaults.standard.set(newValue.id, forKey: activeNodeIdStorageKey)
+            if let data = try? JSONSerialization.data(withJSONObject: ["id": newValue.id]) {
+                if SignedConfigStore.write(name: activeNodeConfigName, data: data) {
+                    UserDefaults.standard.removeObject(forKey: activeNodeIdStorageKey)
+                } else {
+                    NSLog("[GitHubAcceleration] ⚠️ 当前加速节点签名写入失败，保留旧配置等待重试")
+                }
+            }
             NotificationCenter.default.post(name: .gnoixAccelerationNodeChanged, object: newValue)
         }
     }

@@ -13,6 +13,26 @@ public struct AppUpdateModalView: View {
     @State private var showingNonStandardConfirmModal: Bool = false
     
     public init() {}
+
+    private var changelogLines: [String] {
+        let raw = updateService.updateInfo?.changelog ?? "包含稳定性提升与功能改进。"
+        return raw.components(separatedBy: "\n")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    private var changelogHeadline: String? {
+        changelogLines.first
+    }
+
+    private var changelogRest: [String] {
+        Array(changelogLines.dropFirst())
+    }
+
+    private var isHeadlineWarning: Bool {
+        guard let line = changelogHeadline?.lowercased() else { return false }
+        return line.contains("⚠️") || line.contains("旧版") || line.contains("重要") || line.contains("必看") || line.contains("升级")
+    }
     
     public var body: some View {
         ZStack {
@@ -89,14 +109,51 @@ public struct AppUpdateModalView: View {
                     }
                     
                     ScrollView {
-                        Text(updateService.updateInfo?.changelog ?? "包含稳定性提升与功能改进。")
-                            .font(.system(size: 14))
-                            .foregroundColor(.primary)
-                            .lineSpacing(4)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(12)
+                        VStack(alignment: .leading, spacing: 10) {
+                            if let headline = changelogHeadline {
+                                HStack(alignment: .top, spacing: 8) {
+                                    if isHeadlineWarning {
+                                        Image(systemName: "exclamationmark.triangle.fill")
+                                            .font(.system(size: 15, weight: .bold))
+                                            .foregroundColor(.orange)
+                                            .padding(.top, 2)
+                                    }
+                                    Text(headline)
+                                        .font(.system(size: 17, weight: .heavy))
+                                        .foregroundColor(.primary)
+                                        .lineSpacing(4)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                                .padding(12)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .fill(isHeadlineWarning
+                                              ? Color.orange.opacity(0.14)
+                                              : Color.accentColor.opacity(0.10))
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .strokeBorder(
+                                            isHeadlineWarning
+                                            ? Color.orange.opacity(0.35)
+                                            : Color.accentColor.opacity(0.22),
+                                            lineWidth: 0.8
+                                        )
+                                )
+                            }
+                            if !changelogRest.isEmpty {
+                                Text(changelogRest.joined(separator: "\n"))
+                                    .font(.system(size: 14))
+                                    .foregroundColor(.primary)
+                                    .lineSpacing(4)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.horizontal, 12)
+                                    .padding(.bottom, 12)
+                            }
+                        }
+                        .padding(.top, 12)
                     }
-                    .frame(maxHeight: 160)
+                    .frame(maxHeight: 190)
                     .background(Color(UIColor.tertiarySystemGroupedBackground))
                     .cornerRadius(12)
                 }

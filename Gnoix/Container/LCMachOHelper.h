@@ -96,6 +96,11 @@ typedef NS_ENUM(NSInteger, LCContainerPreflightStatus) {
 /// 返回 YES 表示本次实际修改了二进制（需要重新签名）。
 + (BOOL)weakenTweakLoaderLoadCommandInExecutable:(NSString *)executablePath;
 
+/// 停用（中性化）客态主可执行文件中的 TweakLoader 静态加载命令，不删除槽位，
+/// 后续启用插件时 injectTweakLoaderLoadCommandIntoExecutable: 可原地恢复。
+/// 返回 YES 表示本次实际修改了二进制（需要重新签名）。
++ (BOOL)neutralizeTweakLoaderLoadCommandInExecutable:(NSString *)executablePath;
+
 /// 读取主可执行文件中所有 LC_LOAD_DYLIB / LC_LOAD_WEAK_DYLIB 引用的动态库路径
 + (NSArray<NSString *> *)loadedDylibPathsInExecutable:(NSString *)executablePath;
 
@@ -109,7 +114,7 @@ typedef NS_ENUM(NSInteger, LCContainerPreflightStatus) {
 
 + (BOOL)isMachOProperlyPatchedDylib:(NSString *)path;
 
-/// 检测官方 LiveContainer 在 iOS 27 上用于兼容的 chained-fixups 段数不匹配。
+/// 检测官方 LiveContainer 在 iOS 27 上用于兼容的 chained-fixups 段数不匹配或 LC_SYMTAB 字符串池未 8 字节对齐。
 + (BOOL)hasChainedFixupsSegmentCountMismatch:(NSString *)path;
 
 /// 检测指定路径文件是否为 Mach-O 二进制文件

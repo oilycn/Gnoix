@@ -33,8 +33,11 @@ open Gnoix.xcworkspace
 
 | 位置 | 内容 |
 |---|---|
-| `Podfile` post_install（改写 `Pods-Gnoix-frameworks.sh` 末尾） | `OpenSSL`、`IDevice`、`LiveContainerShared`、`LiveContainerSwiftUI`、`CydiaSubstrate` → App 的 `Frameworks/` |
+| `LCContainerModule` target + `Gnoix` **Embed Frameworks** 阶段 | 直接编译 `Vendor/LiveContainer/LiveContainerSwiftUI` 源码（含 Gnoix 桥接），输出 `LCContainerModule.framework` 并嵌入 App 的 `Frameworks/` |
+| `Podfile` post_install（改写 `Pods-Gnoix-frameworks.sh` 末尾） | `OpenSSL`、`IDevice`、`LiveContainerShared`、`CydiaSubstrate` → App 的 `Frameworks/` |
 | `LiveProcess` target 的 **Embed Frameworks** 阶段 | `TweakLoader.dylib`、`CydiaSubstrate.framework` → `LiveProcess.appex/Frameworks/` |
+
+> **容器 UI 模块同步说明**：`Vendor/LiveContainer/` 仍由 `scripts/sync_lc_core.sh` 固定 commit 更新，但容器 UI 不再嵌入预编译 `LiveContainerSwiftUI.framework`。`Gnoix.xcodeproj` 的 `LCContainerModule` target 通过 fileSystemSynchronizedGroup 直接编译 `Vendor/LiveContainer/LiveContainerSwiftUI` 源码；Gnoix 自己的证书/启动/多任务适配全部放在根目录 `LCContainerModule/` 下，不改上游源码。首次克隆或同步前需先执行 `./scripts/sync_lc_core.sh` 拉取 `Vendor/LiveContainer`（公开仓库的 GitHub Actions 会按 `Frameworks/LC_CORE_VERSION.txt` 自动拉取固定提交源码后再编译）。
 
 > **开源纯宿主构建提示**：开源版 `Podfile` 与 `Gnoix.xcodeproj` 仅包含纯净宿主（`Gnoix` / `GnoixHostUI` / `LiveProcess` / `GnoixShareExtension`）与公开 SDK（`GnoixPluginKit`），不含任何闭源业务插件依赖。免费个人 Apple ID 开发者在 Xcode 真机调试时，可将 `CODE_SIGN_ENTITLEMENTS` 指向 `Gnoix/Gnoix.Contributor.entitlements`。
 

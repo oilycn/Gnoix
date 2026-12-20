@@ -2,30 +2,35 @@ import Foundation
 import GnoixPluginKit
 import CommonCrypto
 
-/// 远程 Anisette V3 的本地身份与 adi.pb 存储。
+/// 远程 Anisette V3 的本地身份与 adi.pb 存储（第 0/2 批 hotd0g 防御）。
 ///
-/// 说明：本服务只负责保存设备 UUID、Apple adi.pb 以及侧载签名器共享的
-/// anisette_state，不再包含任何端内 CoreADI / Unicorn 指纹生成逻辑。
-/// 端内 Anisette 已从工程移除，所有 Anisette 请求统一走远程服务器。
+/// 安全边界：
+/// - Keychain 私有组（SecureStore）是唯一权威存储；
+/// - 删除 Application Support 下的 adi.pb 文件轨（slots/<slot>/adi.pb、全局 Provisioning 目录）与
+///   侧载签名器 anisette_state 明文副本；
+/// - 升级迁移：文件有而 Keychain 无时先迁入 Keychain（回读验证）再删文件；
+/// - reset 时补删 slots 子目录与未登记在注册表中的孤儿槽 Keychain 条目。
 public final class AnisetteCredentialStore {
     public static let shared = AnisetteCredentialStore()
 
     private let fileManager = FileManager.default
     private let stateQueue = DispatchQueue(label: "cn.oily.gnoix.anisette_credential_store", qos: .userInitiated)
 
-    private init() {}
+    private init() {
+        stateQueue.sync {
+            _ = migrateLegacyFileTracksLocked()
+        }
+    }
 
     // MARK: - 存储路径
 
-    /// 兼容旧版本已经落盘的 adi.pb 路径，便于升级后直接复用，避免重新激活。
+    /// 旧版本 Provisioning / slots 目录（仅用于迁移与清理，不再写入）
     public var provisioningDirectory: URL {
         let appSupport = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
-        let dir = appSupport
+        return appSupport
             .appendingPathComponent("AnisetteOnDevice", isDirectory: true)
             .appendingPathComponent("Provisioning", isDirectory: true)
-        try? fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir
     }
 
     // MARK: - UUID / LocalUserID 工具
@@ -63,83 +68,166 @@ public final class AnisetteCredentialStore {
         return newUUID
     }
 
-    // MARK: - adi.pb 共享读写
+    // MARK: - 旧文件轨迁移与清理
 
-    /// 读取已激活的 adi.pb 与绑定 UUID。
-    /// 优先同步侧载签名器（Rust isideload）的 anisette_state，其次读取旧版本本地目录，最后读取 Keychain。
-    public func loadSharedAdiPb() -> (identifier: UUID, adiPb: Data)? {
-        // 1. SideSigner / Rust isideload 的 anisette_state
+    private static let fileMigrationKey = "gnoix_adi_file_migrated_v1"
+
+    private func legacyAnisetteStateURLs() -> [URL] {
         let storageDir = SigningBackendRegistry.shared.current.storageDirectory
-        var stateCandidates: [URL] = [storageDir.appendingPathComponent("anisette_state")]
+        var urls: [URL] = [storageDir.appendingPathComponent("anisette_state")]
         if let contents = try? fileManager.contentsOfDirectory(at: storageDir, includingPropertiesForKeys: nil) {
             for sub in contents where sub.hasDirectoryPath {
-                stateCandidates.append(sub.appendingPathComponent("anisette_state"))
+                urls.append(sub.appendingPathComponent("anisette_state"))
             }
         }
-        for stateURL in stateCandidates {
-            if fileManager.fileExists(atPath: stateURL.path),
-               let plistData = try? Data(contentsOf: stateURL),
-               let dict = try? PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any],
-               let keyData = dict["keychain_identifier"] as? Data,
-               let adiData = dict["adi_pb"] as? Data,
-               !adiData.isEmpty,
-               let uuid = Self.bytesToUUID(keyData) {
-                return (uuid, adiData)
+        return urls
+    }
+
+    private func cleanupLegacyAdiFiles() {
+        let storageDir = SigningBackendRegistry.shared.current.storageDirectory
+        for url in legacyAnisetteStateURLs() {
+            try? fileManager.removeItem(at: url)
+        }
+        try? fileManager.removeItem(at: storageDir.appendingPathComponent("anisette_state"))
+        try? fileManager.removeItem(at: provisioningDirectory)
+        // 清理旧版全局 provisioning 目录中其他残留子目录（若存在）
+        let parent = provisioningDirectory.deletingLastPathComponent()
+        if fileManager.fileExists(atPath: parent.path) {
+            try? fileManager.removeItem(at: parent)
+        }
+    }
+
+    /// 迁移旧文件轨到 Keychain 并删除明文文件；返回是否全部迁移成功。
+    @discardableResult
+    private func migrateLegacyFileTracksLocked() -> Bool {
+        let markerDone = GnoixVault.shared.migrationDone(Self.fileMigrationKey)
+        let globalB64 = SecureStore.value(for: "gnoix_local_adi_pb_blob") ?? ""
+        let globalUID = SecureStore.value(for: "gnoix_local_device_uid_v1") ?? ""
+        var allMigrated = true
+
+        // 1. anisette_state 明文副本：只有全球 Keychain 缺失时才迁移内容
+        let stateURLs = legacyAnisetteStateURLs()
+        if globalB64.isEmpty {
+            for stateURL in stateURLs {
+                guard fileManager.fileExists(atPath: stateURL.path),
+                      let plistData = try? Data(contentsOf: stateURL),
+                      let dict = try? PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any],
+                      let keyData = dict["keychain_identifier"] as? Data,
+                      let adiData = dict["adi_pb"] as? Data,
+                      !adiData.isEmpty,
+                      let uuid = Self.bytesToUUID(keyData) else {
+                    continue
+                }
+                SecureStore.set(uuid.uuidString, for: "gnoix_local_device_uid_v1")
+                SecureStore.set(adiData.base64EncodedString(), for: "gnoix_local_adi_pb_blob")
+                let rbUID = SecureStore.value(for: "gnoix_local_device_uid_v1") ?? ""
+                let rbBlob = SecureStore.value(for: "gnoix_local_adi_pb_blob") ?? ""
+                if rbUID == uuid.uuidString && Data(base64Encoded: rbBlob) == adiData {
+                    NSLog("[AnisetteCredentialStore] ✅ 已从 anisette_state 迁入 Keychain 唯一轨")
+                    break
+                } else {
+                    allMigrated = false
+                }
             }
         }
 
-        // 2. 旧版本端内 Provisioning 目录
+        // 2. 旧版全局修改的 provisioningDirectory/<uuid>/adi.pb
+        if (SecureStore.value(for: "gnoix_local_adi_pb_blob") ?? "").isEmpty,
+           let deviceUIDString = SecureStore.value(for: "gnoix_local_device_uid_v1"),
+           let deviceID = UUID(uuidString: deviceUIDString) {
+            let adiPbFile = provisioningDirectory
+                .appendingPathComponent(deviceID.uuidString.lowercased(), isDirectory: true)
+                .appendingPathComponent("adi.pb")
+            if fileManager.fileExists(atPath: adiPbFile.path),
+               let blob = try? Data(contentsOf: adiPbFile), !blob.isEmpty {
+                SecureStore.set(blob.base64EncodedString(), for: "gnoix_local_adi_pb_blob")
+                let rb = SecureStore.value(for: "gnoix_local_adi_pb_blob") ?? ""
+                if Data(base64Encoded: rb) == blob {
+                    NSLog("[AnisetteCredentialStore] ✅ 已将旧版全局 adi.pb 文件迁入 Keychain")
+                } else {
+                    allMigrated = false
+                }
+            }
+        }
+
+        // 3. slots/<slot>/adi.pb 迁移
+        let slotsRoot = provisioningDirectory.appendingPathComponent("slots", isDirectory: true)
+        if let slotDirs = try? fileManager.contentsOfDirectory(at: slotsRoot, includingPropertiesForKeys: [.isDirectoryKey]) {
+            for slotDir in slotDirs {
+                let slotKey = slotDir.lastPathComponent
+                let adiPbFile = slotDir.appendingPathComponent("adi.pb")
+                let blobKey = slotBlobKey(slotKey)
+                let uidKey = slotUIDKey(slotKey)
+                if fileManager.fileExists(atPath: adiPbFile.path) {
+                    let existing = SecureStore.value(for: blobKey).flatMap { Data(base64Encoded: $0) }
+                    if existing == nil || existing?.isEmpty == true {
+                        if let blob = try? Data(contentsOf: adiPbFile), !blob.isEmpty {
+                            let fallbackUID = SecureStore.value(for: "gnoix_local_device_uid_v1") ?? getOrGenerateDeviceUID().uuidString
+                            SecureStore.set(blob.base64EncodedString(), for: blobKey)
+                            SecureStore.set(fallbackUID, for: uidKey)
+                            registerSlotKey(slotKey)
+                            let rb = SecureStore.value(for: blobKey) ?? ""
+                            if Data(base64Encoded: rb) != blob {
+                                allMigrated = false
+                                continue
+                            }
+                            NSLog("[AnisetteCredentialStore] ✅ 已将槽位 %@ 的 adi.pb 文件迁入 Keychain", slotKey)
+                        }
+                    }
+                }
+            }
+        }
+
+        if allMigrated || markerDone {
+            cleanupLegacyAdiFiles()
+            if !markerDone {
+                GnoixVault.shared.markMigrationDone(Self.fileMigrationKey)
+            }
+            return true
+        }
+        // 迁移未完成：保留仍无法迁入的文件，清理已确认迁移成功的残留（下次启动重试）
+        let globalReady = !(SecureStore.value(for: "gnoix_local_adi_pb_blob") ?? "").isEmpty
+        for url in stateURLs where globalReady {
+            try? fileManager.removeItem(at: url)
+        }
+        return false
+    }
+
+    // MARK: - adi.pb 共享读写（Keychain 唯一轨）
+
+    /// 读取已激活的 adi.pb 与绑定 UUID（Keychain 唯一轨；旧文件轨仅升级迁移时读取一次）。
+    public func loadSharedAdiPb() -> (identifier: UUID, adiPb: Data)? {
+        stateQueue.sync {
+            loadSharedAdiPbLocked()
+        }
+    }
+
+    /// 必须在 stateQueue 内调用，禁止再次 stateQueue.sync（避免同队列重入死锁）。
+    private func loadSharedAdiPbLocked() -> (identifier: UUID, adiPb: Data)? {
+        _ = migrateLegacyFileTracksLocked()
         let deviceID = getOrGenerateDeviceUID()
-        let uuidProvDir = provisioningDirectory.appendingPathComponent(deviceID.uuidString.lowercased(), isDirectory: true)
-        let adiPbFile = uuidProvDir.appendingPathComponent("adi.pb")
-        if fileManager.fileExists(atPath: adiPbFile.path),
-           let blob = try? Data(contentsOf: adiPbFile), !blob.isEmpty {
-            return (deviceID, blob)
-        }
-
-        // 3. Keychain
         if let b64 = SecureStore.value(for: "gnoix_local_adi_pb_blob"),
            let blob = Data(base64Encoded: b64), !blob.isEmpty {
             return (deviceID, blob)
         }
-
         return nil
     }
 
-    /// 持久化远程 V3 激活返回的 adi.pb，并同步给侧载签名器。
+    /// 持久化 adi.pb（Keychain 唯一轨，不再写旧目录与 anisette_state 文件）。
     public func saveSharedAdiPb(identifier: UUID, adiPb: Data) {
         guard !adiPb.isEmpty else { return }
-        SecureStore.set(identifier.uuidString, for: "gnoix_local_device_uid_v1")
-        SecureStore.set(adiPb.base64EncodedString(), for: "gnoix_local_adi_pb_blob")
-
-        // 1. 写入旧版本 Provisioning 目录，保持升级兼容
-        let uuidProvDir = provisioningDirectory.appendingPathComponent(identifier.uuidString.lowercased(), isDirectory: true)
-        try? fileManager.createDirectory(at: uuidProvDir, withIntermediateDirectories: true, attributes: nil)
-        try? adiPb.write(to: uuidProvDir.appendingPathComponent("adi.pb"), options: .atomic)
-
-        // 2. 写入 SideSigner Rust 端 anisette_state，确保 Swift 与 Rust 共享同一台机器指纹
-        let stateDict: [String: Any] = [
-            "keychain_identifier": Data(Self.uuidToBytes(identifier)),
-            "adi_pb": adiPb
-        ]
-        guard let plistData = try? PropertyListSerialization.data(fromPropertyList: stateDict, format: .xml, options: 0) else {
-            return
-        }
-        let storageDir = SigningBackendRegistry.shared.current.storageDirectory
-        try? fileManager.createDirectory(at: storageDir, withIntermediateDirectories: true)
-        try? plistData.write(to: storageDir.appendingPathComponent("anisette_state"), options: .atomic)
-        if let contents = try? fileManager.contentsOfDirectory(at: storageDir, includingPropertiesForKeys: nil) {
-            for sub in contents where sub.hasDirectoryPath {
-                try? plistData.write(to: sub.appendingPathComponent("anisette_state"), options: .atomic)
-            }
+        stateQueue.sync {
+            SecureStore.set(identifier.uuidString, for: "gnoix_local_device_uid_v1")
+            SecureStore.set(adiPb.base64EncodedString(), for: "gnoix_local_adi_pb_blob")
+            cleanupLegacyAdiFiles()
         }
     }
 
-    // MARK: - P2-2 按节点分槽的 adi.pb
-    
+    // MARK: - P2-2 按节点分槽的 adi.pb（Keychain 唯一轨）
+
     private static let adiSlotMigrationKey = "gnoix_adi_slot_migrated_v1"
     private static let adiSlotRegistryKey = "gnoix_adi_slot_keys_v1"
-    
+
     /// 由服务器 URL 派生槽位键：归一化（与 AnisetteClient.normalizeBaseURL 同口径）后取 host(+端口)，
     /// 仅保留 [a-z0-9.-]，其余字符替换为下划线。设备 UID 本身保持全局一份，不分槽。
     public static func adiSlotKey(forServer serverURLString: String) -> String {
@@ -172,51 +260,44 @@ public final class AnisetteCredentialStore {
         }
         return result.isEmpty ? "default" : result
     }
-    
+
     private func slotBlobKey(_ slotKey: String) -> String { "gnoix_local_adi_pb_blob_v2_\(slotKey)" }
     private func slotUIDKey(_ slotKey: String) -> String { "gnoix_local_adi_uid_v2_\(slotKey)" }
-    private func slotDirectory(_ slotKey: String) -> URL {
-        provisioningDirectory.appendingPathComponent("slots", isDirectory: true).appendingPathComponent(slotKey, isDirectory: true)
-    }
-    
+
     private func registeredSlotKeys() -> [String] {
         UserDefaults.standard.stringArray(forKey: Self.adiSlotRegistryKey) ?? []
     }
-    
+
     private func registerSlotKey(_ slotKey: String) {
         var keys = registeredSlotKeys()
         guard !keys.contains(slotKey) else { return }
         keys.append(slotKey)
         UserDefaults.standard.set(keys, forKey: Self.adiSlotRegistryKey)
     }
-    
+
     private func writeSlotAdiPb(identifier: UUID, adiPb: Data, slotKey: String) {
         SecureStore.set(adiPb.base64EncodedString(), for: slotBlobKey(slotKey))
         SecureStore.set(identifier.uuidString, for: slotUIDKey(slotKey))
-        let dir = slotDirectory(slotKey)
-        try? fileManager.createDirectory(at: dir, withIntermediateDirectories: true, attributes: nil)
-        try? adiPb.write(to: dir.appendingPathComponent("adi.pb"), options: .atomic)
         registerSlotKey(slotKey)
     }
-    
-    /// 一次性迁移：把现存的全局 adi.pb（旧 loadSharedAdiPb 口径）归入「当前配置节点（或 lastGood 节点）」的槽位，不丢弃。
-    /// preferredServer 为本次请求的目标节点，仅在配置与 lastGood 都为空时作为归属兜底。
+
+    /// 一次性迁移：把旧版本全局 adi.pb 归入「当前配置节点（或 lastGood 节点）」的槽位，不丢弃。
     private func migrateLegacyAdiIfNeeded(preferredServer: String?) {
         guard !UserDefaults.standard.bool(forKey: Self.adiSlotMigrationKey) else { return }
         defer { UserDefaults.standard.set(true, forKey: Self.adiSlotMigrationKey) }
-        guard let legacy = loadSharedAdiPb() else { return }
+        guard let legacy = loadSharedAdiPbLocked() else { return }
         let configured = AutoSignConfig.loadCurrent().anisetteServerURL
         let owner = [configured, AnisetteServerListManager.lastGoodServer() ?? "", preferredServer ?? ""]
             .first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? ""
         guard !owner.isEmpty else { return }
         writeSlotAdiPb(identifier: legacy.identifier, adiPb: legacy.adiPb, slotKey: Self.adiSlotKey(forServer: owner))
-        NSLog("[AnisetteCredentialStore] 📦 已将现存全局 adi.pb 迁移到节点槽位: %@", owner)
+        NSLog("[AnisetteCredentialStore] 📦 已将全局 adi.pb 迁移到节点槽位: %@", owner)
     }
-    
-    /// 按节点读取 adi.pb：先跑一次性迁移，再读该节点槽位（Keychain 优先，其次槽位目录）。
-    /// 槽为空返回 nil，由调用方对该节点重新 Provisioning。
+
+    /// 按节点读取 adi.pb：先跑一次性迁移，再读该节点槽位（Keychain 单轨）。
     public func loadAdiPb(forServer serverURLString: String) -> (identifier: UUID, adiPb: Data)? {
         stateQueue.sync {
+            _ = migrateLegacyFileTracksLocked()
             migrateLegacyAdiIfNeeded(preferredServer: serverURLString)
             let slotKey = Self.adiSlotKey(forServer: serverURLString)
             if let b64 = SecureStore.value(for: slotBlobKey(slotKey)),
@@ -224,49 +305,51 @@ public final class AnisetteCredentialStore {
                 let identifier = SecureStore.value(for: slotUIDKey(slotKey)).flatMap { UUID(uuidString: $0) } ?? getOrGenerateDeviceUID()
                 return (identifier, blob)
             }
-            let adiPbFile = slotDirectory(slotKey).appendingPathComponent("adi.pb")
-            if fileManager.fileExists(atPath: adiPbFile.path),
-               let blob = try? Data(contentsOf: adiPbFile), !blob.isEmpty {
-                let identifier = SecureStore.value(for: slotUIDKey(slotKey)).flatMap { UUID(uuidString: $0) } ?? getOrGenerateDeviceUID()
-                return (identifier, blob)
-            }
             return nil
         }
     }
-    
-    /// 按节点保存 adi.pb 到该节点槽位；同时按原 saveSharedAdiPb 的格式刷新全局镜像
-    /// （全局 Keychain/旧目录/Rust anisette_state 保持最近一次身份，文件格式不变，已禁用的 Rust 路径不受影响）。
+
+    /// 按节点保存 adi.pb 到该节点槽位，并刷新全局 Keychain 身份。
     public func saveAdiPb(identifier: UUID, adiPb: Data, forServer serverURLString: String) {
         guard !adiPb.isEmpty else { return }
         stateQueue.sync {
+            _ = migrateLegacyFileTracksLocked()
             migrateLegacyAdiIfNeeded(preferredServer: serverURLString)
             writeSlotAdiPb(identifier: identifier, adiPb: adiPb, slotKey: Self.adiSlotKey(forServer: serverURLString))
-            saveSharedAdiPb(identifier: identifier, adiPb: adiPb)
+            SecureStore.set(identifier.uuidString, for: "gnoix_local_device_uid_v1")
+            SecureStore.set(adiPb.base64EncodedString(), for: "gnoix_local_adi_pb_blob")
+            cleanupLegacyAdiFiles()
         }
     }
-    
+
     // MARK: - 重置
 
-    /// 清空本地 adi.pb、设备 UUID 与侧载签名器的 anisette_state。
-    /// 远程模式下重新登录时会重新执行 V3 Provisioning。
+    /// 清空本地 adi.pb、设备 UUID、全部节点槽位（含孤儿槽目录）与 anisette_state 残余。
     public func reset() {
         stateQueue.sync {
-            try? fileManager.removeItem(at: provisioningDirectory)
-            SecureStore.removeValue(for: "gnoix_local_adi_pb_blob")
-            SecureStore.removeValue(for: "gnoix_local_device_uid_v1")
-            SecureStore.removeValue(for: "gnoix_local_machine_id_v1")
-            // P2-2: 一并清除各节点槽位的 Keychain 记录与迁移/注册表标记（槽位目录随 provisioningDirectory 一并删除）
-            for slotKey in registeredSlotKeys() {
+            // 先扫描 slots 目录收集所有槽位键（含未写入注册表的孤儿槽）
+            var allSlotKeys = Set(registeredSlotKeys())
+            let slotsRoot = provisioningDirectory.appendingPathComponent("slots", isDirectory: true)
+            if let dirs = try? fileManager.contentsOfDirectory(at: slotsRoot, includingPropertiesForKeys: nil) {
+                for dir in dirs {
+                    allSlotKeys.insert(dir.lastPathComponent)
+                }
+            }
+            for slotKey in allSlotKeys {
                 SecureStore.removeValue(for: slotBlobKey(slotKey))
                 SecureStore.removeValue(for: slotUIDKey(slotKey))
             }
+            SecureStore.removeValue(for: "gnoix_local_adi_pb_blob")
+            SecureStore.removeValue(for: "gnoix_local_device_uid_v1")
+            SecureStore.removeValue(for: "gnoix_local_machine_id_v1")
             UserDefaults.standard.removeObject(forKey: Self.adiSlotRegistryKey)
             UserDefaults.standard.removeObject(forKey: Self.adiSlotMigrationKey)
 
-            let storageDir = SigningBackendRegistry.shared.current.storageDirectory
-            try? fileManager.removeItem(at: storageDir.appendingPathComponent("anisette_state"))
+            cleanupLegacyAdiFiles()
+            // reset 后文件轨已清空，重新标记迁移完成避免下次启动无意义扫描
+            GnoixVault.shared.markMigrationDone(Self.fileMigrationKey)
 
-            NSLog("[AnisetteCredentialStore] 🔄 本地 adi.pb 与设备身份已重置")
+            NSLog("[AnisetteCredentialStore] 🔄 本地 adi.pb 与设备身份已重置（含孤儿槽与旧文件轨）")
         }
     }
 }

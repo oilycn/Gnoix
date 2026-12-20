@@ -8,12 +8,131 @@ public struct InstallTargetPickerModal: View {
     public let iconURL: URL?
     public let onDismiss: () -> Void
     public let onSelectTarget: (MarketInstallDestination) -> Void
-    
+
     @ObservedObject private var autoSign = AutoSignManager.shared
     @State private var selectedOverrideBundleID: String = ""
+    @State private var selectedSigningRoute: SigningRoute = .automatic
+    @State private var customDisplayName: String = ""
     @State private var showCustomSignOptions: Bool = false
     @State private var showingNonStandardConfirmModal: Bool = false
-    
+
+    // MARK: - 视觉规范
+
+    private let accentBlue = Color(red: 0.094, green: 0.467, blue: 0.949)
+
+    private var optionSurface: Color {
+        Color(UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor(red: 0.115, green: 0.122, blue: 0.145, alpha: 1)
+                : UIColor(red: 0.969, green: 0.973, blue: 0.984, alpha: 1)
+        })
+    }
+
+    private var optionBorder: Color {
+        Color(UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor.white.withAlphaComponent(0.08)
+                : UIColor(red: 0.933, green: 0.941, blue: 0.961, alpha: 1)
+        })
+    }
+
+    private var closeButtonFill: Color {
+        Color(UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor.white.withAlphaComponent(0.10)
+                : UIColor(red: 0.945, green: 0.953, blue: 0.969, alpha: 1)
+        })
+    }
+
+    private var routeTrackFill: Color {
+        Color(UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor(red: 0.165, green: 0.176, blue: 0.208, alpha: 1)
+                : UIColor(red: 0.914, green: 0.929, blue: 0.957, alpha: 1)
+        })
+    }
+
+    private var routeSelectedFill: Color {
+        Color(UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor(red: 0.130, green: 0.150, blue: 0.190, alpha: 1)
+                : UIColor.white
+        })
+    }
+
+    private var modalSurface: Color { GnoixDS.cardSurface }
+
+    // MARK: - 状态计算
+
+    private var availableSigningRoutes: [SigningRoute] {
+        autoSign.availableSigningRoutes
+    }
+
+    private var hasSignedRouteSelection: Bool {
+        availableSigningRoutes.contains(selectedSigningRoute)
+    }
+
+    private var effectiveSelectedSigningRoute: SigningRoute {
+        if hasSignedRouteSelection { return selectedSigningRoute }
+        return availableSigningRoutes.first ?? autoSign.defaultSigningRouteForNewInstall
+    }
+
+    private var compactSigningRouteSummary: String {
+        let route = effectiveSelectedSigningRoute
+        if route == .customCertificate {
+            return "独立 P12 证书 · 本地 OTA 直装"
+        }
+        if route == .appleID {
+            return "Apple ID 7 天签名 · 需配对与回环"
+        }
+        return "尚未配置可用签名通道"
+    }
+
+    private func commitPendingSigningRoute() {
+        let route = effectiveSelectedSigningRoute
+        autoSign.pendingInstallSigningRoute = (route == .customCertificate || route == .appleID) ? route : nil
+    }
+
+    private var normalizedDisplayNameOverride: String? {
+        let trimmed = customDisplayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return trimmed == title ? nil : trimmed
+    }
+
+    private func cancelAndDismiss() {
+        autoSign.pendingTargetBundleIDOverride = nil
+        autoSign.pendingInstallSigningRoute = nil
+        autoSign.pendingInstallDisplayName = nil
+        onDismiss()
+    }
+
+    private func selectSandbox() {
+        autoSign.pendingTargetBundleIDOverride = nil
+        autoSign.pendingInstallSigningRoute = nil
+        autoSign.pendingInstallDisplayName = normalizedDisplayNameOverride
+        onSelectTarget(.sandbox)
+    }
+
+    private func selectSpringboard() {
+        autoSign.pendingInstallDisplayName = normalizedDisplayNameOverride
+        let isHostTarget = IPAParserService.isHostApplication(
+            bundleID: autoSign.pendingInstallLocalMetadata?.bundleID ?? title,
+            appName: title
+        )
+        if isHostTarget && GnoixHostIdentity.isNonStandardIDForNewInstall {
+            commitPendingSigningRoute()
+            withAnimation(.spring(response: 0.35, dampingFraction: 0.82)) {
+                showingNonStandardConfirmModal = true
+            }
+        } else {
+            autoSign.pendingTargetBundleIDOverride = selectedOverrideBundleID.isEmpty ? nil : selectedOverrideBundleID
+            commitPendingSigningRoute()
+            onSelectTarget(.springboard)
+        }
+    }
+
+    // MARK: - 初始化
+
     public init(
         title: String,
         subtitle: String? = nil,
@@ -28,349 +147,593 @@ public struct InstallTargetPickerModal: View {
         self.iconURL = iconURL
         self.onDismiss = onDismiss
         self.onSelectTarget = onSelectTarget
+        _customDisplayName = State(initialValue: title)
     }
-    
+
+    // MARK: - 主体
+
     public var body: some View {
         GeometryReader { geo in
             ZStack(alignment: .center) {
-                // 背景暗色全屏遮罩，点击外围优雅收起
+                // 背景暗色全屏遮罩，点击外围收起
                 Color.black.opacity(0.42)
                     .ignoresSafeArea()
                     .contentShape(Rectangle())
                     .onTapGesture {
                         onDismiss()
                     }
-                
-                ScrollView(showsIndicators: false) {
-                    VStack(spacing: 16) {
-                // 头部应用简要信息
-                HStack(spacing: 12) {
-                    if let img = iconImage {
-                        Image(uiImage: img)
-                            .resizable()
-                            .aspectRatio(contentMode: .fill)
-                            .frame(width: 44, height: 44)
-                            .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                                    .stroke(Color.primary.opacity(0.08), lineWidth: 0.5)
-                            )
-                    } else if let url = iconURL {
-                        MarketAppIconView(url: url, size: 44, cornerRadius: 11)
-                    } else {
-                        ZStack {
-                            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                                .fill(LinearGradient(colors: [.blue, .purple], startPoint: .topLeading, endPoint: .bottomTrailing))
-                                .frame(width: 44, height: 44)
-                            Image(systemName: "cube.transparent")
-                                .font(.system(size: 20, weight: .semibold))
-                                .foregroundColor(.white)
-                        }
-                    }
-                    
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(subtitle ?? "选择安装方式")
-                            .font(.caption2)
-                            .fontWeight(.medium)
-                            .foregroundStyle(.secondary)
-                        Text(title)
-                            .font(.system(size: 15, weight: .bold))
-                            .foregroundColor(.primary)
-                            .lineLimit(1)
-                    }
-                    
-                    Spacer()
-                    
-                    Button {
-                        autoSign.pendingTargetBundleIDOverride = nil
-                        onDismiss()
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 11, weight: .bold))
-                            .foregroundStyle(.secondary)
-                            .padding(7)
-                            .background(Color(.tertiarySystemFill))
-                            .clipShape(Circle())
-                    }
-                }
-                .padding(.horizontal, 2)
-                
-                Divider()
-                
-                // 选项一：安装到沙盒 (仅免费 Apple ID 模式可用，Ad-Hoc 1年证书无法使用沙盒已隐藏)
-                if !autoSign.hasCustomCertificate {
-                    Button {
-                        autoSign.pendingTargetBundleIDOverride = nil
-                        onSelectTarget(.sandbox)
-                    } label: {
-                        HStack(spacing: 12) {
-                            ZStack {
-                                Circle()
-                                    .fill(LinearGradient(colors: [.purple, .indigo], startPoint: .topLeading, endPoint: .bottomTrailing))
-                                    .frame(width: 40, height: 40)
-                                Image(systemName: "shippingbox.fill")
-                                    .font(.system(size: 17, weight: .semibold))
-                                    .foregroundColor(.white)
-                            }
-                            
-                            VStack(alignment: .leading, spacing: 2) {
-                                HStack(spacing: 6) {
-                                    Text("沙盒容器")
-                                        .font(.system(size: 15, weight: .semibold))
-                                        .foregroundColor(.primary)
-                                    Text("推荐")
-                                        .font(.system(size: 10, weight: .bold))
-                                        .foregroundColor(.purple)
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 2)
-                                        .background(Color.purple.opacity(0.12))
-                                        .clipShape(Capsule())
-                                }
-                                Text("免重签免 JIT · 不占 7 天桌面名额")
-                                    .font(.system(size: 11.5))
-                                    .foregroundColor(.secondary)
-                            }
-                            
-                            Spacer()
-                            
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(.tertiary)
-                        }
-                        .padding(12)
-                        .background(Color(.secondarySystemGroupedBackground))
-                        .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 13, style: .continuous)
-                                .stroke(Color.purple.opacity(0.2), lineWidth: 1)
-                        )
-                    }
-                    .buttonStyle(PlainButtonStyle())
 
-                    Text("沙盒模式受 iOS 文件访问隔离限制；App Group 只提供共享目录，不会授予读取其他 App 私有容器的权限。")
-                        .font(.system(size: 10.5))
-                        .foregroundColor(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 4)
-                }
-                
-                // 选项二：自签到系统桌面
-                VStack(spacing: 8) {
-                    Button {
-                        let isHostTarget = IPAParserService.isHostApplication(
-                            bundleID: autoSign.pendingInstallLocalMetadata?.bundleID ?? title,
-                            appName: title
-                        )
-                        if isHostTarget && GnoixHostIdentity.isNonStandardIDForNewInstall {
-                            withAnimation(.spring(response: 0.35, dampingFraction: 0.82)) {
-                                showingNonStandardConfirmModal = true
-                            }
-                        } else {
-                            autoSign.pendingTargetBundleIDOverride = selectedOverrideBundleID.isEmpty ? nil : selectedOverrideBundleID
-                            onSelectTarget(.springboard)
-                        }
-                    } label: {
-                        HStack(spacing: 12) {
-                            ZStack {
-                                Circle()
-                                    .fill(Color.blue.gradient)
-                                    .frame(width: 40, height: 40)
-                                Image(systemName: "square.grid.2x2.fill")
-                                    .font(.system(size: 16, weight: .semibold))
-                                    .foregroundColor(.white)
-                            }
-                            
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("签名至主屏幕")
-                                    .font(.system(size: 15, weight: .semibold))
-                                    .foregroundColor(.primary)
-                                Text(selectedOverrideBundleID.isEmpty ? "使用证书自签 · 独立桌面图标" : "借壳安装 · 复用 ID: \(selectedOverrideBundleID)")
-                                    .font(.system(size: 11.5))
-                                    .foregroundColor(selectedOverrideBundleID.isEmpty ? .secondary : .blue)
-                                    .lineLimit(1)
-                            }
-                            
-                            Spacer()
-                            
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(.tertiary)
-                        }
-                        .padding(12)
-                        .background(Color(.secondarySystemGroupedBackground))
-                        .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
-                    }
-                    .buttonStyle(PlainButtonStyle())
-                    
-                    // 自签自定义选项（免费 Apple ID 模式可用：App Group 开关 & 复用已占用 App ID）
-                    if !autoSign.hasCustomCertificate {
-                        VStack(spacing: 8) {
-                            Button {
-                                withAnimation(.easeInOut(duration: 0.2)) {
-                                    showCustomSignOptions.toggle()
-                                }
-                            } label: {
-                                HStack(spacing: 6) {
-                                    Image(systemName: "slider.horizontal.3")
-                                        .font(.system(size: 11.5, weight: .semibold))
-                                        .foregroundColor(.blue)
-                                    Text("自定义自签选项 (App Group / 借壳 App ID)")
-                                        .font(.system(size: 12, weight: .medium))
-                                        .foregroundColor(.primary)
-                                    Spacer()
-                                    Text(autoSign.config.enableAppGroupsOnSign ? "App Group 开" : "App Group 关")
-                                        .font(.system(size: 10.5, weight: .semibold))
-                                        .foregroundColor(autoSign.config.enableAppGroupsOnSign ? .green : .secondary)
-                                    Image(systemName: showCustomSignOptions ? "chevron.up" : "chevron.down")
-                                        .font(.system(size: 10, weight: .semibold))
-                                        .foregroundStyle(.secondary)
-                                }
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 9)
-                                .background(Color(.secondarySystemGroupedBackground))
-                                .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
-                            }
-                            .buttonStyle(PlainButtonStyle())
-                            
-                            if showCustomSignOptions {
-                                VStack(spacing: 10) {
-                                    // 1. App Group 权限开关
-                                    Toggle(isOn: Binding(
-                                        get: { autoSign.config.enableAppGroupsOnSign },
-                                        set: { newValue in
-                                            autoSign.config.enableAppGroupsOnSign = newValue
-                                            autoSign.saveConfig()
-                                        }
-                                    )) {
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text("注入 App Group 共享目录权限")
-                                                .font(.system(size: 13, weight: .medium))
-                                                .foregroundColor(.primary)
-                                            Text("兼容 GestaltX / WQFiles 的应用组数据共享；不包含访问其他 App 私有容器的权限")
-                                                .font(.system(size: 10.5))
-                                                .foregroundColor(.secondary)
-                                        }
+                ScrollView(showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        headerView
+
+                        // #26：安装前修改应用显示名称（桌面 / 沙盒均生效）
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("应用名称")
+                                .font(.system(size: 12, weight: .bold))
+                                .tracking(0.6)
+                                .foregroundColor(.secondary)
+                            HStack(spacing: 8) {
+                                Image(systemName: "pencil")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundColor(.secondary)
+                                TextField("应用名称", text: $customDisplayName)
+                                    .font(.system(size: 14, weight: .medium))
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                                if customDisplayName != title {
+                                    Button("还原") {
+                                        customDisplayName = title
                                     }
-                                    .tint(.blue)
-                                    
-                                    Divider()
-                                    
-                                    // 2. 复用已占用 App ID (借壳安装)
-                                    HStack(spacing: 8) {
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text("使用 App ID (借壳安装)")
-                                                .font(.system(size: 13, weight: .medium))
-                                                .foregroundColor(.primary)
-                                            Text("复用已占用的免费 ID，不消耗本周新名额")
-                                                .font(.system(size: 10.5))
-                                                .foregroundColor(.secondary)
-                                        }
-                                        
-                                        Spacer()
-                                        
-                                        Menu {
-                                            Button {
-                                                selectedOverrideBundleID = ""
-                                            } label: {
-                                                Label("自动 (使用原包 Bundle ID)", systemImage: selectedOverrideBundleID.isEmpty ? "checkmark" : "sparkles")
-                                            }
-                                            
-                                            let reusableList = autoSign.reusableRegisteredAppIDs
-                                            if !reusableList.isEmpty {
-                                                Divider()
-                                                ForEach(reusableList) { item in
-                                                    Button {
-                                                        selectedOverrideBundleID = item.bundleIdentifier
-                                                    } label: {
-                                                        Label("\(item.name) (\(item.bundleIdentifier))", systemImage: selectedOverrideBundleID == item.bundleIdentifier ? "checkmark" : "app.badge")
-                                                    }
-                                                }
-                                            }
-                                            
-                                            if autoSign.isLoggedInApple {
-                                                Divider()
-                                                Button {
-                                                    Task {
-                                                        _ = await autoSign.fetchAccountAppIDs(force: true)
-                                                    }
-                                                } label: {
-                                                    Label("刷新已占用 App ID 列表", systemImage: "arrow.clockwise")
-                                                }
-                                            }
-                                        } label: {
-                                            HStack(spacing: 4) {
-                                                Text(selectedOverrideBundleID.isEmpty ? "自动" : selectedOverrideBundleID)
-                                                    .font(.system(size: 11.5, weight: .medium))
-                                                    .foregroundColor(.blue)
-                                                    .lineLimit(1)
-                                                    .truncationMode(.middle)
-                                                    .frame(maxWidth: 120, alignment: .trailing)
-                                                Image(systemName: "chevron.up.chevron.down")
-                                                    .font(.system(size: 9.5, weight: .semibold))
-                                                    .foregroundColor(.blue)
-                                            }
-                                            .padding(.horizontal, 9)
-                                            .padding(.vertical, 5)
-                                            .background(Color.blue.opacity(0.1))
-                                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                                        }
-                                    }
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundColor(accentBlue)
                                 }
-                                .padding(12)
-                                .background(Color(.secondarySystemGroupedBackground))
-                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                             }
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 40)
+                            .background(
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .fill(optionSurface)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                            .strokeBorder(optionBorder, lineWidth: 1)
+                                    )
+                            )
+                        }
+                        .padding(.top, 16)
+
+                        Text("选择安装方式")
+                            .font(.system(size: 12, weight: .bold))
+                            .tracking(0.6)
+                            .foregroundColor(.secondary)
+                            .padding(.horizontal, 3)
+                            .padding(.top, 18)
+                            .padding(.bottom, 8)
+
+                        // 选项一：安装到沙盒 (直签 / 分发证书模式下不展示沙盒板块)
+                        if !autoSign.isAdHocDirectSignMode {
+                            sandboxOptionCard
+                            sandboxNote
+                        }
+
+                        // 选项二：签名至系统桌面
+                        springboardOptionCard
+                            .padding(.top, autoSign.isAdHocDirectSignMode ? 0 : 12)
+
+                        // 自签自定义选项（Apple ID 7 天签名通道时展示：App Group 开关 & 复用已占用 App ID）
+                        if effectiveSelectedSigningRoute == .appleID || (!autoSign.isAdHocDirectSignMode && !autoSign.hasCustomCertificate) {
+                            customSignOptionsSection
+                                .padding(.top, 10)
                         }
                     }
+                    .padding(.horizontal, 18)
+                    .padding(.top, 18)
+                    .padding(.bottom, 17)
+                    .background(
+                        RoundedRectangle(cornerRadius: 28, style: .continuous)
+                            .fill(modalSurface)
+                            .shadow(color: Color.black.opacity(0.28), radius: 28, x: 0, y: 14)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 28, style: .continuous)
+                                    .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.8)
+                            )
+                    )
+                    .padding(.horizontal, 24)
+                    .padding(.vertical, 16)
                 }
-                }
-                .padding(18)
-                .background(
-                    RoundedRectangle(cornerRadius: 22, style: .continuous)
-                        .fill(Color(.systemBackground))
-                        .shadow(color: Color.black.opacity(0.24), radius: 24, x: 0, y: 10)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 22, style: .continuous)
-                                .stroke(Color.primary.opacity(0.06), lineWidth: 1)
-                        )
-                )
-                .padding(.horizontal, 24)
-                .padding(.vertical, 16)
+                .frame(maxWidth: 420, maxHeight: max(320, geo.size.height * 0.82))
+                .fixedSize(horizontal: false, vertical: true)
             }
-            .frame(maxWidth: 420, maxHeight: max(320, geo.size.height * 0.82))
-            .fixedSize(horizontal: false, vertical: true)
+            .frame(width: geo.size.width, height: geo.size.height, alignment: .center)
             .onAppear {
-                if !autoSign.hasCustomCertificate && autoSign.isLoggedInApple && autoSign.registeredAppIDs.isEmpty {
+                selectedSigningRoute = autoSign.defaultSigningRouteForNewInstall
+                if autoSign.isAppleIDSigningAvailable && autoSign.isLoggedInApple && autoSign.registeredAppIDs.isEmpty {
                     Task {
                         _ = await autoSign.fetchAccountAppIDs()
                     }
                 }
             }
-        }
-        .frame(width: geo.size.width, height: geo.size.height, alignment: .center)
-        .overlay {
-            if showingNonStandardConfirmModal {
-                NonStandardBundleIDConfirmModal(
-                    appName: title,
-                    currentBundleID: GnoixHostIdentity.currentBundleID,
-                    targetBundleID: GnoixHostIdentity.canonicalBundleID ?? "cn.oily.gnoix.<TeamID>",
-                    onConfirm: {
-                        withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
-                            showingNonStandardConfirmModal = false
+            .overlay {
+                if showingNonStandardConfirmModal {
+                    NonStandardBundleIDConfirmModal(
+                        appName: title,
+                        currentBundleID: GnoixHostIdentity.currentBundleID,
+                        targetBundleID: GnoixHostIdentity.canonicalBundleID ?? "cn.oily.gnoix.<TeamID>",
+                        onConfirm: {
+                            withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+                                showingNonStandardConfirmModal = false
+                            }
+                            autoSign.pendingTargetBundleIDOverride = selectedOverrideBundleID.isEmpty ? nil : selectedOverrideBundleID
+                            commitPendingSigningRoute()
+                            onSelectTarget(.springboard)
+                        },
+                        onCancel: {
+                            withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+                                showingNonStandardConfirmModal = false
+                            }
                         }
-                        autoSign.pendingTargetBundleIDOverride = selectedOverrideBundleID.isEmpty ? nil : selectedOverrideBundleID
-                        onSelectTarget(.springboard)
-                    },
-                    onCancel: {
-                        withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
-                            showingNonStandardConfirmModal = false
-                        }
-                    }
-                )
-                .zIndex(1000)
-                .transition(.opacity.combined(with: .scale(scale: 0.95)))
+                    )
+                    .zIndex(1000)
+                    .transition(.opacity.combined(with: .scale(scale: 0.95)))
+                }
             }
         }
+    }
+
+    // MARK: - 头部
+
+    private var headerView: some View {
+        HStack(spacing: 12) {
+            appIconView
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.system(size: 17, weight: .bold))
+                    .foregroundColor(.primary)
+                    .lineLimit(1)
+                Text(subtitle ?? "选择安装方式")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 4)
+
+            Button {
+                cancelAndDismiss()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundColor(.secondary)
+                    .frame(width: 31, height: 31)
+                    .background(Circle().fill(closeButtonFill))
+                    .contentShape(Circle())
+            }
+            .buttonStyle(GnoixPressButtonStyle())
+            .accessibilityLabel("关闭")
         }
+        .padding(.horizontal, 2)
+    }
+
+    @ViewBuilder
+    private var appIconView: some View {
+        if let img = iconImage {
+            Image(uiImage: img)
+                .resizable()
+                .aspectRatio(contentMode: .fill)
+                .frame(width: 48, height: 48)
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+                )
+        } else if let url = iconURL {
+            MarketAppIconView(url: url, size: 48, cornerRadius: 14)
+        } else {
+            ZStack {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [Color(red: 0.30, green: 0.55, blue: 1.0), Color(red: 0.08, green: 0.37, blue: 0.87)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                    .frame(width: 48, height: 48)
+                Image(systemName: "cube.transparent")
+                    .font(.system(size: 21, weight: .semibold))
+                    .foregroundColor(.white)
+            }
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.8)
+            )
+        }
+    }
+
+    // MARK: - 沙盒容器
+
+    private var sandboxOptionCard: some View {
+        Button {
+            selectSandbox()
+        } label: {
+            HStack(spacing: 12) {
+                optionIcon(
+                    systemName: "shippingbox.fill",
+                    colors: [
+                        Color(red: 0.424, green: 0.388, blue: 1.0),
+                        Color(red: 0.243, green: 0.451, blue: 1.0)
+                    ]
+                )
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 7) {
+                        Text("沙盒容器")
+                            .font(.system(size: 15.5, weight: .semibold))
+                            .foregroundColor(.primary)
+                        Text("推荐")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundColor(accentBlue)
+                            .padding(.horizontal, 7)
+                            .frame(height: 18)
+                            .background(Capsule().fill(accentBlue.opacity(0.10)))
+                    }
+                    Text("免重签免 JIT · 不占 7 天桌面名额")
+                        .font(.system(size: 11.8))
+                        .foregroundColor(.secondary)
+                        .lineLimit(2)
+                }
+
+                Spacer(minLength: 4)
+
+                chevronView
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 13)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(GnoixPressButtonStyle())
+        .background(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .fill(optionSurface)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .strokeBorder(optionBorder, lineWidth: 1)
+                )
+        )
+    }
+
+    private var sandboxNote: some View {
+        HStack(alignment: .top, spacing: 6) {
+            Image(systemName: "info.circle")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundColor(Color(UIColor.tertiaryLabel))
+                .padding(.top, 1)
+            Text("沙盒模式受 iOS 文件隔离限制，App Group 仅共享目录，无法读取其它 App 私有容器。")
+                .font(.system(size: 10.6))
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 4)
+        .padding(.top, 7)
+    }
+
+    // MARK: - 签名至主屏幕
+
+    private var springboardOptionCard: some View {
+        VStack(spacing: 0) {
+            Button {
+                selectSpringboard()
+            } label: {
+                HStack(spacing: 12) {
+                    optionIcon(
+                        systemName: "square.grid.2x2.fill",
+                        colors: [
+                            Color(red: 0.16, green: 0.57, blue: 1.0),
+                            Color(red: 0.05, green: 0.39, blue: 0.85)
+                        ]
+                    )
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("签名至主屏幕")
+                            .font(.system(size: 15.5, weight: .semibold))
+                            .foregroundColor(.primary)
+                        Text(selectedOverrideBundleID.isEmpty ? compactSigningRouteSummary : "借壳安装 · 复用 ID: \(selectedOverrideBundleID)")
+                            .font(.system(size: 11.8))
+                            .foregroundColor(selectedOverrideBundleID.isEmpty ? .secondary : accentBlue)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                    }
+
+                    Spacer(minLength: 4)
+
+                    chevronView
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 13)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(GnoixPressButtonStyle())
+
+            if availableSigningRoutes.count > 1 {
+                signingRoutePanel
+            }
+        }
+        .background(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .fill(optionSurface)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .strokeBorder(optionBorder, lineWidth: 1)
+                )
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+    }
+
+    private var signingRoutePanel: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Rectangle()
+                .fill(optionBorder)
+                .frame(height: 1)
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 5) {
+                    Image(systemName: "arrow.triangle.branch")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundColor(accentBlue)
+                    Text("本次签名方式")
+                        .font(.system(size: 11.3, weight: .semibold))
+                        .foregroundColor(.secondary)
+                }
+                .padding(.horizontal, 2)
+                .padding(.top, 3)
+
+                HStack(spacing: 5) {
+                    ForEach(availableSigningRoutes) { route in
+                        signingRouteOption(route)
+                    }
+                }
+                .padding(4)
+                .background(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(routeTrackFill)
+                )
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 9)
+            .padding(.bottom, 12)
+        }
+    }
+
+    private func signingRouteOption(_ route: SigningRoute) -> some View {
+        let isSelected = effectiveSelectedSigningRoute == route
+        return Button {
+            withAnimation(GnoixDS.select) {
+                selectedSigningRoute = route
+            }
+        } label: {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 5) {
+                    Image(systemName: route == .customCertificate ? "key.fill" : "apple.logo")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundColor(isSelected ? accentBlue : Color(UIColor.secondaryLabel))
+                    Text(route.shortTitle)
+                        .font(.system(size: 12.3, weight: .bold))
+                        .foregroundColor(isSelected ? .primary : Color(UIColor.secondaryLabel))
+                        .lineLimit(1)
+                    Spacer(minLength: 2)
+                    ZStack {
+                        Circle()
+                            .fill(isSelected ? accentBlue : Color.clear)
+                        Circle()
+                            .strokeBorder(
+                                isSelected ? accentBlue : Color(UIColor.tertiaryLabel).opacity(0.55),
+                                lineWidth: 1.5
+                            )
+                        if isSelected {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 8, weight: .bold))
+                                .foregroundColor(.white)
+                        }
+                    }
+                    .frame(width: 15, height: 15)
+                }
+
+                Text(route == .customCertificate ? "本地 OTA 直装" : "7 天 · 配对直装")
+                    .font(.system(size: 10.2, weight: .medium))
+                    .foregroundColor(isSelected ? .secondary : Color(UIColor.tertiaryLabel))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.92)
+            }
+            .padding(.vertical, 8)
+            .padding(.leading, 10)
+            .padding(.trailing, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 10.5, style: .continuous)
+                    .fill(isSelected ? routeSelectedFill : Color.clear)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10.5, style: .continuous)
+                    .strokeBorder(isSelected ? accentBlue.opacity(0.55) : Color.clear, lineWidth: 1)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+    // MARK: - 高级自签选项
+
+    private var customSignOptionsSection: some View {
+        VStack(spacing: 8) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    showCustomSignOptions.toggle()
+                }
+            } label: {
+                HStack(spacing: 7) {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(accentBlue)
+                    Text("高级自签选项")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundColor(.secondary)
+                    Spacer(minLength: 4)
+                    Text(autoSign.config.enableAppGroupsOnSign ? "App Group 开" : "App Group 关")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .foregroundColor(autoSign.config.enableAppGroupsOnSign ? .green : .secondary)
+                    Image(systemName: showCustomSignOptions ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(Color(UIColor.tertiaryLabel))
+                }
+                .padding(.horizontal, 12)
+                .frame(minHeight: 40)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(GnoixPressButtonStyle())
+            .background(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(optionSurface)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(optionBorder, lineWidth: 1)
+                    )
+            )
+
+            if showCustomSignOptions {
+                expandedCustomSignOptions
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+        }
+    }
+
+    private var expandedCustomSignOptions: some View {
+        VStack(spacing: 10) {
+            // 1. App Group 权限开关
+            Toggle(isOn: Binding(
+                get: { autoSign.config.enableAppGroupsOnSign },
+                set: { newValue in
+                    autoSign.config.enableAppGroupsOnSign = newValue
+                    autoSign.saveConfig()
+                }
+            )) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("注入 App Group 共享目录权限")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(.primary)
+                    Text("兼容 GestaltX / WQFiles 的应用组数据共享；不包含访问其他 App 私有容器的权限")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .tint(accentBlue)
+
+            Rectangle()
+                .fill(optionBorder)
+                .frame(height: 1)
+
+            // 2. 复用已占用 App ID (借壳安装)
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("使用 App ID (借壳安装)")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(.primary)
+                    Text("复用已占用的免费 ID，不消耗本周新名额")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(.secondary)
+                }
+
+                Spacer(minLength: 4)
+
+                Menu {
+                    Button {
+                        selectedOverrideBundleID = ""
+                    } label: {
+                        Label("自动 (使用原包 Bundle ID)", systemImage: selectedOverrideBundleID.isEmpty ? "checkmark" : "sparkles")
+                    }
+
+                    let reusableList = autoSign.reusableRegisteredAppIDs
+                    if !reusableList.isEmpty {
+                        Divider()
+                        ForEach(reusableList) { item in
+                            Button {
+                                selectedOverrideBundleID = item.bundleIdentifier
+                            } label: {
+                                Label("\(item.name) (\(item.bundleIdentifier))", systemImage: selectedOverrideBundleID == item.bundleIdentifier ? "checkmark" : "app.badge")
+                            }
+                        }
+                    }
+
+                    if autoSign.isLoggedInApple {
+                        Divider()
+                        Button {
+                            Task {
+                                _ = await autoSign.fetchAccountAppIDs(force: true)
+                            }
+                        } label: {
+                            Label("刷新已占用 App ID 列表", systemImage: "arrow.clockwise")
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(selectedOverrideBundleID.isEmpty ? "自动" : selectedOverrideBundleID)
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundColor(accentBlue)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .frame(maxWidth: 120, alignment: .trailing)
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundColor(accentBlue)
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(Color.blue.opacity(0.1))
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+            }
+        }
+        .padding(12)
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(optionSurface)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(optionBorder, lineWidth: 1)
+                )
+        )
+    }
+
+    // MARK: - 通用小组件
+
+    private func optionIcon(systemName: String, colors: [Color]) -> some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .fill(
+                    LinearGradient(
+                        colors: colors,
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+                .frame(width: 42, height: 42)
+            Image(systemName: systemName)
+                .font(.system(size: 20, weight: .semibold))
+                .foregroundColor(.white)
+        }
+        .overlay(
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.24), lineWidth: 0.8)
+        )
+        .shadow(color: Color.blue.opacity(0.16), radius: 5, x: 0, y: 3)
+    }
+
+    private var chevronView: some View {
+        Image(systemName: "chevron.right")
+            .font(.system(size: 12.5, weight: .semibold))
+            .foregroundColor(Color(UIColor.tertiaryLabel))
+            .frame(width: 14, height: 18)
     }
 }

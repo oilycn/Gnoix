@@ -24,6 +24,8 @@ public final class AutoSignManager: ObservableObject {
     @Published public var config: AutoSignConfig = .default
     @Published public var certInfo: AppleCertInfo = AppleCertInfo()
     @Published public var pairingFile: PairingFile? = nil
+    /// 配对状态变更代次：用于丢弃启动期异步 Keychain 恢复结果，避免覆盖用户新保存/移除的配对
+    private var pairingStateGeneration: Int = 0
     
     /// 上次从设备同步真实已安装应用的时间戳 (用于防抖节流)
     var lastSyncInstalledAppsTime: Date?
@@ -104,7 +106,7 @@ public final class AutoSignManager: ObservableObject {
         case manualRenewAll
         case performRenew(force: Bool)
         case renewSingleApp(SideloadedApp)
-        case installExternalIPA(url: URL, targetBundleIDOverride: String?, keepExtensionsOverride: Bool?)
+        case installExternalIPA(url: URL, targetBundleIDOverride: String?, keepExtensionsOverride: Bool?, signingRouteOverride: SigningRoute?)
     }
 
     /// 前台入口在操作失败后调用：若本次操作期间发生过云端预检拦截（以 AppleAuthService 旁路记录的时间窗判定），
@@ -146,10 +148,15 @@ public final class AutoSignManager: ObservableObject {
                 defer { self.certReuseRetrySuppressed = false }
                 _ = await renewSingleApp(app)
             }
-        case .installExternalIPA(let url, let targetBundleIDOverride, let keepExtensionsOverride):
+        case .installExternalIPA(let url, let targetBundleIDOverride, let keepExtensionsOverride, let signingRouteOverride):
             Task {
                 defer { self.certReuseRetrySuppressed = false }
-                _ = await installExternalIPA(url: url, targetBundleIDOverride: targetBundleIDOverride, keepExtensionsOverride: keepExtensionsOverride)
+                _ = await installExternalIPA(
+                    url: url,
+                    targetBundleIDOverride: targetBundleIDOverride,
+                    keepExtensionsOverride: keepExtensionsOverride,
+                    signingRouteOverride: signingRouteOverride
+                )
             }
         }
     }
@@ -159,7 +166,7 @@ public final class AutoSignManager: ObservableObject {
         pendingCertReuseContext = nil
         pendingCertReuseInfo = nil
         showingCertReuseDecision = false
-        statusMessage = "已取消证书处理：云端已有开发证书但本机缺少对应私钥，本次操作未完成。可稍后重试，并在弹窗中导入备份 P12 或吊销云端旧证书。"
+        statusMessage = "已取消证书重置，本次操作未执行。"
     }
 
     @MainActor
@@ -170,7 +177,12 @@ public final class AutoSignManager: ObservableObject {
 
     /// 续签前检查：免费个人账号模式下，已登录但缺少新版长效续签票据
     public var shouldPromptReLoginForGrandSlamTicket: Bool {
-        !hasCustomCertificate && isLoggedInApple && !AppleAuthService.shared.hasPersistedGrandSlamTicket
+        guard isLoggedInApple, !AppleAuthService.shared.hasPersistedGrandSlamTicket else { return false }
+        // 双通道下仅当宿主本身也是分发签且无 Apple ID 通道应用时才跳过重登提示；ID 签宿主始终需要保持票据可用
+        if isAdHocDirectSignMode && hasCustomCertificate && !hasAnyAppleIDRoutedApp {
+            return false
+        }
+        return true
     }
     
     // MARK: - 签名 Team 选择（记忆读写 + 恰时询问）
@@ -221,7 +233,7 @@ public final class AutoSignManager: ObservableObject {
     /// ⚠️ 仅限前台交互入口调用：后台续签链路（AutoRenewAppsIntent / renewAllManagedAppsInBackground）禁止调用，
     /// 后台无法弹窗，等待选择会永久挂起。
     public func ensureTeamSelectionForInteractiveUse() async -> Bool {
-        guard isLoggedInApple, !hasCustomCertificate else { return true }
+        guard isLoggedInApple else { return true }
         guard rememberedTeamIDForCurrentAccount == nil else { return true }
         
         let fetchResult: Result<[ALTTeam], Error> = await withCheckedContinuation { continuation in
@@ -354,6 +366,11 @@ public final class AutoSignManager: ObservableObject {
     
     // 借壳安装 / 克隆安装时临时指定的目标已占用 Bundle ID Override（用后即清）
     @Published public var pendingTargetBundleIDOverride: String? = nil
+
+    // 本次安装弹窗选择的签名通道（Apple ID 7 天签名 / 独立 P12 证书，用后即清）
+    @Published public var pendingInstallSigningRoute: SigningRoute? = nil
+    /// #26：安装/签名前允许用户自定义应用显示名称（仅覆盖 CFBundleDisplayName/CFBundleName，不改 Bundle ID）
+    @Published public var pendingInstallDisplayName: String? = nil
     
     /// 当前 Apple ID 下可用于“借壳复用安装其他应用”的已占用 App ID 列表（排除宿主自身、多任务子进程扩展及通配符）
     public var reusableRegisteredAppIDs: [RegisteredAppID] {
@@ -431,6 +448,8 @@ public final class AutoSignManager: ObservableObject {
     let legacyIsLoggedInAppleKey = "wftv_is_logged_in_apple"
     
     private init() {
+        // 第 0/2/3 批 hotd0g 防御：启动时清理旧版明文残留（SibootRescue、Documents 证书双文件、临时配对文件）
+        Self.performLegacyPlaintextCleanup()
         // 1. 毫秒级轻量读取基础配置 (仅读 UserDefaults，0 Keychain / 0 FFI / 0 云端备份同步阻塞)
         loadData()
 
@@ -473,7 +492,6 @@ public final class AutoSignManager: ObservableObject {
                 self.applePassword = pwd
                 self.isLoggedInApple = loggedIn
                 UserDefaults.standard.set(loggedIn, forKey: appleIDFlagKey)
-                self.syncSibootRescueBundle()
             }
         }
     }
@@ -485,7 +503,7 @@ public final class AutoSignManager: ObservableObject {
     }
     
     public var isUserLoggedIn: Bool {
-        if hasCustomCertificate { return true }
+        if hasCustomCertificate || isAppleIDSigningAvailable { return true }
         if isLoggedInApple { return true }
         if !config.appleID.isEmpty && (SigningBackendRegistry.shared.current.hasSavedSession(appleID: config.appleID) || AppleAuthService.shared.isLoggedIn) { return true }
         return false
@@ -504,32 +522,54 @@ public final class AutoSignManager: ObservableObject {
     // MARK: - 数据持久化
     
     public func loadData() {
-        // 读取配置 (优先新键，兼容迁移旧键)
-        let configData = UserDefaults.standard.data(forKey: configKey) ?? UserDefaults.standard.data(forKey: legacyConfigKey)
-        if let data = configData,
-           let saved = try? JSONDecoder().decode(AutoSignConfig.self, from: data) {
-            self.config = saved
-        }
+        // 读取配置 (优先新键，兼容迁移旧键)；走 loadCurrent 以便完成 shortcutsSecretKey 迁移并立即清除 UD 明文字段
+        self.config = AutoSignConfig.loadCurrent()
         
-        // 读取配对文件：优先读取 UserDefaults，延后至首帧渲染后再执行 Keychain / iCloud 云备份探测
-        let pairingData = UserDefaults.standard.data(forKey: pairingKey) ?? UserDefaults.standard.data(forKey: legacyPairingKey)
+        // 读取配对凭证（第 2 批 hotd0g 防御）：
+        // - UD 只存非秘密索引 PairingFileIndex；完整凭证仅存 Keychain 备份（PairingCloudBackupManager）；
+        // - 旧版本 UD 中若仍是完整 PairingFile 明文 JSON：先写入 Keychain 备份并回读确认，再改写为索引；
+        // - 已有索引时从 Keychain 恢复完整凭证（恢复失败保留索引，不丢数据）。
+        let veryLegacyPairingKey = "wftv_pairing_file"
+        let pairingData = UserDefaults.standard.data(forKey: pairingKey)
+            ?? UserDefaults.standard.data(forKey: legacyPairingKey)
+            ?? UserDefaults.standard.data(forKey: veryLegacyPairingKey)
         let pairingKeyName = self.pairingKey
+        // 注意：PairingFile 与 PairingFileIndex 的 JSON 字段有交集，直接用 PairingFile 解码索引会“成功”得到空壳；
+        // 必须用 hasValidCredentials（真实密钥材料）确认是旧版完整明文配对。
         if let data = pairingData,
-           let savedPairing = try? JSONDecoder().decode(PairingFile.self, from: data) {
-            self.pairingFile = savedPairing
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.5) {
-                PairingCloudBackupManager.shared.backupPairingFile(savedPairing)
-            }
-        } else {
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.5) { [weak self] in
-                if let restored = PairingCloudBackupManager.shared.restorePairingFile() {
-                    DispatchQueue.main.async {
-                        self?.pairingFile = restored
-                    }
-                    if let encoded = try? JSONEncoder().encode(restored) {
-                        UserDefaults.standard.set(encoded, forKey: pairingKeyName)
-                    }
+           let legacyPairing = try? JSONDecoder().decode(PairingFile.self, from: data),
+           legacyPairing.hasValidCredentials {
+            // 升级迁移：先确保 Keychain 备份存在并回读成功，再把 UD 明文替换为非秘密索引
+            if PairingCloudBackupManager.shared.backupPairingFile(legacyPairing) {
+                if let idxData = try? JSONEncoder().encode(PairingFileIndex(pairing: legacyPairing)) {
+                    UserDefaults.standard.set(idxData, forKey: pairingKeyName)
+                    UserDefaults.standard.removeObject(forKey: legacyPairingKey)
+                    UserDefaults.standard.removeObject(forKey: veryLegacyPairingKey)
                 }
+                NSLog("[AutoSignManager] ✅ 旧版 UD 明文配对凭证已迁移至 Keychain 唯一恢复轨")
+            } else {
+                NSLog("[AutoSignManager] ⚠️ 配对凭证迁移 Keychain 失败，暂保留旧 UD 数据等待下次重试")
+            }
+            self.pairingFile = legacyPairing
+        } else {
+            // 索引或空/损坏 UD：同步从 Keychain 唯一恢复轨恢复（避免启动后立即续签时 pairingFile 仍为空）
+            if pairingData != nil {
+                let index = try? JSONDecoder().decode(PairingFileIndex.self, from: pairingData!)
+                if index == nil {
+                    NSLog("[AutoSignManager] ⚠️ UD 配对数据既非完整配对也非有效索引，将通过 Keychain 恢复")
+                }
+            }
+            if let restored = PairingCloudBackupManager.shared.restorePairingFile(),
+               restored.hasValidCredentials {
+                self.pairingFile = restored
+                if let idxData = try? JSONEncoder().encode(PairingFileIndex(pairing: restored)) {
+                    UserDefaults.standard.set(idxData, forKey: pairingKeyName)
+                }
+                UserDefaults.standard.removeObject(forKey: legacyPairingKey)
+                UserDefaults.standard.removeObject(forKey: veryLegacyPairingKey)
+                NSLog("[AutoSignManager] ✅ 已从 Keychain 恢复完整配对凭证 (UDID: %@)", restored.udid)
+            } else if pairingData != nil {
+                NSLog("[AutoSignManager] ⚠️ Keychain 中未找到有效配对凭证（UD 仅含索引）；请重新导入配对文件或重新配对")
             }
         }
         
@@ -587,17 +627,19 @@ public final class AutoSignManager: ObservableObject {
                     self.sideloadedApps[i].bundleID = parts.dropLast().joined(separator: ".")
                 }
             }
-            // 同步宿主应用的真实版本与证书到期时间 (严格动态从 Bundle.main 读取，杜绝任何硬编码)
+            // 同步宿主应用的真实版本与证书到期时间 (严格读取宿主自身描述文件，绝不混用导入的 P12 到期时间，也不取 max 残留)
             let dynamicHostVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0.0"
+            let hostRealExpiration = SigningEngine.shared.inspectHostEmbeddedCertificate()?.expirationDate ?? self.certInfo.expirationDate
             if let hostIdx = self.sideloadedApps.firstIndex(where: { $0.isHostApp }) {
                 self.sideloadedApps[hostIdx].version = dynamicHostVersion
-                if let certExp = self.certInfo.expirationDate {
-                    self.sideloadedApps[hostIdx].expirationDate = max(self.sideloadedApps[hostIdx].expirationDate, certExp)
+                if let hostRealExpiration {
+                    self.sideloadedApps[hostIdx].expirationDate = hostRealExpiration
                 }
             }
             saveSideloadedApps()
         } else {
             let dynamicHostVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0.0"
+            let hostRealExpiration = SigningEngine.shared.inspectHostEmbeddedCertificate()?.expirationDate ?? self.certInfo.expirationDate
             self.sideloadedApps = [
                 SideloadedApp(
                     bundleID: Bundle.main.bundleIdentifier ?? "cn.oily.Gnoix",
@@ -605,7 +647,7 @@ public final class AutoSignManager: ObservableObject {
                     version: dynamicHostVersion,
                     isHostApp: true,
                     installedDate: Date(),
-                    expirationDate: self.certInfo.expirationDate ?? Date().addingTimeInterval(7 * 86400)
+                    expirationDate: hostRealExpiration ?? Date().addingTimeInterval(7 * 86400)
                 )
             ]
         }
@@ -617,8 +659,9 @@ public final class AutoSignManager: ObservableObject {
         var seenIDs = Set<String>()
         var cleaned: [SideloadedApp] = []
         
-        // 1. 确保宿主应用排在第一位，且绝对唯一 (动态获取真实版本号)
+        // 1. 确保宿主应用排在第一位，且绝对唯一 (动态获取真实版本号与宿主真实到期日期)
         let dynamicHostVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0.0"
+        let hostRealExpiration = SigningEngine.shared.inspectHostEmbeddedCertificate()?.expirationDate ?? self.certInfo.expirationDate
         var hostApp = self.sideloadedApps.first(where: { $0.isHostApp || $0.bundleID == hostBundleID })
             ?? SideloadedApp(
                 bundleID: hostBundleID,
@@ -627,15 +670,15 @@ public final class AutoSignManager: ObservableObject {
                 isHostApp: true,
                 isExternal: false,
                 installedDate: Date(),
-                expirationDate: self.certInfo.expirationDate ?? Date().addingTimeInterval(7 * 86400)
+                expirationDate: hostRealExpiration ?? Date().addingTimeInterval(7 * 86400)
             )
         hostApp.isHostApp = true
         hostApp.isExternal = false
         hostApp.bundleID = hostBundleID
         hostApp.appName = "Gnoix"
         hostApp.version = dynamicHostVersion
-        if let certExp = self.certInfo.expirationDate {
-            hostApp.expirationDate = max(hostApp.expirationDate, certExp)
+        if let hostRealExpiration {
+            hostApp.expirationDate = hostRealExpiration
         }
         cleaned.append(hostApp)
         seenIDs.insert(hostBundleID)
@@ -668,13 +711,22 @@ public final class AutoSignManager: ObservableObject {
                 fixedApp.appName = "企业微信"
             }
             
-            // 同步独立证书 (Ad Hoc / 企业一年证书) 真实到期时间
-            if hasCustomCertificate, let realCertExp = self.certInfo.expirationDate {
+            // 同步独立证书 (Ad Hoc / 企业一年证书) 真实到期时间（仅影响 P12 通道应用，不能覆盖 Apple ID 7 天签名应用）
+            if hasCustomCertificate,
+               signingRoute(for: fixedApp) == .customCertificate,
+               let realCertExp = self.certInfo.expirationDate {
                 fixedApp.expirationDate = realCertExp
             }
             
+            // 免费 Apple ID 3 槽位上限只统计 Apple ID 通道的活跃非宿主应用；P12 通道不占槽位
+            let cleanedAppleIDActive = cleaned.filter {
+                signingRoute(for: $0) == .appleID && !$0.isHostApp && !$0.isInactive
+            }.count
+            let fixedRoute = signingRoute(for: fixedApp)
+            if fixedRoute == .appleID && !fixedApp.isHostApp && !fixedApp.isInactive && cleanedAppleIDActive >= 3 {
+                continue
+            }
             cleaned.append(fixedApp)
-            if !hasCustomCertificate && cleaned.count >= 3 { break }
         }
         
         self.sideloadedApps = cleaned
@@ -886,42 +938,10 @@ public final class AutoSignManager: ObservableObject {
             existingDict[clean.lowercased()] = item
         }
         
-        // 2. 从真机描述文件中提取签名与到期时间映射 (仅当设备隧道已连接时秒级提取，未连接时不阻塞 UI 查询)
+        // 2. 修复 #29：配额列表刷新时不再后台自动调用 SideRemoteInstallerService.fetchInstalledProfiles。
+        // 该路径与设备隧道 FFI / Bonjour 探测并发时可能触发崩溃；App ID 到期时间继续使用服务端数据与本地缓存推导。
         var profileExpMap: [String: (expDate: Date, createDate: Date)] = [:]
-        if let pairing = self.pairingFile, pairing.hasValidCredentials, SideRemoteInstallerService.shared.isConnected {
-            if let profiles = try? await SideRemoteInstallerService.shared.fetchInstalledProfiles(pairing: pairing) {
-                for pData in profiles {
-                    guard let plistData = SigningEngine.shared.extractPlistFromMobileProvision(pData),
-                          let plist = (try? PropertyListSerialization.propertyList(from: plistData, options: [], format: nil)) as? [String: Any] else {
-                        continue
-                    }
-                    let expDate = plist["ExpirationDate"] as? Date ?? now.addingTimeInterval(7 * 86400)
-                    let createDate = plist["CreationDate"] as? Date ?? now
-                    
-                    let entitlements = plist["Entitlements"] as? [String: Any]
-                    var rawAppID = entitlements?["application-identifier"] as? String ?? ""
-                    let tID = (plist["TeamIdentifier"] as? [String])?.first ?? currentTeamID
-                    if !tID.isEmpty && rawAppID.hasPrefix("\(tID).") {
-                        rawAppID = String(rawAppID.dropFirst(tID.count + 1))
-                    }
-                    
-                    if !rawAppID.isEmpty {
-                        let low = rawAppID.lowercased()
-                        let cleanBase = IPAParserService.stripAllTeamIDSuffixes(from: rawAppID, specificTeamID: tID).lowercased()
-                        if let old = profileExpMap[low] {
-                            if expDate > old.expDate {
-                                profileExpMap[low] = (expDate, createDate)
-                                profileExpMap[cleanBase] = (expDate, createDate)
-                            }
-                        } else {
-                            profileExpMap[low] = (expDate, createDate)
-                            profileExpMap[cleanBase] = (expDate, createDate)
-                        }
-                    }
-                }
-            }
-        }
-        
+
         // 3. 当前活跃已安装应用的映射
         var activeAppMap: [String: Date] = [:]
         for app in self.sideloadedApps {
@@ -999,7 +1019,8 @@ public final class AutoSignManager: ObservableObject {
             self.lastSyncInstalledAppsTime = Date()
         }
         let count = self.sideloadedApps.count
-        let countMsg = self.hasCustomCertificate ? "\(count) 个" : "\(count)/3 个"
+        let appleIDCount = self.activeAppleIDRoutedAppCount
+        let countMsg = (self.hasCustomCertificate && appleIDCount == 0) ? "\(count) 个" : "\(count) 个（Apple ID 7天通道 \(appleIDCount)/3）"
         return (true, "已刷新本地自签应用列表 (\(countMsg))")
     }
     
@@ -1019,85 +1040,159 @@ public final class AutoSignManager: ObservableObject {
     }
     
     public func savePairingFile(_ file: PairingFile) {
-        self.pairingFile = file
-        if let data = try? JSONEncoder().encode(file) {
-            UserDefaults.standard.set(data, forKey: pairingKey)
+        // 任何主动变更都推进代次，使启动期在途异步恢复结果失效
+        pairingStateGeneration &+= 1
+        // 第 2 批 hotd0g 防御：完整凭证明文不再写 UD，UD 只保留非秘密索引；Keychain 唯一恢复轨
+        let backupOK = PairingCloudBackupManager.shared.backupPairingFile(file)
+        guard backupOK, let indexData = try? JSONEncoder().encode(PairingFileIndex(pairing: file)) else {
+            NSLog("[AutoSignManager] ⚠️ 配对凭证写入 Keychain 失败，保留原内存/UD 配对状态")
+            return
         }
-        // 同步持久化写入 Keychain 与 iCloud 云端备份，防卸载重装丢失
-        PairingCloudBackupManager.shared.backupPairingFile(file)
-        syncSibootRescueBundle()
+        self.pairingFile = file
+        UserDefaults.standard.set(indexData, forKey: pairingKey)
+        UserDefaults.standard.removeObject(forKey: legacyPairingKey)
+        UserDefaults.standard.removeObject(forKey: "wftv_pairing_file")
     }
 
-    /// 将配对文件与 isideload 开发者会话同步至 Documents/SibootRescue/，
-    /// 以便掉签后在 Open Minis 中直接挂载 Gnoix 文件夹即可免配对、免登录覆盖重签。
-    public func syncSibootRescueBundle() {
-        guard !LCMachOHelper.isContainerGuestRunning() else { return }
+    // MARK: - SibootRescue（第 0 批 hotd0g 防御：默认停同步，仅显式导出）
+
+    /// 启动/升级时删除存量 Documents/SibootRescue 明文救援包目录。
+    nonisolated public static func cleanupLegacySibootRescueDirectory() {
+        let fm = FileManager.default
+        if let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first {
+            let rescueDir = docs.appendingPathComponent("SibootRescue", isDirectory: true)
+            if fm.fileExists(atPath: rescueDir.path) {
+                try? fm.removeItem(at: rescueDir)
+                NSLog("[AutoSignManager] 🧹 已删除存量 Documents/SibootRescue 明文目录")
+            }
+        }
+    }
+
+    /// 清理旧版明文文件轨（SibootRescue、Documents/cert.p12、pass.txt、custom.mobileprovision、临时配对文件等）。
+    nonisolated public static func performLegacyPlaintextCleanup() {
+        cleanupLegacySibootRescueDirectory()
+        let fm = FileManager.default
+        if let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first {
+            for name in ["cert.p12", "pass.txt", "custom.mobileprovision"] {
+                let url = docs.appendingPathComponent(name)
+                if fm.fileExists(atPath: url.path) {
+                    try? fm.removeItem(at: url)
+                    NSLog("[Hotd0g] 🧹 已删除旧版明文文件 Documents/%@", name)
+                }
+            }
+        }
+        PairingCloudBackupManager.shared.cleanupTemporaryPairingFiles()
+        // 清理旧版 AppleAuth 沙盒明文票据 / 端内 anisette 沙盒备份轨
+        if let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+            let authDir = appSupport.appendingPathComponent("GnoixAuth", isDirectory: true)
+            let legacyTicket = authDir.appendingPathComponent("grandslam_ticket.json")
+            // 仅当 Vault 已提交后才删除旧票据，避免迁移前丢票（AppleAuthService.migrateLegacyIfNeeded 负责）
+            if GnoixVault.shared.isCommitted && fm.fileExists(atPath: legacyTicket.path) {
+                try? fm.removeItem(at: legacyTicket)
+            }
+            let onDeviceDir = authDir.appendingPathComponent("ondevice_anisette", isDirectory: true)
+            if fm.fileExists(atPath: onDeviceDir.path) {
+                try? fm.removeItem(at: onDeviceDir)
+                NSLog("[Hotd0g] 🧹 已删除端内 anisette 沙盒备份轨 state.enc/state.key")
+            }
+        }
+    }
+
+    /// 显式导出免配对救援包（仅用户主动触发；不再随配对变更自动复制到 Documents）。
+    public func exportSibootRescueBundle() async -> URL? {
         let currentPairingRaw = self.pairingFile?.rawData
         let currentAppleID = self.config.appleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let currentAnisette = self.config.anisetteServerURL.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        DispatchQueue.global(qos: .utility).async {
+        let srcStorage = SigningBackendRegistry.shared.current.storageDirectory
+        return await Task.detached(priority: .userInitiated) { () -> URL? in
             let fm = FileManager.default
-            guard let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
-            let rescueDir = docs.appendingPathComponent("SibootRescue", isDirectory: true)
-            try? fm.createDirectory(at: rescueDir, withIntermediateDirectories: true)
-
-            // 1. 同步 RemotePairing 配对文件
-            let rescuePairingURL = rescueDir.appendingPathComponent("rp_pairing_file.plist")
-            if let raw = currentPairingRaw, !raw.isEmpty {
-                try? raw.write(to: rescuePairingURL, options: .atomic)
-            } else if let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
-                let appSupportRP = appSupport.appendingPathComponent("rp_pairing_file.plist")
-                if fm.fileExists(atPath: appSupportRP.path) {
-                    try? fm.removeItem(at: rescuePairingURL)
-                    try? fm.copyItem(at: appSupportRP, to: rescuePairingURL)
+            let stageDir = fm.temporaryDirectory.appendingPathComponent("GnoixRescue-\(UUID().uuidString)", isDirectory: true)
+            let rescueDir = stageDir.appendingPathComponent("SibootRescue", isDirectory: true)
+            do {
+                try fm.createDirectory(at: rescueDir, withIntermediateDirectories: true)
+                // 1. RemotePairing 配对文件
+                if let raw = currentPairingRaw, !raw.isEmpty {
+                    try raw.write(to: rescueDir.appendingPathComponent("rp_pairing_file.plist"), options: .atomic)
                 }
-            }
-
-            // 2. 同步 isideload 开发者会话与签名密钥（不存明文密码）
-            let srcStorage = SigningBackendRegistry.shared.current.storageDirectory
-            let dstStorage = rescueDir.appendingPathComponent("isideload", isDirectory: true)
-            try? fm.createDirectory(at: dstStorage, withIntermediateDirectories: true)
-            if let enumerator = fm.enumerator(at: srcStorage, includingPropertiesForKeys: [.isDirectoryKey]) {
-                for case let srcURL as URL in enumerator {
-                    let rel = srcURL.path.replacingOccurrences(of: srcStorage.path, with: "").trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-                    guard !rel.isEmpty else { continue }
-                    let dstURL = dstStorage.appendingPathComponent(rel)
-                    let isDir = (try? srcURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
-                    if isDir {
-                        try? fm.createDirectory(at: dstURL, withIntermediateDirectories: true)
-                    } else {
-                        try? fm.createDirectory(at: dstURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-                        if srcURL.lastPathComponent == "developer_session.json",
-                           let raw = try? Data(contentsOf: srcURL),
-                           var json = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any],
-                           let aid = json["apple_id"] as? String {
-                            json["apple_id"] = aid.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                            if let norm = try? JSONSerialization.data(withJSONObject: json, options: [.prettyPrinted]) {
-                                try? norm.write(to: dstURL, options: .atomic)
-                                continue
+                // 2. isideload 开发者会话（不包含用户密码）
+                let dstStorage = rescueDir.appendingPathComponent("isideload", isDirectory: true)
+                try fm.createDirectory(at: dstStorage, withIntermediateDirectories: true)
+                if let enumerator = fm.enumerator(at: srcStorage, includingPropertiesForKeys: [.isDirectoryKey]) {
+                    for case let srcURL as URL in enumerator {
+                        let rel = srcURL.path.replacingOccurrences(of: srcStorage.path, with: "")
+                            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                        guard !rel.isEmpty else { continue }
+                        // 不导出密码/明文 anisette 历史轨
+                        if rel.contains("anisette_state") || rel.contains("password") { continue }
+                        let dstURL = dstStorage.appendingPathComponent(rel)
+                        let isDir = (try? srcURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+                        if isDir {
+                            try? fm.createDirectory(at: dstURL, withIntermediateDirectories: true)
+                        } else {
+                            try? fm.createDirectory(at: dstURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                            if srcURL.lastPathComponent == "developer_session.json",
+                               let raw = try? Data(contentsOf: srcURL),
+                               var json = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any],
+                               let aid = json["apple_id"] as? String {
+                                json["apple_id"] = aid.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                                if let norm = try? JSONSerialization.data(withJSONObject: json, options: [.prettyPrinted]) {
+                                    try? norm.write(to: dstURL, options: .atomic)
+                                    continue
+                                }
                             }
+                            try? fm.removeItem(at: dstURL)
+                            try? fm.copyItem(at: srcURL, to: dstURL)
                         }
-                        try? fm.removeItem(at: dstURL)
-                        try? fm.copyItem(at: srcURL, to: dstURL)
                     }
                 }
+                if !currentAppleID.isEmpty {
+                    try? (currentAppleID + "\n").write(to: rescueDir.appendingPathComponent("apple-accounts"), atomically: true, encoding: .utf8)
+                }
+                if !currentAnisette.isEmpty && currentAnisette.hasPrefix("http") {
+                    try? (currentAnisette + "\n").write(to: rescueDir.appendingPathComponent("anisette-server"), atomically: true, encoding: .utf8)
+                }
+                let fmt = DateFormatter()
+                fmt.dateFormat = "yyyyMMdd-HHmmss"
+                let zipURL = fm.temporaryDirectory.appendingPathComponent("GnoixRescue-\(fmt.string(from: Date())).zip")
+                try? fm.removeItem(at: zipURL)
+                try fm.zipItem(at: rescueDir, to: zipURL, shouldKeepParent: true)
+                try? fm.removeItem(at: stageDir)
+                NSLog("[AutoSignManager] 📦 已按用户显式请求导出救援包: %@", zipURL.lastPathComponent)
+                return zipURL
+            } catch {
+                try? fm.removeItem(at: stageDir)
+                NSLog("[AutoSignManager] ⚠️ 导出救援包失败: %@", error.localizedDescription)
+                return nil
             }
+        }.value
+    }
 
-            // 3. 同步 Apple ID 账号记录（仅邮箱，供 siboot 自动选中）
-            if !currentAppleID.isEmpty {
-                let accountsURL = rescueDir.appendingPathComponent("apple-accounts")
-                try? (currentAppleID + "\n").write(to: accountsURL, atomically: true, encoding: .utf8)
+    /// UI 显式导出救援包入口：生成 zip 后弹出系统分享面板。
+    @MainActor
+    public func presentRescueBundleExport() {
+        Task { [weak self] in
+            guard let url = await self?.exportSibootRescueBundle() else {
+                self?.presentModernModalTopmost(.alert(title: "导出救援包失败", message: "无法生成救援包，请确认已配置配对凭证或开发者会话。", isSuccess: false))
+                return
             }
-
-            // 4. 同步上次使用的 Anisette 服务器地址
-            if !currentAnisette.isEmpty && currentAnisette.hasPrefix("http") {
-                let aniURL = rescueDir.appendingPathComponent("anisette-server")
-                try? (currentAnisette + "\n").write(to: aniURL, atomically: true, encoding: .utf8)
+            let topVC = UIApplication.shared.connectedScenes
+                .compactMap { $0 as? UIWindowScene }
+                .flatMap { $0.windows }
+                .first(where: { $0.isKeyWindow })?
+                .rootViewController
+            var presenter = topVC
+            while let presented = presenter?.presentedViewController { presenter = presented }
+            guard let vc = presenter else {
+                NSLog("[AutoSignManager] ⚠️ 无 UI 上下文，无法弹出救援包分享面板")
+                return
             }
+            let activity = UIActivityViewController(activityItems: [url], applicationActivities: nil)
+            activity.popoverPresentationController?.sourceView = vc.view
+            activity.popoverPresentationController?.sourceRect = CGRect(x: vc.view.bounds.midX, y: vc.view.bounds.midY, width: 1, height: 1)
+            vc.present(activity, animated: true)
         }
     }
-    
+
     /// 手动更新当前配对凭证所绑定的设备 UDID
     public func updatePairingFileUDID(_ newUDID: String) {
         let clean = newUDID.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1107,10 +1202,19 @@ public final class AutoSignManager: ObservableObject {
     }
     
     public func removePairingFile() {
+        pairingStateGeneration &+= 1
         self.pairingFile = nil
         UserDefaults.standard.removeObject(forKey: pairingKey)
         UserDefaults.standard.removeObject(forKey: legacyPairingKey)
+        UserDefaults.standard.removeObject(forKey: "wftv_pairing_file")
+        // 第 0 批 hotd0g：补全清理 Keychain、PairingFiles/、tmp 残留与 SibootRescue
         PairingCloudBackupManager.shared.removeAllBackups()
+        Self.cleanupLegacySibootRescueDirectory()
+        let fm = FileManager.default
+        if let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+            try? fm.removeItem(at: appSupport.appendingPathComponent("PairingFiles", isDirectory: true))
+            try? fm.removeItem(at: appSupport.appendingPathComponent("Pairing", isDirectory: true))
+        }
     }
     
     // MARK: - 证书状态刷新
@@ -1136,15 +1240,31 @@ public final class AutoSignManager: ObservableObject {
             // 自动更新应用列表中的有效期与宿主状态
             cleanAndDeduplicateApps()
             
-            // 关键：同时无缝同步给沙盒容器 (JIT-Less 模式) 并保存配套描述文件
-            GnoixContainerManager.shared.saveJITLessCertificate(p12Data: p12Data, password: password)
-            if let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
-                let customProvURL = docs.appendingPathComponent("custom.mobileprovision")
-                try? provisionData.write(to: customProvURL, options: .atomic)
+            // 仅在宿主本身为分发签名且导入证书与宿主同源时同步更新沙盒证书；
+            // ID 签名宿主下，独立 P12 与宿主/沙盒免 JIT 证书完全隔离，绝不覆盖沙盒证书或触发「需同步证书」提醒。
+            if isAdHocDirectSignMode {
+                let hostSHA1s = Set(GnoixContainerManager.getHostProvisioningProfileInfo().certSHA1s.map {
+                    $0.uppercased().replacingOccurrences(of: ":", with: "")
+                })
+                let importedSHA1 = (info.fingerprint ?? "").uppercased().replacingOccurrences(of: ":", with: "")
+                if !importedSHA1.isEmpty && (hostSHA1s.isEmpty || hostSHA1s.contains(importedSHA1)) {
+                    let syncedCreds = SigningEngine.shared.getActiveCustomSigningCredentialsData()
+                    GnoixContainerManager.shared.saveJITLessCertificate(
+                        p12Data: syncedCreds?.p12Data ?? p12Data,
+                        password: syncedCreds?.password ?? password.trimmingCharacters(in: .whitespacesAndNewlines)
+                    )
+                    GnoixContainerManager.shared.invalidateAllContainerSignatures()
+                }
             }
-            GnoixContainerManager.shared.invalidateAllContainerSignatures()
+            // 第 0/2 批 hotd0g：CustomCert 本体与描述文件统一进 Vault，不再写 Documents/custom.mobileprovision 明文
+            if let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
+                try? FileManager.default.removeItem(at: docs.appendingPathComponent("custom.mobileprovision"))
+            }
+            BuiltInLoopbackVPNManager.shared.refreshEligibility()
             
-            let msg = "🎉 成功导入本地独立证书！(到期时间: \(info.formattedExpirationDate))"
+            let msg = isAdHocDirectSignMode
+                ? "🎉 成功导入独立 P12 证书！(到期时间: \(info.formattedExpirationDate))"
+                : "🎉 已导入独立 P12 证书（到期时间: \(info.formattedExpirationDate)）。仅用于桌面应用签名，不影响当前 Apple ID 宿主与沙盒证书。"
             NSLog("[AutoSignManager] %@", msg)
             return (true, msg)
         } catch {
@@ -1153,11 +1273,29 @@ public final class AutoSignManager: ObservableObject {
         }
     }
     
-    /// 移除本地独立证书并恢复默认状态
+    /// 移除本地独立证书并恢复默认状态。
+    /// 第 0/2 批 hotd0g：补全清理——仅清理与当前 CustomCert SHA1 一致的证书副本（UD/Documents/.prev/Keychain 镜像），
+    /// 绝不误删用户 Apple ID 开发者证书；同时清理 Documents/custom.mobileprovision 与 Vault 中的 CustomCert。
     public func removeCustomCertificate() {
+        let customPass = SecureStore.value(for: "custom_p12_password") ?? ""
+        var customSHA1: String? = nil
+        if let creds = SigningEngine.shared.getActiveCustomSigningCredentialsData() {
+            customSHA1 = GnoixContainerManager.getP12CertificateInfo(p12Data: creds.p12Data, password: creds.password).certSHA1?.lowercased()
+        }
+        let customTeam = SigningEngine.shared.getCustomCertificateInfo()?.teamID
         SigningEngine.shared.removeCustomCertificate()
+        if let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
+            try? FileManager.default.removeItem(at: docs.appendingPathComponent("custom.mobileprovision"))
+        }
+        // 若当前免 JIT 证书槽里正是这张 CustomCert，则按 SHA1 精确清理四层副本；否则保留 Apple ID 证书
+        GnoixContainerManager.shared.removeCertificateCopiesMatchingCustomCertificate(
+            sha1: customSHA1,
+            teamID: customTeam,
+            passwordUsed: customPass
+        )
         refreshCertInfo()
         cleanAndDeduplicateApps()
+        BuiltInLoopbackVPNManager.shared.refreshEligibility()
     }
     
 }

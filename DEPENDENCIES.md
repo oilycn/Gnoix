@@ -13,13 +13,15 @@ Installed via `pod install`:
 
 | Artifact | Upstream Source | License | How to Sync / Rebuild |
 | :--- | :--- | :--- | :--- |
-| `LiveContainerShared.framework` / `LiveContainerSwiftUI.framework` / `TweakLoader.dylib` / `TestJITLess.dylib` | https://github.com/LiveContainer/LiveContainer | GNU AGPL-3.0 | Pinned commit recorded in [`Frameworks/LC_CORE_VERSION.txt`](./Frameworks/LC_CORE_VERSION.txt). Run [`scripts/sync_lc_core.sh`](./scripts/sync_lc_core.sh) to fetch the exact upstream source and rebuild. |
+| `LiveContainerShared.framework` / `TweakLoader.dylib` / `TestJITLess.dylib` | https://github.com/LiveContainer/LiveContainer | GNU AGPL-3.0 | Pinned commit recorded in [`Frameworks/LC_CORE_VERSION.txt`](./Frameworks/LC_CORE_VERSION.txt). Run [`scripts/sync_lc_core.sh`](./scripts/sync_lc_core.sh) to fetch the exact upstream source and rebuild. |
+| `LCContainerModule.framework`（构建产物，源码位于 `Vendor/LiveContainer/LiveContainerSwiftUI`） | https://github.com/LiveContainer/LiveContainer | GNU AGPL-3.0 | Synced with the same pinned commit; compiled directly by the `LCContainerModule` target instead of embedding a prebuilt `LiveContainerSwiftUI.framework`. |
 | `CydiaSubstrate.framework` | https://github.com/evelyneee/ellekit | BSD-3-Clause | Bundled via LiveContainer core sync (`scripts/sync_lc_core.sh`). |
 | `LCSwitcher.dylib` | https://github.com/oilycn/LCSwitcher | MIT | Standalone open-source tweak repository. |
 | `ZSign.dylib` | https://github.com/zhlynn/zsign | MIT | Built as arm64 iOS dynamic library from upstream zsign. |
 | `IDevice.framework` | https://github.com/jkcoxson/idevice | MIT | Built from upstream Rust `idevice` FFI crate (`arm64-apple-ios`). |
 | `libimobiledevice.xcframework` | https://github.com/libimobiledevice/libimobiledevice | LGPL-2.1 | Cross-compiled static/dynamic XCFramework for iOS arm64. |
 | `OpenSSL.framework` | https://github.com/openssl/openssl | Apache-2.0 | Cross-compiled OpenSSL 3.x for iOS arm64. |
+| `Libbox.xcframework` | https://github.com/SagerNet/sing-box | GNU GPL-3.0 (+ §7 Terms) | Pinned tag/commit recorded in [`Frameworks/LIBBOX_VERSION.txt`](./Frameworks/LIBBOX_VERSION.txt). Run [`scripts/build_libbox.sh`](./scripts/build_libbox.sh) to rebuild from upstream Go source (`ios/arm64`) and sync binary `.srs` rule-sets. |
 
 ## 3. Private Keys & Certificates Policy
 

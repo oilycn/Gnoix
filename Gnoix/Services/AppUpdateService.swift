@@ -8,6 +8,8 @@
 import Foundation
 import GnoixPluginKit
 import UIKit
+import MediaPlayer
+import AVFoundation
 import Combine
 import CryptoKit
 
@@ -294,9 +296,23 @@ public final class AppUpdateService: NSObject, ObservableObject {
                 let localBuild = currentBuildNumber
                 
                 let isSameVersion = (remoteVersion == localVersion)
-                let isBetaUpdateAvailable = isSameVersion && (remoteBuild > localBuild)
-                
-                let shouldPromptUpdate = isNewer || isBetaUpdateAvailable
+                let remoteIsBeta = (res.isBeta ?? false)
+                // 通道隔离：
+                // - 正式版通道只接受 isBeta != true 的正式发布；R2 被测试版覆盖时绝不把测试版当正式更新推送。
+                // - 测试版通道同时接受新版本与同版本更高 Build 的测试构建。
+                let channelAllowsRemote: Bool
+                switch channel {
+                case .release:
+                    channelAllowsRemote = !remoteIsBeta
+                case .beta:
+                    channelAllowsRemote = true
+                }
+                let isBetaUpdateAvailable = (channel == .beta) && isSameVersion && (remoteBuild > localBuild)
+                let shouldPromptUpdate = channelAllowsRemote && (isNewer || isBetaUpdateAvailable)
+                if remoteIsBeta || isBetaUpdateAvailable {
+                    NSLog("[AppUpdateService] 更新通道=%@，远端 v%@ (Build %d)，isBeta=%d，isNewer=%d，允许提示=%d",
+                          channel.title, remoteVersion, remoteBuild, remoteIsBeta ? 1 : 0, isNewer ? 1 : 0, shouldPromptUpdate ? 1 : 0)
+                }
                 
                 guard let downloadURL = URL(string: res.downloadURL) else {
                     if isManual {
@@ -312,7 +328,7 @@ public final class AppUpdateService: NSObject, ObservableObject {
                     changelogText = "包含稳定性提升与细节改进。"
                 }
                 
-                let title = res.title ?? (isBetaUpdateAvailable ? "Gnoix v\(remoteVersion) (Build \(remoteBuild)) 测试更新" : "Gnoix v\(remoteVersion)")
+                let title = res.title ?? ((remoteIsBeta || isBetaUpdateAvailable) ? "Gnoix v\(remoteVersion) (Build \(remoteBuild)) 测试更新" : "Gnoix v\(remoteVersion)")
                 let dateStr = res.releaseDate ?? ""
                 let size = res.fileSize ?? 0
                 let ipaName = res.ipaFileName ?? "Gnoix.ipa"
@@ -350,7 +366,7 @@ public final class AppUpdateService: NSObject, ObservableObject {
                     isTelegramAttachment: isAttachment,
                     telegramPostURL: postURL,
                     sha256: remoteSha.isEmpty ? nil : remoteSha,
-                    isBetaBuild: isBetaUpdateAvailable || (res.isBeta ?? false),
+                    isBetaBuild: remoteIsBeta || isBetaUpdateAvailable,
                     githubReleaseURL: githubReleasePage
                 )
                 
@@ -821,9 +837,32 @@ public final class AppUpdateService: NSObject, ObservableObject {
             }
         
         Task {
-            // 直接调用已登录的 Apple ID 自签流程，完成自动重新签名并拉起本地 OTA 覆盖安装
-            NSLog("[AppUpdateService] 🚀 正在启动已登录 Apple ID 自动重新签名流程: %@", savedURL.path)
-            let result = await AutoSignManager.shared.installExternalIPA(url: savedURL)
+            // 更新必须沿用当前宿主自身的签名通道：
+            // ID 签名宿主即使额外导入了 P12，自动更新也不得误切到 P12 通道覆盖安装；
+            // 分发/P12 签名的宿主则继续走 P12。
+            var hostSigningRoute: SigningRoute = {
+                let manager = AutoSignManager.shared
+                if let hostApp = manager.sideloadedApps.first(where: { $0.isHostApp }) {
+                    let route = manager.signingRoute(for: hostApp)
+                    if route != .automatic { return route }
+                }
+                return manager.isAdHocDirectSignMode ? .customCertificate : .appleID
+            }()
+            // 若宿主当前通道需要 P12 但用户已经移除 P12，则回退到可用的 Apple ID 通道（便于从误用 P12 更新后的宿主恢复 ID 签）
+            if hostSigningRoute == .customCertificate,
+               !AutoSignManager.shared.hasCustomCertificate,
+               AutoSignManager.shared.isAppleIDSigningAvailable {
+                hostSigningRoute = .appleID
+            }
+            // 更新前统一清理所有可能拖住旧宿主进程的后台活动（音乐、多任务/PiP、位置保活、残留 OTA 保活等）
+            await HostUpdatePreparation.prepareForHostUpdate(stopVPN: false)
+
+            NSLog("[AppUpdateService] 🚀 正在沿用宿主原有签名通道自动更新 (%@): %@", hostSigningRoute.title, savedURL.path)
+            let result = await AutoSignManager.shared.installExternalIPA(
+                url: savedURL,
+                keepExtensionsOverride: true,
+                signingRouteOverride: hostSigningRoute
+            )
             
             cancellable?.cancel()
             cancellable = nil
@@ -837,7 +876,8 @@ public final class AppUpdateService: NSObject, ObservableObject {
                         UserDefaults.standard.set(sha, forKey: "gnoix_installed_build_sha256")
                     }
                     self.installProgress = 1.0
-                    if AutoSignManager.shared.hasCustomCertificate {
+                    let usedCustomCertRoute = hostSigningRoute == .customCertificate
+                    if usedCustomCertRoute {
                         // 1 年证书模式：本地 OTA 直装，本地 HTTP/HTTPS 服务器与后台保活持续运行，绝不自杀退出！
                         self.installStatusText = "🎉 签名就绪！正在弹出本地系统安装确认框..."
                         self.statusMessage = "🎉 请在弹窗中确认【安装】，本软件将保持持续运行与供流..."

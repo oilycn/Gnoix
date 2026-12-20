@@ -72,13 +72,55 @@ public final class AppleAuthService {
         case transientError(String)
     }
 
-    private static var ticketFileURL: URL? {
+    private static let grandslamTicketVaultPurpose = "apple.grandslam.ticket"
+
+    private static var legacyTicketFileURL: URL? {
         guard let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
             return nil
         }
-        let dir = appSupport.appendingPathComponent("GnoixAuth", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("grandslam_ticket.json")
+        return appSupport
+            .appendingPathComponent("GnoixAuth", isDirectory: true)
+            .appendingPathComponent("grandslam_ticket.json")
+    }
+
+    /// 第 2 批 hotd0g：grandslam_ticket.json 明文轨迁移进 Vault（AES-GCM + 回读哈希 + Keychain commit），
+    /// commit 后只清理残留文件，不回退读明文。
+    private func migrateLegacyGrandSlamTicketIfNeeded() {
+        let fm = FileManager.default
+        let marker = Self.ticketMigrationMarker
+        let legacyURL = Self.legacyTicketFileURL
+        if GnoixVault.shared.migrationDone(marker) {
+            if let url = legacyURL, fm.fileExists(atPath: url.path) {
+                try? fm.removeItem(at: url)
+                NSLog("[AppleAuthService] 🧹 已清理 commit 后残留的 grandslam_ticket.json")
+            }
+            return
+        }
+        if GnoixVault.shared.exists(purpose: Self.grandslamTicketVaultPurpose) {
+            if let url = legacyURL { try? fm.removeItem(at: url) }
+            GnoixVault.shared.markMigrationDone(marker)
+            return
+        }
+        guard let url = legacyURL, let data = try? Data(contentsOf: url) else {
+            GnoixVault.shared.markMigrationDone(marker)
+            return
+        }
+        guard (try? JSONDecoder().decode(PersistedGrandSlamTicket.self, from: data)) != nil else {
+            NSLog("[AppleAuthService] ⚠️ 旧 grandslam_ticket.json 格式异常，已丢弃")
+            try? fm.removeItem(at: url)
+            GnoixVault.shared.markMigrationDone(marker)
+            return
+        }
+        do {
+            try GnoixVault.shared.store(purpose: Self.grandslamTicketVaultPurpose, data: data)
+            if GnoixVault.shared.read(purpose: Self.grandslamTicketVaultPurpose) == data {
+                try? fm.removeItem(at: url)
+                GnoixVault.shared.markMigrationDone(marker)
+                NSLog("[AppleAuthService] ✅ grandslam_ticket.json 已迁入 Vault 并删除明文文件")
+            }
+        } catch {
+            NSLog("[AppleAuthService] ⚠️ grandslam_ticket.json 迁移 Vault 失败，保留旧文件: %@", error.localizedDescription)
+        }
     }
 
     private func saveGrandSlamTicketToDisk(
@@ -91,7 +133,6 @@ public final class AppleAuthService {
         boundMachineID: String? = nil,
         boundAnisetteMode: String? = nil
     ) {
-        guard let url = Self.ticketFileURL else { return }
         let ticket = PersistedGrandSlamTicket(
             appleID: appleID,
             dsid: dsid,
@@ -104,13 +145,27 @@ public final class AppleAuthService {
             boundAnisetteMode: boundAnisetteMode
         )
         if let data = try? JSONEncoder().encode(ticket) {
-            try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            do {
+                try GnoixVault.shared.store(purpose: Self.grandslamTicketVaultPurpose, data: data)
+                GnoixVault.shared.markMigrationDone(Self.ticketMigrationMarker)
+                if let url = Self.legacyTicketFileURL { try? FileManager.default.removeItem(at: url) }
+            } catch {
+                NSLog("[AppleAuthService] ⚠️ GrandSlam 票据写入 Vault 失败: %@", error.localizedDescription)
+            }
         }
     }
 
     private func loadGrandSlamTicketFromDisk() -> PersistedGrandSlamTicket? {
-        guard let url = Self.ticketFileURL,
-              let data = try? Data(contentsOf: url),
+        if GnoixVault.shared.migrationDone(Self.ticketMigrationMarker) || GnoixVault.shared.exists(purpose: Self.grandslamTicketVaultPurpose) {
+            guard let data = GnoixVault.shared.read(purpose: Self.grandslamTicketVaultPurpose),
+                  let ticket = try? JSONDecoder().decode(PersistedGrandSlamTicket.self, from: data) else {
+                return nil
+            }
+            return ticket
+        }
+        // 尚未完成迁移时尝试迁移一次
+        migrateLegacyGrandSlamTicketIfNeeded()
+        guard let data = GnoixVault.shared.read(purpose: Self.grandslamTicketVaultPurpose),
               let ticket = try? JSONDecoder().decode(PersistedGrandSlamTicket.self, from: data) else {
             return nil
         }
@@ -118,7 +173,8 @@ public final class AppleAuthService {
     }
 
     private func removeGrandSlamTicketFromDisk() {
-        if let url = Self.ticketFileURL {
+        GnoixVault.shared.remove(purpose: Self.grandslamTicketVaultPurpose)
+        if let url = Self.legacyTicketFileURL {
             try? FileManager.default.removeItem(at: url)
         }
     }
@@ -134,7 +190,63 @@ public final class AppleAuthService {
     private var pendingTwoFactorCompletion: ((String?) -> Void)?
     private var pendingAuthContinuation: CheckedContinuation<Void, Error>?
     
-    public init() {}
+    public init() {
+        migrateLegacyCredentialsIfNeeded()
+        migrateLegacyGrandSlamTicketIfNeeded()
+    }
+
+    // MARK: - 第 1/2 批 hotd0g：UD 明文凭据迁移与清理
+
+    private static let sessionMigrationMarker = "gnoix_session_ud_migrated_v1"
+    private static let ticketMigrationMarker = "gnoix_grandslam_file_migrated_v1"
+
+    /// sessionToken / DSID：升级时 UD 有而 Keychain 无则先迁入 Keychain（回读验证）再删 UD；
+    /// commit 后残留的 UD 值只清理、绝不回退读。
+    private func migrateLegacyCredentialsIfNeeded() {
+        let ud = UserDefaults.standard
+        let done = GnoixVault.shared.migrationDone(Self.sessionMigrationMarker)
+        if done {
+            for key in [sessionTokenKey, dsidKey, legacySessionTokenKey, legacyDsidKey] {
+                if ud.object(forKey: key) != nil {
+                    ud.removeObject(forKey: key)
+                    NSLog("[AppleAuthService] 🧹 已清理 commit 后残留的 UD 明文会话字段 %@", key)
+                }
+            }
+            return
+        }
+        let pairs: [(String, String)] = [
+            (sessionTokenKey, legacySessionTokenKey),
+            (dsidKey, legacyDsidKey)
+        ]
+        for (key, legacyKey) in pairs {
+            let kcValue = SecureStore.value(for: key) ?? SecureStore.value(for: legacyKey) ?? ""
+            let udValue = (ud.string(forKey: key) ?? ud.string(forKey: legacyKey) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if kcValue.isEmpty && !udValue.isEmpty {
+                SecureStore.set(udValue, for: key)
+                let readBack = SecureStore.value(for: key) ?? ""
+                if readBack == udValue {
+                    ud.removeObject(forKey: key)
+                    ud.removeObject(forKey: legacyKey)
+                    NSLog("[AppleAuthService] ✅ 已将 UD 明文凭据 %@ 迁入 Keychain 并删除 UD 副本", key)
+                } else {
+                    NSLog("[AppleAuthService] ⚠️ 凭据 %@ 迁入 Keychain 回读失败，暂保留 UD 等待下次重试", key)
+                    continue
+                }
+            } else if !kcValue.isEmpty {
+                // Keychain 已有值：直接清理残留 UD
+                ud.removeObject(forKey: key)
+                ud.removeObject(forKey: legacyKey)
+            }
+        }
+        let allMigrated = pairs.allSatisfy { key, _ in
+            let kc = SecureStore.value(for: key) ?? ""
+            let udLeft = (ud.string(forKey: key) ?? "").isEmpty
+            return udLeft || !kc.isEmpty
+        }
+        if allMigrated {
+            GnoixVault.shared.markMigrationDone(Self.sessionMigrationMarker)
+        }
+    }
     
     /// 当前是否已完成 Apple ID 登录
     public var isLoggedIn: Bool {
@@ -144,19 +256,19 @@ public final class AppleAuthService {
         return true
     }
     
-    /// 获取当前存储的持久化 Session Token
+    /// 获取当前存储的持久化 Session Token（第 2 批 hotd0g：Keychain 单轨，不再读 UD 明文）
     public func getStoredSessionToken() -> String? {
         if let token = SecureStore.value(for: sessionTokenKey), !token.isEmpty {
             return token
         }
-        if let token = UserDefaults.standard.string(forKey: sessionTokenKey), !token.isEmpty {
+        if let token = SecureStore.value(for: legacySessionTokenKey), !token.isEmpty {
             return token
         }
         SigningBackendRegistry.shared.current.syncSessionToSecureStore(appleID: "")
-        return SecureStore.value(for: sessionTokenKey) ?? SecureStore.value(for: legacySessionTokenKey) ?? UserDefaults.standard.string(forKey: sessionTokenKey)
+        return SecureStore.value(for: sessionTokenKey) ?? SecureStore.value(for: legacySessionTokenKey)
     }
     
-    /// 获取当前存储的开发者 DSID
+    /// 获取当前存储的开发者 DSID（Keychain 单轨）
     public func getStoredDSID() -> String? {
         if let dsid = SecureStore.value(for: dsidKey), !dsid.isEmpty {
             return dsid
@@ -164,14 +276,8 @@ public final class AppleAuthService {
         if let legacy = SecureStore.value(for: legacyDsidKey), !legacy.isEmpty {
             return legacy
         }
-        if let userDef = UserDefaults.standard.string(forKey: dsidKey), !userDef.isEmpty {
-            return userDef
-        }
-        if let legacyUserDef = UserDefaults.standard.string(forKey: legacyDsidKey), !legacyUserDef.isEmpty {
-            return legacyUserDef
-        }
         SigningBackendRegistry.shared.current.syncSessionToSecureStore(appleID: "")
-        return SecureStore.value(for: dsidKey) ?? SecureStore.value(for: legacyDsidKey) ?? UserDefaults.standard.string(forKey: dsidKey)
+        return SecureStore.value(for: dsidKey) ?? SecureStore.value(for: legacyDsidKey)
     }
     
     /// 确保当前拥有有效可用的 Session Token 与 DSID，若缺失自动跨通道恢复或静默重新认证自愈
@@ -303,7 +409,6 @@ public final class AppleAuthService {
                 }
             }
             SecureStore.set(newToken, for: sessionTokenKey)
-            UserDefaults.standard.set(newToken, forKey: sessionTokenKey)
             let appleID = (diskTicket?.appleID.isEmpty == false ? diskTicket?.appleID : nil)
                 ?? SecureStore.value(for: appleIDKey)
                 ?? UserDefaults.standard.string(forKey: appleIDKey)
@@ -921,8 +1026,6 @@ public final class AppleAuthService {
                     // 持久化保存 Xcode 开发者 Session Token、DSID 与长效 GrandSlam 票据 (idmsToken/sk/c)
                     SecureStore.set(token, for: self.sessionTokenKey)
                     SecureStore.set(session.dsid, for: self.dsidKey)
-                    UserDefaults.standard.set(token, forKey: self.sessionTokenKey)
-                    UserDefaults.standard.set(session.dsid, forKey: self.dsidKey)
                     let currentCfg = AutoSignConfig.loadCurrent()
                     let aniData = session.anisetteData
                     if let idms = session.idmsToken, !idms.isEmpty,
@@ -1281,10 +1384,13 @@ public final class AppleAuthService {
             if let memoryUDID = memoryUDID, !memoryUDID.isEmpty {
                 return memoryUDID
             }
-            if let data = UserDefaults.standard.data(forKey: "gnoix_autosign_pairing_v1") ?? UserDefaults.standard.data(forKey: "wftv_autosign_pairing_v1") ?? UserDefaults.standard.data(forKey: "wftv_pairing_file"),
-               let savedPairing = try? JSONDecoder().decode(PairingFile.self, from: data),
-               !savedPairing.udid.isEmpty {
-                return savedPairing.udid
+            if let data = UserDefaults.standard.data(forKey: "gnoix_autosign_pairing_v1") ?? UserDefaults.standard.data(forKey: "wftv_autosign_pairing_v1") ?? UserDefaults.standard.data(forKey: "wftv_pairing_file") {
+                if let index = try? JSONDecoder().decode(PairingFileIndex.self, from: data), !index.udid.isEmpty {
+                    return index.udid
+                }
+                if let savedPairing = try? JSONDecoder().decode(PairingFile.self, from: data), !savedPairing.udid.isEmpty {
+                    return savedPairing.udid
+                }
             }
             return nil
         }()
@@ -2673,27 +2779,18 @@ public final class AppleAuthService {
         var candidates: [(source: String, p12Data: Data, password: String, sha1: String)] = []
         if let mainStored = UserDefaults.standard.data(forKey: "LCCertificateData"),
            mainStored.count >= 500 && mainStored.first == 0x30 {
-            let mainPass = UserDefaults.standard.string(forKey: "LCCertificatePassword") ?? defaultPassword
+            let kcPass = GnoixContainerManager.loadJITLessCertificatePassword()
+            let mainPass = kcPass.isEmpty ? (UserDefaults.standard.string(forKey: "LCCertificatePassword") ?? defaultPassword) : kcPass
             if let sha1 = GnoixContainerManager.getP12CertificateInfo(p12Data: mainStored, password: mainPass).certSHA1, !sha1.isEmpty {
                 candidates.append((source: "主存储", p12Data: mainStored, password: mainPass, sha1: sha1.lowercased()))
             }
         }
-        if let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
-            let certURL = docs.appendingPathComponent("cert.p12")
-            let passURL = docs.appendingPathComponent("pass.txt")
-            if let diskData = try? Data(contentsOf: certURL), diskData.count >= 500 && diskData.first == 0x30 {
-                let diskPass = (try? String(contentsOf: passURL, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? (UserDefaults.standard.string(forKey: "LCCertificatePassword") ?? "")
-                if let sha1 = GnoixContainerManager.getP12CertificateInfo(p12Data: diskData, password: diskPass).certSHA1, !sha1.isEmpty {
-                    candidates.append((source: "Documents 副本", p12Data: diskData, password: diskPass, sha1: sha1.lowercased()))
-                }
-            }
-        }
-        // 第三个候选：.prev 备份槽（证书专题第 2 步）——上一张证书被删/被覆写前的最后副本，主存储与 Documents 都丢了时靠它找回
-        if let prevStored = UserDefaults.standard.data(forKey: "LCCertificateData.prev"),
-           prevStored.count >= 500 && prevStored.first == 0x30 {
-            let prevPass = UserDefaults.standard.string(forKey: "LCCertificatePassword.prev") ?? defaultPassword
-            if let sha1 = GnoixContainerManager.getP12CertificateInfo(p12Data: prevStored, password: prevPass).certSHA1, !sha1.isEmpty {
-                candidates.append((source: "备份槽 (.prev)", p12Data: prevStored, password: prevPass, sha1: sha1.lowercased()))
+        // 第三批 hotd0g：Documents/cert.p12 + pass.txt 明文双文件轨已停写并删除存量，不再作为候选读取。
+        // 第二个候选：.prev 备份槽已加密迁入 Vault
+        if let prev = GnoixContainerManager.loadPreviousCertificate(),
+           prev.p12Data.count >= 500 && prev.p12Data.first == 0x30 {
+            if let sha1 = GnoixContainerManager.getP12CertificateInfo(p12Data: prev.p12Data, password: prev.password).certSHA1, !sha1.isEmpty {
+                candidates.append((source: "备份槽 (.prev)", p12Data: prev.p12Data, password: prev.password, sha1: sha1.lowercased()))
             }
         }
         // 第四个候选：Rust (SideInstaller/isideload) 后端持有的 P12（证书专题第 3 步，证书层收敛）。
@@ -2744,10 +2841,6 @@ public final class AppleAuthService {
             // 同步刷新 Keychain 密码与 P12 镜像，防止 Keychain 旧密码与新复用 P12 失步导致自愈误判
             GnoixContainerManager.syncJITLessCertificatePasswordToKeychain(matched.password)
             GnoixContainerManager.updateJITLessCertificateKeychainMirror(p12Data: matched.p12Data)
-            if let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
-                let passTxtURL = docs.appendingPathComponent("pass.txt")
-                try? matched.password.data(using: .utf8)?.write(to: passTxtURL)
-            }
             UserDefaults.standard.synchronize()
             NSLog("[AppleAuthService] ♻️ 云端预检命中已有证书 (SHA1: %@，来源: %@)，复用本地副本，未新申请", matched.sha1, matched.source)
             return (p12Data: matched.p12Data, password: matched.password, p12URL: p12URL)
@@ -2775,11 +2868,18 @@ public final class AppleAuthService {
     // MARK: - 生成并导出免 JIT 专用 PKCS#12 开发证书与私钥 (解决自建 HTTP Anisette 无法走 Rust WebSocket 导致的问题)
     
     public func fetchOrCreateDevelopmentCertificateP12(
-        password: String = "123456",
+        password: String? = nil,
         anisetteServerURL: String,
         forceRefresh: Bool = false,
         retryOnExpired: Bool = true
     ) async throws -> (p12Data: Data, password: String, p12URL: URL) {
+        // 第 3 批 hotd0g：证书密码强制随机高熵生成，不再使用硬编码 "123456"/"password"。
+        let requestPassword: String = {
+            if let password, !password.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return password
+            }
+            return GnoixContainerManager.getOrCreateRandomJITLessPassword()
+        }()
         // 0. 取证前先自愈主存储（证书专题第 4 步）：UD 被清但 Keychain 镜像还在时先恢复当前证，
         // 避免下方缓存段误判未命中、白白走预检 / 新申请。UD 权威方向见 CM 的 ensureMainCertificateStoreHealed。
         GnoixContainerManager.ensureMainCertificateStoreHealed()
@@ -2791,7 +2891,8 @@ public final class AppleAuthService {
         if !forceRefresh,
            let cached = UserDefaults.standard.data(forKey: "LCCertificateData"),
            cached.count >= 500 && cached.first == 0x30 {
-            let cachedPass = UserDefaults.standard.string(forKey: "LCCertificatePassword") ?? password
+            let kcPass = GnoixContainerManager.loadJITLessCertificatePassword()
+            let cachedPass = kcPass.isEmpty ? (UserDefaults.standard.string(forKey: "LCCertificatePassword") ?? requestPassword) : kcPass
             let (cachedTeamId, _, _) = GnoixContainerManager.getP12CertificateInfo(p12Data: cached, password: cachedPass)
             
             if cachedTeamId == nil {
@@ -2848,7 +2949,7 @@ public final class AppleAuthService {
             
             // 申请前云端预检：本地任一 P12 副本若能与选定 Team 的云端证书按 SHA1 对上，直接复用、绝不新申请；
             // 云端已有活跃证书而本地无钥匙时，预检会抛专用错误停下来让用户决策（详见函数注释）。
-            if let reused = try await precheckCloudCertificateReuse(defaultPassword: password, anisetteServerURL: anisetteServerURL) {
+            if let reused = try await precheckCloudCertificateReuse(defaultPassword: requestPassword, anisetteServerURL: anisetteServerURL) {
                 return reused
             }
             
@@ -2884,7 +2985,7 @@ public final class AppleAuthService {
             
             NSLog("[AppleAuthService] 正在为新证书 (%@) 打包 PKCS#12，证书数据大小: %d 字节...", validCert.identifier ?? "未知ID", validCert.data?.count ?? 0)
             
-            guard let p12Data = validCert.encryptedP12Data(withPassword: password),
+            guard let p12Data = validCert.encryptedP12Data(withPassword: requestPassword),
                   p12Data.count >= 500 && p12Data.first == 0x30 else {
                 throw AuthError.apiError("打包 PKCS#12 证书失败或数据损坏 (证书大小: \(validCert.data?.count ?? 0) 字节)")
             }
@@ -2896,23 +2997,20 @@ public final class AppleAuthService {
             // 同步写入持久化存储供沙盒容器随时使用（覆写前先把旧证书转存 .prev 备份槽，证书专题第 2 步安全网）
             GnoixContainerManager.backupCurrentCertificateToPrevSlot()
             UserDefaults.standard.set(p12Data, forKey: "LCCertificateData")
-            UserDefaults.standard.set(password, forKey: "LCCertificatePassword")
-            // 证书专题第 4 步：同步刷新 Keychain 镜像，保持跨域副本与主存储一致（静默失败）
+            UserDefaults.standard.set(requestPassword, forKey: "LCCertificatePassword")
+            // 第 3 批 hotd0g 修复：同步刷新 Keychain 密码与 P12 镜像，避免 UD/Keychain 密码失步
+            GnoixContainerManager.syncJITLessCertificatePasswordToKeychain(requestPassword)
             GnoixContainerManager.updateJITLessCertificateKeychainMirror(p12Data: p12Data)
-            if let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
-                let passTxtURL = docs.appendingPathComponent("pass.txt")
-                try? password.data(using: .utf8)?.write(to: passTxtURL)
-            }
             UserDefaults.standard.synchronize()
             
             NSLog("[AppleAuthService] 🎉 成功通过官方 REST 通道生成并持久化免 JIT 证书 (大小: %d 字节)", p12Data.count)
-            return (p12Data: p12Data, password: password, p12URL: p12URL)
+            return (p12Data: p12Data, password: requestPassword, p12URL: p12URL)
         } catch {
             if retryOnExpired && isSessionExpiredError(error) {
                 NSLog("[AppleAuthService] ⚠️ 证书生成会话提示过期 (1100)，尝试长效票据免密刷新后重试...")
                 try await recoverExpiredSession(anisetteServerURL: anisetteServerURL)
                 return try await fetchOrCreateDevelopmentCertificateP12(
-                    password: password,
+                    password: requestPassword,
                     anisetteServerURL: anisetteServerURL,
                     retryOnExpired: false
                 )

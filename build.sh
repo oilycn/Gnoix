@@ -73,6 +73,11 @@ case "${1:-ipa}" in
         mkdir -p "$OUTPUT_DIR/Payload"
         cp -R "$APP_PATH" "$OUTPUT_DIR/Payload/"
 
+        # 按需下载的 VPN 扩展组件（GnoixProxyTunnel.appex）不再内置进主 IPA：
+        # 先暂存到临时目录，最终打包为 dist/plugins/GnoixVPNExtension.zip 单独分发。
+        VPN_EXT_STAGE="$(mktemp -d)"
+        trap 'if [[ -n "${VPN_EXT_STAGE:-}" ]]; then rm -rf "$VPN_EXT_STAGE"; fi' EXIT
+
         # 剔除随 Xcode 文件系统同步组 (fileSystemSynchronizedGroups) 误打包进 App 的开发笔记与系统垃圾文件，
         # 避免 OPTIMIZATION_TODO.md / README.md / .DS_Store 之类内容随 IPA 分发给用户
         find "$OUTPUT_DIR/Payload/${FULL_PRODUCT_NAME}" -name "*.md" -type f -delete 2>/dev/null || true
@@ -161,7 +166,15 @@ case "${1:-ipa}" in
             echo "📥 嵌入 CydiaSubstrate.framework..."
             cp -R "Frameworks/CydiaSubstrate.framework" "$OUTPUT_DIR/Payload/${FULL_PRODUCT_NAME}/Frameworks/"
         fi
-        # 移除未使用的 LiveContainerSwiftUI.framework 与已淘汰的闭源 SideInstallerFFI.framework
+        # 官方 LiveContainerSwiftUI 源码由 LCContainerModule target 直接编译，这里补全构建产物；
+        # 同时兜底清理旧构建产物中可能残留的预编译 LiveContainerSwiftUI / SideInstallerFFI。
+        echo "📥 嵌入 Gnoix LiveContainer 容器模块依赖..."
+        mkdir -p "$OUTPUT_DIR/Payload/${FULL_PRODUCT_NAME}/Frameworks"
+        if [[ -d "${BUILT_PRODUCTS_DIR}/LCContainerModule.framework" ]]; then
+            echo "📥 补全 LCContainerModule.framework (官方 LC 容器内核/模型内置模块)..."
+            rm -rf "$OUTPUT_DIR/Payload/${FULL_PRODUCT_NAME}/Frameworks/LCContainerModule.framework"
+            cp -R "${BUILT_PRODUCTS_DIR}/LCContainerModule.framework" "$OUTPUT_DIR/Payload/${FULL_PRODUCT_NAME}/Frameworks/"
+        fi
         rm -rf "$OUTPUT_DIR/Payload/${FULL_PRODUCT_NAME}/Frameworks/LiveContainerSwiftUI.framework"
         rm -rf "$OUTPUT_DIR/Payload/${FULL_PRODUCT_NAME}/Frameworks/SideInstallerFFI.framework"
         for dylib in Frameworks/*.dylib; do
@@ -247,6 +260,12 @@ case "${1:-ipa}" in
                         ext_suffix="gnoixprocess"
                     elif [[ "$ext_suffix" == "gnoixshareextension" ]]; then
                         ext_suffix="share"
+                    elif [[ "$ext_suffix" == "gnoixloopbacktunnel" ]]; then
+                        ext_suffix="loopback"
+                    elif [[ "$ext_suffix" == "gnoixproxytunnel" ]]; then
+                        ext_suffix="proxy"
+                    elif [[ "$ext_suffix" == "gnoixwidget" ]]; then
+                        ext_suffix="widget"
                     fi
                     EXPECTED_EXT_ID="${HOST_ACTUAL_ID}.${ext_suffix}"
                     CUR_EXT_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$ext/Info.plist" 2>/dev/null || echo "")
@@ -263,6 +282,13 @@ case "${1:-ipa}" in
                     echo "🧩 已打包 Gnoix Process: PlugIns/${ext_name}.appex"
                 fi
             done
+        fi
+
+        # 将可选 VPN 扩展从主 App 的 PlugIns 中剥离，避免主 IPA 无谓增大 ~10MB
+        if [[ -d "$OUTPUT_DIR/Payload/${FULL_PRODUCT_NAME}/PlugIns/GnoixProxyTunnel.appex" ]]; then
+            echo "🧩 剥离按需下载的 VPN 扩展组件 GnoixProxyTunnel.appex..."
+            cp -R "$OUTPUT_DIR/Payload/${FULL_PRODUCT_NAME}/PlugIns/GnoixProxyTunnel.appex" "$VPN_EXT_STAGE/"
+            rm -rf "$OUTPUT_DIR/Payload/${FULL_PRODUCT_NAME}/PlugIns/GnoixProxyTunnel.appex"
         fi
 
         # 严格校验并修复 Frameworks 目录下各动态库的 CFBundleIdentifier，确保独一无二，绝不与主 App 冲突 (防止 iOS installd 报 DuplicateIdentifier)
@@ -332,6 +358,12 @@ case "${1:-ipa}" in
                     ext_base=$(basename "$ext" .appex)
                     if [[ "$ext_base" == "GnoixShareExtension" && -f "GnoixShareExtension/GnoixShareExtension.entitlements" ]]; then
                         codesign --force -s - --entitlements "GnoixShareExtension/GnoixShareExtension.entitlements" "$ext" 2>/dev/null || codesign --force -s - "$ext" 2>/dev/null || true
+                    elif [[ "$ext_base" == "GnoixLoopbackTunnel" && -f "GnoixLoopbackTunnel/GnoixLoopbackTunnel.entitlements" ]]; then
+                        codesign --force -s - --entitlements "GnoixLoopbackTunnel/GnoixLoopbackTunnel.entitlements" "$ext" 2>/dev/null || codesign --force -s - "$ext" 2>/dev/null || true
+                    elif [[ "$ext_base" == "GnoixProxyTunnel" && -f "GnoixProxyTunnel/GnoixProxyTunnel.entitlements" ]]; then
+                        codesign --force -s - --entitlements "GnoixProxyTunnel/GnoixProxyTunnel.entitlements" "$ext" 2>/dev/null || codesign --force -s - "$ext" 2>/dev/null || true
+                    elif [[ "$ext_base" == "GnoixWidget" && -f "GnoixWidget/GnoixWidget.entitlements" ]]; then
+                        codesign --force -s - --entitlements "GnoixWidget/GnoixWidget.entitlements" "$ext" 2>/dev/null || codesign --force -s - "$ext" 2>/dev/null || true
                     elif [[ -f "$EXT_SIGN_ENT" ]]; then
                         codesign --force -s - --entitlements "$EXT_SIGN_ENT" "$ext" 2>/dev/null || codesign --force -s - "$ext" 2>/dev/null || true
                     else
@@ -341,6 +373,17 @@ case "${1:-ipa}" in
                     echo "  ✓ [appex] $(basename "$ext")"
                 fi
             done
+        fi
+
+        # 3.5 单独签名待打包的 VPN 扩展组件（用户内嵌时会移除旧签名并用其 P12 重签）
+        if [[ -d "$VPN_EXT_STAGE/GnoixProxyTunnel.appex" ]]; then
+            if [[ -f "GnoixProxyTunnel/GnoixProxyTunnel.entitlements" ]]; then
+                codesign --force -s - --entitlements "GnoixProxyTunnel/GnoixProxyTunnel.entitlements" "$VPN_EXT_STAGE/GnoixProxyTunnel.appex" 2>/dev/null || codesign --force -s - "$VPN_EXT_STAGE/GnoixProxyTunnel.appex" 2>/dev/null || true
+            else
+                codesign --force -s - "$VPN_EXT_STAGE/GnoixProxyTunnel.appex" 2>/dev/null || true
+            fi
+            sign_count=$((sign_count + 1))
+            echo "  ✓ [appex-optional] GnoixProxyTunnel.appex"
         fi
 
         # 4. 签名主 App
@@ -358,6 +401,15 @@ case "${1:-ipa}" in
         zip -q -9 -r "../Gnoix.ipa" Payload
         cd ..
         rm -rf "$OUTPUT_DIR"
+
+        # 生成可供 App 内按需下载的 VPN 扩展组件包（GnoixVPNExtension.zip）
+        if [[ -d "$VPN_EXT_STAGE/GnoixProxyTunnel.appex" ]]; then
+            mkdir -p dist/plugins
+            VPN_EXT_ZIP_ABS="$(pwd)/dist/plugins/GnoixVPNExtension.zip"
+            rm -f "$VPN_EXT_ZIP_ABS"
+            (cd "$VPN_EXT_STAGE" && zip -q -9 -ry "$VPN_EXT_ZIP_ABS" GnoixProxyTunnel.appex)
+            echo "🧩 已生成可选 VPN 扩展组件: dist/plugins/GnoixVPNExtension.zip ($(du -h "$VPN_EXT_ZIP_ABS" | cut -f1))"
+        fi
 
         # 🛡️ 安全熔断检测：断言校验最终生成的 IPA 中绝对不能出现任何个人 Team ID 后缀
         CHECK_LEAK=$(unzip -p "$IPA_PATH" "Payload/${FULL_PRODUCT_NAME}/Info.plist" 2>/dev/null | plutil -p - 2>/dev/null | grep -E "cn\.oily\.[a-zA-Z0-9]+\.[a-zA-Z0-9]{10}" || true)

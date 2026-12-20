@@ -250,7 +250,14 @@ public struct ContainerSharedTweakManagerView: View {
     }
 
     private func pickAndImportTweaks() {
-        DocumentPickerHelper.pickMultipleDocuments(contentTypes: [.item, .data]) { urls in
+        let tweakTypes = [
+            UTType("com.apple.mach-o-dylib"),
+            UTType(filenameExtension: "dylib"),
+            UTType("org.debian.deb-archive"),
+            UTType(filenameExtension: "deb"),
+            UTType.zip
+        ].compactMap { $0 }
+        DocumentPickerHelper.pickMultipleDocuments(contentTypes: tweakTypes, asCopy: true) { urls in
             guard !urls.isEmpty else { return }
             let fm = FileManager.default
             let tempDir = fm.temporaryDirectory.appendingPathComponent("SharedTweakImports", isDirectory: true)

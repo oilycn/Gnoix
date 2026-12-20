@@ -12,6 +12,100 @@
 #import <objc/message.h>
 #import <execinfo.h>
 #import <signal.h>
+#import <mach/mach.h>
+#import <sys/ucontext.h>
+#import <pthread.h>
+#include <stdbool.h>
+
+// MARK: - 客态主线程同步派发主队列兼容保护
+// 部分大型 App（如美图秀秀）在 dyld 执行静态初始化器期间会在主线程同步派发到主队列；
+// 在 LiveProcess 扩展里主线程已由扩展回调持有主队列，libdispatch 会直接触发
+// “BUG IN CLIENT OF LIBDISPATCH: dispatch_sync called on queue already owned by current thread”
+// 的 SIGTRAP 闪退（经典单开在部分场景也会遇到）。
+// 主线程同步投递到主队列的语义本就是“立即在当前线程执行 block”，这里改为就地执行；
+// 其他队列/线程保持原生派发。使用 litehook 全局重绑定，确保后续 dlopen 的客态主程序
+// （MTXX 等）在 dyld 初始化阶段也能命中此保护，而不是依赖对主可执行文件无效的 __interpose。
+typedef void (*GnoixLitehookRebindSymbolFn)(const void *targetHeader, void *replacee, void *replacement, bool (*exceptionFilter)(const void *header));
+
+static void gnoix_guest_dispatch_invoke_block(void *context) {
+    dispatch_block_t block = (__bridge dispatch_block_t)context;
+    if (block) block();
+}
+
+static BOOL gnoix_guest_should_inline_main_queue(dispatch_queue_t queue) {
+    return queue == dispatch_get_main_queue() && pthread_main_np() != 0;
+}
+
+static void gnoix_guest_dispatch_sync(dispatch_queue_t queue, dispatch_block_t block) {
+    if (!block) return;
+    if (gnoix_guest_should_inline_main_queue(queue)) {
+        block();
+        return;
+    }
+    dispatch_sync_f(queue, (__bridge void *)block, gnoix_guest_dispatch_invoke_block);
+}
+
+static void gnoix_guest_dispatch_sync_f(dispatch_queue_t queue, void *context, dispatch_function_t work) {
+    if (!work) return;
+    if (gnoix_guest_should_inline_main_queue(queue)) {
+        work(context);
+        return;
+    }
+    dispatch_sync_f(queue, context, work);
+}
+
+static void gnoix_guest_dispatch_barrier_sync(dispatch_queue_t queue, dispatch_block_t block) {
+    if (!block) return;
+    if (gnoix_guest_should_inline_main_queue(queue)) {
+        block();
+        return;
+    }
+    dispatch_barrier_sync_f(queue, (__bridge void *)block, gnoix_guest_dispatch_invoke_block);
+}
+
+static void gnoix_guest_dispatch_barrier_sync_f(dispatch_queue_t queue, void *context, dispatch_function_t work) {
+    if (!work) return;
+    if (gnoix_guest_should_inline_main_queue(queue)) {
+        work(context);
+        return;
+    }
+    dispatch_barrier_sync_f(queue, context, work);
+}
+
+static void gnoix_guest_dispatch_async_and_wait(dispatch_queue_t queue, dispatch_block_t block) {
+    if (!block) return;
+    if (gnoix_guest_should_inline_main_queue(queue)) {
+        block();
+        return;
+    }
+    dispatch_async_and_wait_f(queue, (__bridge void *)block, gnoix_guest_dispatch_invoke_block);
+}
+
+static void gnoix_guest_dispatch_async_and_wait_f(dispatch_queue_t queue, void *context, dispatch_function_t work) {
+    if (!work) return;
+    if (gnoix_guest_should_inline_main_queue(queue)) {
+        work(context);
+        return;
+    }
+    dispatch_async_and_wait_f(queue, context, work);
+}
+
+static BOOL gnoix_guest_install_dispatch_sync_guard(GnoixLitehookRebindSymbolFn rebind) {
+    static BOOL sInstalled = NO;
+    if (sInstalled) return YES;
+    if (!rebind) return NO;
+    sInstalled = YES;
+    rebind(NULL, (void *)dispatch_sync, (void *)gnoix_guest_dispatch_sync, NULL);
+    rebind(NULL, (void *)dispatch_sync_f, (void *)gnoix_guest_dispatch_sync_f, NULL);
+    rebind(NULL, (void *)dispatch_barrier_sync, (void *)gnoix_guest_dispatch_barrier_sync, NULL);
+    rebind(NULL, (void *)dispatch_barrier_sync_f, (void *)gnoix_guest_dispatch_barrier_sync_f, NULL);
+#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 140000
+    rebind(NULL, (void *)dispatch_async_and_wait, (void *)gnoix_guest_dispatch_async_and_wait, NULL);
+    rebind(NULL, (void *)dispatch_async_and_wait_f, (void *)gnoix_guest_dispatch_async_and_wait_f, NULL);
+#endif
+    return YES;
+}
+
 
 extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
 
@@ -383,7 +477,12 @@ static void gnoix_dyldImageAddedForGuest(const struct mach_header *mh, intptr_t 
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             if (objc_lookUpClass("LCSwitcher") || objc_lookUpClass("LCSingleTaskSwitcher")) return;
             NSFileManager *fm = [NSFileManager defaultManager];
-            if (customDylibPath.length > 0 && [fm fileExistsAtPath:customDylibPath]) {
+            // 宿主上次加载 CustomSwitcher.dylib 期间闪退时跳过自定义插件，优先回退内置 LCSwitcher 保证可启动
+            BOOL skipCustomSwitcherForCrashGuard = [[NSUserDefaults standardUserDefaults] boolForKey:@"GnoixSwitcherPlugin_CustomLoadAttemptInProgress"];
+            if (skipCustomSwitcherForCrashGuard) {
+                writeBootLog(@"🛡️ 检测到自定义侧边栏插件上次加载闪退记录，单开模式跳过 CustomSwitcher.dylib 并回退内置 LCSwitcher");
+            }
+            if (!skipCustomSwitcherForCrashGuard && customDylibPath.length > 0 && [fm fileExistsAtPath:customDylibPath]) {
                 void *ch = dlopen([customDylibPath UTF8String], RTLD_LAZY | RTLD_GLOBAL);
                 if (ch) {
                     writeBootLog(@"🫧 纯净单开模式已挂载用户自定义侧边栏插件: CustomSwitcher.dylib");
@@ -422,6 +521,118 @@ static int GnoixLaunchHostUI(int argc, char *argv[]) {
         return 1;
     }
     return hostMain(argc, argv);
+}
+
+static NSArray<NSString *> *gnoixShareCandidateAppGroupIDs(void) {
+    NSMutableArray<NSString *> *ids = [NSMutableArray array];
+    void (^add)(NSString *) = ^(NSString *gid) {
+        if (gid.length == 0) return;
+        if (![ids containsObject:gid]) [ids addObject:gid];
+    };
+
+    // 1. 宿主内嵌描述文件声明的 App Group
+    NSBundle *b = [NSBundle mainBundle];
+    NSArray<NSURL *> *provURLs = @[
+        [b URLForResource:@"embedded" withExtension:@"mobileprovision"] ?: [NSURL fileURLWithPath:@"/nonexistent"],
+        [[b bundleURL] URLByAppendingPathComponent:@"embedded.mobileprovision"],
+        [[[b bundleURL] URLByDeletingLastPathComponent] URLByAppendingPathComponent:@"embedded.mobileprovision"]
+    ];
+    for (NSURL *url in provURLs) {
+        NSData *data = [NSData dataWithContentsOfURL:url];
+        if (!data.length) continue;
+        NSRange start = [data rangeOfData:[@"<?xml" dataUsingEncoding:NSUTF8StringEncoding] options:0 range:NSMakeRange(0, data.length)];
+        if (start.location == NSNotFound) continue;
+        NSRange end = [data rangeOfData:[@"</plist>" dataUsingEncoding:NSUTF8StringEncoding] options:NSDataSearchBackwards range:NSMakeRange(start.location, data.length - start.location)];
+        if (end.location == NSNotFound) continue;
+        NSData *plistData = [data subdataWithRange:NSMakeRange(start.location, NSMaxRange(end) - start.location)];
+        id plist = [NSPropertyListSerialization propertyListWithData:plistData options:0 format:nil error:nil];
+        if (![plist isKindOfClass:[NSDictionary class]]) continue;
+        NSDictionary *ent = plist[@"Entitlements"];
+        if (![ent isKindOfClass:[NSDictionary class]]) continue;
+        NSArray *groups = ent[@"com.apple.security.application-groups"];
+        if ([groups isKindOfClass:[NSArray class]]) {
+            for (id g in groups) {
+                if ([g isKindOfClass:[NSString class]]) add(g);
+            }
+        }
+    }
+
+    // 2. SecTask 当前授权
+    GnoixSecTaskRef task = SecTaskCreateFromSelf(NULL);
+    if (task) {
+        CFTypeRef value = SecTaskCopyValueForEntitlement(task, CFSTR("com.apple.security.application-groups"), NULL);
+        if (value && CFGetTypeID(value) == CFArrayGetTypeID()) {
+            for (id g in (__bridge NSArray *)value) {
+                if ([g isKindOfClass:[NSString class]]) add(g);
+            }
+        }
+        if (value) CFRelease(value);
+        CFRelease(task);
+    }
+
+    // 3. 已知命名规则兜底
+    NSString *hostID = [[NSBundle mainBundle] bundleIdentifier] ?: @"cn.oily.gnoix";
+    if (hostID.length > 0) {
+        add([@"group." stringByAppendingString:hostID]);
+        NSArray<NSString *> *parts = [hostID componentsSeparatedByString:@"."];
+        if (parts.count >= 2) {
+            NSString *last = parts.lastObject;
+            NSString *base = [[parts subarrayWithRange:NSMakeRange(0, parts.count - 1)] componentsJoinedByString:@"."];
+            add([@"group." stringByAppendingString:base]);
+            if (last.length == 10) {
+                add([NSString stringWithFormat:@"group.%@.%@", base, last.lowercaseString]);
+            }
+        }
+    }
+    for (NSString *g in @[@"group.cn.oily.gnoix.lcdata", @"group.cn.oily.gnoix", @"group.cn.oily.Gnoix", @"group.com.kdt.livecontainer.shared"]) {
+        add(g);
+    }
+    return ids;
+}
+
+static NSArray<NSURL *> *gnoixShareAccessibleGroupContainers(void) {
+    NSMutableArray<NSURL *> *urls = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    for (NSString *gid in gnoixShareCandidateAppGroupIDs()) {
+        NSURL *url = [[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:gid];
+        if (!url.path.length) continue;
+        NSString *key = [url standardizedURL].path;
+        if ([seen containsObject:key]) continue;
+        [seen addObject:key];
+        [urls addObject:url];
+    }
+    return urls;
+}
+
+static void gnoixShareRemoveRequestFiles(NSArray<NSURL *> *files) {
+    for (NSURL *f in files) {
+        [[NSFileManager defaultManager] removeItemAtURL:f error:nil];
+    }
+}
+
+static NSDictionary *gnoixShareLoadFreshLaunchRequest(NSArray<NSURL *> **outFiles) {
+    NSMutableArray<NSURL *> *existingFiles = [NSMutableArray array];
+    NSDictionary *result = nil;
+    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+    for (NSURL *container in gnoixShareAccessibleGroupContainers()) {
+        NSURL *reqURL = [container URLByAppendingPathComponent:@"GnoixLaunchRequest.json"];
+        if (![[NSFileManager defaultManager] fileExistsAtPath:reqURL.path]) continue;
+        [existingFiles addObject:reqURL];
+        NSData *data = [NSData dataWithContentsOfURL:reqURL];
+        if (!data.length) continue;
+        id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if (![obj isKindOfClass:[NSDictionary class]]) continue;
+        NSDictionary *dict = obj;
+        NSTimeInterval ts = [dict[@"timestamp"] doubleValue];
+        if (ts <= 0 || now - ts > 8.0 || ts > now + 5.0) continue;
+        NSString *folder = dict[@"folderName"];
+        NSString *uuid = dict[@"dataUUID"];
+        if (![folder isKindOfClass:[NSString class]] || folder.length == 0) continue;
+        if (![uuid isKindOfClass:[NSString class]] || uuid.length == 0) continue;
+        if (!result) result = dict;
+    }
+    if (outFiles) *outFiles = existingFiles;
+    return result;
 }
 
 static void GnoixMergeDirectoryContents(NSString *sourcePath, NSString *destinationPath) {
@@ -500,18 +711,70 @@ static void writeBootLog(NSString *format, ...) {
     }
 }
 
+static void lc_log_crash_diagnostics(int sig, siginfo_t *info, void *context) {
+    (void)sig; (void)info;
+#if defined(__arm64__)
+    if (context) {
+        ucontext_t *uc = (ucontext_t *)context;
+        uint64_t pc = uc->uc_mcontext->__ss.__pc;
+        uint64_t lr = uc->uc_mcontext->__ss.__lr;
+        uint64_t sp = uc->uc_mcontext->__ss.__sp;
+        uint64_t x0 = uc->uc_mcontext->__ss.__x[0];
+        uint64_t x1 = uc->uc_mcontext->__ss.__x[1];
+        uint64_t x19 = uc->uc_mcontext->__ss.__x[19];
+        uint64_t x20 = uc->uc_mcontext->__ss.__x[20];
+        uint64_t x21 = uc->uc_mcontext->__ss.__x[21];
+        writeBootLog(@"🧪 [CRASH-CTX] pc=%p lr=%p sp=%p x0=%p x1=%p x19=%p x20=%p x21=%p", (void *)(uintptr_t)pc, (void *)(uintptr_t)lr, (void *)(uintptr_t)sp, (void *)(uintptr_t)x0, (void *)(uintptr_t)x1, (void *)(uintptr_t)x19, (void *)(uintptr_t)x20, (void *)(uintptr_t)x21);
+        // libdispatch 在 ___DISPATCH_WAIT_FOR_QUEUE__+0x26c 触发 brk 前执行 stp x20,x21,[sp,#-0x10]!，
+        // 因此 [sp] 保存的是出错时 dispatch_sync 的目标队列 dq。安全读取并判断是否为 main queue。
+        if (sp != 0) {
+            uint64_t saved_x20 = 0;
+            vm_size_t readOut = 0;
+            kern_return_t kr = vm_read_overwrite(mach_task_self(), (vm_address_t)sp,
+                sizeof(saved_x20), (vm_address_t)&saved_x20, &readOut);
+            if (kr == KERN_SUCCESS && readOut == sizeof(saved_x20)) {
+                uint64_t mainQ = (uint64_t)(uintptr_t)dispatch_get_main_queue();
+                writeBootLog(@"🧪 [CRASH-DQ] x20=%p x1=%p mainQ=%p isMainQueue=%d", (void *)(uintptr_t)x20, (void *)(uintptr_t)x1, (void *)(uintptr_t)mainQ, (x20 == mainQ || x1 == mainQ));
+            }
+        }
+    }
+#endif
+    int imgCount = _dyld_image_count();
+    for (int i = 0; i < imgCount; i++) {
+        const char *name = _dyld_get_image_name(i);
+        if (!name) continue;
+        if (strstr(name, "CydiaSubstrate") || strstr(name, "TweakLoader") ||
+            strstr(name, "LiveContainerShared") || strstr(name, "MTXX")) {
+            writeBootLog(@"🧪 [CRASH-IMG] %s base=%p", name, (void *)_dyld_get_image_header(i));
+        }
+    }
+}
+
 static void lc_crash_signal_handler(int sig, siginfo_t *info, void *context) {
-    (void)context;
     void *callstack[128];
     int frames = backtrace(callstack, 128);
     char **strs = backtrace_symbols(callstack, frames);
     
     writeBootLog(@"💥 [CRASH] 捕获到致命信号 %d (%s), 发生地址: %p", sig, strsignal(sig), info ? info->si_addr : NULL);
+    lc_log_crash_diagnostics(sig, info, context);
     if (strs) {
         for (int i = 0; i < frames; ++i) {
             writeBootLog(@"   #%02d %s", i, strs[i]);
         }
         free(strs);
+    }
+    if (frames > 0) {
+        for (int i = 0; i < frames && i < 16; ++i) {
+            Dl_info dli;
+            if (dladdr(callstack[i], &dli) && dli.dli_fbase && dli.dli_fname) {
+                const char *slash = strrchr(dli.dli_fname, '/');
+                const char *shortName = slash ? slash + 1 : dli.dli_fname;
+                unsigned long long off = (unsigned long long)((uintptr_t)callstack[i] - (uintptr_t)dli.dli_fbase);
+                long long symOff = dli.dli_saddr ? (long long)((uintptr_t)callstack[i] - (uintptr_t)dli.dli_saddr) : -1;
+                writeBootLog(@"   #%02d img=%s base=%p off=0x%llx sym=%s symoff=%lld",
+                             i, shortName, dli.dli_fbase, off, dli.dli_sname ? dli.dli_sname : "?", symOff);
+            }
+        }
     }
     
     // 恢复默认处理并重新触发，让系统生成标准 crash log
@@ -586,6 +849,98 @@ int main(int argc, char *argv[]) {
         // 核心突破：优先从不受沙盒客态 UserDefaults 隔离影响的物理文件 next_launch_container.plist 恢复快捷切换启动凭据
         NSString *realDocs = docs;
         
+        // Share Extension 冷启动直达：扩展通过 App Group 写入请求文件，宿主在加载 UI 前直接切入客态应用
+        NSArray<NSURL *> *shareReqFiles = nil;
+        NSDictionary *shareReq = gnoixShareLoadFreshLaunchRequest(&shareReqFiles);
+        if (shareReq) {
+            NSString *reqFolder = shareReq[@"folderName"] ?: @"";
+            NSString *reqDataUUID = shareReq[@"dataUUID"] ?: @"";
+            NSMutableString *reqOpenURL = [shareReq[@"openURL"] isKindOfClass:[NSString class]] ? [shareReq[@"openURL"] mutableCopy] : nil;
+            NSString *reqAppPath = [[docs stringByAppendingPathComponent:@"Applications"] stringByAppendingPathComponent:reqFolder];
+            NSString *reqDataPath = [[docs stringByAppendingPathComponent:@"Data/Application"] stringByAppendingPathComponent:reqDataUUID];
+            NSString *reqSignTag = [reqAppPath stringByAppendingPathComponent:@".gnoix_signed_tag"];
+            BOOL reqAppsOK = (reqFolder.length > 0 && reqDataUUID.length > 0 &&
+                              [[NSFileManager defaultManager] fileExistsAtPath:reqAppPath] &&
+                              [[NSFileManager defaultManager] fileExistsAtPath:reqDataPath] &&
+                              [[NSFileManager defaultManager] fileExistsAtPath:reqSignTag]);
+            if (reqAppsOK) {
+                selected = [reqFolder copy];
+                selectedContainer = [reqDataUUID copy];
+                launchRequestID = [[NSUUID UUID] UUIDString];
+                needInternalJIT = NO;
+                NSTimeInterval reqNow = [[NSDate date] timeIntervalSince1970];
+                [defaults setObject:selected forKey:@"selected"];
+                [defaults setObject:selectedContainer forKey:@"selectedContainer"];
+                [defaults setObject:selectedContainer forKey:@"lastLaunchDataUUID"];
+                [defaults setObject:launchRequestID forKey:@"GnoixContainerLaunchRequestID"];
+                [defaults setDouble:reqNow forKey:@"GnoixContainerLaunchRequestTime"];
+                [defaults setBool:NO forKey:@"LCKeepSelectedWhenQuit"];
+                [defaults setBool:YES forKey:@"LCIgnoreJITOnLaunch"];
+                [defaults setBool:NO forKey:@"GnoixNeedInternalJIT"];
+                [defaults removeObjectForKey:@"GnoixAutoTriggerStikDebugAfterLaunch"];
+                // 分享文件：把扩展暂存到 App Group 的文件复制到客态自己的 Documents/Inbox，确保多任务/经典子进程均可读
+                if (reqOpenURL.length > 0) {
+                    NSURL *reqFileURL = [NSURL URLWithString:reqOpenURL];
+                    if (reqFileURL.isFileURL && [[NSFileManager defaultManager] fileExistsAtPath:reqFileURL.path]) {
+                        NSString *guestInbox = [[reqDataPath stringByAppendingPathComponent:@"Documents"] stringByAppendingPathComponent:@"Inbox"];
+                        [[NSFileManager defaultManager] createDirectoryAtPath:guestInbox withIntermediateDirectories:YES attributes:nil error:nil];
+                        NSString *origName = reqFileURL.lastPathComponent;
+                        if (origName.length > 9) {
+                            NSString *prefix = [origName substringToIndex:8];
+                            NSString *rest = [origName substringFromIndex:8];
+                            NSCharacterSet *nonHex = [[NSCharacterSet characterSetWithCharactersInString:@"0123456789abcdefABCDEF"] invertedSet];
+                            if ([prefix rangeOfCharacterFromSet:nonHex].location == NSNotFound && [rest hasPrefix:@"-"]) {
+                                origName = [rest substringFromIndex:1];
+                            }
+                        }
+                        if (origName.length == 0) origName = @"shared-file";
+                        NSString *destPath = [guestInbox stringByAppendingPathComponent:origName];
+                        [[NSFileManager defaultManager] removeItemAtPath:destPath error:nil];
+                        NSError *copyErr = nil;
+                        if ([[NSFileManager defaultManager] copyItemAtPath:reqFileURL.path toPath:destPath error:&copyErr]) {
+                            reqOpenURL = [[[NSURL fileURLWithPath:destPath] absoluteString] mutableCopy];
+                            writeBootLog(@"📎 [ShareExtension] 分享文件已复制到客态 Inbox: %@", destPath);
+                        } else {
+                            writeBootLog(@"⚠️ [ShareExtension] 分享文件复制到客态 Inbox 失败: %@", copyErr.localizedDescription ?: @"unknown");
+                        }
+                    }
+                }
+                if ([reqOpenURL isKindOfClass:[NSString class]] && reqOpenURL.length > 0) {
+                    [defaults setObject:reqOpenURL forKey:@"GnoixPendingGuestOpenURL"];
+                } else {
+                    [defaults removeObjectForKey:@"GnoixPendingGuestOpenURL"];
+                }
+                // 分享文件：扩展把 security-scoped bookmark 随请求传入；写入 LC 官方 defaults 键并预先解析授权本进程访问文件
+                id reqBookmarkB64 = shareReq[@"fileBookmark"];
+                if ([reqBookmarkB64 isKindOfClass:[NSString class]] && [(NSString *)reqBookmarkB64 length] > 0) {
+                    NSData *reqBookmark = [[NSData alloc] initWithBase64EncodedString:(NSString *)reqBookmarkB64 options:0];
+                    if (reqBookmark.length > 0) {
+                        [defaults setObject:reqBookmark forKey:@"LCLaunchExtensionFileBookmark"];
+                        BOOL isStale = NO;
+                        NSError *bmErr = nil;
+                        NSURL *resolved = [NSURL URLByResolvingBookmarkData:reqBookmark
+                                                                   options:(1UL << 10)
+                                                             relativeToURL:nil
+                                                       bookmarkDataIsStale:&isStale
+                                                                     error:&bmErr];
+                        if (resolved) {
+                            [resolved startAccessingSecurityScopedResource];
+                            writeBootLog(@"📎 [ShareExtension] 已解析分享文件书签: %@ -> %@", resolved.lastPathComponent, resolved.path);
+                        } else {
+                            writeBootLog(@"⚠️ [ShareExtension] 分享文件书签解析失败: %@", bmErr.localizedDescription ?: @"unknown");
+                        }
+                    }
+                } else {
+                    [defaults removeObjectForKey:@"LCLaunchExtensionFileBookmark"];
+                }
+                [defaults synchronize];
+                gnoixShareRemoveRequestFiles(shareReqFiles);
+                writeBootLog(@"📤 [ShareExtension] 冷启动直达容器应用 app=%@ uuid=%@ openURL=%@", selected, selectedContainer, reqOpenURL ?: @"(none)");
+            } else {
+                writeBootLog(@"⚠️ [ShareExtension] 启动请求校验未通过 app=%@ uuid=%@，回退宿主界面处理", reqFolder, reqDataUUID);
+            }
+        }
+
         if (realDocs.length > 0) {
             NSString *nextLaunchPath = [realDocs stringByAppendingPathComponent:@"next_launch_container.plist"];
             if ([[NSFileManager defaultManager] fileExistsAtPath:nextLaunchPath]) {
@@ -645,6 +1000,9 @@ int main(int argc, char *argv[]) {
                 writeBootLog([NSString stringWithFormat:@"⚠️ [崩溃黑匣子捕获] 发现客态应用上次严重崩溃堆栈:\n%@", crashContent]);
                 [defaults setObject:crashContent forKey:@"lastGuestCrashStack"];
                 [defaults synchronize];
+                // 归档副本供「文件」App 导出，原文件仍按旧逻辑清理避免重复提示
+                NSString *archivePath = [docs stringByAppendingPathComponent:@"GnoixGuestCrash_Last.txt"];
+                [crashContent writeToFile:archivePath atomically:YES encoding:NSUTF8StringEncoding error:nil];
             }
             [[NSFileManager defaultManager] removeItemAtPath:guestCrashFile error:nil];
         }
@@ -699,6 +1057,26 @@ int main(int argc, char *argv[]) {
             if (pendingOpenURLStr.length > 0) {
                 NSURL *pendingURL = [NSURL URLWithString:pendingOpenURLStr];
                 if (pendingURL) {
+                    if (pendingURL.isFileURL) {
+                        NSData *pendingBookmark = [defaults dataForKey:@"LCLaunchExtensionFileBookmark"];
+                        if (pendingBookmark.length > 0) {
+                            BOOL pendingStale = NO;
+                            NSError *pendingErr = nil;
+                            NSURL *resolvedFile = [NSURL URLByResolvingBookmarkData:pendingBookmark
+                                                                           options:(1UL << 10)
+                                                                     relativeToURL:nil
+                                                               bookmarkDataIsStale:&pendingStale
+                                                                             error:&pendingErr];
+                            if (resolvedFile) {
+                                [resolvedFile startAccessingSecurityScopedResource];
+                                writeBootLog(@"📎 [单开文件投递] 已解析书签授予文件访问: %@", resolvedFile.lastPathComponent);
+                            } else {
+                                writeBootLog(@"⚠️ [单开文件投递] 书签解析失败: %@", pendingErr.localizedDescription ?: @"unknown");
+                            }
+                            [defaults removeObjectForKey:@"LCLaunchExtensionFileBookmark"];
+                            [defaults synchronize];
+                        }
+                    }
                     writeBootLog(@"🔗 [单开URL投递] 已注册客态就绪后投递链接: %@", pendingOpenURLStr);
                     __block id urlObsToken = nil;
                     urlObsToken = [[NSNotificationCenter defaultCenter] addObserverForName:@"UIApplicationDidBecomeActiveNotification"
@@ -789,10 +1167,10 @@ int main(int argc, char *argv[]) {
                 setenv("LC_GLOBAL_TWEAKS_FOLDER", [tweaksDir UTF8String], 1);
             }
             
-            // 确保证书密码存在，使 LiveContainer 顺利启用 JITLess 模式
-            if (![defaults objectForKey:@"LCCertificatePassword"]) {
-                [defaults setObject:@"password" forKey:@"LCCertificatePassword"];
-                [defaults synchronize];
+            // 第 3 批 hotd0g：不再写入硬编码 "password" 默认证书密码；仅在宿主已有真实证书密码时沿用。
+            NSString *existingCertPassword = [defaults stringForKey:@"LCCertificatePassword"];
+            if (!existingCertPassword || existingCertPassword.length == 0) {
+                writeBootLog(@"⚠️ LCCertificatePassword 为空，跳过硬编码默认密码注入");
             }
             if (selectedContainer.length) {
                 [defaults setObject:selectedContainer forKey:@"lastLaunchDataUUID"];
@@ -877,13 +1255,10 @@ int main(int argc, char *argv[]) {
             }
             
             NSString *bundlePath = [[NSBundle mainBundle] bundlePath];
-            // 预先载入 CydiaSubstrate 基础运行时
-            if (bundlePath) {
-                NSString *substratePath = [bundlePath stringByAppendingPathComponent:@"Frameworks/CydiaSubstrate.framework/CydiaSubstrate"];
-                if ([[NSFileManager defaultManager] fileExistsAtPath:substratePath]) {
-                    dlopen([substratePath UTF8String], RTLD_NOW | RTLD_GLOBAL);
-                }
-            }
+            // 注意：不在客态启动前无条件预载 CydiaSubstrate.framework。
+            // 未启用任何插件时预载 ElleKit/Substrate 会提前挂载 Swift/ObjC 运行时 Hook，既污染客态进程，
+            // 又可能叠加宿主自动链接的 SwiftUI/Kingfisher 等库触发 dyld 初始化阶段异常；
+            // 仅在真实启用插件时由官方 TweakLoader.dylib 构造器按需加载。
             
             NSString *lcPath = bundlePath ? [bundlePath stringByAppendingPathComponent:@"Frameworks/LiveContainerShared.framework/LiveContainerShared"] : nil;
             void *lcShared = NULL;
@@ -898,6 +1273,11 @@ int main(int argc, char *argv[]) {
             }
             
             if (lcShared) {
+                // 客态加载前先安装主队列同步派发保护（litehook 全局重绑定，覆盖后续 dlopen 的 MTXX 等客态初始化器）
+                GnoixLitehookRebindSymbolFn rebindFn = (GnoixLitehookRebindSymbolFn)dlsym(lcShared, "litehook_rebind_symbol");
+                BOOL syncGuardOK = gnoix_guest_install_dispatch_sync_guard(rebindFn);
+                writeBootLog(@"🛡️ 主队列同步派发兼容保护: %@ (classic, pid=%d)", syncGuardOK ? @"已通过 litehook 安装" : @"安装失败(缺少 litehook)", getpid());
+
                 // 保持 isLiveProcess 为 0 (宿主应用模式)，绝不将其设为 1 (1 仅供 LiveProcess 插件进程在特定扩展沙盒使用)
                 uint8_t *isLiveProc = (uint8_t *)dlsym(lcShared, "isLiveProcess");
                 if (isLiveProc) {
@@ -1033,10 +1413,8 @@ int main(int argc, char *argv[]) {
                     if (origCertPass) {
                         method_setImplementation(origCertPass, imp_implementationWithBlock(^id(id self) {
                             NSString *pass = [[NSUserDefaults standardUserDefaults] stringForKey:@"LCCertificatePassword"];
-                            if (!pass || pass.length == 0) {
-                                pass = @"password";
-                            }
-                            return pass;
+                            // 第 3 批 hotd0g：无真实密码时返回空串，不再回退硬编码 "password"
+                            return pass ?: @"";
                         }));
                         BOOL isJITActive = gnoix_isJITEnabled();
                         BOOL ignoreJIT = [[NSUserDefaults standardUserDefaults] boolForKey:@"LCIgnoreJITOnLaunch"];
@@ -1085,7 +1463,21 @@ int main(int argc, char *argv[]) {
                 Method origSharedDefaults = class_getClassMethod(nudClass, @selector(lcSharedDefaults));
                 if (origSharedDefaults) {
                     method_setImplementation(origSharedDefaults, imp_implementationWithBlock(^NSUserDefaults *(id self) {
-                        return [NSUserDefaults standardUserDefaults];
+                        NSUserDefaults *std = [NSUserDefaults standardUserDefaults];
+                        // 暖启动经典客态收到分享文件时，从 App Group 桥接文件取出扩展写入的 security-scoped bookmark
+                        if ([std objectForKey:@"LCLaunchExtensionFileBookmark"] == nil) {
+                            for (NSURL *container in gnoixShareAccessibleGroupContainers()) {
+                                NSURL *bmURL = [container URLByAppendingPathComponent:@"GnoixShareFileBookmark.data"];
+                                NSData *bmData = [NSData dataWithContentsOfURL:bmURL];
+                                if (bmData.length > 0) {
+                                    [std setObject:bmData forKey:@"LCLaunchExtensionFileBookmark"];
+                                    [std synchronize];
+                                    [[NSFileManager defaultManager] removeItemAtURL:bmURL error:nil];
+                                    break;
+                                }
+                            }
+                        }
+                        return std;
                     }));
                     NSLog(@"[GnoixContainer] ✅ 成功重定向 [NSUserDefaults lcSharedDefaults] -> standardUserDefaults");
                 }
@@ -1166,23 +1558,24 @@ int main(int argc, char *argv[]) {
                     }));
                 }
                 
-                // 多重防御：同时向各种潜在 AppGroup Suite 及标准 Defaults 写入证书密码，确保 LiveContainer JITLess 全链路通过
+                // 多重防御：仅在宿主持有真实证书密码时向 AppGroup Suite 同步，绝不合成硬编码 "password"
                 NSString *certPass = [[NSUserDefaults standardUserDefaults] stringForKey:@"LCCertificatePassword"];
-                if (!certPass || certPass.length == 0) {
-                    certPass = @"password";
-                }
-                [[NSUserDefaults standardUserDefaults] setObject:certPass forKey:@"LCCertificatePassword"];
-                NSArray<NSString *> *targetSuites = @[
-                    @"Unknown",
-                    gnoixAppGroupID ?: @"group.cn.oily.gnoix.lcdata",
-                    @"group.cn.oily.gnoix.lcdata",
-                    @"group.com.kdt.livecontainer.shared"
-                ];
-                for (NSString *sName in targetSuites) {
-                    [[[NSUserDefaults alloc] initWithSuiteName:sName] setObject:certPass forKey:@"LCCertificatePassword"];
-                }
-                for (NSString *entitledGroup in hostEntitledAppGroups) {
-                    [[[NSUserDefaults alloc] initWithSuiteName:entitledGroup] setObject:certPass forKey:@"LCCertificatePassword"];
+                if (certPass && certPass.length > 0) {
+                    [[NSUserDefaults standardUserDefaults] setObject:certPass forKey:@"LCCertificatePassword"];
+                    NSArray<NSString *> *targetSuites = @[
+                        @"Unknown",
+                        gnoixAppGroupID ?: @"group.cn.oily.gnoix.lcdata",
+                        @"group.cn.oily.gnoix.lcdata",
+                        @"group.com.kdt.livecontainer.shared"
+                    ];
+                    for (NSString *sName in targetSuites) {
+                        [[[NSUserDefaults alloc] initWithSuiteName:sName] setObject:certPass forKey:@"LCCertificatePassword"];
+                    }
+                    for (NSString *entitledGroup in hostEntitledAppGroups) {
+                        [[[NSUserDefaults alloc] initWithSuiteName:entitledGroup] setObject:certPass forKey:@"LCCertificatePassword"];
+                    }
+                } else {
+                    writeBootLog(@"⚠️  Guests 启动时无真实证书密码，跳过 AppGroup 密码传播");
                 }
                 
                 int (*lcMain)(int argc, char *argv[]) = (int (*)(int, char*[]))dlsym(lcShared, "LiveContainerMain");
@@ -1192,6 +1585,8 @@ int main(int argc, char *argv[]) {
                     
                     BOOL isJITActive = gnoix_isJITEnabled();
                     BOOL ignoreJIT = [[NSUserDefaults standardUserDefaults] boolForKey:@"LCIgnoreJITOnLaunch"];
+                    NSArray<NSString *> *gnoixTweakEntries = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:[docs stringByAppendingPathComponent:@"Tweaks"] error:nil];
+                    writeBootLog(@"🧪 Tweaks 目录条目数=%lu [%@]", (unsigned long)gnoixTweakEntries.count, [gnoixTweakEntries componentsJoinedByString:@","]);
                     writeBootLog(@"Guest 启动配置 requestID=%@ app=%@ JITActive=%d ignoreJIT=%d patchRevision=%@ segCountMismatch=%@ dontInjectTweakLoader=%@ dontLoadTweakLoader=%@ tweakLoaderExists=%d hasSceneManifest=%d",
                                  launchRequestID,
                                  selected,
@@ -1225,9 +1620,10 @@ int main(int argc, char *argv[]) {
                         [[NSFileManager defaultManager] removeItemAtPath:linkTweakApp error:nil];
                     }
 
-                    // 2. CydiaSubstrate.framework 依赖保障 (优先确保真实物理文件存在，彻底消除 broken symlink 导致的 Library not loaded 闪退)
+                    // 2. CydiaSubstrate.framework 依赖路径保障 (仅准备物理副本/软链接，不在此提前 dlopen)：
+                    // 真实启用插件时由官方 TweakLoader.dylib 构造器按需加载 CydiaSubstrate 并复用宿主已核验镜像；
+                    // 未启用插件时不预载，避免在客态 dlopen 之前污染 Swift/ObjC 运行时与 dyld 加载状态。
                     NSString *bundleSubstrate = [bundlePath stringByAppendingPathComponent:@"Frameworks/CydiaSubstrate.framework"];
-                    NSString *bundleSubstrateDylib = [bundleSubstrate stringByAppendingPathComponent:@"CydiaSubstrate"];
                     NSString *linkSubstrateFw = [appFwDir stringByAppendingPathComponent:@"CydiaSubstrate.framework"];
                     NSString *linkSubstrateApp = [expectedAppPath stringByAppendingPathComponent:@"CydiaSubstrate.framework"];
                     if ([[NSFileManager defaultManager] fileExistsAtPath:bundleSubstrate]) {
@@ -1241,12 +1637,6 @@ int main(int argc, char *argv[]) {
                         }
                         [[NSFileManager defaultManager] removeItemAtPath:linkSubstrateApp error:nil];
                         [[NSFileManager defaultManager] createSymbolicLinkAtPath:linkSubstrateApp withDestinationPath:bundleSubstrate error:nil];
-                        
-                        // 预先全局锁定 CydiaSubstrate 句柄，向系统暴露 Substrate 基础符号
-                        if ([[NSFileManager defaultManager] fileExistsAtPath:bundleSubstrateDylib]) {
-                            void *csHandle = dlopen([bundleSubstrateDylib UTF8String], RTLD_NOW | RTLD_GLOBAL);
-                            NSLog(@"[GnoixContainer] 🛡️ 提前全局锁定 CydiaSubstrate 句柄: %p", csHandle);
-                        }
                     }
 
                     // 对齐官方 LiveContainer：确保 Documents/Tweaks 与 Documents/LiveContainer/Tweaks 双路径 TweakLoader.dylib 软链接就绪

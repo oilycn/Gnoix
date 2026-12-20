@@ -1,155 +1,199 @@
-//
-//  PairingCloudBackupManager.swift
-//  Gnoix
-//
-//  配对凭证自动加密存储与多层恢复引擎：
-//  1. 系统 Keychain (跨重新安装持久保留，卸载重装亦不丢失)
-//  2. iCloud Ubiquitous Key-Value Store (跨设备/换机云同步)
-//  3. Application Support 持久化沙盒归档
-//
-
 import Foundation
 import Security
+import GnoixPluginKit
 
+/// 配对凭证持久化（第 2 批 hotd0g 防御）。
+///
+/// 安全边界：
+/// - Keychain 私有组（SecureStore，AFU-ThisDeviceOnly）是唯一恢复轨；
+/// - 不再写 iCloud KVS，不再写 Application Support/saved_device.pairing / PairingFiles/ 明文文件；
+/// - 迁移时先确认 Keychain 备份写入并回读一致，再删除旧文件轨；
+/// - 旧版直写 Keychain（默认组、无私有组）条目读取后迁移到 SecureStore 并删除旧条目。
 public final class PairingCloudBackupManager {
     public static let shared = PairingCloudBackupManager()
 
-    private let keychainService = "cn.oily.gnoix.pairing.backup"
-    private let keychainAccount = "primary_device_pairing_v1"
-    private let iCloudKey = "gnoix_ubiquitous_pairing_payload_v1"
-
-    /// 探测当前运行签名是否具备合法 iCloud KVS 权限（个人免费证书无此权限，避免触发系统底层 BUG IN CLIENT OF KVS 警告）
-    private lazy var isKVSAvailable: Bool = {
-        guard let profileURL = Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision"),
-              let data = try? Data(contentsOf: profileURL),
-              let plistData = SigningEngine.shared.extractPlistFromMobileProvision(data),
-              let plist = (try? PropertyListSerialization.propertyList(from: plistData, options: [], format: nil)) as? [String: Any],
-              let entitlements = plist["Entitlements"] as? [String: Any] else {
-            return false
-        }
-        return entitlements["com.apple.developer.ubiquity-kvstore-identifier"] != nil
-    }()
+    private let backupKey = "gnoix_pairing_backup_v1"
+    private let previousBackupKey = "gnoix_pairing_backup_prev_v1"
+    // 旧版直写 Keychain 的 service/account（仅用于升级迁移读取，随后删除）
+    private let legacyKeychainService = "cn.oily.gnoix.pairing.backup"
+    private let legacyKeychainAccount = "primary_device_pairing_v1"
 
     private init() {}
 
-    /// 将当前配对文件同步备份至 Keychain、iCloud 与本地持久沙盒
-    public func backupPairingFile(_ file: PairingFile) {
-        guard let data = try? JSONEncoder().encode(file) else { return }
-
-        // 1. 写入 Keychain (利用 kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly，重装 App 依然留存)
-        saveToKeychain(data: data)
-
-        // 2. 写入 iCloud KVS (仅在具备权限的付费证书/企业证书下激活，免费个人证书由 Keychain 兜底)
-        if isKVSAvailable {
-            if NSUbiquitousKeyValueStore.default.object(forKey: iCloudKey) as? Data != data {
-                NSUbiquitousKeyValueStore.default.set(data, forKey: iCloudKey)
-                NSUbiquitousKeyValueStore.default.synchronize()
-            }
+    /// 将当前配对文件同步备份至 Keychain（唯一恢复轨）。
+    @discardableResult
+    public func backupPairingFile(_ file: PairingFile) -> Bool {
+        // 拒绝用无实际密钥材料的空壳配对覆盖已有恢复轨（如 PairingFileIndex 误解码）
+        guard file.hasValidCredentials else {
+            NSLog("[PairingBackup] ⛔ 配对凭证缺少有效密钥材料，拒绝写入并保留现有 Keychain 备份")
+            return false
         }
-
-        // 3. 写入 Application Support 沙盒持久备份
-        if let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?.appendingPathComponent("Pairing", isDirectory: true) {
-            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            try? data.write(to: dir.appendingPathComponent("saved_device.pairing"))
+        guard let data = try? JSONEncoder().encode(file) else { return false }
+        // 覆盖前保留上一份有效备份，供意外覆盖时回退恢复
+        if let oldB64 = SecureStore.value(for: backupKey),
+           let oldData = Data(base64Encoded: oldB64),
+           oldData != data,
+           let oldPairing = try? JSONDecoder().decode(PairingFile.self, from: oldData),
+           oldPairing.hasValidCredentials {
+            SecureStore.set(oldB64, for: previousBackupKey)
         }
-
-        NSLog("[PairingBackup] ✅ 已将设备 (%@) 配对凭证同步固化至 Keychain 与本地持久沙盒%@", file.udid, isKVSAvailable ? " (含 iCloud 同步)" : "")
+        let b64 = data.base64EncodedString()
+        let saved = SecureStore.setVerified(b64, for: backupKey)
+        guard saved,
+              let readBack = SecureStore.value(for: backupKey),
+              let rbData = Data(base64Encoded: readBack),
+              let rbPairing = try? JSONDecoder().decode(PairingFile.self, from: rbData),
+              rbData == data,
+              rbPairing.hasValidCredentials else {
+            NSLog("[PairingBackup] ⚠️ 配对凭证写入 Keychain 回读校验失败")
+            return false
+        }
+        deleteLegacyKeychainItem()
+        deleteLegacyFileTracks()
+        NSLog("[PairingBackup] ✅ 已将设备 (%@) 配对凭证保存至 Keychain 唯一恢复轨", file.udid)
+        return true
     }
 
-    /// 尝试从 Keychain、iCloud 或本地沙盒归档中自动恢复配对凭证
+    /// 尝试从 Keychain 自动恢复配对凭证；若旧版本存在本地明文归档则先迁入 Keychain 再删除文件轨。
     public func restorePairingFile() -> PairingFile? {
-        // 策略 1: Keychain (最优先，重装当前 App 本地即刻无损提取)
-        if let kcData = loadFromKeychain(),
-           let pairing = try? JSONDecoder().decode(PairingFile.self, from: kcData),
+        // 1. 新 Keychain 私有组（唯一恢复轨）
+        if let b64 = SecureStore.value(for: backupKey),
+           let data = Data(base64Encoded: b64),
+           let pairing = try? JSONDecoder().decode(PairingFile.self, from: data),
            pairing.hasValidCredentials {
-            NSLog("[PairingBackup] 🎉 成功从系统 Keychain 自动恢复配对凭证: %@", pairing.udid)
+            cleanupLegacyPlaintextAfterKeychainReady()
+            return pairing
+        }
+        // 1b. 上一份有效备份（防止空壳覆盖后无法恢复）
+        if let prevB64 = SecureStore.value(for: previousBackupKey),
+           let prevData = Data(base64Encoded: prevB64),
+           let pairing = try? JSONDecoder().decode(PairingFile.self, from: prevData),
+           pairing.hasValidCredentials {
+            NSLog("[PairingBackup] ♻️ 当前配对备份无效，已从上一份有效备份恢复: %@", pairing.udid)
+            _ = backupPairingFile(pairing)
             return pairing
         }
 
-        // 策略 2: Application Support 沙盒文件
+        // 2. 旧版本直写 Keychain 条目（迁移）
+        if let legacyData = loadLegacyKeychainData(),
+           let pairing = try? JSONDecoder().decode(PairingFile.self, from: legacyData),
+           pairing.hasValidCredentials {
+            SecureStore.set(legacyData.base64EncodedString(), for: backupKey)
+            if let readBack = SecureStore.value(for: backupKey),
+               Data(base64Encoded: readBack) == legacyData {
+                deleteLegacyKeychainItem()
+                NSLog("[PairingBackup] ✅ 旧 Keychain 配对备份已迁移至私有组")
+            }
+            cleanupLegacyPlaintextAfterKeychainReady()
+            return pairing
+        }
+
+        // 3. 旧版本 Application Support/saved_device.pairing 明文归档（迁移：先写 Keychain 再删）
         if let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?.appendingPathComponent("Pairing", isDirectory: true) {
             let fileURL = dir.appendingPathComponent("saved_device.pairing")
             if let data = try? Data(contentsOf: fileURL),
                let pairing = try? JSONDecoder().decode(PairingFile.self, from: data),
                pairing.hasValidCredentials {
-                NSLog("[PairingBackup] 🎉 成功从本地持久沙盒恢复配对凭证: %@", pairing.udid)
-                // 反哺写入 Keychain
-                saveToKeychain(data: data)
+                if backupPairingFile(pairing) {
+                    NSLog("[PairingBackup] ✅ 已从旧沙盒归档迁移配对凭证至 Keychain 并清除明文文件")
+                    return pairing
+                }
+                // 迁移失败保留旧文件，绝不丢凭据
+                NSLog("[PairingBackup] ⚠️ 旧沙盒配对凭证迁移 Keychain 失败，保留原文件")
                 return pairing
             }
         }
 
-        // 策略 3: iCloud KVS 云端漫游凭据 (仅限具备权限时)
-        if isKVSAvailable {
-            NSUbiquitousKeyValueStore.default.synchronize()
-            if let cloudData = NSUbiquitousKeyValueStore.default.data(forKey: iCloudKey),
-               let pairing = try? JSONDecoder().decode(PairingFile.self, from: cloudData),
-               pairing.hasValidCredentials {
-                NSLog("[PairingBackup] 🎉 成功从 iCloud 云端漫游恢复配对凭证: %@", pairing.udid)
-                saveToKeychain(data: cloudData)
-                return pairing
-            }
-        }
-
+        cleanupLegacyPlaintextAfterKeychainReady()
         return nil
     }
 
-    /// 清空全部备份凭据（用户手动移除配对时调用）
+    /// 清空全部本地配对凭据与残余文件（用户手动移除配对时调用）。
     public func removeAllBackups() {
-        deleteFromKeychain()
-        if isKVSAvailable {
-            NSUbiquitousKeyValueStore.default.removeObject(forKey: iCloudKey)
-            NSUbiquitousKeyValueStore.default.synchronize()
+        SecureStore.removeValue(for: backupKey)
+        SecureStore.removeValue(for: previousBackupKey)
+        deleteLegacyKeychainItem()
+        let fm = FileManager.default
+        if let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+            try? fm.removeItem(at: appSupport.appendingPathComponent("Pairing", isDirectory: true))
+            try? fm.removeItem(at: appSupport.appendingPathComponent("PairingFiles", isDirectory: true))
         }
-
-        if let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?.appendingPathComponent("Pairing", isDirectory: true) {
-            let fileURL = dir.appendingPathComponent("saved_device.pairing")
-            try? FileManager.default.removeItem(at: fileURL)
+        if let rescueDir = appSupportDirectorySibootRescue() {
+            try? fm.removeItem(at: rescueDir)
         }
-        NSLog("[PairingBackup] 🧹 已清除所有本地与云端配对备份")
+        cleanupTemporaryPairingFiles()
+        NSLog("[PairingBackup] 🧹 已清除本地配对备份与残留文件")
     }
 
-    // MARK: - Keychain 低级读写
-
-    private func saveToKeychain(data: Data) {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: keychainAccount
-        ]
-        SecItemDelete(query as CFDictionary)
-
-        var newAttributes = query
-        newAttributes[kSecValueData as String] = data
-        newAttributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-
-        let status = SecItemAdd(newAttributes as CFDictionary, nil)
-        if status != errSecSuccess {
-            NSLog("[PairingBackup] ⚠️ 写入 Keychain 状态: %d", status)
+    /// 仅清理明文存储文件轨（不触碰 Keychain 备份，也不清理活动中的 tmp 配对文件）。
+    public func deleteLegacyFileTracks() {
+        let fm = FileManager.default
+        if let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+            try? fm.removeItem(at: appSupport.appendingPathComponent("Pairing", isDirectory: true))
+            try? fm.removeItem(at: appSupport.appendingPathComponent("PairingFiles", isDirectory: true))
         }
     }
 
-    private func loadFromKeychain() -> Data? {
+    /// 只有当 Keychain 备份已就绪时才删除旧文件轨；未就绪时保留 saved_device.pairing，
+    /// 避免升级迁移在 Keychain 锁定/失败时丢失配对。
+    private func cleanupLegacyPlaintextAfterKeychainReady() {
+        let keychainReady = SecureStore.value(for: backupKey) != nil
+        let fm = FileManager.default
+        if let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+            if keychainReady || !fm.fileExists(atPath: appSupport.appendingPathComponent("Pairing/saved_device.pairing").path) {
+                try? fm.removeItem(at: appSupport.appendingPathComponent("Pairing", isDirectory: true))
+            }
+            try? fm.removeItem(at: appSupport.appendingPathComponent("PairingFiles", isDirectory: true))
+        }
+        // 不在启动恢复路径清理 tmp，避免误删正在进行的签名/安装临时配对文件
+    }
+
+    public func cleanupTemporaryPairingFiles() {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory
+        try? fm.removeItem(at: tmp.appendingPathComponent("SideRemoteInstaller"))
+        for name in ["signing_pairing.plist"] {
+            try? fm.removeItem(at: tmp.appendingPathComponent(name))
+        }
+        if let items = try? fm.contentsOfDirectory(at: tmp, includingPropertiesForKeys: nil) {
+            for item in items {
+                let name = item.lastPathComponent
+                if name.hasPrefix("renew_pf_") || name.hasPrefix("gnoix_remote_pairing_") {
+                    try? fm.removeItem(at: item)
+                }
+            }
+        }
+    }
+
+    private func appSupportDirectorySibootRescue() -> URL? {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?.appendingPathComponent("SibootRescue", isDirectory: true)
+    }
+
+    // MARK: - 旧版直写 Keychain 条目（仅升级迁移读取/清理）
+
+    private func loadLegacyKeychainData() -> Data? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: keychainAccount,
+            kSecAttrService as String: legacyKeychainService,
+            kSecAttrAccount as String: legacyKeychainAccount,
             kSecReturnData as String: true,
             kSecMatchLimit as String: kSecMatchLimitOne
         ]
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
-        if status == errSecSuccess, let data = item as? Data {
-            return data
+        if status == errSecInteractionNotAllowed {
+            NSLog("[PairingBackup] ⚠️ Keychain 锁定，跳过旧配对备份读取")
+            return nil
         }
-        return nil
+        guard status == errSecSuccess, let data = item as? Data else { return nil }
+        return data
     }
 
-    private func deleteFromKeychain() {
+    private func deleteLegacyKeychainItem() {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: keychainAccount
+            kSecAttrService as String: legacyKeychainService,
+            kSecAttrAccount as String: legacyKeychainAccount
         ]
         SecItemDelete(query as CFDictionary)
     }

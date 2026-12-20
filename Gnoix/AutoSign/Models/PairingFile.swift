@@ -18,6 +18,21 @@ private let gnoixSecIdentityCreateFunction: SecIdentityCreateFunction? = {
     return unsafeBitCast(symbol, to: SecIdentityCreateFunction.self)
 }()
 
+/// 配对凭证的非秘密索引（第 2 批 hotd0g 防御：UD 只保留 UDID/名称/时间等非秘密字段）
+public struct PairingFileIndex: Codable, Equatable {
+    public var udid: String
+    public var importedDate: Date
+    public var deviceCertSummary: String?
+    public var isRemotePairing: Bool
+
+    public init(pairing: PairingFile) {
+        self.udid = pairing.udid
+        self.importedDate = pairing.importedDate
+        self.deviceCertSummary = pairing.deviceCertSummary
+        self.isRemotePairing = pairing.isRemotePairing
+    }
+}
+
 /// 设备配对文件模型 (.mobiledevicepairing / .plist)
 public struct PairingFile: Codable, Equatable {
     /// 目标设备 UDID
@@ -134,25 +149,8 @@ public struct PairingFile: Codable, Equatable {
         var privKey = try container.decodeIfPresent(Data.self, forKey: .ed25519PrivateKeyData)
         let isRemote = try container.decodeIfPresent(Bool.self, forKey: .isRemotePairing) ?? false
         
-        // 自动恢复：若 rawData 缺失，尝试从沙盒 Application Support 重新装载原始文件
-        if raw == nil {
-            if let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
-                let fileURL = appSupport.appendingPathComponent("PairingFiles/\(udid).mobiledevicepairing")
-                if let diskData = try? Data(contentsOf: fileURL) {
-                    raw = diskData
-                    if let plist = try? PropertyListSerialization.propertyList(from: diskData, options: [], format: nil) as? [String: Any] {
-                        if eb == nil { eb = plist["EscrowBag"] as? Data }
-                        if mac == nil { mac = plist["WiFiMACAddress"] as? String }
-                        if rk == nil { rk = plist["RootPrivateKey"] as? Data }
-                        if irk == nil { irk = plist["alt_irk"] as? Data }
-                        if rIdent == nil { rIdent = plist["identifier"] as? String }
-                        if pubKey == nil { pubKey = plist["public_key"] as? Data }
-                        if privKey == nil { privKey = plist["private_key"] as? Data }
-                    }
-                }
-            }
-        }
-        
+        // 第 2 批 hotd0g 防御：不再从 Application Support/PairingFiles/ 明文文件轨恢复，
+        // 全部凭证仅从 Keychain 备份（PairingCloudBackupManager）反序列化。
         self.rawData = raw
         self.escrowBagData = eb
         self.wifiMACAddress = mac
@@ -181,14 +179,16 @@ public struct PairingFile: Codable, Equatable {
         return false
     }
     
-    /// 是否包含 iOS 17+ RemotePairing (CDTunnel / RSD) 无线配对凭证
+    /// 是否包含 iOS 17+ RemotePairing (CDTunnel / RSD) 无线配对凭证。
+    /// 注意：不能仅凭 isRemotePairing 布尔值判定有效，必须有真实密钥字段或 rawData 内含密钥，
+    /// 否则从 PairingFileIndex 误解码出的空壳也会被误判为有效。
     public var hasRemotePairingCredentials: Bool {
-        if isRemotePairing || ed25519PrivateKeyData != nil || altIRKData != nil {
+        if ed25519PrivateKeyData != nil || ed25519PublicKeyData != nil || altIRKData != nil {
             return true
         }
         if let raw = rawData,
            let plist = (try? PropertyListSerialization.propertyList(from: raw, options: [], format: nil)) as? [String: Any] {
-            return plist["private_key"] != nil || plist["alt_irk"] != nil
+            return plist["private_key"] != nil || plist["alt_irk"] != nil || plist["public_key"] != nil
         }
         return false
     }
@@ -298,20 +298,8 @@ public struct PairingFile: Codable, Equatable {
         // 3. 检查沙盒历史配对记录并进行字段合并
         var mergedDict = plist
         
-        // 3.2 检查沙盒是否已有历史配对记录并进行自动合并
-        if let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
-            let fileURL = appSupport.appendingPathComponent("PairingFiles/\(finalUDID).mobiledevicepairing")
-            if let existingData = try? Data(contentsOf: fileURL),
-               let existingPlist = (try? PropertyListSerialization.propertyList(from: existingData, options: [], format: nil)) as? [String: Any] {
-                for (k, v) in existingPlist {
-                    if mergedDict[k] == nil {
-                        mergedDict[k] = v
-                    }
-                }
-                NSLog("[PairingFile] 已将历史配对字段与新导入字段合并，总键数: %d", mergedDict.count)
-            }
-        }
-        
+        // 第 2 批 hotd0g 防御：已删除 Application Support/PairingFiles/ 文件轨，不再写/读该目录。
+
         // 确保 UDID 正确写入字典
         if mergedDict["UDID"] == nil {
             mergedDict["UDID"] = finalUDID
@@ -356,16 +344,10 @@ public struct PairingFile: Codable, Equatable {
             certSummary = "基础配对记录"
         }
         
-        // 7. 将完整的合并配对文件持久化保存到沙盒 Application Support 目录
+        // 7. 第 2 批 hotd0g 防御：不再落盘 Application Support/PairingFiles/ 明文配对文件；
+        // 完整数据随 PairingFile 存入 Keychain 唯一备份轨。
         let finalData: Data = (try? PropertyListSerialization.data(fromPropertyList: mergedDict, format: .xml, options: 0)) ?? data
-        var savedPath: String? = nil
-        if let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
-            let dir = appSupport.appendingPathComponent("PairingFiles", isDirectory: true)
-            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: nil)
-            let fileURL = dir.appendingPathComponent("\(finalUDID).mobiledevicepairing")
-            try? finalData.write(to: fileURL)
-            savedPath = fileURL.path
-        }
+        let savedPath: String? = nil
         
         return PairingFile(
             udid: finalUDID,
@@ -425,39 +407,45 @@ public struct PairingFile: Codable, Equatable {
             return identity
         }
         
-        // 6. 兜底方案：注册至 Keychain 并查询 SecIdentity
+        // 6. 兜底方案：注册至 Keychain 私有组并查询 SecIdentity（第 1 批 hotd0g：统一显式 access group）
         let keyTag = "cn.oily.Gnoix.lockdown.key.\(udid)".data(using: .utf8)!
-        let delKeyQuery: [String: Any] = [
+        let privateGroup = SecureStore.privateAccessGroup
+        var delKeyQuery: [String: Any] = [
             kSecClass as String: kSecClassKey,
             kSecAttrApplicationTag as String: keyTag
         ]
+        if let group = privateGroup { delKeyQuery[kSecAttrAccessGroup as String] = group }
         SecItemDelete(delKeyQuery as CFDictionary)
         
-        let addKeyRefQuery: [String: Any] = [
+        var addKeyRefQuery: [String: Any] = [
             kSecClass as String: kSecClassKey,
             kSecValueRef as String: secKey,
             kSecAttrApplicationTag as String: keyTag,
             kSecAttrIsPermanent as String: true
         ]
+        if let group = privateGroup { addKeyRefQuery[kSecAttrAccessGroup as String] = group }
         SecItemAdd(addKeyRefQuery as CFDictionary, nil)
         
-        let delCertQuery: [String: Any] = [
+        var delCertQuery: [String: Any] = [
             kSecClass as String: kSecClassCertificate,
             kSecValueRef as String: cert
         ]
+        if let group = privateGroup { delCertQuery[kSecAttrAccessGroup as String] = group }
         SecItemDelete(delCertQuery as CFDictionary)
         
-        let certAttrs: [String: Any] = [
+        var certAttrs: [String: Any] = [
             kSecClass as String: kSecClassCertificate,
             kSecValueRef as String: cert
         ]
+        if let group = privateGroup { certAttrs[kSecAttrAccessGroup as String] = group }
         SecItemAdd(certAttrs as CFDictionary, nil)
         
-        let matchQuery: [String: Any] = [
+        var matchQuery: [String: Any] = [
             kSecClass as String: kSecClassIdentity,
             kSecReturnRef as String: true,
             kSecMatchItemList as String: [cert]
         ]
+        if let group = privateGroup { matchQuery[kSecAttrAccessGroup as String] = group }
         var newItem: CFTypeRef?
         if SecItemCopyMatching(matchQuery as CFDictionary, &newItem) == errSecSuccess,
            let newId = newItem {

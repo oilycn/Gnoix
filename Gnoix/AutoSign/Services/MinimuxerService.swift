@@ -8,6 +8,9 @@ public final class MinimuxerService {
 
     private init() {}
 
+    /// 开源构建不包含 Minimuxer 动态插件运行时，因此始终视为不可用。
+    public var isAvailable: Bool { false }
+
     public func resetState() {}
 
     public func installApp(

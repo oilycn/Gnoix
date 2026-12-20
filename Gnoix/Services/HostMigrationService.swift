@@ -434,7 +434,7 @@ public final class HostMigrationService {
         // 立即通知主线程热刷新容器列表与源数据，免去重启等待
         Task { @MainActor in
             GnoixContainerManager.shared.invalidateAllContainerSignatures()
-            GnoixContainerManager.shared.scanInstalledApps()
+            GnoixContainerService.shared.scanInstalledApps()
             NotificationCenter.default.post(name: NSNotification.Name("ContentSourcesChanged"), object: nil)
             NotificationCenter.default.post(name: NSNotification.Name("BookSourcesChanged"), object: nil)
             NotificationCenter.default.post(name: NSNotification.Name("BookshelfChanged"), object: nil)
@@ -457,7 +457,6 @@ public final class HostMigrationService {
         var referencedUUIDs = Set<String>()
         struct AppRef {
             let bundleURL: URL
-            let lcInfoURL: URL
             var lcDict: [String: Any]
             let bundleId: String
             let currentUUID: String
@@ -466,14 +465,11 @@ public final class HostMigrationService {
 
         for bundleURL in appBundles where bundleURL.pathExtension.lowercased() == "app" {
             try? fm.removeItem(at: bundleURL.appendingPathComponent(".gnoix_signed_tag"))
-            let lcInfoURL = bundleURL.appendingPathComponent("LCAppInfo.plist")
             let infoURL = bundleURL.appendingPathComponent("Info.plist")
             let infoPlist = (try? Data(contentsOf: infoURL)).flatMap {
                 (try? PropertyListSerialization.propertyList(from: $0, options: [], format: nil)) as? [String: Any]
             } ?? [:]
-            var lcDict = (try? Data(contentsOf: lcInfoURL)).flatMap {
-                (try? PropertyListSerialization.propertyList(from: $0, options: [], format: nil)) as? [String: Any]
-            } ?? [:]
+            var lcDict = GnoixContainerService.shared.readAppInfo(folderName: bundleURL.lastPathComponent) ?? [:]
             let bundleId = (lcDict["LCOrignalBundleIdentifier"] as? String)
                 ?? (infoPlist["CFBundleIdentifier"] as? String) ?? ""
             let uuid = (lcDict["LCDataUUID"] as? String)
@@ -482,13 +478,11 @@ public final class HostMigrationService {
                 referencedUUIDs.insert(uuid)
                 if lcDict["LCDataUUID"] as? String != uuid {
                     lcDict["LCDataUUID"] = uuid
-                    if let d = try? PropertyListSerialization.data(fromPropertyList: lcDict, format: .xml, options: 0) {
-                        try? d.write(to: lcInfoURL, options: .atomic)
-                    }
+                    _ = GnoixContainerService.shared.writeAppInfo(folderName: bundleURL.lastPathComponent, info: lcDict)
                 }
             }
             if !bundleId.isEmpty {
-                appRefs.append(AppRef(bundleURL: bundleURL, lcInfoURL: lcInfoURL, lcDict: lcDict, bundleId: bundleId, currentUUID: uuid))
+                appRefs.append(AppRef(bundleURL: bundleURL, lcDict: lcDict, bundleId: bundleId, currentUUID: uuid))
             }
         }
 
@@ -522,8 +516,7 @@ public final class HostMigrationService {
                     containers.insert(["folderName": recoveredUUID, "name": "Restored"], at: 0)
                 }
                 ref.lcDict["LCContainers"] = containers
-                if let newData = try? PropertyListSerialization.data(fromPropertyList: ref.lcDict, format: .xml, options: 0) {
-                    try? newData.write(to: ref.lcInfoURL, options: .atomic)
+                if GnoixContainerService.shared.writeAppInfo(folderName: ref.bundleURL.lastPathComponent, info: ref.lcDict) {
                     NSLog("[HostMigration] 🔗 自动重连孤儿存档容器: %@ -> %@", ref.bundleURL.lastPathComponent, recoveredUUID)
                 }
                 orphanByBundleID.removeValue(forKey: ref.bundleId)

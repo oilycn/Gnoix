@@ -405,12 +405,13 @@ bool ZBundle::SignNode(jvalue& jvNode)
 	// written after sealing leaves the bundle failing Apple's verifier with
 	// "a sealed resource is missing or invalid" (codesign --verify --strict).
 	if (m_pSignAssets) {
-		if ("/" == strFolder && !m_pSignAssets->empty()) {
+		if (!m_pSignAssets->empty()) {
 			m_pSignAsset = &m_pSignAssets->front();
 		}
 		auto endsWith = [](const string& str, const string& suffix) {
 			return str.size() >= suffix.size() && 0 == str.compare(str.size()-suffix.size(), suffix.size(), suffix);
 		};
+		bool matchedAsset = false;
 		for (auto it = m_pSignAssets->rbegin(); it != m_pSignAssets->rend(); ++it) {
 			if (endsWith(it->m_strApplicationId, "." + strBundleId) || it->m_strApplicationId == strBundleId || endsWith(it->m_strApplicationId, strBundleId)) {
 				m_pSignAsset = &(*it);
@@ -419,7 +420,25 @@ bool ZBundle::SignNode(jvalue& jvNode)
 					return false;
 				}
 				bForceSign = true;
+				matchedAsset = true;
 				break;
+			}
+		}
+		if (!matchedAsset && "/" != strFolder) {
+			for (auto it = m_pSignAssets->rbegin(); it != m_pSignAssets->rend(); ++it) {
+				size_t dotPos = it->m_strApplicationId.find('.');
+				string pattern = (dotPos != string::npos) ? it->m_strApplicationId.substr(dotPos + 1) : it->m_strApplicationId;
+				bool wildcardMatched = (pattern == "*") ||
+					(!pattern.empty() && pattern.back() == '*' && strBundleId.rfind(pattern.substr(0, pattern.size() - 1), 0) == 0);
+				if (wildcardMatched) {
+					m_pSignAsset = &(*it);
+					if (!ZFile::WriteFileV(m_pSignAsset->m_strProvData, "%s/%s/embedded.mobileprovision", m_strAppFolder.c_str(), strFolder.c_str())) {
+						ZLog::ErrorV(">>> Can't write embedded.mobileprovision!\n");
+						return false;
+					}
+					bForceSign = true;
+					break;
+				}
 			}
 		}
 	}

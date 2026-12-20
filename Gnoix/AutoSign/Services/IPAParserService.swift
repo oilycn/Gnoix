@@ -2,6 +2,7 @@ import Foundation
 import UIKit
 import ZIPFoundation
 import CommonCrypto
+import GnoixPluginKit
 
 /// IPA 文件解包与元数据解析服务
 public final class IPAParserService {
@@ -359,6 +360,47 @@ public final class IPAParserService {
     
     /// 将新的描述文件注入 IPA 并生成已重签名的 IPA 文件
     /// 毫秒级零解压扫描 IPA 内部包含的顶层 App Extension（Payload/*.app/PlugIns/*.appex 或 Extensions/*.appex）
+    /// 扫描 IPA 内每个顶层 App Extension 的容器目录与 NSExtensionPointIdentifier，
+    /// 用于区分可与宿主共用主描述文件的扩展与必须单独列出的不兼容扩展（VPN、Extensions 目录等）。
+    public struct IPAExtensionInfo: Sendable {
+        public let name: String
+        public let container: String
+        public let extensionPoint: String?
+    }
+
+    public func inspectExtensionDetailsInIPA(at url: URL) -> [IPAExtensionInfo] {
+        guard let archive = Archive(url: url, accessMode: .read) else { return [] }
+        var containers: [String: (container: String, point: String?)] = [:]
+        for entry in archive {
+            let parts = entry.path.split(separator: "/").map(String.init)
+            guard parts.count >= 4,
+                  parts[0] == "Payload",
+                  parts[1].hasSuffix(".app"),
+                  (parts[2] == "PlugIns" || parts[2] == "Extensions"),
+                  parts[3].hasSuffix(".appex") else { continue }
+            let extName = parts[3]
+            if parts.count == 4 {
+                if containers[extName] == nil {
+                    containers[extName] = (parts[2], nil)
+                }
+            } else if parts.count == 5, parts[4] == "Info.plist" {
+                var raw = Data()
+                _ = try? archive.extract(entry, consumer: { chunk in raw.append(chunk) })
+                var point: String? = nil
+                if let plist = (try? PropertyListSerialization.propertyList(from: raw, options: [], format: nil)) as? [String: Any],
+                   let ext = plist["NSExtension"] as? [String: Any] {
+                    point = ext["NSExtensionPointIdentifier"] as? String
+                }
+                let existingContainer = containers[extName]?.container ?? parts[2]
+                containers[extName] = (existingContainer, point)
+            }
+        }
+        return containers.keys.sorted().compactMap { name in
+            guard let info = containers[name] else { return nil }
+            return IPAExtensionInfo(name: name, container: info.container, extensionPoint: info.point)
+        }
+    }
+
     public func inspectExtensionsInIPA(at url: URL) -> [String] {
         guard let archive = Archive(url: url, accessMode: .read) else { return [] }
         var found: Set<String> = []
@@ -383,6 +425,10 @@ public final class IPAParserService {
         targetAppName: String,
         keepExtensions: Bool = false,
         allowedExtensionNames: Set<String>? = nil,
+        reuseHostExtensionProfiles: Bool = false,
+        hostPluginsToEmbed: [(manifest: GnoixPluginManifest, directory: URL)] = [],
+        hostExtensionsToEmbed: [URL] = [],
+        onExtensionsRemoved: (([(name: String, reason: String)]) -> Void)? = nil,
         progressHandler: ((String, Double) -> Void)? = nil
     ) throws -> URL {
         let fileManager = FileManager.default
@@ -440,6 +486,47 @@ public final class IPAParserService {
             effectiveBundleID = nil
         }
         
+        // 3.5 宿主原位更新时，把持久化的可选扩展组件（例如 GnoixProxyTunnel.appex）重新写入新包 PlugIns
+        if !hostExtensionsToEmbed.isEmpty {
+            let plugInsDir = appURL.appendingPathComponent("PlugIns", isDirectory: true)
+            try? fileManager.createDirectory(at: plugInsDir, withIntermediateDirectories: true)
+            let mainIDForInjectedExt: String = {
+                if let effectiveBundleID, !effectiveBundleID.isEmpty { return effectiveBundleID }
+                if let d = try? Data(contentsOf: appURL.appendingPathComponent("Info.plist")),
+                   let plist = try? PropertyListSerialization.propertyList(from: d, options: [], format: nil) as? [String: Any],
+                   let bid = plist["CFBundleIdentifier"] as? String, !bid.isEmpty { return bid }
+                return "cn.oily.app"
+            }()
+            for sourceExt in hostExtensionsToEmbed where sourceExt.pathExtension.lowercased() == "appex" {
+                let extName = sourceExt.lastPathComponent
+                let dst = plugInsDir.appendingPathComponent(extName, isDirectory: true)
+                if fileManager.fileExists(atPath: dst.path) {
+                    try? fileManager.removeItem(at: dst)
+                }
+                do {
+                    try fileManager.copyItem(at: sourceExt, to: dst)
+                } catch {
+                    NSLog("[IPAParser] ⚠️ 更新时复制可选扩展 %@ 失败: %@", extName, error.localizedDescription)
+                    continue
+                }
+                let extPlistURL = dst.appendingPathComponent("Info.plist")
+                if let d = try? Data(contentsOf: extPlistURL),
+                   var plist = (try? PropertyListSerialization.propertyList(from: d, options: .mutableContainersAndLeaves, format: nil)) as? [String: Any] {
+                    let rawSuffix = (plist["CFBundleIdentifier"] as? String)?.components(separatedBy: ".").last
+                        ?? dst.deletingPathExtension().lastPathComponent
+                    let cleanSuffix = rawSuffix.filter { $0.isLetter || $0.isNumber || $0 == "-" }
+                    let suffix = cleanSuffix.isEmpty ? "ext" : cleanSuffix
+                    plist["CFBundleIdentifier"] = "\(mainIDForInjectedExt).\(suffix)"
+                    if let out = try? PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0) {
+                        try? out.write(to: extPlistURL)
+                    }
+                }
+                try? fileManager.removeItem(at: dst.appendingPathComponent("_CodeSignature"))
+                try? fileManager.removeItem(at: dst.appendingPathComponent("embedded.mobileprovision"))
+                NSLog("[IPAParser] 🧩 已将持久化的可选扩展组件 %@ 重新注入新 IPA", extName)
+            }
+        }
+
         // 4. 清理旧签名文件夹、DRM 与单描述文件无法支持的扩展与手表组件
         progressHandler?("清理旧签名缓存与冗余扩展...", 0.60)
         usleep(40_000)
@@ -455,20 +542,19 @@ public final class IPAParserService {
         if fileManager.fileExists(atPath: plugInsURL.path) {
             if keepExtensions {
                 // 保留扩展并同步更新各扩展的 Bundle ID；描述文件必须与扩展 App ID 匹配，
-                // 不能把主应用那份直接写进去（会导致 0x8008016 / 扩展签名无效）
+                // 不能把主应用单 ID 描述文件硬写进去（会导致 0x8008016 / 扩展签名无效）
                 let mainBundleIDForExt = targetBundleID ?? (
                     (try? PropertyListSerialization.propertyList(
                         from: Data(contentsOf: appURL.appendingPathComponent("Info.plist")),
                         options: [], format: nil
                     ) as? [String: Any])?["CFBundleIdentifier"] as? String ?? "cn.oily.app"
                 )
-                let mainProfile = ALTProvisioningProfile(data: provisionData)
-                let mainProfileTeam = (mainProfile?.teamIdentifier ?? "").lowercased()
-                let mainProfileIsWildcard = mainProfile?.bundleIdentifier.contains("*") ?? true
+                let mainMeta = SigningEngine.parseProvisionMetadata(from: provisionData)
+                let mainProfileTeam = mainMeta?.teamID ?? ""
 
                 let extURLs = (try? fileManager.contentsOfDirectory(at: plugInsURL, includingPropertiesForKeys: nil, options: .skipsHiddenFiles))?
                     .filter { $0.pathExtension == "appex" } ?? []
-                var removedExtensionCount = 0
+                var removedExtensions: [(name: String, reason: String)] = []
                 for extURL in extURLs {
                     if let allowedExtensionNames {
                         let extFileName = extURL.lastPathComponent
@@ -498,38 +584,82 @@ public final class IPAParserService {
                         }
                     }
 
-                    // 1) 扩展自带同证书、同 App ID 的有效描述文件 → 直接复用
+                    let candidateExtID = newExtBundleID ?? ""
                     let extProvURL = extURL.appendingPathComponent("embedded.mobileprovision")
-                    let existingProfile = (try? Data(contentsOf: extProvURL)).flatMap { ALTProvisioningProfile(data: $0) }
-                    let canReuseExisting: Bool = {
-                        guard let p = existingProfile, p.expirationDate > Date() else { return false }
-                        let sameTeam = !mainProfileTeam.isEmpty &&
-                            p.teamIdentifier.caseInsensitiveCompare(mainProfileTeam) == .orderedSame
-                        let idMatches = newExtBundleID.map { p.bundleIdentifier.caseInsensitiveCompare($0) == .orderedSame } ?? false
-                        return sameTeam && (idMatches || p.bundleIdentifier.contains("*"))
-                    }()
+                    let hostExtProvURL = reuseHostExtensionProfiles
+                        ? Bundle.main.builtInPlugInsURL?.appendingPathComponent(extURL.lastPathComponent).appendingPathComponent("embedded.mobileprovision")
+                        : nil
 
-                    if canReuseExisting {
-                        NSLog("[IPAParser] 扩展 %@ 自带匹配描述文件，直接复用", extURL.lastPathComponent)
-                    } else if mainProfileIsWildcard {
-                        // 2) 通配符描述文件可覆盖扩展 App ID
-                        try? provisionData.write(to: extProvURL)
-                    } else {
-                        // 3) 非通配符描述文件只对主 App ID 有效，保留扩展必然签名不匹配 → 剥离并提示
-                        NSLog("[IPAParser] ⚠️ 当前独立证书描述文件不支持扩展 App ID，已移除扩展 %@", extURL.lastPathComponent)
+                    func isCompatibleExtProfile(_ meta: SigningEngine.ProvisionProfileMetadata?) -> Bool {
+                        guard let meta else { return false }
+                        if let exp = meta.expirationDate, exp <= Date() { return false }
+                        let teamOK = mainProfileTeam.isEmpty || meta.teamID.isEmpty || meta.teamID == mainProfileTeam
+                        let idOK = !candidateExtID.isEmpty && SigningEngine.provisionAppID(meta.bundleIDPattern, matches: candidateExtID)
+                        return teamOK && idOK
+                    }
+
+                    let existingMeta = (try? Data(contentsOf: extProvURL)).flatMap { SigningEngine.parseProvisionMetadata(from: $0) }
+                    let hostExtData = hostExtProvURL.flatMap { try? Data(contentsOf: $0) }
+                    let hostExtMeta = hostExtData.flatMap { SigningEngine.parseProvisionMetadata(from: $0) }
+                    let isProxyExt = extURL.deletingPathExtension().lastPathComponent.caseInsensitiveCompare("GnoixProxyTunnel") == .orderedSame
+                    let customProxyExtData = isProxyExt ? SigningEngine.shared.getCustomProxyExtensionProvisionData() : nil
+                    let customProxyExtMeta = customProxyExtData.flatMap { SigningEngine.parseProvisionMetadata(from: $0) }
+                    func isProxyCompatibleProfile(_ meta: SigningEngine.ProvisionProfileMetadata?) -> Bool {
+                        guard let meta else { return false }
+                        if let exp = meta.expirationDate, exp <= Date() { return false }
+                        guard meta.hasVPN else { return false }
+                        let teamOK = mainProfileTeam.isEmpty || meta.teamID.isEmpty || meta.teamID == mainProfileTeam
+                        return teamOK
+                    }
+                    let isCustomProxyTeamOK: Bool = isProxyCompatibleProfile(customProxyExtMeta)
+
+                    if let customProxyExtData, isCustomProxyTeamOK {
+                        try? customProxyExtData.write(to: extProvURL)
+                        if let explicitID = customProxyExtMeta?.bundleIDPattern,
+                           !explicitID.isEmpty,
+                           !explicitID.contains("*"),
+                           let d = try? Data(contentsOf: extPlistURL),
+                           var extPlist = (try? PropertyListSerialization.propertyList(from: d, options: .mutableContainersAndLeaves, format: nil)) as? [String: Any] {
+                            extPlist["CFBundleIdentifier"] = explicitID
+                            if let out = try? PropertyListSerialization.data(fromPropertyList: extPlist, format: .xml, options: 0) {
+                                try? out.write(to: extPlistURL)
+                            }
+                        }
+                        NSLog("[IPAParser] 扩展 %@ 已写入独立 VPN 扩展描述文件 (pattern=%@, vpn=%d)", extURL.lastPathComponent, customProxyExtMeta?.bundleIDPattern ?? "?", customProxyExtMeta?.hasVPN == true ? 1 : 0)
+                    } else if isProxyExt, isProxyCompatibleProfile(existingMeta) {
+                        NSLog("[IPAParser] 扩展 %@ 自带可用的 VPN 描述文件 (pattern=%@, vpn=1)，直接复用", extURL.lastPathComponent, existingMeta?.bundleIDPattern ?? "?")
+                    } else if isCompatibleExtProfile(existingMeta), !isProxyExt {
+                        NSLog("[IPAParser] 扩展 %@ 自带匹配描述文件 (pattern=%@)，直接复用", extURL.lastPathComponent, existingMeta?.bundleIDPattern ?? "?")
+                    } else if isProxyExt, let hostExtData, isProxyCompatibleProfile(hostExtMeta) {
+                        try? hostExtData.write(to: extProvURL)
+                        NSLog("[IPAParser] 扩展 %@ 已从当前宿主继承含 VPN 权限的描述文件 (pattern=%@, vpn=1)", extURL.lastPathComponent, hostExtMeta?.bundleIDPattern ?? "?")
+                    } else if let hostExtData, isCompatibleExtProfile(hostExtMeta), !isProxyExt {
+                        try? hostExtData.write(to: extProvURL)
+                        NSLog("[IPAParser] 扩展 %@ 已从当前宿主继承匹配描述文件 (pattern=%@)", extURL.lastPathComponent, hostExtMeta?.bundleIDPattern ?? "?")
+                    } else if isProxyExt, !(mainMeta?.hasVPN == true) {
                         try? fileManager.removeItem(at: extURL)
-                        removedExtensionCount += 1
+                        removedExtensions.append((
+                            name: extURL.lastPathComponent,
+                            reason: "未找到包含 packet-tunnel-provider 权限的描述文件"
+                        ))
+                        continue
+                    } else {
+                        // 与主应用共用当前导入的描述文件直接交由 ZSign 签名保留（兼容单全权限描述文件与通配符描述文件）
+                        try? provisionData.write(to: extProvURL)
+                        NSLog("[IPAParser] 扩展 %@ 已写入主描述文件并交由 ZSign 签名保留 (pattern=%@, vpn=%d, extID=%@)", extURL.lastPathComponent, mainMeta?.bundleIDPattern ?? "?", mainMeta?.hasVPN == true ? 1 : 0, candidateExtID)
                     }
                 }
-                if removedExtensionCount > 0 {
-                    progressHandler?("当前独立证书仅支持主应用 ID，已移除 \(removedExtensionCount) 个扩展组件", 0.66)
+                if !removedExtensions.isEmpty {
+                    onExtensionsRemoved?(removedExtensions)
+                    progressHandler?("已移除 \(removedExtensions.count) 个不兼容扩展组件", 0.66)
                 }
             } else {
                 try? fileManager.removeItem(at: plugInsURL)
             }
         }
+        // Extensions/（如 Watch 扩展）无法与宿主共享主描述文件，统一移除并在安装弹窗单独提示
         let extensionsURL = appURL.appendingPathComponent("Extensions")
-        if fileManager.fileExists(atPath: extensionsURL.path) && !keepExtensions {
+        if fileManager.fileExists(atPath: extensionsURL.path) {
             try? fileManager.removeItem(at: extensionsURL)
         }
         for watchDirName in ["Watch", "WatchKit", "com.apple.WatchPlaceholder"] {
@@ -538,6 +668,22 @@ public final class IPAParserService {
                 try? fileManager.removeItem(at: watchURL)
             }
         }
+
+        // 4.5 分发证书宿主原位更新：自动把已安装插件源库内嵌进新 IPA，避免覆盖更新后插件消失
+        if !hostPluginsToEmbed.isEmpty {
+            progressHandler?("正在保留并内嵌已安装插件...", 0.66)
+            do {
+                let embeddedNames = try ModulePluginLoader.embedStagedPluginFrameworks(
+                    stagedPlugins: hostPluginsToEmbed,
+                    into: appURL
+                )
+                NSLog("[IPAParser] 🧩 宿主更新已自动内嵌 %d 个插件框架: %@", embeddedNames.count, embeddedNames.joined(separator: ", "))
+            } catch {
+                // 插件内嵌失败不应阻塞宿主更新；Documents/Plugins 源库保留，更新后仍可手动内嵌
+                NSLog("[IPAParser] ⚠️ 宿主更新自动内嵌插件失败（插件源库仍保留待手动内嵌）: %@", error.localizedDescription)
+            }
+        }
+
         if let enumerator = fileManager.enumerator(at: appURL, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) {
             var oldSigs: [URL] = []
             for case let itemURL as URL in enumerator {

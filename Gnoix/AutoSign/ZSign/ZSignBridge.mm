@@ -52,18 +52,27 @@
     
     if (hasP12 && hasProv) {
         initOk = zSignAsset.Init("", strP12, strProv, "", strPass, false, false, false);
-    }
-    
-    if (!initOk) {
-        NSLog(@"[ZSignBridge] 未提供或加载有效 P12 凭证，自动采用 Ad-Hoc 模式对 Mach-O 重新计算签名哈希...");
-        initOk = zSignAsset.Init("", "", "", "", "", true, false, false);
-    }
-    
-    if (!initOk) {
+        if (!initOk) {
+            // #29：严禁在提供了 P12/描述文件但初始化失败时静默降级 Ad-Hoc，
+            // Ad-Hoc 签名安装后打开会直接报「无法验证完整性」，必须把真实失败原因返回给上层。
+            if (error) {
+                *error = [NSError errorWithDomain:@"ZSignError" code:1 userInfo:@{NSLocalizedDescriptionKey: @"签名证书或描述文件初始化失败（P12 密码错误、描述文件损坏或不匹配），已取消签名"}];
+            }
+            return NO;
+        }
+    } else if (hasP12 || hasProv) {
         if (error) {
-            *error = [NSError errorWithDomain:@"ZSignError" code:1 userInfo:@{NSLocalizedDescriptionKey: @"初始化签名资产失败"}];
+            *error = [NSError errorWithDomain:@"ZSignError" code:1 userInfo:@{NSLocalizedDescriptionKey: @"缺少 P12 证书或描述文件，无法完成签名"}];
         }
         return NO;
+    } else {
+        initOk = zSignAsset.Init("", "", "", "", "", true, false, false);
+        if (!initOk) {
+            if (error) {
+                *error = [NSError errorWithDomain:@"ZSignError" code:1 userInfo:@{NSLocalizedDescriptionKey: @"初始化签名资产失败"}];
+            }
+            return NO;
+        }
     }
     
     ZBundle bundle;

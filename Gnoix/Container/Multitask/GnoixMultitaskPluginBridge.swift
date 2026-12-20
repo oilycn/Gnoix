@@ -136,7 +136,7 @@ public final class GnoixMultitaskBridge: NSObject {
 
         let containerMgr = GnoixContainerManager.shared
         if let app = containerMgr.installedApps.first(where: { $0.dataUUID == dataUUID || $0.folderName == folderName }) {
-            containerMgr.launchAppInMultitask(app)
+            GnoixContainerService.shared.launchAppInMultitask(app)
         }
     }
 
@@ -304,7 +304,7 @@ public final class GnoixOrbitMultitaskWindowManager: NSObject {
             }
             return
         }
-        containerMgr.launchAppInMultitask(app)
+        GnoixContainerService.shared.launchAppInMultitask(app)
         GnoixMultitaskBridge.shared.notifySessionsChanged()
         DispatchQueue.main.async {
             completionHandler(NSNumber(value: getpid()), nil)
@@ -320,6 +320,9 @@ public final class GnoixSwitcherPluginManager: ObservableObject {
 
     private static let customPluginNameKey = "GnoixSwitcherPlugin_CustomDisplayName"
     private static let usePluginSidebarKey = "GnoixSwitcherPlugin_UsePluginSidebar"
+    /// 自定义侧边栏插件启动保护：dlopen 自定义插件前写入，成功运行 5 秒后清除。
+    /// 若下次启动仍存在，说明上次加载 CustomSwitcher.dylib 期间闪退，自动隔离坏文件并回退内置 LCSwitcher。
+    private static let customLoadAttemptKey = "GnoixSwitcherPlugin_CustomLoadAttemptInProgress"
 
     @Published public private(set) var isPluginLoadedInHost: Bool = false
     @Published public private(set) var activePluginDisplayName: String = "内置 LCSwitcher"
@@ -358,9 +361,38 @@ public final class GnoixSwitcherPluginManager: ObservableObject {
 
     private init() {
         let ud = UserDefaults.standard
+        Self.quarantineCrashedCustomPluginIfNeeded(ud: ud)
         self.usePluginSidebar = ud.object(forKey: Self.usePluginSidebarKey) != nil
             ? ud.bool(forKey: Self.usePluginSidebarKey) : true
         refreshPluginMetadata()
+    }
+
+    /// 上次加载自定义侧边栏插件期间发生闪退：本次启动自动把坏插件改名备份，回退内置 LCSwitcher，避免无限闪退。
+    private static func quarantineCrashedCustomPluginIfNeeded(ud: UserDefaults) {
+        guard ud.bool(forKey: customLoadAttemptKey) else { return }
+        ud.set(false, forKey: customLoadAttemptKey)
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let dir = docs.appendingPathComponent("SwitcherPlugin", isDirectory: true)
+        let customURL = dir.appendingPathComponent("CustomSwitcher.dylib")
+        guard FileManager.default.fileExists(atPath: customURL.path) else { return }
+        let stamp = Int(Date().timeIntervalSince1970)
+        let backup = dir.appendingPathComponent("CustomSwitcher.failed-\(stamp).dylib")
+        do {
+            try FileManager.default.moveItem(at: customURL, to: backup)
+            ud.removeObject(forKey: customPluginNameKey)
+            GnoixWriteContainerBootLog("🛡️ [SwitcherPlugin] 检测到上次启动加载 CustomSwitcher.dylib 闪退，已隔离为 \(backup.lastPathComponent)，本次自动回退内置 LCSwitcher")
+            NSLog("[GnoixSwitcherPlugin] 🛡️ 已隔离导致闪退的自定义插件: %@", backup.path)
+        } catch {
+            NSLog("[GnoixSwitcherPlugin] ⚠️ 隔离崩溃自定义插件失败: %@", error.localizedDescription)
+        }
+    }
+
+    private func scheduleClearCustomLoadAttemptIfNeeded() {
+        let ud = UserDefaults.standard
+        guard ud.bool(forKey: Self.customLoadAttemptKey) else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5.0) {
+            ud.set(false, forKey: Self.customLoadAttemptKey)
+        }
     }
 
     public func refreshPluginMetadata() {
@@ -418,7 +450,7 @@ public final class GnoixSwitcherPluginManager: ObservableObject {
             bindBoolMethod("isLiveProcess") { _ in false }
             bindBoolMethod("isSideStore") { _ in false }
         }
-        // 在已有的 LiveContainerSwiftUI.LCUtils 上直接挂钩多任务启动入口（避免定义重复 @objc(LCUtils) 类）
+        // 在已加载的 LCUtils 上直接挂钩多任务启动入口（避免定义重复 @objc(LCUtils) 类）
         if let lcUtilsCls = NSClassFromString("LCUtils"), let meta = object_getClass(lcUtilsCls) {
             let bundleIdSel = NSSelectorFromString("liveProcessBundleIdentifier")
             let bundleIdBlock: @convention(block) (AnyObject) -> NSString = { _ in
@@ -557,14 +589,21 @@ public final class GnoixSwitcherPluginManager: ObservableObject {
         }
 
         for candidate in candidates {
+            let isCustomCandidate = candidate.url == customPluginURL
             GnoixWriteContainerBootLog("[SwitcherPlugin] 尝试加载 \(candidate.label): \(candidate.url.path)")
+            if isCustomCandidate {
+                // 先落盘“正在加载自定义插件”标记；若自定义 dylib constructor / 早期逻辑导致闪退，
+                // 下次启动 init 会检测到该标记并自动隔离 CustomSwitcher.dylib，回退内置 LCSwitcher。
+                UserDefaults.standard.set(true, forKey: Self.customLoadAttemptKey)
+            }
             let handle = dlopen(candidate.url.path, RTLD_LAZY | RTLD_GLOBAL)
             if handle != nil {
-                if candidate.url == customPluginURL {
+                if isCustomCandidate {
                     if NSClassFromString("LCOrbitMultitask") != nil {
                         configureOrbitMultitaskIfLoaded()
                         isPluginLoadedInHost = true
                         GnoixWriteContainerBootLog("[SwitcherPlugin] ✅ 已在宿主加载 LCFloatingMenu 多任务插件: \(candidate.label)")
+                        scheduleClearCustomLoadAttemptIfNeeded()
                         return
                     }
                     // 其他自定义插件若未提供 LCSwitcher 也未提供 LCOrbitMultitask，则回退加载内置 LCSwitcher
@@ -576,12 +615,17 @@ public final class GnoixSwitcherPluginManager: ObservableObject {
                 isPluginLoadedInHost = true
                 let hasSwitcherClass = NSClassFromString("LCSwitcher") != nil
                 GnoixWriteContainerBootLog("[SwitcherPlugin] ✅ 已加载 \(candidate.label) (\(candidate.url.lastPathComponent))，LCSwitcher 类=\(hasSwitcherClass)")
+                scheduleClearCustomLoadAttemptIfNeeded()
                 return
             } else {
                 let errStr = dlerror().map { String(cString: $0) } ?? "unknown"
+                if isCustomCandidate {
+                    UserDefaults.standard.set(false, forKey: Self.customLoadAttemptKey)
+                }
                 GnoixWriteContainerBootLog("[SwitcherPlugin] ⚠️ 加载 \(candidate.label) 失败: \(errStr)")
             }
         }
+        scheduleClearCustomLoadAttemptIfNeeded()
         GnoixWriteContainerBootLog("[SwitcherPlugin] ❌ 没有可用的侧边栏插件，回退内置 Dock")
     }
 
@@ -607,7 +651,8 @@ public final class GnoixSwitcherPluginManager: ObservableObject {
             // 若已有免 JIT 证书，自动对自定义 .dylib 签名，确保 iOS 非越狱环境下 dlopen 不会报 errno=1
             let ud = UserDefaults.standard
             if let p12Data = ud.data(forKey: UDKey.Container.certificateData), p12Data.count >= 500 {
-                let certPass = ud.string(forKey: UDKey.Container.certificatePassword) ?? "password"
+                let kcPass = GnoixContainerManager.loadJITLessCertificatePassword()
+                let certPass = kcPass.isEmpty ? (ud.string(forKey: UDKey.Container.certificatePassword) ?? "") : kcPass
                 let hostBundleId = Bundle.main.bundleIdentifier ?? "cn.oily.gnoix"
                 let provPath = GnoixContainerManager.shared.getEffectiveContainerProvisionPath()
                 _ = try? ZSignBridge.signContainerMachOFiles(

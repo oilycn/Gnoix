@@ -13,3 +13,10 @@ This product includes ElleKit / CydiaSubstrate stub (Copyright (c) 2022
 Évelyne Bélanger), licensed under the BSD-3-Clause License.
 
 This product includes libimobiledevice, licensed under GNU LGPL-2.1.
+
+This product includes libbox derived from SagerNet/sing-box
+(https://github.com/SagerNet/sing-box) and binary rule-set data from
+SagerNet/sing-geosite and SagerNet/sing-geoip, licensed under GNU GPL-3.0-or-later
+with Additional Terms under Section 7 (see Licenses/GPL-3.0-sing-box.txt and
+Frameworks/LIBBOX_VERSION.txt). No derivative work may use the upstream name or
+imply endorsement/association without prior consent.

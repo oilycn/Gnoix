@@ -23,8 +23,6 @@
 #import "ALTCertificate.h"
 #import "NSError+ALTErrors.h"
 
-// SideStore 原生 Minimuxer 本地守护进程桥接
-
 // 端内原生 Mach-O 代码签名桥接引擎
 #import "ZSignBridge.h"
 

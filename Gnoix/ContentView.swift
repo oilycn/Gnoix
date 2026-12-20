@@ -23,6 +23,11 @@ struct ContentView: View {
     @ObservedObject private var languageManager = LanguageManager.shared
     @State private var hasCheckedUpdateOnLaunch: Bool = false
     @State private var hasCheckedPluginUpdateOnLaunch: Bool = false
+    @State private var hasShownMinimuxerPluginPrompt: Bool = false
+    @State private var showingMinimuxerPluginPrompt: Bool = false
+    @State private var showingMinimuxerPluginResult: Bool = false
+    @State private var minimuxerPluginResultMessage: String = ""
+    @ObservedObject private var minimuxerInstaller = MinimuxerPluginInstaller.shared
     @State private var hasAppliedInitialLaunchTab: Bool = false
     @State private var showingMigrationImportPrompt: Bool = false
     @State private var detectedMigrationBackupURL: URL?
@@ -37,6 +42,7 @@ struct ContentView: View {
     @State private var activeFolderPage: AppLaunchPage? = nil
     /// 防止 UIKit 拦截与 SwiftUI Binding 在同一帧重复触发导致瞬间开关抵消
     @State private var lastFolderTabTapTime: TimeInterval = 0
+    @State private var widgetShowingProxyVPN: Bool = false
 
     private func handleCustomWebInteraction() {
         if isTabBarAutoHidden {
@@ -57,6 +63,14 @@ struct ContentView: View {
                     isTabBarAutoHidden = true
                 }
             }
+        }
+    }
+
+    private func downloadAndImportMinimuxerPlugin() {
+        Task { @MainActor in
+            let result = await MinimuxerPluginInstaller.shared.downloadAndImport()
+            minimuxerPluginResultMessage = result.message
+            showingMinimuxerPluginResult = true
         }
     }
 
@@ -169,8 +183,25 @@ struct ContentView: View {
         } message: {
             Text(migrationImportResult ?? "")
         }
+        .alert("需要旧版系统安装组件", isPresented: $showingMinimuxerPluginPrompt) {
+            Button("下载并导入") {
+                downloadAndImportMinimuxerPlugin()
+            }
+            Button("稍后", role: .cancel) {}
+        } message: {
+            Text("检测到当前系统低于 iOS 17.4。该版本的桌面安装与描述文件续签需要 MinimuxerPlugin 组件，是否现在从官网下载并导入？")
+        }
+        .alert("MinimuxerPlugin", isPresented: $showingMinimuxerPluginResult) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text(minimuxerPluginResultMessage)
+        }
         .onAppear {
             GnoixWriteContainerBootLog("ContentView.onAppear 开始")
+            GnoixWidgetSnapshotPublisher.shared.start()
+            // 容器 Tab 使用 Gnoix 既有界面与自签/设置链路；
+            // 官方 LiveContainer 容器模块保留在内置桥接层（证书 / 启动 / 多任务均统一转交 Gnoix 管理）。
+            LCContainerHostAdapter.shared.configureIfNeeded()
 
             // 模块装配：外壳在此认识一次具体模块，其余位置一律走注册表
             // 模块请求搜索/历史时，转发给对应模块自有的弹层
@@ -225,6 +256,15 @@ struct ContentView: View {
                 Task {
                     try? await Task.sleep(nanoseconds: 3_000_000_000)
                     await PluginUpdateService.shared.checkAllInstalledPlugins(force: false)
+                }
+            }
+            // iOS 17.4 以下：启动后检查旧版 Minimuxer 插件并提示按需下载
+            if MinimuxerPluginInstaller.needsPlugin && !hasShownMinimuxerPluginPrompt {
+                hasShownMinimuxerPluginPrompt = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                    if MinimuxerPluginInstaller.needsPlugin {
+                        showingMinimuxerPluginPrompt = true
+                    }
                 }
             }
             GnoixWriteContainerBootLog("ContentView.onAppear 完成")
@@ -303,6 +343,49 @@ struct ContentView: View {
             }
             withAnimation(.easeInOut(duration: 0.25)) {
                 openPage(.container)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("SwitchToSettingsTab"))) { _ in
+            if preferencesManager.isTabHidden(.settings) {
+                preferencesManager.setTabHidden(false, for: .settings)
+            }
+            withAnimation(.easeInOut(duration: 0.25)) {
+                openPage(.settings)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("SwitchToMusicTab"))) { _ in
+            if preferencesManager.isTabHidden(.music) {
+                preferencesManager.setTabHidden(false, for: .music)
+            }
+            withAnimation(.easeInOut(duration: 0.25)) {
+                openPage(.music)
+            }
+        }
+        // #28：从锁屏/灵动岛 Now Playing 点击回到宿主时，直接进入音乐页并展开全屏播放器。
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 220_000_000)
+                guard let nowPlaying = ModuleRegistry.shared.nowPlaying, nowPlaying.hasTrack else { return }
+                let provider = nowPlaying as? GnoixMusicWidgetProviding
+                if let state = provider?.widgetMusicState, state.hasTrack, !state.isPlaying { return }
+                if preferencesManager.isTabHidden(.music) {
+                    preferencesManager.setTabHidden(false, for: .music)
+                }
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    openPage(.music)
+                }
+                if let provider {
+                    try? await Task.sleep(nanoseconds: 120_000_000)
+                    provider.widgetPresentFullPlayer()
+                }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("GnoixOpenWidgetProxyVPN"))) { _ in
+            widgetShowingProxyVPN = true
+        }
+        .sheet(isPresented: $widgetShowingProxyVPN) {
+            NavigationStack {
+                ProxyHomeView(showsCloseButton: true)
             }
         }
     }
@@ -395,7 +478,7 @@ struct ContentView: View {
     }
 
     private func buildFolderMenuItems() -> [ShellTabLayout.FolderMenuItem] {
-        let isCustomCert = autoSignManager.hasCustomCertificate
+        let isCustomCert = autoSignManager.isAdHocDirectSignMode
         let currentActive = ShellTabLayout.isFolderPage(selectedTab) ? (activeFolderPage ?? overflowTabs.first) : nil
         return overflowTabs.map { page in
             let isSelected = (currentActive == page)
@@ -506,7 +589,7 @@ struct ContentView: View {
 
     @ViewBuilder
     private func tabLabelView(for page: AppLaunchPage) -> some View {
-        let isCustomCert = autoSignManager.hasCustomCertificate
+        let isCustomCert = autoSignManager.isAdHocDirectSignMode
         let isSelected = (selectedTab == page)
         if ShellTabLayout.isFolderPage(page) {
             let accent = UIColor(themeManager.getAccentColor())
@@ -540,7 +623,7 @@ struct ContentView: View {
         }
         switch page {
         case .container:
-            return autoSignManager.hasCustomCertificate ? "自签" : "容器"
+            return autoSignManager.isAdHocDirectSignMode ? "自签" : "容器"
         case .customWeb:
             return getCurrentCustomPageName()
         default:

@@ -41,24 +41,12 @@ public final class ContainerDataProfileManager {
             .appendingPathComponent(uuid, isDirectory: true)
     }
 
-    private func lcAppInfoURL(for app: ContainerAppItem) -> URL {
-        app.appURL.appendingPathComponent("LCAppInfo.plist")
-    }
-
     private func readLCInfo(for app: ContainerAppItem) -> [String: Any] {
-        let url = lcAppInfoURL(for: app)
-        guard let data = try? Data(contentsOf: url),
-              let dict = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] else {
-            return [:]
-        }
-        return dict
+        GnoixContainerService.shared.readAppInfo(folderName: app.folderName) ?? [:]
     }
 
     private func writeLCInfo(_ dict: [String: Any], for app: ContainerAppItem) {
-        let url = lcAppInfoURL(for: app)
-        if let data = try? PropertyListSerialization.data(fromPropertyList: dict, format: .xml, options: 0) {
-            try? data.write(to: url, options: .atomic)
-        }
+        _ = GnoixContainerService.shared.writeAppInfo(folderName: app.folderName, info: dict)
     }
 
     private func ensureStandardSubdirectories(at containerURL: URL) {
@@ -150,7 +138,7 @@ public final class ContainerDataProfileManager {
         var info = readLCInfo(for: app)
         info["LCDataUUID"] = uuid
         writeLCInfo(info, for: app)
-        GnoixContainerManager.shared.scanInstalledApps()
+        GnoixContainerService.shared.scanInstalledApps()
         NSLog("[DataProfile] 🔄 已切换《%@》默认数据容器为: %@", app.name, uuid)
     }
 
@@ -188,7 +176,7 @@ public final class ContainerDataProfileManager {
 
         clearIsolatedKeychain(for: uuid, app: app)
         try? FileManager.default.removeItem(at: dataFolderURL(for: uuid))
-        GnoixContainerManager.shared.scanInstalledApps()
+        GnoixContainerService.shared.scanInstalledApps()
         NSLog("[DataProfile] 🗑️ 已删除《%@》数据容器: %@", app.name, uuid)
         return true
     }
@@ -199,7 +187,7 @@ public final class ContainerDataProfileManager {
             GnoixMultitaskManager.shared.launchOrFocus(app: app, dataUUID: uuid)
         } else {
             setActiveProfile(uuid, for: app)
-            GnoixContainerManager.shared.launchApp(app)
+            GnoixContainerService.shared.launchApp(app)
         }
     }
 

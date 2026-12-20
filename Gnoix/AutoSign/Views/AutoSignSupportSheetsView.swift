@@ -200,6 +200,7 @@ final class HealthCheckViewModel: ObservableObject {
                 self.vpnVerified = probe.verified
                 self.vpnStatusText = Self.statusText(for: probe)
                 self.vpnHintText = Self.hintText(for: probe)
+                LoopbackVPNManager.shared.recordProbeResult(probe)
             }
         }
     }
@@ -381,7 +382,7 @@ struct HealthCheckSheetView: View {
                 .padding(.top, 16)
             }
             .background(Color(UIColor.systemGroupedBackground).ignoresSafeArea())
-            .navigationTitle("通道体检")
+            .navigationTitle("回环 VPN")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {

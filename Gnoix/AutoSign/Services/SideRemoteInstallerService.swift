@@ -519,6 +519,9 @@ public final class SideRemoteInstallerService {
     }
 
     private func ensureConnectedInternal(pairing: PairingFile, targetIP: String = "10.7.0.1") throws {
+        guard pairing.hasValidCredentials else {
+            throw fail("配对凭证缺少有效的 RemotePairing 或 Lockdown 密钥，请重新导入配对文件或重新配对")
+        }
         connectionLock.lock()
         defer { connectionLock.unlock() }
         
@@ -561,7 +564,9 @@ public final class SideRemoteInstallerService {
         }
         
         let data = try PropertyListSerialization.data(fromPropertyList: plistDict, format: .xml, options: 0)
-        try data.write(to: URL(fileURLWithPath: pairingPath))
+        try data.write(to: URL(fileURLWithPath: pairingPath), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        // 第 0 批 hotd0g：临时配对 plist 用后即删
+        defer { try? FileManager.default.removeItem(atPath: pairingPath) }
         
         let hasRemote = plistDict["alt_irk"] != nil || plistDict["private_key"] != nil
         let hasLockdown = plistDict["HostCertificate"] != nil && plistDict["HostPrivateKey"] != nil
@@ -1502,7 +1507,9 @@ public final class SideRemoteInstallerService {
             if let hid = pairing.hostID { plistDict["HostID"] = hid }
         }
         let data = try PropertyListSerialization.data(fromPropertyList: plistDict, format: .xml, options: 0)
-        try data.write(to: URL(fileURLWithPath: pairingPath))
+        try data.write(to: URL(fileURLWithPath: pairingPath), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        // 第 0 批 hotd0g：临时配对 plist 用后即删
+        defer { try? FileManager.default.removeItem(atPath: pairingPath) }
 
         var candidateIPs: [String] = ["10.7.0.1"]
         if let uip = LoopbackVPNManager.shared.getActiveUtunInfo().ipAddress {

@@ -23,6 +23,9 @@ struct PluginManagementView: View {
     @State private var showingAlert: Bool = false
     @State private var isImporting: Bool = false
     @State private var isUpdatingAll: Bool = false
+    @State private var isEmbeddingPlugins: Bool = false
+    @State private var embedStatusText: String = ""
+    @State private var didTriggerEmbedOTA: Bool = false
 
     private let gridColumns = [
         GridItem(.adaptive(minimum: 158, maximum: 220), spacing: 12)
@@ -37,7 +40,9 @@ struct PluginManagementView: View {
                     updateAvailableBanner
                 }
 
-                if loader.needsRestartToApplyChanges {
+                if loader.requiresBundleEmbedToLoadPlugins && (loader.hasPendingBundleEmbedChanges || didTriggerEmbedOTA) {
+                    adHocEmbedBanner
+                } else if loader.needsRestartToApplyChanges {
                     restartRequiredBanner
                 }
 
@@ -259,6 +264,107 @@ struct PluginManagementView: View {
         .gnoixCard(radius: GnoixDS.cardRadius, accentBorder: Color.blue.opacity(0.32), tintWash: .blue)
     }
 
+    private var adHocEmbedBanner: some View {
+        let summary = loader.pendingBundleEmbedSummary()
+        let pendingTotal = summary.toAddOrUpdate.count + summary.toRemove.count
+        return VStack(alignment: .leading, spacing: 11) {
+            HStack(spacing: 11) {
+                GnoixSoftIconBadge(
+                    icon: "shippingbox.and.arrow.backward.fill",
+                    colors: [.orange, .pink],
+                    size: 38,
+                    iconSize: 16,
+                    cornerRadius: 11
+                )
+
+                VStack(alignment: .leading, spacing: 2.5) {
+                    Text(pendingTotal > 0 ? "有 \(pendingTotal) 项插件待内嵌至安装包" : "内嵌重签包已就绪")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundColor(.primary)
+                    Text("分发证书宿主无 get-task-allow，需将插件写入 App 包并用同源 P12 重签覆盖安装后生效")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            if !summary.toAddOrUpdate.isEmpty || !summary.toRemove.isEmpty {
+                let addNames = summary.toAddOrUpdate.map { "\($0.name) v\($0.version)" }.joined(separator: "、")
+                let removeNames = summary.toRemove.map { $0.name }.joined(separator: "、")
+                VStack(alignment: .leading, spacing: 3) {
+                    if !addNames.isEmpty {
+                        Text("待内嵌/更新：\(addNames)")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundColor(.orange)
+                    }
+                    if !removeNames.isEmpty {
+                        Text("待移除：\(removeNames)")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundColor(.red)
+                    }
+                }
+            }
+
+            if isEmbeddingPlugins && !embedStatusText.isEmpty {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text(embedStatusText)
+                        .font(.system(size: 12))
+                        .foregroundColor(.secondary)
+                        .lineLimit(2)
+                }
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    triggerEmbedAndOTAResign()
+                } label: {
+                    HStack(spacing: 6) {
+                        if isEmbeddingPlugins {
+                            ProgressView()
+                                .controlSize(.small)
+                                .tint(.white)
+                            Text("正在打包重签...")
+                        } else {
+                            Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
+                            Text("内嵌插件并重签安装")
+                        }
+                    }
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundColor(.white)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 9.5)
+                    .background(
+                        LinearGradient(colors: [.orange, .pink], startPoint: .leading, endPoint: .trailing)
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                }
+                .buttonStyle(GnoixPressButtonStyle())
+                .disabled(isEmbeddingPlugins)
+            }
+
+            if didTriggerEmbedOTA {
+                Button {
+                    OTAInstallerService.shared.openSafariInstallPage()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "safari.fill")
+                            .font(.system(size: 12))
+                        Text("若未弹出安装确认，点击在 Safari 中打开安装页")
+                            .font(.system(size: 12, weight: .medium))
+                    }
+                    .foregroundColor(.accentColor)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.top, 2)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(13)
+        .gnoixCard(radius: GnoixDS.cardRadius, accentBorder: Color.orange.opacity(0.35), tintWash: .orange)
+    }
+
     private var restartRequiredBanner: some View {
         HStack(spacing: 11) {
             Image(systemName: "arrow.clockwise.circle.fill")
@@ -464,6 +570,17 @@ struct PluginManagementView: View {
                 } label: {
                     Label("卸载插件", systemImage: "trash")
                 }
+            } else if record.source == .embedded && loader.requiresBundleEmbedToLoadPlugins {
+                let isMarkedRemove = loader.pendingRemoveEmbeddedPluginIDs.contains(record.id)
+                Divider()
+                Button(role: isMarkedRemove ? nil : .destructive) {
+                    loader.togglePendingRemoveEmbeddedPlugin(id: record.id)
+                } label: {
+                    Label(
+                        isMarkedRemove ? "取消卸载标记" : "标记卸载（重签后移除）",
+                        systemImage: isMarkedRemove ? "arrow.uturn.backward" : "trash"
+                    )
+                }
             }
         }
     }
@@ -488,6 +605,12 @@ struct PluginManagementView: View {
         if let candidate {
             return (candidate.isAPICompatible ? "可更新" : "API不兼容", candidate.isAPICompatible ? .green : .orange)
         }
+        if loader.pendingRemoveEmbeddedPluginIDs.contains(record.id) {
+            return ("待移除", .orange)
+        }
+        if record.source == .installed && loader.requiresBundleEmbedToLoadPlugins {
+            return ("待内嵌", .orange)
+        }
         if !record.isEnabled {
             return ("已禁用", .gray)
         }
@@ -505,12 +628,34 @@ struct PluginManagementView: View {
 
     // MARK: - 业务动作
 
+    private func triggerEmbedAndOTAResign() {
+        guard !isEmbeddingPlugins else { return }
+        isEmbeddingPlugins = true
+        embedStatusText = "正在打包 Gnoix 并嵌入插件..."
+        Task { @MainActor in
+            defer { isEmbeddingPlugins = false }
+            let result = await AutoSignManager.shared.embedPluginsIntoHostAndInstallViaOTA { step, _ in
+                embedStatusText = step
+            }
+            if result.success {
+                didTriggerEmbedOTA = true
+                embedStatusText = "请在系统弹窗中点击「安装」覆盖当前应用。"
+            } else {
+                alertTitle = "内嵌重签失败"
+                alertMessage = result.message
+                showingAlert = true
+            }
+        }
+    }
+
     private func updateSinglePlugin(id: String) {
         Task { @MainActor in
             do {
                 let manifest = try await updater.installUpdate(for: id)
                 alertTitle = "插件更新完成"
-                alertMessage = "「\(manifest.name)」已更新至 v\(manifest.version) 并完成同源重签。\n请彻底退出并重新打开 Gnoix 生效。"
+                alertMessage = loader.requiresBundleEmbedToLoadPlugins
+                    ? "「\(manifest.name)」v\(manifest.version) 已下载暂存。\n请点击本页顶部的「内嵌插件并重签安装」覆盖当前 Gnoix 后生效。"
+                    : "「\(manifest.name)」已更新至 v\(manifest.version) 并完成同源重签。\n请彻底退出并重新打开 Gnoix 生效。"
                 showingAlert = true
             } catch {
                 alertTitle = "插件更新失败"
@@ -526,25 +671,58 @@ struct PluginManagementView: View {
             defer { isUpdatingAll = false }
             let result = await updater.installAllAvailableUpdates()
             alertTitle = result.failed == 0 ? "全部插件已更新" : "部分插件更新完成"
-            alertMessage = "成功更新 \(result.succeeded) 个插件" + (result.failed > 0 ? "，失败 \(result.failed) 个。" : "。\n请彻底退出并重新打开 Gnoix 生效。")
+            let tail = loader.requiresBundleEmbedToLoadPlugins
+                ? "。\n请点击本页顶部的「内嵌插件并重签安装」覆盖当前 Gnoix 后生效。"
+                : "。\n请彻底退出并重新打开 Gnoix 生效。"
+            alertMessage = "成功更新 \(result.succeeded) 个插件" + (result.failed > 0 ? "，失败 \(result.failed) 个。" : tail)
             showingAlert = true
         }
     }
 
     private func pickAndInstallPlugin() {
-        let types: [UTType] = [.zip, .archive, .folder, .item]
-        DocumentPickerHelper.pickDocument(contentTypes: types) { url in
+        var types: [UTType] = []
+        if let exportedPluginType = UTType("cn.oily.gnoix.plugin") {
+            types.append(exportedPluginType)
+        }
+        if let gnoixExtType = UTType(filenameExtension: "gnoixplugin"),
+           !types.contains(gnoixExtType) {
+            types.append(gnoixExtType)
+        }
+        types.append(.zip)
+        DocumentPickerHelper.pickDocument(contentTypes: types, asCopy: true) { url in
             isImporting = true
             Task { @MainActor in
                 defer { isImporting = false }
+                let stageSubdir = "PluginImportPicker-\(UUID().uuidString)"
+                defer {
+                    try? FileManager.default.removeItem(
+                        at: FileManager.default.temporaryDirectory.appendingPathComponent(stageSubdir, isDirectory: true)
+                    )
+                }
                 do {
-                    let manifest = try loader.installPlugin(from: url)
+                    var targetURL = url
+                    var isDir: ObjCBool = false
+                    let scoped = url.startAccessingSecurityScopedResource()
+                    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                    if !(FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && isDir.boolValue) {
+                        targetURL = try DocumentPickerHelper.stageFileToSandboxSafely(from: url, subdirectory: stageSubdir)
+                    }
+                    let manifest = try loader.installPlugin(from: targetURL)
                     alertTitle = "导入成功"
-                    alertMessage = "已安装 Gnoix 插件「\(manifest.name)」(v\(manifest.version))。\n请彻底退出并重新打开 Gnoix 以加载该插件。"
+                    var msg = loader.requiresBundleEmbedToLoadPlugins
+                        ? "已暂存 Gnoix 插件「\(manifest.name)」(v\(manifest.version))。\n由于当前为分发证书（无 get-task-allow），请点击插件页顶部的「内嵌插件并重签安装」将插件写入安装包并覆盖安装后加载。"
+                        : "已安装 Gnoix 插件「\(manifest.name)」(v\(manifest.version))。\n请彻底退出并重新打开 Gnoix 以加载该插件。"
+                    if let notice = loader.lastInstallResignNotice, !notice.isEmpty && !loader.requiresBundleEmbedToLoadPlugins {
+                        msg += "\n\n" + notice
+                    }
+                    alertMessage = msg
+                    // 等待系统 UIDocumentPickerViewController 完成退场动画，避免被系统弹窗转场吞掉 .alert
+                    try? await Task.sleep(nanoseconds: 350_000_000)
                     showingAlert = true
                 } catch {
                     alertTitle = "导入失败"
                     alertMessage = error.localizedDescription
+                    try? await Task.sleep(nanoseconds: 350_000_000)
                     showingAlert = true
                 }
             }
@@ -777,11 +955,28 @@ private struct PluginDetailSheetView: View {
                                 .font(.system(size: 15, weight: .medium))
                         }
                     }
+                } else if record.source == .embedded && loader.requiresBundleEmbedToLoadPlugins {
+                    let isMarkedRemove = loader.pendingRemoveEmbeddedPluginIDs.contains(record.id)
+                    Button(role: isMarkedRemove ? nil : .destructive) {
+                        loader.togglePendingRemoveEmbeddedPlugin(id: record.id)
+                        dismiss()
+                    } label: {
+                        HStack(spacing: 12) {
+                            SettingsIconBadge(
+                                icon: isMarkedRemove ? "arrow.uturn.backward" : "trash.fill",
+                                background: isMarkedRemove ? .orange : .red
+                            )
+                            Text(isMarkedRemove ? "取消卸载标记" : "标记卸载（重签后移除）")
+                                .font(.system(size: 15, weight: .medium))
+                        }
+                    }
                 }
             } header: {
                 Text("插件管理")
             } footer: {
-                Text("启停、更新或卸载后，需彻底退出并重新打开 Gnoix 生效。")
+                Text(loader.requiresBundleEmbedToLoadPlugins
+                     ? "当前为分发证书模式：增删或更新外部插件后，需在插件页点击「内嵌插件并重签安装」覆盖当前 Gnoix 后生效。"
+                     : "启停、更新或卸载后，需彻底退出并重新打开 Gnoix 生效。")
                     .font(.system(size: 11.5))
             }
         }
@@ -840,6 +1035,7 @@ private struct PluginDetailSheetView: View {
 
 // MARK: - 共享插件视觉元信息与图标组件
 
+@MainActor
 private enum PluginVisualMeta {
     static func style(for id: String) -> (symbol: String, colors: [Color]) {
         switch id.lowercased() {
@@ -863,6 +1059,10 @@ private enum PluginVisualMeta {
     }
 
     static func statusColor(for record: GnoixPluginRecord) -> Color {
+        if ModulePluginLoader.shared.pendingRemoveEmbeddedPluginIDs.contains(record.id)
+            || (record.source == .installed && ModulePluginLoader.shared.requiresBundleEmbedToLoadPlugins) {
+            return .orange
+        }
         if !record.isEnabled { return .gray }
         switch record.outcome {
         case .loaded: return .green
@@ -882,6 +1082,12 @@ private enum PluginVisualMeta {
             break
         }
 
+        if ModulePluginLoader.shared.pendingRemoveEmbeddedPluginIDs.contains(record.id) {
+            return "\(record.id) · 待重签后移除"
+        }
+        if record.source == .installed && ModulePluginLoader.shared.requiresBundleEmbedToLoadPlugins {
+            return "\(record.id) · 待内嵌重签生效"
+        }
         if !record.isEnabled {
             return "\(record.id) · 已禁用（重启生效）"
         }
@@ -903,6 +1109,10 @@ private enum PluginVisualMeta {
             return .red
         default:
             break
+        }
+        if ModulePluginLoader.shared.pendingRemoveEmbeddedPluginIDs.contains(record.id)
+            || (record.source == .installed && ModulePluginLoader.shared.requiresBundleEmbedToLoadPlugins) {
+            return .orange
         }
         if !record.isEnabled { return .secondary }
         switch record.outcome {

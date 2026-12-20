@@ -7,6 +7,7 @@
 
 import Foundation
 import SwiftUI
+import GnoixPluginKit
 
 /// 单个 Anisette 服务器节点模型
 public struct AnisetteServerItem: Identifiable, Codable, Equatable, Hashable {
@@ -79,16 +80,44 @@ public final class AnisetteServerListManager: ObservableObject {
         AnisetteServerItem(name: "本地回环节点", address: "http://127.0.0.1:6969", kind: 0)
     ]
 
-    /// 记录上次成功登录并签发 Token 的 Anisette 节点，便于后续优先复用同一身份避免触发风控
+    /// 记录上次成功登录并签发 Token 的 Anisette 节点，便于后续优先复用同一身份避免触发风控。
+    /// 第 4 批：节点配置以 HMAC 签名文件保存，不再写 UD 明文。
+    private static let lastGoodConfigName = "anisette_last_good_server"
+
     public nonisolated static func recordLastGoodServer(_ url: String) {
         let clean = url.trimmingCharacters(in: .whitespacesAndNewlines)
         guard clean.hasPrefix("http") else { return }
-        UserDefaults.standard.set(clean, forKey: "gnoix_last_good_anisette_url")
+        if let data = try? JSONSerialization.data(withJSONObject: ["url": clean]) {
+            if SignedConfigStore.write(name: lastGoodConfigName, data: data) {
+                UserDefaults.standard.removeObject(forKey: "gnoix_last_good_anisette_url")
+            } else {
+                NSLog("[AnisetteServerList] ⚠️ lastGood 节点配置签名写入失败，保留旧配置")
+            }
+        }
     }
 
     public nonisolated static func lastGoodServer() -> String? {
-        let val = UserDefaults.standard.string(forKey: "gnoix_last_good_anisette_url")?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return (val?.hasPrefix("http") == true) ? val : nil
+        if SignedConfigStore.hasFile(name: lastGoodConfigName) {
+            guard let data = SignedConfigStore.read(name: lastGoodConfigName),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let raw = obj["url"] as? String else {
+                return nil
+            }
+            let val = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            return val.hasPrefix("http") ? val : nil
+        }
+        if let legacy = UserDefaults.standard.string(forKey: "gnoix_last_good_anisette_url") {
+            let val = legacy.trimmingCharacters(in: .whitespacesAndNewlines)
+            if val.hasPrefix("http") {
+                if let data = try? JSONSerialization.data(withJSONObject: ["url": val]),
+                   SignedConfigStore.write(name: lastGoodConfigName, data: data) {
+                    UserDefaults.standard.removeObject(forKey: "gnoix_last_good_anisette_url")
+                }
+                return val
+            }
+            UserDefaults.standard.removeObject(forKey: "gnoix_last_good_anisette_url")
+        }
+        return nil
     }
     
     // MARK: - P2-1 节点健康记录（建议层韧性）
@@ -105,16 +134,38 @@ public final class AnisetteServerListManager: ObservableObject {
     }
     
     private static let healthKey = "gnoix_anisette_server_health_v1"
+    private static let healthConfigName = "anisette_server_health"
+    private static let serversConfigName = "anisette_servers_cache"
     private static let healthLock = NSLock()
     private nonisolated(unsafe) static var healthCache: [String: ServerHealth]?
 
+    private struct CachedServersPayload: Codable {
+        let servers: [AnisetteServerItem]
+        let updatedAt: Double?
+    }
+
     /// 非主线程可读的在线缓存节点地址列表，供非 UI 层健康建议与 UI 侧保持同口径
     public nonisolated static func cachedServerAddresses() -> [String] {
-        guard let data = UserDefaults.standard.data(forKey: "cached_anisette_servers_v3"),
-              let list = try? JSONDecoder().decode([AnisetteServerItem].self, from: data) else {
-            return []
+        let data: Data?
+        if SignedConfigStore.hasFile(name: serversConfigName) {
+            data = SignedConfigStore.read(name: serversConfigName)
+        } else {
+            data = SignedConfigStore.loadMigratingLegacy(
+                name: serversConfigName,
+                legacyUserDefaultsKey: "cached_anisette_servers_v3",
+                validate: { raw in
+                    ((try? JSONDecoder().decode([AnisetteServerItem].self, from: raw))?.isEmpty == false)
+                }
+            )
         }
-        return list.map { $0.address }
+        guard let data else { return [] }
+        if let payload = try? JSONDecoder().decode(CachedServersPayload.self, from: data) {
+            return payload.servers.map { $0.address }
+        }
+        if let list = try? JSONDecoder().decode([AnisetteServerItem].self, from: data) {
+            return list.map { $0.address }
+        }
+        return []
     }
     
     /// 节点 URL 归一化键（与 AnisetteClient.normalizeBaseURL 同口径：trim、缺 scheme 补 https://、去尾斜杠）
@@ -134,7 +185,19 @@ public final class AnisetteServerListManager: ObservableObject {
     private nonisolated static func loadHealthRecords() -> [String: ServerHealth] {
         if let cached = healthCache { return cached }
         var records: [String: ServerHealth] = [:]
-        if let data = UserDefaults.standard.data(forKey: healthKey),
+        let data: Data?
+        if SignedConfigStore.hasFile(name: healthConfigName) {
+            data = SignedConfigStore.read(name: healthConfigName)
+        } else {
+            data = SignedConfigStore.loadMigratingLegacy(
+                name: healthConfigName,
+                legacyUserDefaultsKey: healthKey,
+                validate: { raw in
+                    (try? JSONDecoder().decode([String: ServerHealth].self, from: raw)) != nil
+                }
+            )
+        }
+        if let data,
            let decoded = try? JSONDecoder().decode([String: ServerHealth].self, from: data) {
             records = decoded
         }
@@ -145,7 +208,11 @@ public final class AnisetteServerListManager: ObservableObject {
     private nonisolated static func saveHealthRecords(_ records: [String: ServerHealth]) {
         healthCache = records
         if let data = try? JSONEncoder().encode(records) {
-            UserDefaults.standard.set(data, forKey: healthKey)
+            if SignedConfigStore.write(name: healthConfigName, data: data) {
+                UserDefaults.standard.removeObject(forKey: healthKey)
+            } else {
+                NSLog("[AnisetteServerList] ⚠️ 节点健康配置签名写入失败，保留旧配置")
+            }
         }
     }
     
@@ -225,27 +292,55 @@ public final class AnisetteServerListManager: ObservableObject {
         }
     }
     
-    /// 从 UserDefaults 加载本地缓存
+    /// 从 HMAC 签名文件加载本地缓存（兼容迁移旧 UD 明文）
     private func loadCachedServers() {
-        if let data = UserDefaults.standard.data(forKey: Self.cacheKey),
-           let list = try? JSONDecoder().decode([AnisetteServerItem].self, from: data),
-           !list.isEmpty {
-            self.servers = list
-            if let timeInterval = UserDefaults.standard.object(forKey: Self.lastUpdatedKey) as? Double {
-                self.lastFetchDate = Date(timeIntervalSince1970: timeInterval)
-            }
+        let data: Data?
+        if SignedConfigStore.hasFile(name: Self.serversConfigName) {
+            data = SignedConfigStore.read(name: Self.serversConfigName)
         } else {
-            self.servers = Self.fallbackServers
+            data = SignedConfigStore.loadMigratingLegacy(
+                name: Self.serversConfigName,
+                legacyUserDefaultsKey: Self.cacheKey,
+                validate: { raw in
+                    ((try? JSONDecoder().decode([AnisetteServerItem].self, from: raw))?.isEmpty == false)
+                }
+            )
+            if data != nil {
+                UserDefaults.standard.removeObject(forKey: Self.lastUpdatedKey)
+            }
         }
+        if let data {
+            if let payload = try? JSONDecoder().decode(CachedServersPayload.self, from: data),
+               !payload.servers.isEmpty {
+                self.servers = payload.servers
+                if let ts = payload.updatedAt {
+                    self.lastFetchDate = Date(timeIntervalSince1970: ts)
+                }
+                return
+            }
+            if let list = try? JSONDecoder().decode([AnisetteServerItem].self, from: data), !list.isEmpty {
+                self.servers = list
+                if let timeInterval = UserDefaults.standard.object(forKey: Self.lastUpdatedKey) as? Double {
+                    self.lastFetchDate = Date(timeIntervalSince1970: timeInterval)
+                }
+                return
+            }
+        }
+        self.servers = Self.fallbackServers
     }
     
-    /// 保存列表到本地缓存
+    /// 保存列表到 HMAC 签名文件
     private func saveCachedServers(_ list: [AnisetteServerItem]) {
-        if let data = try? JSONEncoder().encode(list) {
-            UserDefaults.standard.set(data, forKey: Self.cacheKey)
-            let now = Date()
-            UserDefaults.standard.set(now.timeIntervalSince1970, forKey: Self.lastUpdatedKey)
-            self.lastFetchDate = now
+        let now = Date()
+        let payload = CachedServersPayload(servers: list, updatedAt: now.timeIntervalSince1970)
+        if let data = try? JSONEncoder().encode(payload) {
+            if SignedConfigStore.write(name: Self.serversConfigName, data: data) {
+                UserDefaults.standard.removeObject(forKey: Self.cacheKey)
+                UserDefaults.standard.removeObject(forKey: Self.lastUpdatedKey)
+                self.lastFetchDate = now
+            } else {
+                NSLog("[AnisetteServerList] ⚠️ 节点缓存签名写入失败，保留旧配置等待重试")
+            }
         }
     }
     

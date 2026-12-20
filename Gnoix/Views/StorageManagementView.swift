@@ -708,6 +708,8 @@ struct StorageItemRow: View {
 struct SandboxFolderBrowserView: View {
     let currentURL: URL
     let title: String
+    /// 根 Sheet 展示时提供「关闭」；递归推入子文件夹时使用系统返回按钮，避免右上角出现多余关闭按钮。
+    let showsCloseButton: Bool
     
     @StateObject private var storageManager = StorageManager.shared
     @Environment(\.dismiss) private var dismiss
@@ -719,6 +721,12 @@ struct SandboxFolderBrowserView: View {
     @State private var pendingDeleteItems: [StorageItem] = []
     @State private var showingDeleteConfirm = false
     @State private var blockedDeleteNames: [String] = []
+
+    init(currentURL: URL, title: String, showsCloseButton: Bool = true) {
+        self.currentURL = currentURL
+        self.title = title
+        self.showsCloseButton = showsCloseButton
+    }
     
     var body: some View {
         List {
@@ -739,7 +747,7 @@ struct SandboxFolderBrowserView: View {
                     ForEach(items) { item in
                         if item.isDirectory {
                             NavigationLink {
-                                SandboxFolderBrowserView(currentURL: item.url, title: item.name)
+                                SandboxFolderBrowserView(currentURL: item.url, title: item.name, showsCloseButton: false)
                             } label: {
                                 StorageItemRow(item: item)
                             }
@@ -761,8 +769,10 @@ struct SandboxFolderBrowserView: View {
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .navigationBarTrailing) {
-                Button("关闭") { dismiss() }
+            if showsCloseButton {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("关闭") { dismiss() }
+                }
             }
         }
         .onAppear {
@@ -852,14 +862,14 @@ fileprivate func deleteStorageItems(_ targets: [StorageItem], using storage: Sto
                 $0.appURL.standardizedFileURL == item.url.standardizedFileURL
             }
             if app == nil, !didRescanContainers {
-                GnoixContainerManager.shared.scanInstalledApps(force: true)
+                GnoixContainerService.shared.scanInstalledApps(force: true)
                 didRescanContainers = true
                 app = GnoixContainerManager.shared.installedApps.first {
                     $0.appURL.standardizedFileURL == item.url.standardizedFileURL
                 }
             }
             if let app {
-                GnoixContainerManager.shared.deleteApp(app)
+                GnoixContainerService.shared.deleteApp(app)
                 continue
             }
         }

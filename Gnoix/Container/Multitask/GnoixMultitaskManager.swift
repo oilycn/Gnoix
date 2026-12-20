@@ -1429,7 +1429,7 @@ public final class GnoixMultitaskManager: NSObject, ObservableObject {
         guard resolvedSessionID != nil || resolvedBundleId != nil else { return nil }
         let containerMgr = GnoixContainerManager.shared
         if containerMgr.installedApps.isEmpty {
-            containerMgr.scanInstalledApps()
+            GnoixContainerService.shared.scanInstalledApps()
         }
         guard let matchedApp = containerMgr.installedApps.first(where: { app in
             if let bid = resolvedBundleId, !bid.isEmpty, app.folderName == bid { return true }
@@ -1592,15 +1592,22 @@ extension GnoixMultitaskManager: AVPictureInPictureControllerDelegate {
 
 extension GnoixMultitaskManager {
     /// 读取子进程崩溃黑匣子 (由 LiveProcess 的 lp_recordCrashTrace 写入宿主 Documents)，
-    /// 把"猜原因"变成"看堆栈"，读取后立即清除以免下次误报。
+    /// 把"猜原因"变成"看堆栈"；同时归档到 Last 文件供「文件」App 排查。
     func consumeLiveProcessCrashTrace() -> String? {
         guard let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return nil }
         let url = docs.appendingPathComponent("GnoixLiveProcessCrash.txt")
         guard let raw = try? String(contentsOf: url, encoding: .utf8), !raw.isEmpty else { return nil }
-        try? FileManager.default.removeItem(at: url)
-        // 只取最近一次崩溃的头部摘要 (时间 / 原因 / 前几帧)，避免整段堆栈塞爆弹窗
+        // 保留原文件并归档副本，避免自动重启/下次会话清理后用户在 Files App 找不到崩溃堆栈。
+        let archiveURL = docs.appendingPathComponent("GnoixLiveProcessCrash_Last.txt")
+        try? raw.write(to: archiveURL, atomically: true, encoding: .utf8)
         let lines = raw.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
-        let head = lines.prefix(6).joined(separator: "\n")
+        let header = lines.filter {
+            $0.hasPrefix("💥") || $0.contains("[CRASH-CTX]") || $0.contains("[CRASH-DQ]")
+        }
+        let addrFrames = lines.filter { $0.hasPrefix("#") && $0.contains("img=") }.prefix(8)
+        let rawFrames = lines.filter { $0.hasPrefix("#") && !$0.contains("img=") }.prefix(10)
+        let selected = addrFrames.isEmpty ? Array(rawFrames) : Array(addrFrames)
+        let head = (header + selected).joined(separator: "\n")
         return head.isEmpty ? nil : head
     }
 }

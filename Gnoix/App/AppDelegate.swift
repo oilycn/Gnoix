@@ -82,6 +82,11 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
             _ = IPAMarketDownloadManager.shared
         }
 
+        // 尽早注册 Widget 音乐控制命令桥，保证后台被 Widget 按钮唤起时也能直接控制播放
+        Task { @MainActor in
+            GnoixWidgetSnapshotPublisher.shared.start()
+        }
+
         GnoixWriteContainerBootLog("AppDelegate.didFinishLaunching 完成")
         return true
     }

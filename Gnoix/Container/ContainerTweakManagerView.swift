@@ -556,7 +556,14 @@ public struct ContainerTweakManagerView: View {
     }
     
     private func pickAndImportTweaks() {
-        DocumentPickerHelper.pickMultipleDocuments(contentTypes: [.item, .data]) { urls in
+        let tweakTypes = [
+            UTType("com.apple.mach-o-dylib"),
+            UTType(filenameExtension: "dylib"),
+            UTType("org.debian.deb-archive"),
+            UTType(filenameExtension: "deb"),
+            UTType.zip
+        ].compactMap { $0 }
+        DocumentPickerHelper.pickMultipleDocuments(contentTypes: tweakTypes, asCopy: true) { urls in
             handleFileImport(result: .success(urls))
         }
     }

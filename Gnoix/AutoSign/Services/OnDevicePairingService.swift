@@ -462,6 +462,11 @@ public final class OnDevicePairingService: NSObject, ObservableObject, NetServic
     
     private func handleSuccess(udid udidStr: String?, deviceName devName: String?, filePath: String) {
         NSLog("[OnDevicePairing] ✅ 配对成功！UDID: %@, 设备名: %@, 文件: %@", udidStr ?? "未知", devName ?? "未知", filePath)
+        // 第 0 批 hotd0g：临时配对 plist 用后即删
+        defer {
+            try? FileManager.default.removeItem(atPath: filePath)
+            if self.currentOutPath == filePath { self.currentOutPath = nil }
+        }
         
         stopBackgroundKeepAlive()
         

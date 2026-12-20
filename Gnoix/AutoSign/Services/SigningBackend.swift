@@ -178,7 +178,7 @@ final class OfficialSigningBackend: SigningBackend {
     ) async throws -> Data {
         let config = AutoSignConfig.loadCurrent()
         let (p12Data, p12Password, _) = try await AppleAuthService.shared.fetchOrCreateDevelopmentCertificateP12(
-            password: "password",
+            password: GnoixContainerManager.getOrCreateRandomJITLessPassword(),
             anisetteServerURL: config.anisetteServerURL
         )
         let (_, _, sha1) = GnoixContainerManager.getP12CertificateInfo(p12Data: p12Data, password: p12Password)
@@ -204,7 +204,7 @@ final class OfficialSigningBackend: SigningBackend {
     func exportCertificateConfig(appleID: String) async throws -> (certBase64: String, password: String) {
         let config = AutoSignConfig.loadCurrent()
         let (p12Data, p12Password, _) = try await AppleAuthService.shared.fetchOrCreateDevelopmentCertificateP12(
-            password: "password",
+            password: GnoixContainerManager.getOrCreateRandomJITLessPassword(),
             anisetteServerURL: config.anisetteServerURL
         )
         return (p12Data.base64EncodedString(), p12Password)

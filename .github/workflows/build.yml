@@ -51,6 +51,17 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-pods-
 
+      - name: Fetch pinned LiveContainer source (LCContainerModule)
+        run: |
+          PIN_REF=$(awk '/^Commit:/ {print $2; exit}' Frameworks/LC_CORE_VERSION.txt)
+          FULL_SHA=$(curl -fsSL "https://api.github.com/repos/LiveContainer/LiveContainer/commits/${PIN_REF}" | python3 -c 'import json, sys; print(json.load(sys.stdin)["sha"])')
+          mkdir -p Vendor/LiveContainer
+          git -C Vendor/LiveContainer init
+          git -C Vendor/LiveContainer remote add origin https://github.com/LiveContainer/LiveContainer.git
+          git -C Vendor/LiveContainer fetch --depth 1 origin "$FULL_SHA"
+          git -C Vendor/LiveContainer checkout --detach FETCH_HEAD
+          git -C Vendor/LiveContainer submodule update --init --recursive --depth 1
+
       - name: Install CocoaPods dependencies
         run: |
           pod install --repo-update

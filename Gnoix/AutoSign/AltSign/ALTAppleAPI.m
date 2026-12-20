@@ -277,14 +277,15 @@ NS_ASSUME_NONNULL_END
                                   return;
                               }
                               
-                              // 寻找匹配本地私钥的证书
+                              // 寻找匹配本地私钥的证书（仅用随机探针密码做加密匹配校验，不落盘、不作为证书密码）
                               ALTCertificate *matchedCert = nil;
+                              NSString *probePassword = [[NSUUID UUID] UUIDString];
                               for (ALTCertificate *cert in certificates)
                               {
                                   if (cert.data != nil && cert.data.length > 0)
                                   {
                                       cert.privateKey = request.privateKey;
-                                      if ([cert encryptedP12DataWithPassword:@"123456"] != nil)
+                                      if ([cert encryptedP12DataWithPassword:probePassword] != nil)
                                       {
                                           matchedCert = cert;
                                           NSLog(@"[ALTAppleAPI] 🎉 成功匹配并验证新签发证书 (%@, 序列号: %@, 大小: %lu 字节)", cert.name, cert.serialNumber, (unsigned long)cert.data.length);

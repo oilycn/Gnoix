@@ -213,19 +213,25 @@ public final class PluginUpdateService: ObservableObject {
                 }
             }
 
-            if let expectedHash = candidate.sha256?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-               !expectedHash.isEmpty {
-                installStates[pluginID] = .verifying
-                let actualHash = try await Task.detached(priority: .userInitiated) {
-                    try Self.sha256Hex(of: destFile)
-                }.value
-                guard actualHash == expectedHash else {
-                    throw PluginUpdateError.checksumMismatch(expected: expectedHash, actual: actualHash)
-                }
+            // 第 4 批 hotd0g：SHA-256 必填，缺失或校验不匹配一律拒绝安装
+            guard let expectedHash = candidate.sha256?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                  !expectedHash.isEmpty else {
+                throw PluginUpdateError.invalidMetadata("插件索引缺少 SHA-256 校验值（index 中 sha256 为必填项），已拒绝安装")
+            }
+            installStates[pluginID] = .verifying
+            let actualHash = try await Task.detached(priority: .userInitiated) {
+                try Self.sha256Hex(of: destFile)
+            }.value
+            guard actualHash == expectedHash else {
+                throw PluginUpdateError.checksumMismatch(expected: expectedHash, actual: actualHash)
             }
 
             installStates[pluginID] = .installing
-            let installedManifest = try ModulePluginLoader.shared.installPlugin(from: destFile)
+            // 第 4 批 hotd0g：安装前/后均校验 manifest.id 与索引 id 一致
+            let installedManifest = try ModulePluginLoader.shared.installPlugin(from: destFile, expectedID: pluginID)
+            guard installedManifest.id.caseInsensitiveCompare(pluginID) == .orderedSame else {
+                throw PluginUpdateError.invalidMetadata("已下载插件 manifest.id（\(installedManifest.id)）与索引 id（\(pluginID)）不一致，已拒绝安装")
+            }
             availableUpdates.removeValue(forKey: pluginID)
             installStates[pluginID] = .completed(version: installedManifest.version)
             return installedManifest
@@ -299,6 +305,10 @@ public final class PluginUpdateService: ObservableObject {
                 .replacingOccurrences(of: #"^[vV]"#, with: "", options: .regularExpression)
             let size = (matchedAsset?["size"] as? NSNumber)?.int64Value
             let body = (obj["body"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            var digestSHA: String? = nil
+            if let digest = matchedAsset?["digest"] as? String, digest.lowercased().hasPrefix("sha256:") {
+                digestSHA = String(digest.dropFirst("sha256:".count))
+            }
             return PluginUpdateCandidate(
                 id: record.id,
                 name: record.name,
@@ -306,7 +316,7 @@ public final class PluginUpdateService: ObservableObject {
                 latestVersion: normalizedVersion,
                 apiVersion: record.apiVersion,
                 downloadURL: dlURL,
-                sha256: nil,
+                sha256: digestSHA,
                 fileSize: size,
                 changelog: body?.isEmpty == true ? nil : body
             )
@@ -331,7 +341,17 @@ public final class PluginUpdateService: ObservableObject {
             return nil
         }
         let apiVer = (entry["apiVersion"] as? Int) ?? record.apiVersion
-        let sha = entry["sha256"] as? String
+        // 第 4 批 hotd0g：index 中 SHA256 改为必填（64 位十六进制），缺失拒绝进入可安装更新。
+        guard let rawSha = entry["sha256"] as? String else {
+            NSLog("[PluginUpdate] ⚠️ 索引条目 %@ 缺少 sha256，已拒绝更新", record.id)
+            return nil
+        }
+        let sha = rawSha.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let hexSet = CharacterSet(charactersIn: "0123456789abcdef")
+        guard sha.count == 64, sha.unicodeScalars.allSatisfy({ hexSet.contains($0) }) else {
+            NSLog("[PluginUpdate] ⚠️ 索引条目 %@ 的 sha256 非法，已拒绝更新", record.id)
+            return nil
+        }
         let size = (entry["size"] as? NSNumber)?.int64Value ?? (entry["fileSize"] as? NSNumber)?.int64Value
         let changelog: String?
         if let lines = entry["changelog"] as? [String] {

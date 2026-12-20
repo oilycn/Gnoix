@@ -44,14 +44,9 @@ public struct ContainerAppCompatSettingsView: View {
         self.app = app
     }
 
-    private var lcAppInfoURL: URL {
-        app.appURL.appendingPathComponent("LCAppInfo.plist")
-    }
-
     private func loadSettings() {
         isSuppressingAutoSave = true
-        if let data = try? Data(contentsOf: lcAppInfoURL),
-           let dict = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] {
+        if let dict = GnoixContainerService.shared.readAppInfo(folderName: app.folderName) {
             hideLiveContainer = (dict["hideLiveContainer"] as? Bool) ?? false
             doUseLCBundleId = (dict["doUseLCBundleId"] as? Bool) ?? false
             fixFilePicker = (dict["fixFilePicker"] as? Bool) ?? true
@@ -82,11 +77,7 @@ public struct ContainerAppCompatSettingsView: View {
     }
 
     private func saveSettings(banner: String = "已自动保存，下次启动生效") {
-        var dict: [String: Any] = [:]
-        if let data = try? Data(contentsOf: lcAppInfoURL),
-           let existing = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] {
-            dict = existing
-        }
+        var dict = GnoixContainerService.shared.readAppInfo(folderName: app.folderName) ?? [:]
         dict["GnoixUserCustomCompat"] = true
         dict["hideLiveContainer"] = hideLiveContainer
         dict["GnoixUserExplicitHideLC"] = true
@@ -112,9 +103,7 @@ public struct ContainerAppCompatSettingsView: View {
             dict["LCSelectedLanguage"] = selectedLanguage
             dict["selectedLanguage"] = selectedLanguage
         }
-        if let outData = try? PropertyListSerialization.data(fromPropertyList: dict, format: .xml, options: 0) {
-            try? outData.write(to: lcAppInfoURL, options: .atomic)
-        }
+        _ = GnoixContainerService.shared.writeAppInfo(folderName: app.folderName, info: dict)
 
         // 同步写入客态独立沙盒的全局偏好 AppleLanguages，实现单应用界面语言覆盖
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]

@@ -8,23 +8,49 @@ import Darwin
 /// 纯内存微秒级检测，零 NetworkExtension 权限依赖，彻底根除 permission denied 与卡顿
 public final class LoopbackVPNManager: ObservableObject {
     public static let shared = LoopbackVPNManager()
-    
+
     /// 当前回环网卡 (如外部 WireGuard 10.7.0.1) 是否处于活跃状态
     @Published public private(set) var isConnected: Bool = false
-    
+
     /// 是否正在探测中
     @Published public private(set) var isConnecting: Bool = false
-    
+
     /// 当前活跃的通道名称
     @Published public private(set) var activeVPNName: String = "未连接"
-    
+
+    /// 最近一次用户主动「回环 VPN」体检的实测握手结果（nil 表示尚未实测或网络接口刚变化需回退被动判断）
+    @Published public private(set) var lastVerifiedReachable: Bool? = nil
+
+    /// 供 UI 判断当前回环通道是否已打通：
+    /// 优先采信实测握手结果（兼容软路由 10.7.0.1 与“接口在但未握手”），未实测前按 utun 网卡状态判断
+    public var isLoopbackChannelReady: Bool {
+        lastVerifiedReachable ?? isConnected
+    }
+
     private let vpnQueue = DispatchQueue(label: "cn.oily.Gnoix.vpn.queue", qos: .utility)
-    
+    private let pathMonitor = NWPathMonitor()
+    private var pathDebounceWorkItem: DispatchWorkItem?
+    private var lastNetworkFingerprint: String = ""
+    private var lastSoftRouterReachable: Bool = false
+    private var lastSoftRouterProbeTime: Date = .distantPast
+
     private init() {
         // 初始检测一次状态
-        refreshStatus()
-        
-        // 当用户在系统「设置」中开启或关闭外部 VPN 后切回本应用时，主动探测虚拟网卡
+        refreshStatus(forceProbe: true)
+
+        // 被动监听系统网络路径变化（0.25s 防抖，过滤系统日常路由微调导致的误清除）
+        pathMonitor.pathUpdateHandler = { [weak self] _ in
+            guard let self = self else { return }
+            self.pathDebounceWorkItem?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                self?.refreshStatus()
+            }
+            self.pathDebounceWorkItem = work
+            self.vpnQueue.asyncAfter(deadline: .now() + 0.25, execute: work)
+        }
+        pathMonitor.start(queue: vpnQueue)
+
+        // 当用户在系统「设置」中开启/关闭外部 VPN 或切回前台时，立即重新评估通道（含软路由 10.7.0.1）
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(vpnStatusDidChange),
@@ -38,43 +64,139 @@ public final class LoopbackVPNManager: ObservableObject {
             object: nil
         )
     }
-    
+
     deinit {
+        pathDebounceWorkItem?.cancel()
+        pathMonitor.cancel()
         NotificationCenter.default.removeObserver(self)
     }
-    
+
     @objc private func vpnStatusDidChange() {
-        refreshStatus()
+        refreshStatus(forceProbe: true)
     }
-    
+
     // MARK: - 状态刷新与全方位检测
-    
-    /// 刷新当前通道状态 (纯被动：只读网卡表，绝不发起任何 TCP 探测)
-    /// ⚠️ 严禁在此处发起 socket 探测：本方法会在 App 回到前台时触发，
-    /// 而「断网卡点通道」(Glitch Protocol) 恰恰要求用户切走再切回、
-    /// 在断网瞬间完成握手，任何并发探测都会抢占 62078/49152 并把窗口挤掉。
-    public func refreshStatus() {
+
+    /// 同步用户主动触发的「回环 VPN」实测结果，实时刷新状态栏 ON / OFF 显示
+    public func recordProbeResult(_ probe: ChannelProbe) {
         vpnQueue.async { [weak self] in
             guard let self = self else { return }
-            // 纯内存微秒级底层虚拟网卡表检测 (纯 getifaddrs，不发起任何阻塞式 Socket 或 NE IPC)
-            let utunInfo = self.getActiveUtunInfo()
-            let isReady = utunInfo.active
-            let newName = utunInfo.active
-                ? "回环网卡已连接 (\(utunInfo.ipAddress ?? "utun"))"
-                : "局域网直连模式"
-            
-            DispatchQueue.main.async {
-                if self.isConnected != isReady || self.isConnecting != false || self.activeVPNName != newName {
-                    self.isConnected = isReady
-                    self.isConnecting = false
-                    self.activeVPNName = newName
+            if probe.utunAddress == nil || probe.kind == .routerReflect {
+                self.lastSoftRouterReachable = probe.verified
+                self.lastSoftRouterProbeTime = Date()
+            }
+        }
+        let update = {
+            if self.lastVerifiedReachable != probe.verified {
+                self.lastVerifiedReachable = probe.verified
+            }
+            if let addr = probe.utunAddress, !addr.isEmpty, !self.isConnected {
+                self.isConnected = true
+                self.activeVPNName = "回环网卡已连接 (\(addr))"
+            } else if probe.verified && !self.isConnected {
+                self.isConnected = true
+                self.activeVPNName = "\(probe.kind.rawValue) (\(probe.endpoint))"
+            }
+        }
+        if Thread.isMainThread {
+            update()
+        } else {
+            DispatchQueue.main.async(execute: update)
+        }
+    }
+
+    /// 刷新当前通道状态：
+    /// 1. 优先零开销读取 utun 虚拟网卡；
+    /// 2. 在 Wi-Fi 环境下（且未处于签名安装或断网卡点窗口期）轻量探测软路由 10.7.0.1 回环；
+    /// 3. 通过网络指纹防抖，避免 NWPathMonitor 路由抖动把已打通状态误重置为 OFF。
+    public func refreshStatus(forceProbe: Bool = false) {
+        Task { @MainActor [weak self] in
+            guard let self = self else { return }
+            let isBusySigningOrGlitch = AutoSignManager.shared.isProcessing
+                || AutoSignManager.shared.cellularGlitchStep != .idle
+
+            self.vpnQueue.async { [weak self] in
+                guard let self = self else { return }
+                let utunInfo = self.getActiveUtunInfo()
+                let isWiFi = NetworkInterface.isWiFiActive()
+                let lanIP = NetworkInterface.primaryLANIPv4() ?? ""
+                let fingerprint = "\(utunInfo.active)|\(utunInfo.ipAddress ?? "")|\(isWiFi)|\(lanIP)"
+                let networkChanged = !self.lastNetworkFingerprint.isEmpty && self.lastNetworkFingerprint != fingerprint
+                self.lastNetworkFingerprint = fingerprint
+
+                if utunInfo.active {
+                    // 分支 A：utun 虚拟网卡在线（LocalDevVPN / 内置 VPN / WireGuard）
+                    let newName = "回环网卡已连接 (\(utunInfo.ipAddress ?? "utun"))"
+                    DispatchQueue.main.async {
+                        if !self.isConnected || self.isConnecting || self.activeVPNName != newName {
+                            self.isConnected = true
+                            self.isConnecting = false
+                            self.activeVPNName = newName
+                        }
+                        if networkChanged && self.lastVerifiedReachable != nil {
+                            self.lastVerifiedReachable = nil
+                        }
+                    }
+                    return
+                }
+
+                if isBusySigningOrGlitch {
+                    // 分支 B：签名安装 / 断网卡点引导期间严格禁止任何 TCP 探测，且保持现有状态不动
+                    return
+                }
+
+                if isWiFi {
+                    // 分支 C：Wi-Fi 下无 utun，检查是否命中软路由 10.7.0.1 回流
+                    // 进入前台时 didBecomeActive / willEnterForeground 会连续触发两次 forceProbe：
+                    // 1 秒内的强制探测合并一次，避免短时间内重复发起最多 2×0.6s 的 Socket poll。
+                    let cooldownWindow: TimeInterval = forceProbe ? 1.0 : 3.0
+                    let withinCooldown = !networkChanged
+                        && Date().timeIntervalSince(self.lastSoftRouterProbeTime) < cooldownWindow
+                    let didFreshProbe = !withinCooldown
+                    let softRouterReady: Bool
+                    if withinCooldown {
+                        softRouterReady = self.lastSoftRouterReachable
+                    } else {
+                        softRouterReady = LoopbackVPNManager.isHostPortReachable(
+                            host: "10.7.0.1",
+                            ports: [62078, 49152],
+                            timeoutSeconds: 0.3
+                        )
+                        self.lastSoftRouterReachable = softRouterReady
+                        self.lastSoftRouterProbeTime = Date()
+                    }
+                    let newName = softRouterReady ? "软路由回环已就绪 (10.7.0.1)" : "局域网直连模式"
+                    DispatchQueue.main.async {
+                        if self.isConnected != softRouterReady || self.isConnecting || self.activeVPNName != newName {
+                            self.isConnected = softRouterReady
+                            self.isConnecting = false
+                            self.activeVPNName = newName
+                        }
+                        if (networkChanged || forceProbe || didFreshProbe) && self.lastVerifiedReachable != nil {
+                            self.lastVerifiedReachable = nil
+                        }
+                    }
+                } else {
+                    // 分支 D：纯蜂窝且无 VPN 虚拟网卡，不发起 Socket 探测
+                    self.lastSoftRouterReachable = false
+                    let newName = "局域网直连模式"
+                    DispatchQueue.main.async {
+                        if self.isConnected || self.isConnecting || self.activeVPNName != newName {
+                            self.isConnected = false
+                            self.isConnecting = false
+                            self.activeVPNName = newName
+                        }
+                        if self.lastVerifiedReachable != nil {
+                            self.lastVerifiedReachable = nil
+                        }
+                    }
                 }
             }
         }
     }
-    
+
     // MARK: - 核心前置接口：确保通信通道就绪 (全面放行，零阻断)
-    
+
     /// 检查通道状态：兼容 10.7.0.1 回环、小火箭/Loon 代理、软路由 NAT 回环及局域网直连
     @discardableResult
     public func ensureVPNConnected() async -> (success: Bool, message: String) {
@@ -88,7 +210,7 @@ public final class LoopbackVPNManager: ObservableObject {
             }
             return (true, "检测到外部回环/VPN接口畅通")
         }
-        
+
         let isSoftRouterReady = LoopbackVPNManager.isHostPortReachable(host: "10.7.0.1", ports: [49152, 62078], timeoutSeconds: 0.25)
         if isSoftRouterReady {
             await MainActor.run {
@@ -98,7 +220,7 @@ public final class LoopbackVPNManager: ObservableObject {
             }
             return (true, "检测到软路由 10.7.0.1 回环通道畅通")
         }
-        
+
         await MainActor.run {
             self.isConnected = false
             self.isConnecting = false
@@ -107,24 +229,24 @@ public final class LoopbackVPNManager: ObservableObject {
         // 全面放行：ID 签走局域网配对直连，一年证书走本地 OTA 直装，绝不硬性阻断流程
         return (true, "局域网直连与本地 OTA 通道就绪")
     }
-    
+
     // MARK: - 兼容接口
-    
+
     public func startVPN() async throws {
         refreshStatus()
     }
-    
+
     public func stopVPN() {
         refreshStatus()
     }
-    
+
     // MARK: - 底层硬件级网络接口探测 (getifaddrs + Socket 毫秒探测)
-    
+
     /// 检查当前设备是否挂载了活跃的 utun* 虚拟网络接口
     public func isUtunInterfaceActive() -> Bool {
         return getActiveUtunInfo().active
     }
-    
+
     /// 当前是否处于有效的回环状态 (支持 10.7 专用回环、外部 VPN 代理或软路由回环)
     /// 注意：保持"实时、不缓存"的原始语义 —— 断网卡点通道依赖瞬时状态，
     /// 任何缓存都会让门禁在网络变化后给出过期的 true，把流程带向死路。
@@ -253,33 +375,33 @@ public final class LoopbackVPNManager: ObservableObject {
         }
         return nil
     }
-    
+
     /// 毫秒级非阻塞探测关键回环端口是否畅通
     public static func isHostPortReachable(host: String = "10.7.0.1", ports: [Int] = [49152, 62078], timeoutSeconds: Double = 0.25) -> Bool {
         for port in ports {
             var hints = addrinfo()
             hints.ai_family = AF_INET
             hints.ai_socktype = SOCK_STREAM
-            
+
             var servinfo: UnsafeMutablePointer<addrinfo>?
             let portStr = String(port)
             let status = getaddrinfo(host, portStr, &hints, &servinfo)
             guard status == 0, let info = servinfo else { continue }
             defer { freeaddrinfo(servinfo) }
-            
+
             let sock = socket(info.pointee.ai_family, info.pointee.ai_socktype, info.pointee.ai_protocol)
             guard sock >= 0 else { continue }
             defer { Darwin.close(sock) }
-            
+
             // 设置非阻塞
             let flags = fcntl(sock, F_GETFL, 0)
             _ = fcntl(sock, F_SETFL, flags | O_NONBLOCK)
-            
+
             let res = connect(sock, info.pointee.ai_addr, info.pointee.ai_addrlen)
             if res == 0 {
                 return true
             }
-            
+
             if errno == EINPROGRESS {
                 var pfd = pollfd(fd: sock, events: Int16(POLLOUT), revents: 0)
                 let timeoutMs = Int32(timeoutSeconds * 1000)
@@ -297,14 +419,14 @@ public final class LoopbackVPNManager: ObservableObject {
         }
         return false
     }
-    
+
     /// 获取当前活跃的 utun 虚拟网卡信息 (微秒级纯内存 getifaddrs 检测，彻底杜绝未开启 VPN 时的 Socket poll 超时卡顿)
     /// 兼容 WireGuard(10.7.*)、小火箭、Loon、Stash 等各类虚拟网卡
     public func getActiveUtunInfo() -> (active: Bool, interfaceName: String?, ipAddress: String?) {
         guard let entry = NetworkInterface.activeUtunIPv4() else { return (false, nil, nil) }
         return (true, entry.name, entry.address)
     }
-    
+
     /// 一键跳转系统 VPN 设置页面
     public func openSystemVPNSettings() {
         if let url = URL(string: "App-prefs:root=General&path=VPN"), UIApplication.shared.canOpenURL(url) {
@@ -313,9 +435,9 @@ public final class LoopbackVPNManager: ObservableObject {
             UIApplication.shared.open(settingsUrl)
         }
     }
-    
+
     // MARK: - WireGuard 回环配置文件生成与导出
-    
+
     /// 标准本地回环 WireGuard 配置文件内容
     public static var defaultWireGuardConfigText: String {
         """
@@ -323,14 +445,14 @@ public final class LoopbackVPNManager: ObservableObject {
         PrivateKey = aG5vaXhsb29wYmFja3ByaXZhdGVrZXlmYXN0c2lnbjA=
         Address = 10.7.0.1/32
         DNS = 1.1.1.1
-        
+
         [Peer]
         PublicKey = aG5vaXhsb29wYmFja3B1YmxpY2tleWZhc3RzaWduMTI=
         Endpoint = 127.0.0.1:0
         AllowedIPs = 10.7.0.0/24
         """
     }
-    
+
     /// 导出本地回环 WireGuard 配置文件 (Gnoix-Loopback.conf) 到临时目录供导入或分享
     public static func exportWireGuardConfigFile() -> URL? {
         let tempDir = FileManager.default.temporaryDirectory

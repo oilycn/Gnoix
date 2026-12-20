@@ -464,7 +464,7 @@ public final class GnoixMultitaskOverlayController: UIViewController {
         }
         dockPillView.onLaunchApp = { [weak self] app in
             guard let self else { return }
-            GnoixContainerManager.shared.launchApp(app)
+            GnoixContainerService.shared.launchApp(app)
             self.setDockEdgeHidden(true, animated: true)
         }
         dockPillView.onToggleCollapse = { [weak self] in

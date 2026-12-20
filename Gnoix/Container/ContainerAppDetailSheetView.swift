@@ -104,15 +104,19 @@ public struct ContainerAppDetailSheetView: View {
                     }
                 }
             }
-            // 卸载确认对话框
-            .alert("确认卸载", isPresented: $showingUninstallConfirm) {
-                Button("卸载", role: .destructive) {
-                    containerManager.deleteApp(currentApp)
+            // 卸载确认对话框（支持选择保留或同时删除沙盒数据）
+            .alert("卸载《\(currentApp.name)》", isPresented: $showingUninstallConfirm) {
+                Button("卸载并删除数据", role: .destructive) {
+                    GnoixContainerService.shared.deleteApp(currentApp, deleteData: true)
+                    presentationMode.wrappedValue.dismiss()
+                }
+                Button("仅卸载应用（保留数据）") {
+                    GnoixContainerService.shared.deleteApp(currentApp, deleteData: false)
                     presentationMode.wrappedValue.dismiss()
                 }
                 Button("取消", role: .cancel) {}
             } message: {
-                Text("确定要卸载《\(currentApp.name)》吗？此操作将清除该应用的包文件及沙盒数据。")
+                Text("请选择是否同时清除该应用的沙盒数据（存档、登录状态与本地缓存）。保留数据后，后续重新安装同款应用将自动继承原数据。")
             }
             // 清理缓存确认对话框
             .alert("清空缓存", isPresented: $showingResetConfirm) {
@@ -156,7 +160,7 @@ public struct ContainerAppDetailSheetView: View {
                     presentationMode.wrappedValue.dismiss()
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
                         Task {
-                            await containerManager.launchAppWithInternalJIT(targetApp)
+                            await GnoixContainerService.shared.launchAppWithInternalJIT(targetApp)
                         }
                     }
                 }
@@ -164,7 +168,7 @@ public struct ContainerAppDetailSheetView: View {
                     presentationMode.wrappedValue.dismiss()
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
                         Task {
-                            await containerManager.launchAppWithExternalJIT(targetApp, type: "stikjit")
+                            await GnoixContainerService.shared.launchAppWithExternalJIT(targetApp, type: "stikjit")
                         }
                     }
                 }
@@ -484,7 +488,7 @@ public struct ContainerAppDetailSheetView: View {
                 let target = currentApp
                 Task {
                     isCloning = true
-                    let res = await containerManager.cloneInstalledApp(target)
+                    let res = await GnoixContainerService.shared.cloneInstalledApp(target)
                     isCloning = false
                     if res.success {
                         presentationMode.wrappedValue.dismiss()
@@ -565,7 +569,7 @@ public struct ContainerAppDetailSheetView: View {
                         return currentApp.isJITEnabled
                     },
                     set: { newVal in
-                        containerManager.setJITEnabled(newVal, for: currentApp)
+                        GnoixContainerService.shared.setJITEnabled(newVal, for: currentApp)
                     }
                 ))
                 .labelsHidden()
@@ -700,7 +704,7 @@ public struct ContainerAppDetailSheetView: View {
             Button {
                 Task {
                     isResigning = true
-                    let res = await containerManager.resignApp(currentApp)
+                    let res = await GnoixContainerService.shared.resignApp(currentApp)
                     isResigning = false
                     localAlertMessage = res.message
                     showingLocalAlert = true
@@ -846,7 +850,7 @@ public struct ContainerAppDetailSheetView: View {
     private func launchWithDefaultMode() {
         let target = currentApp
         if target.dataDirectoryError != nil {
-            containerManager.repairContainerDataDirectory(for: target)
+            GnoixContainerService.shared.repairContainerDataDirectory(for: target)
             containerManager.showingAlert = false
             localAlertMessage = containerManager.alertMessage
             showingLocalAlert = true
@@ -855,14 +859,14 @@ public struct ContainerAppDetailSheetView: View {
         
         presentationMode.wrappedValue.dismiss()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-            containerManager.launchApp(target)
+            GnoixContainerService.shared.launchApp(target)
         }
     }
     
     private func launchClassicDirect() {
         let target = currentApp
         if target.dataDirectoryError != nil {
-            containerManager.repairContainerDataDirectory(for: target)
+            GnoixContainerService.shared.repairContainerDataDirectory(for: target)
             containerManager.showingAlert = false
             localAlertMessage = containerManager.alertMessage
             showingLocalAlert = true
@@ -870,7 +874,7 @@ public struct ContainerAppDetailSheetView: View {
         }
         presentationMode.wrappedValue.dismiss()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-            containerManager.launchApp(target, withJIT: false, forceClassic: true)
+            GnoixContainerService.shared.launchApp(target, withJIT: false, forceClassic: true)
         }
     }
     
@@ -878,7 +882,7 @@ public struct ContainerAppDetailSheetView: View {
         let target = currentApp
         presentationMode.wrappedValue.dismiss()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-            containerManager.launchAppInMultitask(target)
+            GnoixContainerService.shared.launchAppInMultitask(target)
         }
     }
     
@@ -887,7 +891,7 @@ public struct ContainerAppDetailSheetView: View {
         presentationMode.wrappedValue.dismiss()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
             Task {
-                await containerManager.launchAppWithExternalJIT(target, type: "stikjit")
+                await GnoixContainerService.shared.launchAppWithExternalJIT(target, type: "stikjit")
             }
         }
     }

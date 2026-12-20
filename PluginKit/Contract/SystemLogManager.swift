@@ -229,6 +229,17 @@ public final class SystemLogManager: NSObject, ObservableObject {
     /// 自动捕获底层标准输出与核心模块运行诊断 (无需在各个模块重复侵入式埋点)
     public func startConsoleCapture() {
         guard !isCapturingConsole else { return }
+
+        #if targetEnvironment(macCatalyst)
+        #if !DEBUG
+        // Catalyst Release 默认关闭 dup2 劫持 stdout/stderr，避免启动开销与终端输出被吞；
+        // 仅保留显式 SystemLogManager 日志与崩溃捕获，需要排查时可通过环境变量或调试开关显式开启。
+        let envEnabled = ProcessInfo.processInfo.environment["GNOIX_ENABLE_CONSOLE_CAPTURE"] == "1"
+        let defaultsEnabled = UserDefaults.standard.bool(forKey: "GnoixMacEnableConsoleCapture")
+        guard envEnabled || defaultsEnabled else { return }
+        #endif
+        #endif
+
         isCapturingConsole = true
         
         origStdout = dup(STDOUT_FILENO)
@@ -303,7 +314,7 @@ public final class SystemLogManager: NSObject, ObservableObject {
                 "SideFFI", "ContainerCertDiagnosis", "GnoixContainer", "LCMachOHelper",
                 "OTAInstaller", "AppUpdateService", "AppleAuthService", "LocalNetworkAuthorizer",
                 "JITLess", "Badge", "System", "Spider", "ZSign", "DocumentPicker",
-                "TXMDebugger", "SideRemoteInstaller", "Multitask", "MultitaskKeepAlive", "ALTAppleAPI", "LiveProcess"
+                "TXMDebugger", "SideRemoteInstaller", "Multitask", "MultitaskKeepAlive", "ALTAppleAPI", "LiveProcess", "LP-Crash"
             ]
 
             let isHighValue = highValueTags.contains(where: { tag.contains($0) || cleanMsg.contains("[\($0)]") }) ||

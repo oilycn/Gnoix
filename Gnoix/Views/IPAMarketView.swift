@@ -208,7 +208,7 @@ struct IPAMarketView: View {
                     app: app,
                     onInstallClick: { targetApp in
                         selectedAppForDetail = nil
-                        if AutoSignManager.shared.hasCustomCertificate {
+                        if AutoSignManager.shared.isAdHocDirectSignMode && AutoSignManager.shared.availableSigningRoutes.count <= 1 {
                             downloadManager.startDownloadAndInstall(app: targetApp, destination: .springboard)
                         } else {
                             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
@@ -527,7 +527,7 @@ struct IPAMarketView: View {
                                     selectedAppForDetail = app
                                 },
                                 onInstallClick: {
-                                    if AutoSignManager.shared.hasCustomCertificate {
+                                    if AutoSignManager.shared.isAdHocDirectSignMode && AutoSignManager.shared.availableSigningRoutes.count <= 1 {
                                         downloadManager.startDownloadAndInstall(app: app, destination: .springboard)
                                     } else {
                                         pendingInstallApp = app
@@ -700,7 +700,7 @@ private struct MarketAppRowCard: View {
             case .updateAvailable(_, _, let destination):
                 // 有更新：一键更新！
                 Button {
-                    let targetDest = autoSignManager.hasCustomCertificate ? .springboard : destination
+                    let targetDest = autoSignManager.isAdHocDirectSignMode ? .springboard : destination
                     let borrowedID = (targetDest == .springboard)
                         ? MarketAppInstallHelper.matchedSideloadedBundleID(for: app, sideloadedApps: autoSignManager.sideloadedApps)
                         : nil
@@ -725,10 +725,10 @@ private struct MarketAppRowCard: View {
             case .installed(_, let destination):
                 // 已安装：已安装按钮 (支持在沙盒启动或重新安装)
                 Button {
-                    if !autoSignManager.hasCustomCertificate && destination == .sandbox, let containerApp = containerManager.installedApps.first(where: {
+                    if !autoSignManager.isAdHocDirectSignMode && destination == .sandbox, let containerApp = containerManager.installedApps.first(where: {
                         ($0.bundleId.caseInsensitiveCompare(app.bundleID ?? "") == .orderedSame) || ($0.name == app.title)
                     }) {
-                        containerManager.launchApp(containerApp, withJIT: false)
+                        GnoixContainerService.shared.launchApp(containerApp, withJIT: false)
                     } else {
                         onInstallClick()
                     }
@@ -751,11 +751,11 @@ private struct MarketAppRowCard: View {
                     } label: {
                         Label("重新安装", systemImage: "arrow.clockwise")
                     }
-                    if !autoSignManager.hasCustomCertificate && destination == .sandbox, let containerApp = containerManager.installedApps.first(where: {
+                    if !autoSignManager.isAdHocDirectSignMode && destination == .sandbox, let containerApp = containerManager.installedApps.first(where: {
                         ($0.bundleId.caseInsensitiveCompare(app.bundleID ?? "") == .orderedSame) || ($0.name == app.title)
                     }) {
                         Button {
-                            containerManager.launchApp(containerApp, withJIT: false)
+                            GnoixContainerService.shared.launchApp(containerApp, withJIT: false)
                         } label: {
                             Label("在沙盒中启动", systemImage: "play.circle")
                         }
@@ -1079,7 +1079,7 @@ private struct MarketAppDetailSheet: View {
             case .updateAvailable(let installedVer, let latestVer, let destination):
                 Button {
                     dismiss()
-                    let targetDest = autoSignManager.hasCustomCertificate ? .springboard : destination
+                    let targetDest = autoSignManager.isAdHocDirectSignMode ? .springboard : destination
                     let borrowedID = (targetDest == .springboard)
                         ? MarketAppInstallHelper.matchedSideloadedBundleID(for: app, sideloadedApps: autoSignManager.sideloadedApps)
                         : nil
@@ -1100,12 +1100,12 @@ private struct MarketAppDetailSheet: View {
                 }
             case .installed(let version, let destination):
                 HStack(spacing: 12) {
-                    if !autoSignManager.hasCustomCertificate && destination == .sandbox, let containerApp = containerManager.installedApps.first(where: {
+                    if !autoSignManager.isAdHocDirectSignMode && destination == .sandbox, let containerApp = containerManager.installedApps.first(where: {
                         ($0.bundleId.caseInsensitiveCompare(app.bundleID ?? "") == .orderedSame) || ($0.name == app.title)
                     }) {
                         Button {
                             dismiss()
-                            containerManager.launchApp(containerApp, withJIT: false)
+                            GnoixContainerService.shared.launchApp(containerApp, withJIT: false)
                         } label: {
                             HStack(spacing: 6) {
                                 Image(systemName: "play.circle.fill")

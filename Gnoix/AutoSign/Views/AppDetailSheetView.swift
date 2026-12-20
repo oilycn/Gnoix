@@ -6,7 +6,7 @@ public struct AppDetailSheetView: View {
     public let app: SideloadedApp
     @Environment(\.presentationMode) var presentationMode
     @ObservedObject var manager = AutoSignManager.shared
-    
+
     @State private var isRenewing: Bool = false
     @State private var isResigning: Bool = false
     @State private var showingImagePicker: Bool = false
@@ -17,16 +17,16 @@ public struct AppDetailSheetView: View {
     @State private var isSwitchingState: Bool = false
     @State private var showingCopiedToast: Bool = false
     @State private var activeShareURL: URL? = nil
-    
+
     public init(app: SideloadedApp) {
         self.app = app
     }
-    
+
     // 获取实时的当前应用状态 (若在列表中已更新)
     private var currentApp: SideloadedApp {
         manager.sideloadedApps.first(where: { $0.bundleID == app.bundleID }) ?? app
     }
-    
+
     public var body: some View {
         NavigationStack {
             ScrollView {
@@ -34,13 +34,13 @@ public struct AppDetailSheetView: View {
                     // MARK: - 1. 顶部 Hero 卡片
                     HStack(spacing: 14) {
                         AppIconView(app: currentApp, size: 56)
-                        
+
                         VStack(alignment: .leading, spacing: 4) {
                             HStack(spacing: 6) {
                                 Text(currentApp.appName)
                                     .font(.system(size: 17, weight: .bold))
                                     .lineLimit(1)
-                                
+
                                 if currentApp.isHostApp {
                                     Text("本机")
                                         .font(.system(size: 10, weight: .semibold))
@@ -51,13 +51,13 @@ public struct AppDetailSheetView: View {
                                         .clipShape(Capsule())
                                 }
                             }
-                            
+
                             HStack(spacing: 8) {
                                 Text("版本 \(currentApp.version.isEmpty ? "1.0" : currentApp.version)")
                                     .font(.system(size: 13))
                                     .foregroundColor(.secondary)
-                                
-                                if manager.hasCustomCertificate {
+
+                                if manager.signingRoute(for: currentApp) == .customCertificate {
                                     Text("本地证书")
                                         .font(.system(size: 11, weight: .medium))
                                         .padding(.horizontal, 6)
@@ -81,13 +81,13 @@ public struct AppDetailSheetView: View {
                                 }
                             }
                         }
-                        
+
                         Spacer()
                     }
                     .padding(14)
                     .background(Color(UIColor.secondarySystemGroupedBackground))
                     .cornerRadius(14)
-                    
+
                     // MARK: - 1.5 实时签名/续签状态进度横幅 (杜绝进度信息被当前 Sheet 挡在主界面背后)
                     if isResigning || isRenewing || manager.isProcessing {
                         VStack(alignment: .leading, spacing: 8) {
@@ -114,7 +114,7 @@ public struct AppDetailSheetView: View {
                                 .stroke(Color.accentColor.opacity(0.25), lineWidth: 1)
                         )
                     }
-                    
+
                     // MARK: - 2. 操作卡片
                     VStack(spacing: 0) {
                         Button(action: performResign) {
@@ -135,10 +135,10 @@ public struct AppDetailSheetView: View {
                             .padding(.vertical, 13)
                         }
                         .disabled(isResigning || isRenewing || manager.isProcessing)
-                        
+
                         Divider().padding(.leading, 16)
-                        
-                        if !manager.hasCustomCertificate {
+
+                        if manager.signingRoute(for: currentApp) == .appleID {
                             Button(action: performRenew) {
                                 HStack {
                                     Text("快速续签")
@@ -157,12 +157,12 @@ public struct AppDetailSheetView: View {
                                 .padding(.vertical, 13)
                             }
                             .disabled(isRenewing || isResigning || manager.isProcessing)
-                            
+
                             Divider().padding(.leading, 16)
                         }
-                        
+
                         if let ipaURL = manager.getAvailableIPAURL(for: currentApp) {
-                            if manager.hasCustomCertificate {
+                            if manager.signingRoute(for: currentApp) == .customCertificate {
                                 Button(action: {
                                     let res = manager.installExistingAppViaOTA(currentApp)
                                     presentationMode.wrappedValue.dismiss()
@@ -182,10 +182,25 @@ public struct AppDetailSheetView: View {
                                     .padding(.horizontal, 16)
                                     .padding(.vertical, 13)
                                 }
-                                
+
+                                Divider().padding(.leading, 16)
+                            } else if manager.signingRoute(for: currentApp) == .appleID {
+                                Button(action: performReinstall) {
+                                    HStack {
+                                        Text("写入桌面")
+                                            .font(.system(size: 15))
+                                            .foregroundColor(.primary)
+                                        Spacer()
+                                        Image(systemName: "arrow.down.app.fill")
+                                            .foregroundColor(.blue)
+                                    }
+                                    .padding(.horizontal, 16)
+                                    .padding(.vertical, 13)
+                                }
+
                                 Divider().padding(.leading, 16)
                             }
-                            
+
                             Button(action: {
                                 activeShareURL = ipaURL
                             }) {
@@ -201,10 +216,10 @@ public struct AppDetailSheetView: View {
                                 .padding(.horizontal, 16)
                                 .padding(.vertical, 13)
                             }
-                            
+
                             Divider().padding(.leading, 16)
                         }
-                        
+
                         Button(action: {
                             showingImagePicker = true
                         }) {
@@ -220,7 +235,7 @@ public struct AppDetailSheetView: View {
                     }
                     .background(Color(UIColor.secondarySystemGroupedBackground))
                     .cornerRadius(14)
-                    
+
                     // MARK: - 3. 详细信息卡片
                     VStack(spacing: 0) {
                         Button(action: {
@@ -250,9 +265,9 @@ public struct AppDetailSheetView: View {
                             .padding(.horizontal, 16)
                             .padding(.vertical, 13)
                         }
-                        
+
                         Divider().padding(.leading, 16)
-                        
+
                         HStack {
                             Text("描述文件到期")
                                 .font(.system(size: 14))
@@ -264,10 +279,10 @@ public struct AppDetailSheetView: View {
                         }
                         .padding(.horizontal, 16)
                         .padding(.vertical, 13)
-                        
+
                         Divider().padding(.leading, 16)
-                        
-                        if manager.hasCustomCertificate {
+
+                        if manager.signingRoute(for: currentApp) == .customCertificate {
                             HStack {
                                 Text("授权模式")
                                     .font(.system(size: 14))
@@ -279,10 +294,10 @@ public struct AppDetailSheetView: View {
                             }
                             .padding(.horizontal, 16)
                             .padding(.vertical, 13)
-                            
+
                             Divider().padding(.leading, 16)
                         }
-                        
+
                         HStack {
                             Text("Team ID")
                                 .font(.system(size: 14))
@@ -294,10 +309,10 @@ public struct AppDetailSheetView: View {
                         }
                         .padding(.horizontal, 16)
                         .padding(.vertical, 13)
-                        
+
                         if !manager.config.appleID.isEmpty {
                             Divider().padding(.leading, 16)
-                            
+
                             HStack {
                                 Text("Apple ID")
                                     .font(.system(size: 14))
@@ -310,9 +325,9 @@ public struct AppDetailSheetView: View {
                             .padding(.horizontal, 16)
                             .padding(.vertical, 13)
                         }
-                        
+
                         Divider().padding(.leading, 16)
-                        
+
                         HStack {
                             Text("离线包")
                                 .font(.system(size: 14))
@@ -336,7 +351,7 @@ public struct AppDetailSheetView: View {
                     }
                     .background(Color(UIColor.secondarySystemGroupedBackground))
                     .cornerRadius(14)
-                    
+
                     // MARK: - 4. 休眠切换与卸载操作
                     if !currentApp.isHostApp {
                         if currentApp.isInactive {
@@ -479,7 +494,7 @@ public struct AppDetailSheetView: View {
             Text("请选择要暂时休眠的活跃应用以腾出 1 个签名名额（本地安装包会保留，随时可再恢复）。")
         }
     }
-    
+
     // MARK: - 业务操作方法
 
     private func performDeactivateInSheet() {
@@ -511,7 +526,7 @@ public struct AppDetailSheetView: View {
             }
         }
     }
-    
+
     private func performResign() {
         isResigning = true
         Task {
@@ -527,7 +542,7 @@ public struct AppDetailSheetView: View {
             }
         }
     }
-    
+
     private func performRenew() {
         if manager.shouldPromptReLoginForGrandSlamTicket {
             presentationMode.wrappedValue.dismiss()
@@ -549,7 +564,7 @@ public struct AppDetailSheetView: View {
             }
         }
     }
-    
+
     private func performReinstall() {
         presentationMode.wrappedValue.dismiss()
         Task {
@@ -562,13 +577,14 @@ public struct AppDetailSheetView: View {
             }
         }
     }
-    
+
     private var activeProvisionExpirationText: String {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "zh_CN")
         formatter.dateFormat = "yyyy-MM-dd HH:mm"
-        if currentApp.isHostApp, let certExp = manager.certInfo.expirationDate {
-            return formatter.string(from: max(currentApp.expirationDate, certExp))
+        if currentApp.isHostApp,
+           let hostExp = SigningEngine.shared.inspectHostEmbeddedCertificate()?.expirationDate {
+            return formatter.string(from: hostExp)
         }
         return formatter.string(from: currentApp.expirationDate)
     }

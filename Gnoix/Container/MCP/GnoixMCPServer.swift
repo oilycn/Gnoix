@@ -100,48 +100,69 @@ public final class GnoixMCPServer: ObservableObject {
         return generated
     }
 
-    // MARK: - Keychain 存取
+    // MARK: - Keychain 存取（第 1 批 hotd0g：统一走 SecureStore 私有组，AFU-ThisDeviceOnly）
 
-    private static let keychainService = "cn.oily.gnoix.mcp"
-    private static let keychainAccount = "mcp-access-token"
+    private static let keychainStoreKey = "gnoix_mcp_access_token_v1"
 
     private static func keychainRead() -> String? {
+        if let token = SecureStore.value(for: keychainStoreKey), !token.isEmpty {
+            return token
+        }
+        // 升级迁移：读取旧版直写 Keychain 条目（service=cn.oily.gnoix.mcp / account=mcp-access-token）
+        if let legacy = loadLegacyKeychainToken() {
+            if SecureStore.setVerified(legacy, for: keychainStoreKey),
+               SecureStore.value(for: keychainStoreKey) == legacy {
+                deleteLegacyKeychainToken()
+                NSLog("[GnoixMCP] ✅ 旧 MCP 访问令牌已迁移至 SecureStore 私有组")
+            } else {
+                NSLog("[GnoixMCP] ⚠️ 旧 MCP 访问令牌迁移失败，保留旧条目回退读取")
+            }
+            return legacy
+        }
+        return nil
+    }
+
+    @discardableResult
+    private static func keychainWrite(_ token: String) -> Bool {
+        let ok = SecureStore.setVerified(token, for: keychainStoreKey)
+        if ok {
+            deleteLegacyKeychainToken()
+            return true
+        }
+        NSLog("[GnoixMCP] ⚠️ MCP 访问令牌写入 SecureStore 失败")
+        return false
+    }
+
+    private static func deleteLegacyKeychainToken() {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: keychainAccount,
+            kSecAttrService as String: "cn.oily.gnoix.mcp",
+            kSecAttrAccount as String: "mcp-access-token"
+        ]
+        SecItemDelete(query as CFDictionary)
+    }
+
+    private static func loadLegacyKeychainToken() -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "cn.oily.gnoix.mcp",
+            kSecAttrAccount as String: "mcp-access-token",
             kSecReturnData as String: true,
             kSecMatchLimit as String: kSecMatchLimitOne
         ]
         var item: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        if status == errSecInteractionNotAllowed {
+            NSLog("[GnoixMCP] ⚠️ Keychain 锁定，跳过旧令牌读取")
+            return nil
+        }
+        guard status == errSecSuccess,
               let data = item as? Data,
               let token = String(data: data, encoding: .utf8),
               !token.isEmpty else {
             return nil
         }
         return token
-    }
-
-    @discardableResult
-    private static func keychainWrite(_ token: String) -> Bool {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: keychainAccount
-        ]
-        let attributes: [String: Any] = [
-            kSecValueData as String: Data(token.utf8),
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        ]
-
-        let status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
-        if status == errSecItemNotFound {
-            var addQuery = query
-            addQuery.merge(attributes) { _, new in new }
-            return SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess
-        }
-        return status == errSecSuccess
     }
     
     private static func randomToken() -> String {
@@ -884,17 +905,17 @@ public final class GnoixMCPServer: ObservableObject {
                 let mode = arguments["mode"] as? String ?? "follow_config"
                 if mode == "jit" {
                     Task {
-                        await cm.launchAppWithExternalJIT(app, type: "stikjit")
+                        await GnoixContainerService.shared.launchAppWithExternalJIT(app, type: "stikjit")
                     }
                     output = "已触发应用「\(app.name)」JIT 模式启动"
                 } else if mode == "multitask" {
-                    cm.launchAppInMultitask(app)
+                    GnoixContainerService.shared.launchAppInMultitask(app)
                     output = "已在多任务浮窗中启动应用「\(app.name)」"
                 } else if mode == "classic" {
-                    cm.launchApp(app, withJIT: false, forceClassic: true)
+                    GnoixContainerService.shared.launchApp(app, withJIT: false, forceClassic: true)
                     output = "已通过经典全屏单开启动应用「\(app.name)」"
                 } else {
-                    cm.launchApp(app)
+                    GnoixContainerService.shared.launchApp(app)
                     output = "已按默认配置启动应用「\(app.name)」"
                 }
                 

@@ -5,78 +5,213 @@ import Security
 import CryptoKit
 #endif
 
+/// 宿主私有 Keychain 存储。
+///
+/// 第 1 批 hotd0g 防御：
+/// - 所有条目显式写入宿主私有 access group：`<AppIdentifierPrefix>cn.oily.gnoix.private`；
+/// - 统一使用 `AfterFirstUnlockThisDeviceOnly`（可后台续签、不同步 iCloud、不随备份迁移）；
+/// - 旧版本条目留在默认 access group，读取时懒迁移：读旧组 → 写新组 → 回读验证 → 删旧；
+///   任一步失败保留旧读回退并写日志，绝不丢凭据；`errSecInteractionNotAllowed` 绝不当作不存在删除。
 public enum SecureStore {
     private static let service = Bundle.main.bundleIdentifier ?? "cn.oily.Gnoix"
 
+    /// 私有 access group 后缀，与 Gnoix.entitlements 中的 $(AppIdentifierPrefix)cn.oily.gnoix.private 对齐。
+    public static let privateAccessGroupSuffix = "cn.oily.gnoix.private"
+
+    private static let groupLock = NSLock()
+    private static var cachedPrivateGroup: String?
+    private static var didResolvePrivateGroup = false
+    /// 运行时发现当前签名未授权私有组后，本进程内直接回退默认组，避免每次读写重复失败刷日志
+    private static var privateGroupUnavailable = false
+    private static let missingEntitlementStatus: OSStatus = -34018
+
+    /// 运行时解析宿主私有 Keychain access group（从 embedded.mobileprovision 读取 TeamIdentifier 作为 AppIdentifierPrefix）。
+    public static var privateAccessGroup: String? {
+        groupLock.lock()
+        defer { groupLock.unlock() }
+        if privateGroupUnavailable { return nil }
+        if didResolvePrivateGroup { return cachedPrivateGroup }
+        didResolvePrivateGroup = true
+        cachedPrivateGroup = resolvePrivateAccessGroup()
+        return cachedPrivateGroup
+    }
+
+    @discardableResult
+    private static func markPrivateGroupUnavailableIfNeeded(_ status: OSStatus) -> Bool {
+        guard status == missingEntitlementStatus else { return false }
+        groupLock.lock()
+        defer { groupLock.unlock() }
+        if !privateGroupUnavailable {
+            privateGroupUnavailable = true
+            NSLog("[SecureStore] ⚠️ 当前签名/描述文件未授权宿主私有 Keychain 组，已回退默认组（本进程不再重复尝试私有组）")
+        }
+        return true
+    }
+
+    private static var isPrivateGroupUnavailable: Bool {
+        groupLock.lock()
+        defer { groupLock.unlock() }
+        return privateGroupUnavailable
+    }
+
+    private static func resolvePrivateAccessGroup() -> String? {
+        let candidateURLs: [URL?] = [
+            Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision"),
+            Optional(Bundle.main.bundleURL.appendingPathComponent("embedded.mobileprovision"))
+        ]
+        for case let url? in candidateURLs {
+            guard FileManager.default.fileExists(atPath: url.path),
+                  let data = try? Data(contentsOf: url),
+                  let xmlStart = "<?xml".data(using: .utf8),
+                  let xmlEnd = "</plist>".data(using: .utf8),
+                  let startRange = data.range(of: xmlStart),
+                  let endRange = data.range(of: xmlEnd, options: .backwards, in: startRange.lowerBound..<data.count) else {
+                continue
+            }
+            let plistData = data.subdata(in: startRange.lowerBound..<endRange.upperBound)
+            guard let plist = try? PropertyListSerialization.propertyList(from: plistData, options: [], format: nil) as? [String: Any],
+                  let teamIDs = plist["TeamIdentifier"] as? [String],
+                  let teamID = teamIDs.first,
+                  !teamID.isEmpty else {
+                continue
+            }
+            return "\(teamID).\(privateAccessGroupSuffix)"
+        }
+        return nil
+    }
+
+    private static let accessibility: CFString = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+
+    // MARK: - 对外 API
+
+    /// 旧版 ABI 兼容签名（返回 Void，外部已编译插件依赖该 Swift mangled symbol，禁止改变签名/返回类型）。
     public static func set(_ value: String?, for key: String) {
+        _ = setVerified(value, for: key, accessGroup: privateAccessGroup)
+    }
+
+    /// 显式指定 access group 写入（旧版 ABI 兼容 Void 版本）。
+    public static func set(_ value: String?, for key: String, accessGroup: String?) {
+        _ = setVerified(value, for: key, accessGroup: accessGroup)
+    }
+
+    /// 写入并返回是否成功（新增 API，供宿主内部需要校验结果的调用方使用）。
+    @discardableResult
+    public static func setVerified(_ value: String?, for key: String) -> Bool {
+        setVerified(value, for: key, accessGroup: privateAccessGroup)
+    }
+
+    @discardableResult
+    public static func setVerified(_ value: String?, for key: String, accessGroup: String?) -> Bool {
         #if targetEnvironment(macCatalyst)
         // Mac Catalyst 版 ad-hoc 签名不一定有可用的 Keychain access group。
         // 文件分支改为 AES-GCM 加密，并使用串行队列保证读改写原子性。
         queue.sync {
             setFileValue(value, for: key)
         }
+        return true
         #else
         guard let value, !value.isEmpty else {
             removeValue(for: key)
-            return
+            return true
         }
+        guard let data = value.data(using: .utf8) else { return false }
 
-        guard let data = value.data(using: .utf8) else { return }
-
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: key
-        ]
-
-        let attributes: [String: Any] = [
-            kSecValueData as String: data,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock
-        ]
-
-        let updateStatus = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
-        if updateStatus == errSecSuccess {
-            return
-        }
-
-        var insertQuery = query
-        insertQuery[kSecValueData as String] = data
-        insertQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-        let addStatus = SecItemAdd(insertQuery as CFDictionary, nil)
-        if addStatus == errSecDuplicateItem {
-            SecItemDelete(query as CFDictionary)
-            let retryStatus = SecItemAdd(insertQuery as CFDictionary, nil)
-            if retryStatus != errSecSuccess {
-                NSLog("[SecureStore] ⚠️ Keychain 重写失败 key=%@ status=%d", key, Int(retryStatus))
+        if let group = accessGroup {
+            let status = writeItem(data: data, for: key, accessGroup: group)
+            if status == errSecSuccess {
+                // 清理旧默认组副本，避免双写残留
+                deleteItem(for: key, accessGroup: nil)
+                return true
             }
-        } else if addStatus != errSecSuccess {
-            NSLog("[SecureStore] ⚠️ Keychain 写入失败 key=%@ updateStatus=%d addStatus=%d", key, Int(updateStatus), Int(addStatus))
+            if status == errSecInteractionNotAllowed {
+                NSLog("[SecureStore] ⚠️ Keychain 锁定（errSecInteractionNotAllowed）无法写入私有组 key=%@，保留旧数据", key)
+                return false
+            }
+            if !markPrivateGroupUnavailableIfNeeded(status) {
+                NSLog("[SecureStore] ⚠️ 私有组写入失败 key=%@ group=%@ status=%d，回退默认组", key, group, Int(status))
+            }
         }
+
+        let legacyStatus = writeItem(data: data, for: key, accessGroup: nil)
+        if legacyStatus != errSecSuccess {
+            NSLog("[SecureStore] ⚠️ Keychain 写入失败 key=%@ status=%d", key, Int(legacyStatus))
+            return false
+        }
+        return true
+        #endif
+    }
+
+    /// 查询读取状态（用于调用方区分「条目不存在」与「设备锁定 errSecInteractionNotAllowed」）。
+    public static func readStatus(for key: String) -> OSStatus {
+        #if targetEnvironment(macCatalyst)
+        return fileValues()[key] != nil ? errSecSuccess : errSecItemNotFound
+        #else
+        if let group = privateAccessGroup {
+            let (status, data) = readItem(for: key, accessGroup: group)
+            if status == errSecSuccess, data != nil { return errSecSuccess }
+            if status == errSecInteractionNotAllowed { return status }
+            _ = markPrivateGroupUnavailableIfNeeded(status)
+            let (legacyStatus, legacyData) = readItem(for: key, accessGroup: nil)
+            if legacyStatus == errSecSuccess, legacyData != nil { return legacyStatus }
+            if legacyStatus == errSecItemNotFound {
+                return status == missingEntitlementStatus ? errSecItemNotFound : status
+            }
+            return legacyStatus
+        }
+        let (status, _) = readItem(for: key, accessGroup: nil)
+        return status
         #endif
     }
 
     public static func value(for key: String) -> String? {
+        value(for: key, accessGroup: privateAccessGroup)
+    }
+
+    public static func value(for key: String, accessGroup: String?) -> String? {
         #if targetEnvironment(macCatalyst)
         return queue.sync {
             fileValues()[key]
         }
         #else
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: key,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne
-        ]
+        if let group = accessGroup {
+            let (status, data) = readItem(for: key, accessGroup: group)
+            if status == errSecSuccess, let data {
+                return String(data: data, encoding: .utf8)
+            }
+            if status == errSecInteractionNotAllowed {
+                NSLog("[SecureStore] ⚠️ Keychain 锁定（errSecInteractionNotAllowed），拒绝判定 key=%@ 不存在", key)
+                return nil
+            }
+            let missingEntitlement = markPrivateGroupUnavailableIfNeeded(status)
+            // 新组缺失或读取失败：回退旧默认组读取并尝试懒迁移
+            let (legacyStatus, legacyData) = readItem(for: key, accessGroup: nil)
+            if legacyStatus == errSecInteractionNotAllowed {
+                NSLog("[SecureStore] ⚠️ 旧组 Keychain 锁定（errSecInteractionNotAllowed），暂不迁移 key=%@", key)
+                return nil
+            }
+            guard legacyStatus == errSecSuccess, let legacyData,
+                  let legacyValue = String(data: legacyData, encoding: .utf8) else {
+                return nil
+            }
+            if missingEntitlement || isPrivateGroupUnavailable {
+                return legacyValue
+            }
+            let migrated = migrateLegacyData(legacyData, for: key, to: group)
+            if migrated {
+                NSLog("[SecureStore] ✅ 已迁移旧 Keychain 条目到私有组 key=%@", key)
+            } else if !isPrivateGroupUnavailable {
+                NSLog("[SecureStore] ⚠️ Keychain 条目迁移失败，保留旧组回退读 key=%@", key)
+            }
+            return legacyValue
+        }
 
-        var item: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &item)
-        guard status == errSecSuccess,
-              let data = item as? Data,
-              let value = String(data: data, encoding: .utf8) else {
+        let (status, data) = readItem(for: key, accessGroup: nil)
+        if status == errSecInteractionNotAllowed {
+            NSLog("[SecureStore] ⚠️ Keychain 锁定（errSecInteractionNotAllowed），拒绝判定 key=%@ 不存在", key)
             return nil
         }
-        return value
+        guard status == errSecSuccess, let data else { return nil }
+        return String(data: data, encoding: .utf8)
         #endif
     }
 
@@ -86,13 +221,84 @@ public enum SecureStore {
             setFileValue(nil, for: key)
         }
         #else
-        let query: [String: Any] = [
+        if let group = privateAccessGroup {
+            deleteItem(for: key, accessGroup: group)
+        }
+        deleteItem(for: key, accessGroup: nil)
+        #endif
+    }
+
+    // MARK: - Keychain 底层
+
+    private static func baseQuery(for key: String, accessGroup: String?) -> [String: Any] {
+        var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: key
         ]
-        SecItemDelete(query as CFDictionary)
-        #endif
+        if let accessGroup {
+            query[kSecAttrAccessGroup as String] = accessGroup
+        }
+        return query
+    }
+
+    private static func readItem(for key: String, accessGroup: String?) -> (OSStatus, Data?) {
+        var query = baseQuery(for: key, accessGroup: accessGroup)
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        guard status == errSecSuccess else { return (status, nil) }
+        return (status, item as? Data)
+    }
+
+    private static func writeItem(data: Data, for key: String, accessGroup: String?) -> OSStatus {
+        let query = baseQuery(for: key, accessGroup: accessGroup)
+        let attributes: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: accessibility
+        ]
+        let updateStatus = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+        if updateStatus == errSecSuccess {
+            return errSecSuccess
+        }
+        if updateStatus != errSecItemNotFound && updateStatus != errSecInteractionNotAllowed {
+            // 其他错误也尝试 Add（例如历史条目属性差异导致 Update 失败）
+        }
+        var insertQuery = query
+        insertQuery[kSecValueData as String] = data
+        insertQuery[kSecAttrAccessible as String] = accessibility
+        let addStatus = SecItemAdd(insertQuery as CFDictionary, nil)
+        if addStatus == errSecDuplicateItem {
+            SecItemDelete(query as CFDictionary)
+            return SecItemAdd(insertQuery as CFDictionary, nil)
+        }
+        return addStatus
+    }
+
+    private static func deleteItem(for key: String, accessGroup: String?) {
+        let query = baseQuery(for: key, accessGroup: accessGroup)
+        let status = SecItemDelete(query as CFDictionary)
+        if status == missingEntitlementStatus {
+            _ = markPrivateGroupUnavailableIfNeeded(status)
+            return
+        }
+        if status != errSecSuccess && status != errSecItemNotFound && status != errSecInteractionNotAllowed {
+            NSLog("[SecureStore] ⚠️ Keychain 删除失败 key=%@ status=%d", key, Int(status))
+        }
+    }
+
+    /// 读旧组 → 写新组 → 回读验证 → 删旧。任何一步失败都不删旧条目。
+    private static func migrateLegacyData(_ data: Data, for key: String, to group: String) -> Bool {
+        let writeStatus = writeItem(data: data, for: key, accessGroup: group)
+        if writeStatus == missingEntitlementStatus {
+            _ = markPrivateGroupUnavailableIfNeeded(writeStatus)
+        }
+        guard writeStatus == errSecSuccess else { return false }
+        let (readStatus, readBack) = readItem(for: key, accessGroup: group)
+        guard readStatus == errSecSuccess, readBack == data else { return false }
+        deleteItem(for: key, accessGroup: nil)
+        return true
     }
 
     #if targetEnvironment(macCatalyst)
@@ -299,7 +505,7 @@ public enum SecureStore {
         ]
         let attributes: [String: Any] = [
             kSecValueData as String: data,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         ]
 
         if SecItemUpdate(query as CFDictionary, attributes as CFDictionary) == errSecSuccess {
@@ -308,7 +514,7 @@ public enum SecureStore {
 
         var insert = query
         insert[kSecValueData as String] = data
-        insert[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+        insert[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         return SecItemAdd(insert as CFDictionary, nil) == errSecSuccess
     }
 

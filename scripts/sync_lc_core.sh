@@ -90,6 +90,12 @@ LC_MSG="$(git -C "$LC_DIR" log -1 --format=%s)"
 echo "📌 目标官方内核版本: $LC_SHA ($LC_DATE)"
 echo "   Commit: $LC_MSG"
 
+# 2.1 同步官方容器 UI 本地化文案到 Gnoix 的 Localizable.xcstrings（只增不覆盖）
+if [[ -f "$PROJECT_ROOT/scripts/merge_lc_localization.py" ]]; then
+    echo "🌐 正在合并官方 LiveContainer 容器 UI 本地化文案..."
+    python3 "$PROJECT_ROOT/scripts/merge_lc_localization.py"
+fi
+
 # 3. 编译官方 LiveContainer 核心产物 (Release arm64, 免签名)
 echo "🔨 [3/4] 正在编译官方 LiveContainer 核心框架与加载器..."
 rm -rf "$DERIVED_DATA"
@@ -136,7 +142,9 @@ sync_dylib() {
 
 sync_framework "LiveContainerShared.framework"
 sync_framework "CydiaSubstrate.framework"
-sync_framework "LiveContainerSwiftUI.framework"
+# 说明：官方 LiveContainerSwiftUI 不再以预编译 framework 形式嵌入；
+# Gnoix 的 LCContainerModule target 会直接编译 Vendor/LiveContainer/LiveContainerSwiftUI 源码，
+# 避免手工维护分叉，并保证上游 UI/逻辑更新后可直接同步生效。
 sync_dylib "TweakLoader.dylib"
 sync_dylib "ZSign.dylib"
 sync_dylib "TestJITLess.dylib"
@@ -152,5 +160,5 @@ EOF
 echo "=========================================="
 echo "✅ 官方 LiveContainer 内核同步完成 ($LC_SHA)！"
 echo "   版本记录: Frameworks/LC_CORE_VERSION.txt"
-echo "   下一步: 直接在 Xcode 运行或执行 ./scripts/release_to_tg.sh 打包即可生效。"
+echo "   下一步: 直接执行 ./build.sh build / ./build.sh ipa 即可编译内置 LCContainerModule 容器模块。"
 echo "=========================================="
