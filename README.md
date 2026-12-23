@@ -51,6 +51,12 @@ open Gnoix.xcworkspace
      build
    ```
 
+### 4. GitHub Actions 一键打包与发布（Windows 无 Xcode 时使用）
+
+- 推送到 `main` 会自动执行 Debug 构建、Release 打包、IPA 校验，并创建 GitHub Release（标签格式 `v<版本>-build<构建号>`，同时上传 `.ipa` 与 `.sha256`）。
+- 也可以在 Actions 页面手动运行 **Build, Package & Publish Gnoix (iOS)**：勾选 `skip_audit` 可跳过历史 gitleaks 误报，勾选 `publish_release` 会自动发布 Release；只验证时将 `publish_release` 留空/关闭即可。
+- CI 使用 `build.sh ipa` 生成项目发布约定的 **Ad-Hoc 签名、无描述文件、供后续自签**的 IPA，不包含任何 Apple 证书或描述文件，也不上传签名密钥。
+
 ---
 
 ## 插件开发（`PluginKit`）

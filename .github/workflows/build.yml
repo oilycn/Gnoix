@@ -1,4 +1,4 @@
-name: Build & Audit Gnoix Host (iOS)
+name: Build, Package & Publish Gnoix (iOS)
 
 on:
   push:
@@ -8,15 +8,23 @@ on:
   workflow_dispatch:
     inputs:
       skip_audit:
-        description: "Skip historical gitleaks scan for a manual build validation"
+        description: "Skip the historical gitleaks false positives for a manual build"
         required: false
         type: boolean
         default: false
+      publish_release:
+        description: "Publish the packaged IPA to GitHub Releases"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
 
 jobs:
   security-audit:
     runs-on: ubuntu-latest
-    # 主分支 push 只做编译；历史 gitleaks 误报不阻塞构建。
+    # 主分支 push 只编译/打包/发布；历史 gitleaks 误报不阻塞构建。
     # PR 与手动 workflow_dispatch（skip_audit=false）仍执行安全审计。
     if: ${{ github.event_name != 'push' && !inputs.skip_audit }}
     steps:
@@ -90,16 +98,85 @@ jobs:
             DEVELOPMENT_TEAM="" \
             build-for-testing
 
-      - name: Build Unsigned Gnoix Host (Release)
+      - name: Build, package and ad-hoc sign self-signing IPA
+        shell: bash
         run: |
-          xcodebuild \
-            -workspace Gnoix.xcworkspace \
-            -scheme Gnoix \
-            -configuration Release \
-            -sdk iphoneos \
-            -destination 'generic/platform=iOS' \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
-            DEVELOPMENT_TEAM="" \
-            build
+          set -euo pipefail
+          BUILD_CONFIGURATION=Release bash build.sh ipa
+
+      - name: Verify IPA structure, version, architecture and ad-hoc signature
+        id: verify
+        shell: bash
+        run: |
+          set -euo pipefail
+          IPA="Gnoix.ipa"
+          test -s "$IPA"
+          unzip -tq "$IPA"
+
+          VERIFY_DIR="$(mktemp -d)"
+          trap 'rm -rf "$VERIFY_DIR"' EXIT
+          unzip -q "$IPA" -d "$VERIFY_DIR"
+          APP="$VERIFY_DIR/Payload/Gnoix.app"
+          test -f "$APP/Info.plist"
+          test -x "$APP/Gnoix"
+          test -d "$APP/PlugIns/LiveProcess.appex"
+
+          VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Info.plist")
+          BUILD_NUMBER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP/Info.plist")
+          BUNDLE_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist")
+          test "$VERSION" = "1.3.39"
+          test "$BUILD_NUMBER" = "178"
+          test "$BUNDLE_ID" = "cn.oily.gnoix"
+
+          # 这是给用户后续自签的干净包：不得夹带描述文件，只保留可验证的 Ad-Hoc 签名。
+          test ! -e "$APP/embedded.mobileprovision"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          codesign -dv --verbose=4 "$APP" 2> "$VERIFY_DIR/codesign.txt"
+          cat "$VERIFY_DIR/codesign.txt"
+          grep -q 'Signature=adhoc' "$VERIFY_DIR/codesign.txt"
+          lipo -archs "$APP/Gnoix" | grep -qw arm64
+
+          IPA_ASSET="Gnoix_v${VERSION}_build${BUILD_NUMBER}.ipa"
+          SHA_ASSET="Gnoix_v${VERSION}_build${BUILD_NUMBER}.sha256"
+          mv "$IPA" "$IPA_ASSET"
+          shasum -a 256 "$IPA_ASSET" > "$SHA_ASSET"
+          cat "$SHA_ASSET"
+
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "BUILD_NUMBER=$BUILD_NUMBER" >> "$GITHUB_ENV"
+          echo "IPA_ASSET=$IPA_ASSET" >> "$GITHUB_ENV"
+          echo "SHA_ASSET=$SHA_ASSET" >> "$GITHUB_ENV"
+          echo "RELEASE_TAG=v${VERSION}-build${BUILD_NUMBER}" >> "$GITHUB_ENV"
+
+      - name: Upload IPA build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Gnoix_v${{ env.VERSION }}_build${{ env.BUILD_NUMBER }}
+          path: |
+            ${{ env.IPA_ASSET }}
+            ${{ env.SHA_ASSET }}
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Publish IPA to GitHub Release
+        if: ${{ success() && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.publish_release)) }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TAG="$RELEASE_TAG"
+          TITLE="Gnoix v${VERSION} (Build ${BUILD_NUMBER}) 修复版"
+          NOTES_FILE="$(mktemp)"
+          cp "docs/release-notes-v1.3.39-build178.md" "$NOTES_FILE"
+          printf '\n\n---\n构建提交：`%s`\n' "$GITHUB_SHA" >> "$NOTES_FILE"
+
+          if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh release edit "$TAG" --repo "$GH_REPO" --title "$TITLE" --notes-file "$NOTES_FILE" --latest
+            gh release upload "$TAG" "$IPA_ASSET" "$SHA_ASSET" --repo "$GH_REPO" --clobber
+          else
+            gh release create "$TAG" "$IPA_ASSET" "$SHA_ASSET" \
+              --repo "$GH_REPO" --title "$TITLE" --notes-file "$NOTES_FILE" --latest
+          fi
+          gh release view "$TAG" --repo "$GH_REPO" --json url,assets,tagName,isLatest
