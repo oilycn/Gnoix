@@ -221,8 +221,9 @@ public final class SideRemoteInstallerService {
                    lower.contains("pair_verify")
         }
 
-        /// 设备端已不存在该 HostID 的信任记录（超过 30 天未使用、重置隐私与位置、
-        /// 解除信任、升级/抹除等）。这不是网络抖动，重试其它端口必然同样失败。
+        /// 设备端已不存在该 HostID 的信任记录。Windows 上最常见的是重新插入数据线时，
+        /// 旧版 GnoixPair 未把新记录写入本机 usbmuxd，Apple 服务重新套用了旧记录；
+        /// 重置隐私与位置、解除信任、抹除等也会清除记录。重试其它端口必然同样失败。
         public var isInvalidHostID: Bool {
             let lower = message.lowercased()
             return lower.contains("invalidhostid") || lower.contains("invalid host id")
@@ -283,7 +284,7 @@ public final class SideRemoteInstallerService {
         
         public var errorDescription: String? {
             if isInvalidHostID {
-                return "设备已不再信任当前配对凭证 (InvalidHostID)。\niOS 会让超过 30 天未使用的配对记录过期，也会在「重置位置与隐私」、解除信任或抹除设备后清除它；这不是 VPN 或 Wi-Fi 故障。\n\n请在电脑上打开 GnoixPair，选择「新建独立配对」重新生成并导出 .mobiledevicepairing，再回到 Gnoix 的「容器 → 设置 → 设备配对凭证」重新导入。"
+                return "设备已不再信任当前配对凭证 (InvalidHostID)。这不是 VPN 或 Wi-Fi 故障。\n\n如果在 Windows 上重新插回数据线后出现，通常是旧版 GnoixPair 未把新配对记录写入本机 usbmuxd，电脑重新连接时又套用了旧记录并替换了新的 HostID。请改用 GnoixPair 1.0.2 或更高版本重新新建配对并导出 .mobiledevicepairing，再回到 Gnoix 的「容器 → 设置 → 设备配对凭证」重新导入。\n\n如果并未重新连接电脑，也可能是超过 30 天未使用、重置位置与隐私、解除信任或抹除设备导致。"
             }
             if isConnectionResetOrVPNInterference {
                 return "本地连接被重置 (Connection reset by peer)。\n\n排查建议：\n1. 确认已开启 10.7.0.1 回环 VPN（LocalDevVPN / WireGuard），且未同时开启会抢占 VPN 位的代理软件；\n2. 确认设备配对文件有效（系统大版本升级或抹除后需重新生成）。"

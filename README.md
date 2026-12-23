@@ -7,7 +7,7 @@
 
 **Gnoix** 是一款面向 iOS 16+ 的纯净模块化宿主与端内自签/沙盒多任务容器平台：
 
-- **端内自动签名与续签引擎**（`Gnoix/AutoSign/`）：支持远程 Anisette V3、GrandSlam 长效票据无密码静默刷新、免 VPN 本机直连（Wi-Fi / 个人热点 + [GnoixPair](https://github.com/oilycn/GnoixPair) 配对文件）及本地回环通道（RemotePairing / RSD）自动回退、云端证书交互管理与原生自签「休眠 / 恢复」槽位切换。
+- **端内自动签名与续签引擎**（`Gnoix/AutoSign/`）：支持远程 Anisette V3、GrandSlam 长效票据无密码静默刷新、免 VPN 本机直连（Wi-Fi / 个人热点 + [修复版 GnoixPair](https://github.com/Movesxml/GnoixPair) 配对文件）及本地回环通道（RemotePairing / RSD）自动回退、云端证书交互管理与原生自签「休眠 / 恢复」槽位切换。
 - **沙盒容器与多任务浮窗引擎**（`Gnoix/Container/`、`LiveProcess/`）：基于 LiveContainer 核心提供免 JIT 沙盒运行、单开/多任务窗口切换、端内 JIT/TXM 调试挂载与桌面快捷图标。
 - **ABI 稳定插件宿主与 SDK**（`PluginKit/`、`Gnoix/PluginHost/`）：通过启用 Swift Library Evolution 的 `GnoixPluginKit` 动态加载外部 `.gnoixplugin` 模块，宿主本身不包含任何具体业务插件代码。
 

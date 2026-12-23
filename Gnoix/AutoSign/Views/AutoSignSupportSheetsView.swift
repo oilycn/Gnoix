@@ -352,7 +352,7 @@ struct HealthCheckSheetView: View {
                                         .lineLimit(1)
                                         .truncationMode(.middle)
                                     if manager.pairingCredentialRejected {
-                                        Text("设备已不再信任此凭证 (InvalidHostID)，请用 GnoixPair 重新生成并导入")
+                                        Text("配对记录已被设备清除或电脑重连覆盖 (InvalidHostID)，请用新版 GnoixPair 重新生成并导入")
                                             .font(.system(size: 12))
                                             .foregroundColor(.red)
                                             .fixedSize(horizontal: false, vertical: true)
@@ -995,11 +995,11 @@ struct EditUDIDSheetView: View {
                     .font(.system(size: 11.5))
                     .foregroundColor(.secondary)
                 Button {
-                    if let url = URL(string: "https://github.com/oilycn/GnoixPair") {
+                    if let url = URL(string: "https://github.com/Movesxml/GnoixPair/releases/tag/v1.0.2") {
                         UIApplication.shared.open(url)
                     }
                 } label: {
-                    Text("GnoixPair")
+                    Text("GnoixPair 1.0.2+")
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundColor(.accentColor)
                 }
