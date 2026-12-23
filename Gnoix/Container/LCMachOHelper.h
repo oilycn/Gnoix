@@ -117,6 +117,10 @@ typedef NS_ENUM(NSInteger, LCContainerPreflightStatus) {
 /// 检测官方 LiveContainer 在 iOS 27 上用于兼容的 chained-fixups 段数不匹配或 LC_SYMTAB 字符串池未 8 字节对齐。
 + (BOOL)hasChainedFixupsSegmentCountMismatch:(NSString *)path;
 
+/// 读取客态可执行文件原始构建 SDK 版本（LC_BUILD_VERSION.sdk / LC_VERSION_MIN_IPHONEOS.version），
+/// 对齐官方 LiveContainer 的 LCAppInfo.spoofSDKVersion 自动探测逻辑。
++ (uint32_t)guestSDKVersionForExecutable:(NSString *)path;
+
 /// 检测指定路径文件是否为 Mach-O 二进制文件
 + (BOOL)isMachOFile:(NSString *)path;
 

@@ -290,8 +290,8 @@ public struct ContainerBorrowShellInstallSheetView: View {
                     // 回环 VPN
                     let vpnActive = loopbackVPN.is10_7_LoopbackActive
                     statusRow(
-                        title: "本地回环通道 (10.7.0.1)",
-                        value: vpnActive ? "回环通道已连通" : "未连通 (请在系统开启 LocalDevVPN/WireGuard)",
+                        title: "本机通道",
+                        value: vpnActive ? "已就绪" : "未就绪（连 Wi-Fi/开热点，或开回环 VPN）",
                         isOk: vpnActive
                     )
                 }
@@ -388,7 +388,7 @@ public struct ContainerBorrowShellInstallSheetView: View {
             .disabled(!isReadyToInstall)
             
             if !isReadyToInstall && !isExecuting && !autoSign.isProcessing {
-                Text("⚠️ 环境检查未通过：免费 Apple ID 模式需已导入设备配对凭据，并开启 10.7.0.1 本地回环 VPN 方可直装。")
+                Text("⚠️ 免费 Apple ID 模式需导入配对文件，并连接 Wi-Fi/开热点或开启回环 VPN。")
                     .font(.system(size: 11))
                     .foregroundColor(.orange)
                     .multilineTextAlignment(.center)

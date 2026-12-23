@@ -47,7 +47,9 @@ public extension GnoixHostRouting {
 // MARK: - 内置模块标识（外壳与模块共享的字符串常量，避免外壳 import 模块类型）
 
 public enum GnoixBuiltinModuleID {
+    /// 历史视频插件 ID（仅用于兼容旧配置）
     public static let video = "video"
+    public static let yingmu = "yingmu"
     public static let novel = "novel"
     public static let music = "music"
 }

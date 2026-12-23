@@ -132,7 +132,7 @@ extension AutoSignManager {
                 return (false, isManual ? "未导入设备配对文件，请前往「容器 → 设置 → 设备配对凭证」导入。" : "后台续签未执行：未导入设备配对文件", 0)
             }
             if !LoopbackVPNManager.shared.is10_7_LoopbackActive {
-                return (false, isManual ? "本地回环通道 (10.7.0.1) 未开启，请先开启 LocalDevVPN / WireGuard。" : "后台续签未执行：本地回环 VPN (10.7.0.1) 未开启", 0)
+                return (false, isManual ? "本机通道未就绪：连接 Wi-Fi 或开个人热点可免 VPN 直连，纯蜂窝请开启 10.7.0.1 回环 VPN。" : "后台续签未执行：本机通道未就绪（无直连且无 10.7.0.1 回环 VPN）", 0)
             }
         }
         
@@ -508,7 +508,7 @@ extension AutoSignManager {
                 return (false, err)
             }
             if !LoopbackVPNManager.shared.is10_7_LoopbackActive {
-                let err = "本地回环通道 (10.7.0.1) 未就绪。\n• 软路由用户：确认 10.7.0.1 反射规则生效；\n• 其他用户：开启 LocalDevVPN / WireGuard。"
+                let err = "本机通道未就绪：连接 Wi-Fi 或开个人热点可免 VPN 直连，纯蜂窝请开启 10.7.0.1 回环 VPN。"
                 self.statusMessage = err
                 self.progress = 0.0
                 return (false, err)
@@ -533,9 +533,14 @@ extension AutoSignManager {
             }
         }
         
-        // 1. P12 通道第三方应用：从 Vault 读取已导入的独立描述文件，通过本地隧道直接注入
-        if appRoute == .customCertificate,
-           let customData = SigningEngine.shared.getActiveCustomSigningCredentialsData()?.provisionData {
+        // 1. P12 通道第三方应用：从 Vault 读取已导入的独立描述文件，通过本地隧道直接注入（严禁穿透到 Apple ID 7 天链路）
+        if appRoute == .customCertificate {
+            guard let customData = SigningEngine.shared.getActiveCustomSigningCredentialsData()?.provisionData else {
+                let err = "续签未执行：该应用使用独立 P12 证书通道，但当前未找到可用的独立 P12 证书或描述文件，请前往「容器 → 设置 → 签名与证书」重新导入后再试。"
+                self.statusMessage = err
+                self.progress = 0.0
+                return (false, err)
+            }
             if let pairing = pairingFile, pairing.hasValidCredentials {
                 do {
                     NSLog("[AutoSignManager] 使用已导入的本地独立描述文件为《%@》注入刷新...", app.appName)
@@ -546,11 +551,16 @@ extension AutoSignManager {
                     statusMessage = successMsg
                     return (true, successMsg)
                 } catch {
-                    NSLog("[AutoSignManager] 本地独立描述文件注入异常: %@", error.localizedDescription)
+                    let err = "《\(app.appName)》独立 P12 描述文件注入失败：\(error.localizedDescription)"
+                    NSLog("[AutoSignManager] %@", err)
+                    self.statusMessage = err
+                    self.progress = 0.0
+                    return (false, err)
                 }
             } else {
                 let err = "刷新由独立 P12 证书签名的第三方应用需要设备配对凭证，请前往「容器 → 设置 → 设备配对凭证」导入，或重新签名走本地 OTA 安装。"
                 self.statusMessage = err
+                self.progress = 0.0
                 return (false, err)
             }
         }
@@ -568,7 +578,8 @@ extension AutoSignManager {
             return (false, err)
         }
         
-        guard !config.anisetteServerURL.isEmpty else {
+        if config.anisetteMode == .remoteOnly,
+           config.anisetteServerURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let err = "请先前往「容器 → 设置 → Anisette 引擎」配置服务器地址。"
             self.statusMessage = err
             return (false, err)
@@ -680,8 +691,9 @@ extension AutoSignManager {
                 }
             }
 
-            // 🌟 iOS 16 ~ 17.3.1 或纯 Lockdown 配对凭证：优先直走 OpenSSL 原生 Lockdown 62078 misagent 通道（秒级完成，彻底避开 RSD InvalidService 与 IDevice BrokenPipe）
-            if !misagentSuccess && (isPre174 || !pairing.hasRemotePairingCredentials) && (!isNoWiFi || isVPNActive) && pairing.hasLockdownCredentials {
+            // 🌟 iOS 16 ~ 17.3.1：无 CoreDeviceProxy，优先直走 OpenSSL 原生 Lockdown 62078 misagent 通道；
+            // iOS 17.4+（含免 VPN 直连 Classic Lockdown）优先走下方原生 IDevice CoreDeviceProxy RSD 通道。
+            if !misagentSuccess && isPre174 && (!isNoWiFi || isVPNActive) && pairing.hasLockdownCredentials {
                 do {
                     NSLog("[AutoSignManager] ⚡️ 优先通过 OpenSSL Lockdown 62078 misagent 为《%@》注入 7 天描述文件...", app.appName)
                     try await LockdownInstallationClient.shared.installProvisioningProfile(profileData: profileData, pairingFile: pairing)
@@ -1125,7 +1137,7 @@ extension AutoSignManager {
             
             if let cachedData = try? Data(contentsOf: savedProfileURL), !cachedData.isEmpty {
                 let parsed = SigningEngine.shared.parseMobileProvision(data: cachedData)
-                let currentDays = certInfo.daysRemaining
+                let currentDays = SigningEngine.shared.inspectHostEmbeddedCertificate()?.daysRemaining ?? certInfo.daysRemaining
                 if parsed.daysRemaining > currentDays || parsed.daysRemaining >= 6 {
                     NSLog("[AutoSignManager] 🛡️ 宿主遇苹果接口波动，已激活沙盒预备描述文件 (剩余 %d 天 > 当前 %d 天)", parsed.daysRemaining, currentDays)
                     return cachedData
@@ -1511,7 +1523,7 @@ extension AutoSignManager {
         let (success, _, rawMessage) = await installExternalIPA(
             url: ipaURL,
             targetBundleIDOverride: app.isHostApp ? nil : app.bundleID,
-            keepExtensionsOverride: app.isHostApp ? self.config.keepLiveContainerExtensions : false,
+            keepExtensionsOverride: app.isHostApp ? self.config.keepLiveContainerExtensions : nil,
             signingRouteOverride: appSigningRoute
         )
         
@@ -1522,7 +1534,13 @@ extension AutoSignManager {
                 ? sideloadedApps.firstIndex(where: { $0.isHostApp })
                 : sideloadedApps.firstIndex(where: { $0.bundleID == app.bundleID })
             if let idx = targetIndex {
-                sideloadedApps[idx].signedCertSHA1 = self.effectiveSigningCertSHA1
+                if appSigningRoute == .customCertificate {
+                    if let fp = SigningEngine.shared.getCustomCertificateInfo()?.fingerprint, !fp.isEmpty {
+                        sideloadedApps[idx].signedCertSHA1 = fp
+                    }
+                } else {
+                    sideloadedApps[idx].signedCertSHA1 = self.effectiveSigningCertSHA1
+                }
                 sideloadedApps[idx].needsReinstall = false
                 sideloadedApps[idx].isInactive = false
                 sideloadedApps[idx].deactivatedDate = nil
@@ -1532,7 +1550,8 @@ extension AutoSignManager {
                 saveSideloadedApps()
             }
             
-            if let p12Data = UserDefaults.standard.data(forKey: "LCCertificateData") {
+            if (app.isHostApp || appSigningRoute == .appleID),
+               let p12Data = UserDefaults.standard.data(forKey: "LCCertificateData") {
                 let stored = GnoixContainerManager.loadJITLessCertificatePassword()
                 let pass = stored.isEmpty ? (UserDefaults.standard.string(forKey: "LCCertificatePassword") ?? "") : stored
                 GnoixContainerManager.shared.saveJITLessCertificate(p12Data: p12Data, password: pass)

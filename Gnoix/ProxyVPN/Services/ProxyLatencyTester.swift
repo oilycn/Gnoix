@@ -67,8 +67,8 @@ public enum ProxyLatencyTester {
                 if physical.isEmpty {
                     continue
                 }
-                // 优先使用第一张物理网卡（Wi-Fi en0 优先于蜂窝）
-                boundIndices = [physical[0]]
+                // 优先尝试 Wi-Fi en0，无外网或失败时回退第二张物理网卡（如蜂窝 pdp_ip0）
+                boundIndices = Array(physical.prefix(2)).map { Optional($0) }
             } else {
                 boundIndices = [nil]
             }

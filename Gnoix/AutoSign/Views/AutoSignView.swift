@@ -309,8 +309,8 @@ private struct AutoSignVPNToolbarButton: View {
             return "内置 VPN，\(proxyVPN.statusDisplayText)"
         }
         return loopbackVPN.isLoopbackChannelReady
-            ? "回环 VPN 通道已打通"
-            : "回环 VPN 通道未打通，点击检测"
+            ? "本机通道已就绪，\(loopbackVPN.activeVPNName)"
+            : "本机通道未就绪，点击检测"
     }
 
     var body: some View {
@@ -1093,8 +1093,8 @@ struct AutoSignView: View {
                                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
                                         withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
                                             activeModal = .alert(
-                                                title: "本地回环未开启",
-                                                message: "Apple ID 7 天签名需要 10.7.0.1 本地回环通道，请在设置开启「内置回环 VPN」，或开启 LocalDevVPN / WireGuard 后再安装。",
+                                                title: "本机通道未就绪",
+                                                message: "本机通道未就绪：连接 Wi-Fi 或开个人热点可免 VPN 直连，纯蜂窝请开启 10.7.0.1 回环 VPN。",
                                                 isSuccess: false
                                             )
                                         }

@@ -2,6 +2,10 @@
 
 The GrandSlam SRP implementation was adapted from a C++ port of blacktop/ipsw
 and ipatool. Its upstream license is retained below.
+GrandSlam/SMS, Mac Store and TestFlight compatibility changes were adapted from
+Re13orn/IPA-Decrypt's MIT-licensed AppleAuth snapshot and `apple-auth-login.patch`
+at `fef2e6c` (upstream AppleAuth baseline `98c862f7`). The snapshot retains this
+project's MIT license. SMS recovery and the C ABI were adapted for this SDK.
 The ADI implementation includes recovered protocol formulas and fixed algorithm
 parameters. The HTTPS transport embeds Apple's public Root CA certificate as a
 supplemental trust anchor while retaining peer and hostname verification.

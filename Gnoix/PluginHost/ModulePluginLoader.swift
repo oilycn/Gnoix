@@ -529,7 +529,8 @@ public final class ModulePluginLoader: ObservableObject {
             binaryPath: nil,
             author: plist["GnoixPluginAuthor"] as? String,
             details: plist["GnoixPluginDescription"] as? String,
-            updateURL: plist["GnoixPluginUpdateURL"] as? String
+            updateURL: plist["GnoixPluginUpdateURL"] as? String,
+            minIOSVersion: plist["GnoixPluginMinIOSVersion"] as? String
         )
     }
 
@@ -609,6 +610,14 @@ public final class ModulePluginLoader: ObservableObject {
         // 1. 契约版本闸门
         guard manifest.apiVersion == Self.apiVersion else {
             return .skipped("契约版本不匹配（插件 v\(manifest.apiVersion)，宿主 v\(Self.apiVersion)）")
+        }
+
+        // 1.5 最低系统版本闸门（如 TvboxRuntimePlugin 要求 iOS 17.0+）
+        if let rawMinIOS = manifest.minIOSVersion?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawMinIOS.isEmpty,
+           let required = Self.parseOperatingSystemVersion(rawMinIOS),
+           !ProcessInfo.processInfo.isOperatingSystemAtLeast(required) {
+            return .skipped("需要 iOS \(rawMinIOS) 或更高版本")
         }
 
         // 2. 幂等：同一 id 只加载一次
@@ -692,6 +701,14 @@ public final class ModulePluginLoader: ObservableObject {
     }
 
     // MARK: - 辅助
+
+    private static func parseOperatingSystemVersion(_ raw: String) -> OperatingSystemVersion? {
+        let components = raw.split(separator: ".").map { Int($0) }
+        guard let major = components.first.flatMap({ $0 }) else { return nil }
+        let minor = components.count > 1 ? (components[1] ?? 0) : 0
+        let patch = components.count > 2 ? (components[2] ?? 0) : 0
+        return OperatingSystemVersion(majorVersion: major, minorVersion: minor, patchVersion: patch)
+    }
 
     /// 预加载插件附带的私有第三方动态框架（如 SnapKit / SwiftSoup 等），确保纯净宿主无需内置任何插件依赖
     private func preloadBundledDependencies(for pluginID: String, directory: URL, binaryURL: URL) {

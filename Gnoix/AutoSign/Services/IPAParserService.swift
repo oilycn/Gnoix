@@ -28,6 +28,9 @@ public final class IPAParserService {
         }
         
         // 1. 打开 IPA 压缩包 (ZIP 格式)
+        guard fileManager.fileExists(atPath: ipaURL.path) else {
+            throw NSError(domain: "IPAParserError", code: 2, userInfo: [NSLocalizedDescriptionKey: "无法打开 IPA 文件：安装包不存在或临时文件已被清理，请重新选择安装包"])
+        }
         guard let archive = Archive(url: ipaURL, accessMode: .read) else {
             throw NSError(domain: "IPAParserError", code: 1, userInfo: [NSLocalizedDescriptionKey: "无法打开 IPA 文件：不是有效的 ZIP 压缩包"])
         }
@@ -601,7 +604,17 @@ public final class IPAParserService {
                     let existingMeta = (try? Data(contentsOf: extProvURL)).flatMap { SigningEngine.parseProvisionMetadata(from: $0) }
                     let hostExtData = hostExtProvURL.flatMap { try? Data(contentsOf: $0) }
                     let hostExtMeta = hostExtData.flatMap { SigningEngine.parseProvisionMetadata(from: $0) }
-                    let isProxyExt = extURL.deletingPathExtension().lastPathComponent.caseInsensitiveCompare("GnoixProxyTunnel") == .orderedSame
+                    let extBaseName = extURL.deletingPathExtension().lastPathComponent
+                    let isProxyExt = extBaseName.caseInsensitiveCompare("GnoixProxyTunnel") == .orderedSame
+                    let extPlistDict = (try? Data(contentsOf: extPlistURL)).flatMap {
+                        try? PropertyListSerialization.propertyList(from: $0, options: [], format: nil) as? [String: Any]
+                    }
+                    let extPointID = ((extPlistDict?["NSExtension"] as? [String: Any])?["NSExtensionPointIdentifier"] as? String)?.lowercased() ?? ""
+                    let lowerExtBase = extBaseName.lowercased()
+                    let isVPNExt = isProxyExt
+                        || lowerExtBase.contains("loopback")
+                        || lowerExtBase.contains("tunnel")
+                        || extPointID == "com.apple.networkextension.packet-tunnel"
                     let customProxyExtData = isProxyExt ? SigningEngine.shared.getCustomProxyExtensionProvisionData() : nil
                     let customProxyExtMeta = customProxyExtData.flatMap { SigningEngine.parseProvisionMetadata(from: $0) }
                     func isProxyCompatibleProfile(_ meta: SigningEngine.ProvisionProfileMetadata?) -> Bool {
@@ -626,17 +639,17 @@ public final class IPAParserService {
                             }
                         }
                         NSLog("[IPAParser] 扩展 %@ 已写入独立 VPN 扩展描述文件 (pattern=%@, vpn=%d)", extURL.lastPathComponent, customProxyExtMeta?.bundleIDPattern ?? "?", customProxyExtMeta?.hasVPN == true ? 1 : 0)
-                    } else if isProxyExt, isProxyCompatibleProfile(existingMeta) {
+                    } else if isVPNExt, isProxyCompatibleProfile(existingMeta) {
                         NSLog("[IPAParser] 扩展 %@ 自带可用的 VPN 描述文件 (pattern=%@, vpn=1)，直接复用", extURL.lastPathComponent, existingMeta?.bundleIDPattern ?? "?")
-                    } else if isCompatibleExtProfile(existingMeta), !isProxyExt {
+                    } else if isCompatibleExtProfile(existingMeta), !isVPNExt {
                         NSLog("[IPAParser] 扩展 %@ 自带匹配描述文件 (pattern=%@)，直接复用", extURL.lastPathComponent, existingMeta?.bundleIDPattern ?? "?")
-                    } else if isProxyExt, let hostExtData, isProxyCompatibleProfile(hostExtMeta) {
+                    } else if isVPNExt, let hostExtData, isProxyCompatibleProfile(hostExtMeta) {
                         try? hostExtData.write(to: extProvURL)
                         NSLog("[IPAParser] 扩展 %@ 已从当前宿主继承含 VPN 权限的描述文件 (pattern=%@, vpn=1)", extURL.lastPathComponent, hostExtMeta?.bundleIDPattern ?? "?")
-                    } else if let hostExtData, isCompatibleExtProfile(hostExtMeta), !isProxyExt {
+                    } else if let hostExtData, isCompatibleExtProfile(hostExtMeta), !isVPNExt {
                         try? hostExtData.write(to: extProvURL)
                         NSLog("[IPAParser] 扩展 %@ 已从当前宿主继承匹配描述文件 (pattern=%@)", extURL.lastPathComponent, hostExtMeta?.bundleIDPattern ?? "?")
-                    } else if isProxyExt, !(mainMeta?.hasVPN == true) {
+                    } else if isVPNExt, !(mainMeta?.hasVPN == true) {
                         try? fileManager.removeItem(at: extURL)
                         removedExtensions.append((
                             name: extURL.lastPathComponent,

@@ -16,9 +16,10 @@ public struct ContainerAppCompatSettingsView: View {
 
     @State private var hideLiveContainer: Bool = false
     @State private var doUseLCBundleId: Bool = false
-    @State private var fixFilePicker: Bool = true
+    @State private var fixFilePicker: Bool = false
     @State private var fixLocalNotification: Bool = false
     @State private var fixBackgroundTaskIdentifiers: Bool = false
+    @State private var loadedSpoofSDKVersion: UInt32 = 0
     @State private var spoofSDK185: Bool = false
     @State private var orientationLock: Int = 0
     @State private var bypassAssertMainThread: Bool = false
@@ -49,10 +50,11 @@ public struct ContainerAppCompatSettingsView: View {
         if let dict = GnoixContainerService.shared.readAppInfo(folderName: app.folderName) {
             hideLiveContainer = (dict["hideLiveContainer"] as? Bool) ?? false
             doUseLCBundleId = (dict["doUseLCBundleId"] as? Bool) ?? false
-            fixFilePicker = (dict["fixFilePicker"] as? Bool) ?? true
+            fixFilePicker = (dict["fixFilePicker"] as? Bool) ?? (dict["doSymlinkInbox"] as? Bool) ?? false
             fixLocalNotification = (dict["fixLocalNotification"] as? Bool) ?? false
             fixBackgroundTaskIdentifiers = (dict["fixBackgroundTaskIdentifiers"] as? Bool) ?? false
             let sdkVal = (dict["spoofSDKVersion"] as? NSNumber)?.uint32Value ?? 0
+            loadedSpoofSDKVersion = sdkVal
             spoofSDK185 = (sdkVal != 0)
             orientationLock = (dict["LCOrientationLock"] as? Int) ?? 0
             bypassAssertMainThread = (dict["bypassAssertMainThread"] as? Bool) ?? false
@@ -76,20 +78,30 @@ public struct ContainerAppCompatSettingsView: View {
         }
     }
 
-    private func saveSettings(banner: String = "已自动保存，下次启动生效") {
+    private func saveSettings(banner: String = "已自动保存，下次启动生效", resetToDefaults: Bool = false) {
         var dict = GnoixContainerService.shared.readAppInfo(folderName: app.folderName) ?? [:]
-        dict["GnoixUserCustomCompat"] = true
+        if resetToDefaults {
+            dict.removeValue(forKey: "GnoixUserCustomCompat")
+            dict.removeValue(forKey: "GnoixUserExplicitHideLC")
+            loadedSpoofSDKVersion = 0
+        } else {
+            dict["GnoixUserCustomCompat"] = true
+            dict["GnoixUserExplicitHideLC"] = true
+        }
         dict["hideLiveContainer"] = hideLiveContainer
-        dict["GnoixUserExplicitHideLC"] = true
         dict["doUseLCBundleId"] = doUseLCBundleId
         dict["fixFilePicker"] = fixFilePicker
         dict["fixFilePickerNew"] = fixFilePicker
+        dict["doSymlinkInbox"] = fixFilePicker
         dict["fixLocalNotification"] = fixLocalNotification
         dict["fixBackgroundTaskIdentifiers"] = fixBackgroundTaskIdentifiers
-        if spoofSDK185 {
-            dict["spoofSDKVersion"] = NSNumber(value: UInt32(0x00120500))
+        if !resetToDefaults && spoofSDK185 {
+            let value = loadedSpoofSDKVersion != 0 ? loadedSpoofSDKVersion : UInt32(0x00120500)
+            dict["spoofSDKVersion"] = NSNumber(value: value)
+            loadedSpoofSDKVersion = value
         } else {
             dict.removeValue(forKey: "spoofSDKVersion")
+            loadedSpoofSDKVersion = 0
         }
         dict["LCOrientationLock"] = orientationLock
         dict["bypassAssertMainThread"] = bypassAssertMainThread
@@ -142,14 +154,14 @@ public struct ContainerAppCompatSettingsView: View {
         saveSettings()
     }
 
-    private func applyScenePreset(banner: String, _ mutations: () -> Void) {
+    private func applyScenePreset(banner: String, resetToDefaults: Bool = false, _ mutations: () -> Void) {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         isSuppressingAutoSave = true
         mutations()
         DispatchQueue.main.async {
             self.isSuppressingAutoSave = false
         }
-        saveSettings(banner: banner)
+        saveSettings(banner: banner, resetToDefaults: resetToDefaults)
     }
 
     private func presetPill(
@@ -237,10 +249,10 @@ public struct ContainerAppCompatSettingsView: View {
                                 tint: .secondary,
                                 isActive: false
                             ) {
-                                applyScenePreset(banner: "已恢复默认兼容设置") {
+                                applyScenePreset(banner: "已恢复默认兼容设置", resetToDefaults: true) {
                                     hideLiveContainer = false
                                     doUseLCBundleId = false
-                                    fixFilePicker = true
+                                    fixFilePicker = false
                                     fixLocalNotification = false
                                     fixBackgroundTaskIdentifiers = false
                                     spoofSDK185 = false
@@ -290,8 +302,8 @@ public struct ContainerAppCompatSettingsView: View {
 
                     Toggle(isOn: $spoofSDK185) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("兼容旧版界面布局")
-                            Text("解决部分老应用在 iOS 26/27 下界面错乱、按钮失效或闪退。")
+                            Text("兼容旧版界面布局（按应用原 SDK 伪装）")
+                            Text("默认按应用原始构建 SDK 版本自动伪装，对齐 LiveContainer；关闭后改用当前宿主 SDK，可能影响部分应用界面或触发闪退。")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                         }
@@ -312,6 +324,15 @@ public struct ContainerAppCompatSettingsView: View {
                 // 4. 深度修复（默认折叠）
                 Section {
                     DisclosureGroup("深度修复选项", isExpanded: $showDeepFixes) {
+                        Toggle(isOn: $fixFilePicker) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("修复文件导入兼容")
+                                Text("仅在文件选择器无法打开/无法导入文件时开启；默认关闭，与官方 LiveContainer 一致，避免强制改写复制模式与多选行为。")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+
                         Toggle(isOn: $fixLocalNotification) {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("修复本地消息提醒")

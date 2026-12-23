@@ -128,6 +128,15 @@ public final class GnoixPluginCapabilityRegistry: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// 注册通用非 UI 能力插件 ID（供 TVBox 本地运行时等无需 Tab 的插件使用）。
+    public func registerCapability(id: String) {
+        let key = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !key.isEmpty else { return }
+        lock.lock()
+        registeredCapabilityIDs.insert(key)
+        lock.unlock()
+    }
+
     public func hasCapability(id: String) -> Bool {
         let key = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         lock.lock()

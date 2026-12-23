@@ -315,8 +315,8 @@ public final class GnoixWidgetSnapshotPublisher: ObservableObject {
         }
         if let last = lastWidgetRenewStartedAt,
            startNow.timeIntervalSince(last) < GnoixWidgetRenewCommandBridge.tapDebounceSeconds {
-            NSLog("[WidgetRenew] 距离上次点击过短，忽略重复触发")
-            WidgetCenter.shared.reloadTimelines(ofKind: GnoixWidgetKinds.status)
+            NSLog("[WidgetRenew] 距离上次点击过短，忽略重复触发并用权威快照恢复状态")
+            publish(forceReload: true)
             return
         }
         widgetRenewInFlight = true
@@ -414,7 +414,6 @@ public final class GnoixWidgetSnapshotPublisher: ObservableObject {
             music.upcomingLyrics = nil
             comparable.music = music
         }
-        let meaningfulChange = (lastComparableSnapshot != comparable)
         // 播放进度正常流逝无需 reload；但拖动进度条/单曲循环回跳等异常跳变需要及时重建时间线。
         var progressJumped = false
         if let prev = lastMusicProgressAnchor, let cur = snapshot.music,
@@ -440,11 +439,22 @@ public final class GnoixWidgetSnapshotPublisher: ObservableObject {
         } else {
             lastMusicProgressAnchor = nil
         }
+        var prevStatusOnly = lastComparableSnapshot
+        var nextStatusOnly: GnoixWidgetSnapshot? = comparable
+        prevStatusOnly?.music = nil
+        nextStatusOnly?.music = nil
+        let statusChanged = (prevStatusOnly != nextStatusOnly)
+        let musicChanged = (lastComparableSnapshot?.music != comparable.music) || progressJumped
         let wrote = GnoixWidgetShared.writeSnapshot(snapshot)
         if wrote {
             lastComparableSnapshot = comparable
-            if meaningfulChange || progressJumped || forceReload {
-                WidgetCenter.shared.reloadAllTimelines()
+            if forceReload || (statusChanged && musicChanged) {
+                WidgetCenter.shared.reloadTimelines(ofKind: GnoixWidgetKinds.status)
+                WidgetCenter.shared.reloadTimelines(ofKind: GnoixWidgetKinds.music)
+            } else if statusChanged {
+                WidgetCenter.shared.reloadTimelines(ofKind: GnoixWidgetKinds.status)
+            } else if musicChanged {
+                WidgetCenter.shared.reloadTimelines(ofKind: GnoixWidgetKinds.music)
             }
         }
     }
@@ -495,14 +505,13 @@ public final class GnoixWidgetSnapshotPublisher: ObservableObject {
         return GnoixWidgetShared.artworkFileName
     }
 
-    /// 1 秒轻量轮询：歌词行/曲目/播放态/封面有无变化才 publish，
-    /// 歌词同步延迟 ≤1 秒（宿主后台播放存活时）；暂停后签名不变不刷。
+    /// 1 秒轻量轮询：仅在曲目/播放态/封面变化时定点刷新音乐小组件（歌词逐行切换由 timeline 预生成驱动，不消耗 reload 预算）。
     private func pollMusicChangeIfNeeded() {
         let signature: String?
         if let provider = ModuleRegistry.shared.nowPlaying as? GnoixMusicWidgetProviding,
            let state = provider.widgetMusicState, state.hasTrack {
             let hasArtwork = (MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPMediaItemPropertyArtwork] != nil)
-            signature = "\(state.title)|\(state.artist)|\(state.isPlaying)|\(state.lyricLine ?? "")|\(hasArtwork)"
+            signature = "\(state.title)|\(state.artist)|\(state.isPlaying)|\(hasArtwork)"
         } else if let info = MPNowPlayingInfoCenter.default().nowPlayingInfo,
                   let title = info[MPMediaItemPropertyTitle] as? String, !title.isEmpty {
             let rate = (info[MPNowPlayingInfoPropertyPlaybackRate] as? NSNumber)?.doubleValue ?? 0
@@ -514,7 +523,7 @@ public final class GnoixWidgetSnapshotPublisher: ObservableObject {
         let first = lastMusicPollSignature == nil && signature != nil
         lastMusicPollSignature = signature
         if !first {
-            publish(forceReload: true)
+            publish(forceReload: false)
         }
     }
 

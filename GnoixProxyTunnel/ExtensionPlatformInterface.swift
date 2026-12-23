@@ -287,15 +287,13 @@ final class ExtensionPlatformInterface: NSObject, LibboxPlatformInterfaceProtoco
 
         var tunFD: Int32 = -1
         var fdSource = "unknown"
-        if let flowFD = provider.packetFlow.value(forKeyPath: "socket.fileDescriptor") as? Int32, flowFD >= 0 {
+        let scannedFD = LibboxGetTunnelFileDescriptor()
+        if scannedFD >= 0 {
+            tunFD = scannedFD
+            fdSource = "fdscan"
+        } else if let flowFD = provider.packetFlow.value(forKeyPath: "socket.fileDescriptor") as? Int32, flowFD >= 0 {
             tunFD = flowFD
             fdSource = "packetFlow"
-        } else {
-            let scannedFD = LibboxGetTunnelFileDescriptor()
-            if scannedFD >= 0 {
-                tunFD = scannedFD
-                fdSource = "fdscan"
-            }
         }
         guard tunFD >= 0 else {
             throw NSError(domain: "GnoixProxyTunnel", code: 4, userInfo: [NSLocalizedDescriptionKey: "无法获取系统 TUN 文件描述符"])
@@ -326,9 +324,13 @@ final class ExtensionPlatformInterface: NSObject, LibboxPlatformInterfaceProtoco
             listener.updateDefaultInterface("", interfaceIndex: -1, isExpensive: false, isConstrained: false)
             return
         }
-        let defaultIface = path.availableInterfaces.first(where: {
+        let excludedPrefixes = ["utun", "ipsec", "lo", "awdl", "llw", "bridge", "anpi"]
+        let physicalInterfaces = path.availableInterfaces.filter { iface in
+            !excludedPrefixes.contains(where: { iface.name.hasPrefix($0) })
+        }
+        let defaultIface = physicalInterfaces.first(where: {
             $0.type == .wifi || $0.type == .cellular || $0.type == .wiredEthernet
-        }) ?? path.availableInterfaces.first
+        }) ?? physicalInterfaces.first
         let name = defaultIface?.name ?? ""
         let idx = name.isEmpty ? Int32(-1) : Int32(if_nametoindex(name))
         listener.updateDefaultInterface(

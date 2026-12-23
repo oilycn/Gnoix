@@ -317,6 +317,7 @@ case "${1:-ipa}" in
         cp "Gnoix/Gnoix.entitlements" "$HOST_SIGN_ENT"
         cp "LiveProcess/LiveProcess.entitlements" "$EXT_SIGN_ENT"
         for ent in "$HOST_SIGN_ENT" "$EXT_SIGN_ENT"; do
+            sed -i '' 's/\$(AppIdentifierPrefix)/0000000000./g' "$ent"
             /usr/libexec/PlistBuddy -c "Delete :com.apple.security.application-groups" "$ent" >/dev/null 2>&1 || true
             /usr/libexec/PlistBuddy -c "Delete :com.apple.developer.kernel.extended-virtual-addressing" "$ent" >/dev/null 2>&1 || true
             /usr/libexec/PlistBuddy -c "Delete :com.apple.developer.kernel.increased-memory-limit" "$ent" >/dev/null 2>&1 || true
@@ -351,19 +352,42 @@ case "${1:-ipa}" in
             fi
         done
 
-        # 3. 签名所有 App Extension (PlugIns)
+        # 3. 签名所有 App Extension (PlugIns) 及其内嵌 Frameworks/dylib
         if [[ -d "$OUTPUT_DIR/Payload/${FULL_PRODUCT_NAME}/PlugIns" ]]; then
             for ext in "$OUTPUT_DIR/Payload/${FULL_PRODUCT_NAME}/PlugIns"/*.appex; do
                 if [[ -d "$ext" ]]; then
+                    if [[ -d "$ext/Frameworks" ]]; then
+                        for ext_dylib in "$ext/Frameworks"/*.dylib; do
+                            if [[ -f "$ext_dylib" ]]; then
+                                codesign --force -s - "$ext_dylib"
+                                sign_count=$((sign_count + 1))
+                                echo "  ✓ [appex-dylib] $(basename "$ext")/$(basename "$ext_dylib")"
+                            fi
+                        done
+                        for ext_fw in "$ext/Frameworks"/*.framework; do
+                            if [[ -d "$ext_fw" ]]; then
+                                codesign --force -s - "$ext_fw"
+                                sign_count=$((sign_count + 1))
+                                echo "  ✓ [appex-framework] $(basename "$ext")/$(basename "$ext_fw")"
+                            fi
+                        done
+                    fi
                     ext_base=$(basename "$ext" .appex)
+                    ext_ent_src=""
                     if [[ "$ext_base" == "GnoixShareExtension" && -f "GnoixShareExtension/GnoixShareExtension.entitlements" ]]; then
-                        codesign --force -s - --entitlements "GnoixShareExtension/GnoixShareExtension.entitlements" "$ext" 2>/dev/null || codesign --force -s - "$ext" 2>/dev/null || true
+                        ext_ent_src="GnoixShareExtension/GnoixShareExtension.entitlements"
                     elif [[ "$ext_base" == "GnoixLoopbackTunnel" && -f "GnoixLoopbackTunnel/GnoixLoopbackTunnel.entitlements" ]]; then
-                        codesign --force -s - --entitlements "GnoixLoopbackTunnel/GnoixLoopbackTunnel.entitlements" "$ext" 2>/dev/null || codesign --force -s - "$ext" 2>/dev/null || true
+                        ext_ent_src="GnoixLoopbackTunnel/GnoixLoopbackTunnel.entitlements"
                     elif [[ "$ext_base" == "GnoixProxyTunnel" && -f "GnoixProxyTunnel/GnoixProxyTunnel.entitlements" ]]; then
-                        codesign --force -s - --entitlements "GnoixProxyTunnel/GnoixProxyTunnel.entitlements" "$ext" 2>/dev/null || codesign --force -s - "$ext" 2>/dev/null || true
+                        ext_ent_src="GnoixProxyTunnel/GnoixProxyTunnel.entitlements"
                     elif [[ "$ext_base" == "GnoixWidget" && -f "GnoixWidget/GnoixWidget.entitlements" ]]; then
-                        codesign --force -s - --entitlements "GnoixWidget/GnoixWidget.entitlements" "$ext" 2>/dev/null || codesign --force -s - "$ext" 2>/dev/null || true
+                        ext_ent_src="GnoixWidget/GnoixWidget.entitlements"
+                    fi
+                    if [[ -n "$ext_ent_src" ]]; then
+                        ext_ent_tmp="$PKG_ENT_DIR/${ext_base}.entitlements"
+                        cp "$ext_ent_src" "$ext_ent_tmp"
+                        sed -i '' 's/\$(AppIdentifierPrefix)/0000000000./g' "$ext_ent_tmp"
+                        codesign --force -s - --entitlements "$ext_ent_tmp" "$ext" 2>/dev/null || codesign --force -s - "$ext" 2>/dev/null || true
                     elif [[ -f "$EXT_SIGN_ENT" ]]; then
                         codesign --force -s - --entitlements "$EXT_SIGN_ENT" "$ext" 2>/dev/null || codesign --force -s - "$ext" 2>/dev/null || true
                     else
@@ -398,7 +422,7 @@ case "${1:-ipa}" in
         rm -rf "$PKG_ENT_DIR"
 
         cd "$OUTPUT_DIR"
-        zip -q -9 -r "../Gnoix.ipa" Payload
+        zip -q -9 -ry "../Gnoix.ipa" Payload
         cd ..
         rm -rf "$OUTPUT_DIR"
 
@@ -434,8 +458,8 @@ case "${1:-ipa}" in
             P12_PATH="Gnoix/AutoSign/DefaultCustomCert.p12"
             MP_PATH="Gnoix/AutoSign/DefaultCustom.mobileprovision"
             if [[ ! -f "$P12_PATH" || ! -f "$MP_PATH" ]]; then
-                P12_PATH=$(ls /Users/oily/Downloads/证书*/*.p12 2>/dev/null | head -n 1)
-                MP_PATH=$(ls /Users/oily/Downloads/证书*/*.mobileprovision 2>/dev/null | head -n 1)
+                P12_PATH=$(ls /Users/oily/Downloads/证书*/*.p12 2>/dev/null | head -n 1 || true)
+                MP_PATH=$(ls /Users/oily/Downloads/证书*/*.mobileprovision 2>/dev/null | head -n 1 || true)
             fi
 
             if [[ -f "$P12_PATH" && -f "$MP_PATH" && -x "$ZSIGN_BIN" ]]; then

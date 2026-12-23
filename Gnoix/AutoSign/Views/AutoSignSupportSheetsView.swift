@@ -4,7 +4,6 @@ import SwiftUI
 struct TwoFactorSheetView: View {
     @ObservedObject var manager: AutoSignManager
     @FocusState private var isFocused: Bool
-    @State private var isSubmitting: Bool = false
     
     var body: some View {
         NavigationStack {
@@ -30,7 +29,7 @@ struct TwoFactorSheetView: View {
                     .padding(.horizontal, 36)
                 
                 VStack(spacing: 5) {
-                    if manager.statusMessage.contains("过期") || manager.statusMessage.contains("失效") || manager.statusMessage.contains("不正确") || manager.statusMessage.contains("重新获取") {
+                    if manager.statusMessage.contains("过期") || manager.statusMessage.contains("失效") || manager.statusMessage.contains("不正确") || manager.statusMessage.contains("重新获取") || manager.statusMessage.contains("短信发送失败") {
                         Text(manager.statusMessage)
                             .font(.system(size: 11.5, weight: .semibold))
                             .foregroundColor(.orange)
@@ -56,7 +55,7 @@ struct TwoFactorSheetView: View {
                         } else if filtered != newValue {
                             manager.twoFactorCode = filtered
                         }
-                        if filtered.count == 6 && !isSubmitting {
+                        if filtered.count == 6 && !manager.isProcessing {
                             submitCode()
                         }
                     }
@@ -76,7 +75,7 @@ struct TwoFactorSheetView: View {
                         .foregroundColor(manager.twoFactorMethod == "trusteddevice" ? .accentColor : .secondary)
                         .cornerRadius(9)
                     }
-                    .disabled(manager.isSendingTwoFactorCode || isSubmitting)
+                    .disabled(manager.isSendingTwoFactorCode || manager.isProcessing || !manager.twoFactorSMSAllowsTrustedDevice)
 
                     if manager.twoFactorTrustedPhones.count > 1 {
                         Menu {
@@ -97,7 +96,7 @@ struct TwoFactorSheetView: View {
                             .foregroundColor(manager.twoFactorMethod == "sms" ? .accentColor : .secondary)
                             .cornerRadius(9)
                         }
-                        .disabled(manager.isSendingTwoFactorCode || isSubmitting)
+                        .disabled(manager.isSendingTwoFactorCode || manager.isProcessing)
                     } else {
                         Button {
                             manager.requestTwoFactorSMS()
@@ -113,7 +112,7 @@ struct TwoFactorSheetView: View {
                             .foregroundColor(manager.twoFactorMethod == "sms" ? .accentColor : .secondary)
                             .cornerRadius(9)
                         }
-                        .disabled(manager.isSendingTwoFactorCode || isSubmitting)
+                        .disabled(manager.isSendingTwoFactorCode || manager.isProcessing)
                     }
                 }
 
@@ -131,7 +130,7 @@ struct TwoFactorSheetView: View {
                 }
                 
                 ToolbarItem(placement: .confirmationAction) {
-                    if isSubmitting {
+                    if manager.isProcessing {
                         ProgressView().scaleEffect(0.8)
                     } else {
                         Button("确定") {
@@ -149,11 +148,36 @@ struct TwoFactorSheetView: View {
                 isFocused = true
             }
         }
+        .confirmationDialog(
+            manager.twoFactorSMSRecoveryMessage.isEmpty ? "短信发送失败" : manager.twoFactorSMSRecoveryMessage,
+            isPresented: $manager.showingTwoFactorSMSRecovery,
+            titleVisibility: .visible
+        ) {
+            smsRecoveryActions
+        }
+    }
+
+    @ViewBuilder
+    private var smsRecoveryActions: some View {
+        if manager.twoFactorSMSAttemptsRemaining > 0 {
+            ForEach(manager.twoFactorTrustedPhones, id: \.id) { phone in
+                Button("重试 \(phone.display)") {
+                    manager.retryTwoFactorSMSAfterRecovery(phoneID: phone.id)
+                }
+            }
+        }
+        if manager.twoFactorSMSAllowsTrustedDevice {
+            Button("改用受信任设备验证") {
+                manager.switchToTrustedDeviceAfterSMSFailure()
+            }
+        }
+        Button("取消", role: .cancel) {
+            manager.cancelTwoFactorSMSRecovery()
+        }
     }
     
     private func submitCode() {
-        guard manager.twoFactorCode.count >= 6, !isSubmitting else { return }
-        isSubmitting = true
+        guard manager.twoFactorCode.count >= 6, !manager.isProcessing else { return }
         isFocused = false
         manager.submitTwoFactorCode()
     }
@@ -208,6 +232,8 @@ final class HealthCheckViewModel: ObservableObject {
     /// 状态文案必须如实反映探测结果，禁止在失败时回落成"已就绪"
     private static func statusText(for probe: LoopbackVPNManager.ChannelProbe) -> String {
         switch probe.kind {
+        case .directMapped:
+            return "免 VPN 直连就绪 · \(probe.endpoint)"
         case .none:
             return "未就绪：10.7.0.1 不可达，且无本机自连"
         case .loopbackVPN, .routerReflect, .selfLAN, .selfLoopback:
@@ -218,11 +244,11 @@ final class HealthCheckViewModel: ObservableObject {
     }
     
     private static func hintText(for probe: LoopbackVPNManager.ChannelProbe) -> String {
+        if probe.kind == .directMapped {
+            return "已自动启用免 VPN 本机直连，无需开启回环 VPN。"
+        }
         if probe.kind == .none {
-            if !CellularNetworkChecker.shared.isWiFi {
-                return "需要连接 Wi-Fi：蜂窝网络下本机开发服务不监听。"
-            }
-            return "有软路由 → 检查 10.7.0.1 反射规则是否生效；没有 → 开启 LocalDevVPN 后重试。"
+            return "连 Wi-Fi 或蜂窝下开个人热点即可免 VPN 直连；纯蜂窝不开热点时请开启 10.7.0.1 回环 VPN。"
         }
         if !probe.verified {
             return "回环 VPN 接口已建立，但 10.7.0.1 未响应：请断开重连 VPN，或确认代理软件放行 10.7.0.1。"
@@ -242,12 +268,14 @@ struct HealthCheckSheetView: View {
     @ObservedObject var manager = AutoSignManager.shared
     @StateObject private var viewModel = HealthCheckViewModel()
     
-    /// 指示点颜色：灰=未检测，绿=标准回环已验证，蓝=非标准自连，橙=接口在但未握手，红=未就绪
+    /// 指示点颜色：灰=未检测，绿=免 VPN 直连/标准回环已验证，蓝=非标准自连，橙=接口在但未握手，红=未就绪
     private var channelIndicatorColor: Color {
         guard let kind = viewModel.probeKind else { return .secondary }
         switch kind {
         case .none:
             return .red
+        case .directMapped:
+            return .green
         case .loopbackVPN, .routerReflect:
             return viewModel.vpnVerified ? .green : .orange
         case .selfLAN, .selfLoopback:
@@ -358,7 +386,13 @@ struct HealthCheckSheetView: View {
                     }
                     .background(Color(UIColor.secondarySystemGroupedBackground))
                     .cornerRadius(14)
-                    
+
+                    Text("• Wi-Fi 或个人热点下自动免 VPN 直连（需 GnoixPair 配对文件）\n• 纯蜂窝未开热点时自动回退 10.7.0.1 回环 VPN")
+                        .font(.system(size: 12))
+                        .foregroundColor(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 4)
+
                     if !viewModel.recentLogs.isEmpty {
                         VStack(alignment: .leading, spacing: 8) {
                             Text("日志")
@@ -382,7 +416,7 @@ struct HealthCheckSheetView: View {
                 .padding(.top, 16)
             }
             .background(Color(UIColor.systemGroupedBackground).ignoresSafeArea())
-            .navigationTitle("回环 VPN")
+            .navigationTitle("本机通道")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
@@ -949,6 +983,25 @@ struct EditUDIDSheetView: View {
                         .stroke(Color.primary.opacity(0.04), lineWidth: 0.5)
                 )
             }
+
+            HStack(spacing: 4) {
+                Text("免 VPN 直连需使用")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(.secondary)
+                Button {
+                    if let url = URL(string: "https://github.com/oilycn/GnoixPair") {
+                        UIApplication.shared.open(url)
+                    }
+                } label: {
+                    Text("GnoixPair")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundColor(.accentColor)
+                }
+                Text("导出配对文件")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(.secondary)
+            }
+            .padding(.horizontal, 4)
         }
     }
     

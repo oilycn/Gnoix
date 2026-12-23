@@ -272,10 +272,10 @@ public struct GnoixSetupWizardView: View {
             )
 
             VStack(spacing: 10) {
-                Text("开启回环 VPN")
+                Text("本机通道")
                     .font(.system(size: 28, weight: .bold, design: .rounded))
 
-                Text("用于本机免电脑签名、安装与 7 天续签")
+                Text("Wi-Fi 或个人热点可免 VPN 直连，纯蜂窝需开回环 VPN")
                     .font(.system(size: 15.5))
                     .foregroundColor(.secondary)
                     .multilineTextAlignment(.center)
@@ -283,7 +283,7 @@ public struct GnoixSetupWizardView: View {
             }
 
             statusPill(
-                text: isVPNReady ? "回环通道已连接" : "未检测到回环 VPN",
+                text: isVPNReady ? "本机通道已就绪" : "本机通道未就绪",
                 isReady: isVPNReady,
                 warningColor: .orange
             )
@@ -384,7 +384,7 @@ public struct GnoixSetupWizardView: View {
                 Text("导入配对文件")
                     .font(.system(size: 28, weight: .bold, design: .rounded))
 
-                Text("选择 .mobiledevicepairing 文件以授权本机安装")
+                Text("用 GnoixPair 导出 .mobiledevicepairing，支持免 VPN 直连")
                     .font(.system(size: 15.5))
                     .foregroundColor(.secondary)
                     .multilineTextAlignment(.center)

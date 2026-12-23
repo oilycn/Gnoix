@@ -17,6 +17,7 @@ enum NetworkInterface {
         let address: String
         let isUp: Bool
         let isRunning: Bool
+        let isPointToPoint: Bool
 
         var isActive: Bool { isUp && isRunning }
 
@@ -60,7 +61,8 @@ enum NetworkInterface {
                 name: String(cString: current.pointee.ifa_name),
                 address: String(cString: host),
                 isUp: (flags & IFF_UP) != 0,
-                isRunning: (flags & IFF_RUNNING) != 0
+                isRunning: (flags & IFF_RUNNING) != 0,
+                isPointToPoint: (flags & IFF_POINTOPOINT) != 0
             ))
         }
         return result
@@ -69,6 +71,32 @@ enum NetworkInterface {
     /// 有效局域网地址（排除回环、链路本地、蜂窝与隧道接口）
     static func lanIPv4Entries() -> [Entry] {
         ipv4Entries().filter { $0.isUsableLANAddress && !$0.isVirtualOrCellular }
+    }
+
+    /// 免 VPN 本机直连（IPv4-mapped IPv6 ::ffff:<ip>:62078）候选接口：
+    /// 仅保留活跃的非点对点 IPv4 接口，按 Wi-Fi (en0) -> 个人热点 (bridge*) -> 其他 en* -> 其余接口排序。
+    static func directLockdownCandidates() -> [Entry] {
+        let excludedPrefixes = ["awdl", "llw", "anpi", "ap"]
+        let filtered = ipv4Entries().filter { entry in
+            entry.isActive
+                && entry.isUsableLANAddress
+                && !entry.isVirtualOrCellular
+                && !entry.isPointToPoint
+                && !excludedPrefixes.contains(where: { entry.name.hasPrefix($0) })
+        }
+        return filtered.sorted { lhs, rhs in
+            let lRank = directCandidateRank(lhs.name)
+            let rRank = directCandidateRank(rhs.name)
+            if lRank != rRank { return lRank < rRank }
+            return lhs.name < rhs.name
+        }
+    }
+
+    private static func directCandidateRank(_ name: String) -> Int {
+        if name == "en0" { return 0 }
+        if name.hasPrefix("bridge") { return 1 }
+        if name.hasPrefix("en") { return 2 }
+        return 3
     }
 
     /// en0 优先，其次任意有效局域网接口

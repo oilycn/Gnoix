@@ -8,6 +8,9 @@
 #import <time.h>
 #import <limits.h>
 #import <mach-o/dyld.h>
+#include <mach-o/loader.h>
+#include <mach-o/fat.h>
+#include <sys/mman.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <execinfo.h>
@@ -798,6 +801,81 @@ static void guestAtExitHandler(void) {
     writeBootLog(@"ℹ️ 进程正在通过 exit() 正常或主动退出");
 }
 
+static uint32_t gnoix_sdk_version_in_macho_slice(const uint8_t *slice, uint64_t limit) {
+    if (!slice || limit < sizeof(struct mach_header_64)) return 0;
+    const struct mach_header_64 *hdr = (const struct mach_header_64 *)slice;
+    if (hdr->magic != MH_MAGIC_64) return 0;
+    const uint8_t *end = slice + limit;
+    const struct load_command *cmd = (const struct load_command *)(hdr + 1);
+    for (uint32_t i = 0; i < hdr->ncmds; i++) {
+        if ((const uint8_t *)cmd + sizeof(struct load_command) > end) break;
+        if (cmd->cmdsize < sizeof(struct load_command) || (const uint8_t *)cmd + cmd->cmdsize > end) break;
+        if (cmd->cmd == LC_BUILD_VERSION && cmd->cmdsize >= sizeof(struct build_version_command)) {
+            const struct build_version_command *bv = (const struct build_version_command *)cmd;
+            if (bv->sdk != 0) return bv->sdk;
+        } else if (cmd->cmd == LC_VERSION_MIN_IPHONEOS && cmd->cmdsize >= sizeof(struct version_min_command)) {
+            const struct version_min_command *vm = (const struct version_min_command *)cmd;
+            if (vm->sdk != 0) return vm->sdk;
+            if (vm->version != 0) return vm->version;
+        }
+        cmd = (const struct load_command *)((const uint8_t *)cmd + cmd->cmdsize);
+    }
+    return 0;
+}
+
+static uint32_t gnoix_guest_sdk_version_for_executable(NSString *path) {
+    if (path.length == 0) return 0;
+    int fd = open(path.fileSystemRepresentation, O_RDONLY);
+    if (fd < 0) return 0;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < (off_t)sizeof(struct mach_header_64)) {
+        close(fd);
+        return 0;
+    }
+    const uint8_t *map = (const uint8_t *)mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (map == MAP_FAILED) return 0;
+
+    uint32_t sdk = 0;
+    uint32_t magic = *(const uint32_t *)map;
+    if (magic == MH_MAGIC_64) {
+        sdk = gnoix_sdk_version_in_macho_slice(map, (uint64_t)st.st_size);
+    } else if (magic == FAT_MAGIC || magic == FAT_CIGAM) {
+        const struct fat_header *fat = (const struct fat_header *)map;
+        uint32_t nfat = (magic == FAT_CIGAM) ? OSSwapInt32(fat->nfat_arch) : fat->nfat_arch;
+        uint64_t archsEnd = sizeof(struct fat_header) + (uint64_t)nfat * sizeof(struct fat_arch);
+        if (archsEnd <= (uint64_t)st.st_size) {
+            const struct fat_arch *archs = (const struct fat_arch *)(map + sizeof(struct fat_header));
+            for (uint32_t i = 0; i < nfat && sdk == 0; i++) {
+                uint32_t cputype = (magic == FAT_CIGAM) ? OSSwapInt32(archs[i].cputype) : archs[i].cputype;
+                uint32_t offset = (magic == FAT_CIGAM) ? OSSwapInt32(archs[i].offset) : archs[i].offset;
+                uint32_t size = (magic == FAT_CIGAM) ? OSSwapInt32(archs[i].size) : archs[i].size;
+                if (cputype != CPU_TYPE_ARM64) continue;
+                if (offset > (uint64_t)st.st_size || size > (uint64_t)st.st_size - offset) continue;
+                sdk = gnoix_sdk_version_in_macho_slice(map + offset, size);
+            }
+        }
+    } else if (magic == FAT_MAGIC_64 || magic == FAT_CIGAM_64) {
+        const struct fat_header *fat = (const struct fat_header *)map;
+        uint32_t nfat = (magic == FAT_CIGAM_64) ? OSSwapInt32(fat->nfat_arch) : fat->nfat_arch;
+        uint64_t archsEnd = sizeof(struct fat_header) + (uint64_t)nfat * sizeof(struct fat_arch_64);
+        if (archsEnd <= (uint64_t)st.st_size) {
+            const struct fat_arch_64 *archs = (const struct fat_arch_64 *)(map + sizeof(struct fat_header));
+            for (uint32_t i = 0; i < nfat && sdk == 0; i++) {
+                uint32_t cputype = (magic == FAT_CIGAM_64) ? OSSwapInt32(archs[i].cputype) : archs[i].cputype;
+                uint64_t offset = (magic == FAT_CIGAM_64) ? OSSwapInt64(archs[i].offset) : archs[i].offset;
+                uint64_t size = (magic == FAT_CIGAM_64) ? OSSwapInt64(archs[i].size) : archs[i].size;
+                if (cputype != CPU_TYPE_ARM64) continue;
+                if (offset > (uint64_t)st.st_size || size > (uint64_t)st.st_size - offset) continue;
+                sdk = gnoix_sdk_version_in_macho_slice(map + offset, size);
+            }
+        }
+    }
+    munmap((void *)map, (size_t)st.st_size);
+    if (sdk != 0 && sdk < 0xb0000) sdk = 0xb0000;
+    return sdk;
+}
+
 static void setupGuestCrashReporter(void) {
     NSSetUncaughtExceptionHandler(&lc_uncaught_exception_handler);
     atexit(guestAtExitHandler);
@@ -924,7 +1002,12 @@ int main(int argc, char *argv[]) {
                                                        bookmarkDataIsStale:&isStale
                                                                      error:&bmErr];
                         if (resolved) {
+                            static NSMutableArray<NSURL *> *s_retainedShareBookmarkURLs = nil;
+                            if (!s_retainedShareBookmarkURLs) {
+                                s_retainedShareBookmarkURLs = [NSMutableArray array];
+                            }
                             [resolved startAccessingSecurityScopedResource];
+                            [s_retainedShareBookmarkURLs addObject:resolved];
                             writeBootLog(@"📎 [ShareExtension] 已解析分享文件书签: %@ -> %@", resolved.lastPathComponent, resolved.path);
                         } else {
                             writeBootLog(@"⚠️ [ShareExtension] 分享文件书签解析失败: %@", bmErr.localizedDescription ?: @"unknown");
@@ -946,7 +1029,7 @@ int main(int argc, char *argv[]) {
             if ([[NSFileManager defaultManager] fileExistsAtPath:nextLaunchPath]) {
                 NSDictionary *payload = [NSDictionary dictionaryWithContentsOfFile:nextLaunchPath];
                 [[NSFileManager defaultManager] removeItemAtPath:nextLaunchPath error:nil];
-                if (payload) {
+                if (payload && selected.length == 0) {
                     NSTimeInterval fileTime = [payload[@"GnoixContainerLaunchRequestTime"] doubleValue];
                     if (fabs([[NSDate date] timeIntervalSince1970] - fileTime) < 300) { // 5分钟内有效
                         NSString *pSelected = payload[@"selected"];
@@ -996,15 +1079,16 @@ int main(int argc, char *argv[]) {
         // 关键安全防御 0：检测客态进程是否在上一次运行时捕获到致命崩溃堆栈 (SIGABRT/SIGSEGV/SIGBUS等)
         if (guestCrashFile && [[NSFileManager defaultManager] fileExistsAtPath:guestCrashFile]) {
             NSString *crashContent = [NSString stringWithContentsOfFile:guestCrashFile encoding:NSUTF8StringEncoding error:nil];
+            // 先删除原文件，防止日志记录或归档异常导致下次冷启动陷入永久崩溃循环
+            [[NSFileManager defaultManager] removeItemAtPath:guestCrashFile error:nil];
             if (crashContent.length > 0) {
-                writeBootLog([NSString stringWithFormat:@"⚠️ [崩溃黑匣子捕获] 发现客态应用上次严重崩溃堆栈:\n%@", crashContent]);
+                writeBootLog(@"⚠️ [崩溃黑匣子捕获] 发现客态应用上次严重崩溃堆栈:\n%@", crashContent);
                 [defaults setObject:crashContent forKey:@"lastGuestCrashStack"];
                 [defaults synchronize];
-                // 归档副本供「文件」App 导出，原文件仍按旧逻辑清理避免重复提示
+                // 归档副本供「文件」App 导出，原文件已清理避免重复提示
                 NSString *archivePath = [docs stringByAppendingPathComponent:@"GnoixGuestCrash_Last.txt"];
                 [crashContent writeToFile:archivePath atomically:YES encoding:NSUTF8StringEncoding error:nil];
             }
-            [[NSFileManager defaultManager] removeItemAtPath:guestCrashFile error:nil];
         }
         
         // 关键安全防御 1：检测上次启动容器是否发生崩溃/被系统强杀
@@ -1408,13 +1492,18 @@ int main(int argc, char *argv[]) {
                 // 1. Hook LiveContainerShared methods for Gnoix's JIT-less and App Group setup.
                 Class sharedUtilsClass = NSClassFromString(@"LCSharedUtils");
                 if (sharedUtilsClass) {
-                    // Hook certificatePassword: 提供证书密码供 JITLess 模式签名校验
+                    // Hook certificatePassword: 在 NUDGuestHooksInit 重定向 standardUserDefaults 前快照密码值；
+                    // 无证书时返回 nil 对齐上游 LCBootstrap.m 对 !certificatePassword 的判定。
+                    NSData *snapshotCertData = [defaults dataForKey:@"LCCertificateData"];
+                    NSString *rawCertPass = [defaults stringForKey:@"LCCertificatePassword"];
+                    NSString *snapshotCertPassword = (snapshotCertData.length > 0)
+                        ? [(rawCertPass ?: @"") copy]
+                        : (rawCertPass.length > 0 ? [rawCertPass copy] : nil);
                     Method origCertPass = class_getClassMethod(sharedUtilsClass, @selector(certificatePassword));
                     if (origCertPass) {
                         method_setImplementation(origCertPass, imp_implementationWithBlock(^id(id self) {
-                            NSString *pass = [[NSUserDefaults standardUserDefaults] stringForKey:@"LCCertificatePassword"];
-                            // 第 3 批 hotd0g：无真实密码时返回空串，不再回退硬编码 "password"
-                            return pass ?: @"";
+                            (void)self;
+                            return snapshotCertPassword;
                         }));
                         BOOL isJITActive = gnoix_isJITEnabled();
                         BOOL ignoreJIT = [[NSUserDefaults standardUserDefaults] boolForKey:@"LCIgnoreJITOnLaunch"];
@@ -1458,52 +1547,60 @@ int main(int argc, char *argv[]) {
                     }
                 }
                 
-                // 2. 将 LiveContainer 的共享 UserDefaults 强制重定向至标准 standardUserDefaults
+                // 2. 将 LiveContainer 的共享 UserDefaults 固定到宿主域 defaults 对象（对齐官方 App Group 共享域，
+                //    不能动态返回 [NSUserDefaults standardUserDefaults]，否则 NUDGuestHooksInit 后会被替换成客态域导致证书密码丢失）
                 Class nudClass = [NSUserDefaults class];
                 Method origSharedDefaults = class_getClassMethod(nudClass, @selector(lcSharedDefaults));
                 if (origSharedDefaults) {
-                    method_setImplementation(origSharedDefaults, imp_implementationWithBlock(^NSUserDefaults *(id self) {
-                        NSUserDefaults *std = [NSUserDefaults standardUserDefaults];
-                        // 暖启动经典客态收到分享文件时，从 App Group 桥接文件取出扩展写入的 security-scoped bookmark
-                        if ([std objectForKey:@"LCLaunchExtensionFileBookmark"] == nil) {
-                            for (NSURL *container in gnoixShareAccessibleGroupContainers()) {
-                                NSURL *bmURL = [container URLByAppendingPathComponent:@"GnoixShareFileBookmark.data"];
+                    // 暖启动经典客态收到分享文件时，从 App Group 桥接文件取出扩展写入的 security-scoped bookmark（一次性同步）
+                    if ([defaults objectForKey:@"LCLaunchExtensionFileBookmark"] == nil) {
+                        BOOL syncedBookmark = NO;
+                        for (NSURL *container in gnoixShareAccessibleGroupContainers()) {
+                            NSURL *bmURL = [container URLByAppendingPathComponent:@"GnoixShareFileBookmark.data"];
+                            if (![[NSFileManager defaultManager] fileExistsAtPath:bmURL.path]) continue;
+                            if (!syncedBookmark) {
                                 NSData *bmData = [NSData dataWithContentsOfURL:bmURL];
                                 if (bmData.length > 0) {
-                                    [std setObject:bmData forKey:@"LCLaunchExtensionFileBookmark"];
-                                    [std synchronize];
-                                    [[NSFileManager defaultManager] removeItemAtURL:bmURL error:nil];
-                                    break;
+                                    [defaults setObject:bmData forKey:@"LCLaunchExtensionFileBookmark"];
+                                    [defaults synchronize];
+                                    syncedBookmark = YES;
                                 }
                             }
+                            [[NSFileManager defaultManager] removeItemAtURL:bmURL error:nil];
                         }
-                        return std;
+                    }
+                    method_setImplementation(origSharedDefaults, imp_implementationWithBlock(^NSUserDefaults *(id self) {
+                        return defaults;
                     }));
-                    NSLog(@"[GnoixContainer] ✅ 成功重定向 [NSUserDefaults lcSharedDefaults] -> standardUserDefaults");
+                    NSLog(@"[GnoixContainer] ✅ 成功固定 [NSUserDefaults lcSharedDefaults] -> 宿主域 defaults");
                 }
                 
                 NSString *lcAppInfoPath = [expectedAppPath stringByAppendingPathComponent:@"LCAppInfo.plist"];
                 NSMutableDictionary *mutableGuestLCInfo = [([NSDictionary dictionaryWithContentsOfFile:lcAppInfoPath] ?: @{}) mutableCopy];
                 NSDictionary *earlyGuestInfoPlist = [NSDictionary dictionaryWithContentsOfFile:[expectedAppPath stringByAppendingPathComponent:@"Info.plist"]] ?: @{};
-                BOOL guestHasSceneManifest = (earlyGuestInfoPlist[@"UIApplicationSceneManifest"] != nil);
+                BOOL userCustomCompat = [mutableGuestLCInfo[@"GnoixUserCustomCompat"] boolValue];
                 BOOL lcInfoDirty = NO;
-                if (![mutableGuestLCInfo[@"fixFilePicker"] boolValue] ||
-                    ![mutableGuestLCInfo[@"fixFilePickerNew"] boolValue] ||
-                    ![mutableGuestLCInfo[@"doSymlinkInbox"] boolValue]) {
-                    mutableGuestLCInfo[@"fixFilePicker"] = @YES;
-                    mutableGuestLCInfo[@"fixFilePickerNew"] = @YES;
-                    mutableGuestLCInfo[@"doSymlinkInbox"] = @YES;
-                    lcInfoDirty = YES;
-                }
-                // 对齐官方 LiveContainer (Dyld.m spoofSDKVersion)：
-                // 主二进制保留原生 sdk 27.2（宿主界面完整保持 iOS 27 液态玻璃风格），
-                // 对无 UIApplicationSceneManifest 的客态 App（如 AniCh / Lanerc / 企业微信等），
-                // 自动启用官方 LiveContainerShared 的 dyld_program_sdk_at_least 伪装为 iOS 18.5 (0x00120500)，
-                // 彻底避免 iOS 27 UIKitCore 强制校验 UIScene 触发 SIGTRAP(5) 秒退！
-                if (!guestHasSceneManifest && [mutableGuestLCInfo[@"spoofSDKVersion"] unsignedIntValue] == 0) {
-                    mutableGuestLCInfo[@"spoofSDKVersion"] = @(0x00120500);
-                    lcInfoDirty = YES;
-                    writeBootLog(@"🛡️ 检测到客态无 UIApplicationSceneManifest，自动启用官方 spoofSDKVersion=18.5 (0x00120500) 避免 iOS 27 SIGTRAP");
+                // 已有应用保留历史文件选择器兼容开关与已设置的 spoofSDKVersion，不对存量配置做强制迁移，
+                // 仅对尚未设置 spoofSDKVersion 的客态（例如有 SceneManifest 的新装应用）补齐。
+                // 对齐官方 LiveContainer (LCAppInfo.spoofSDKVersion)：默认按客态主二进制原始 SDK 版本伪装。
+                if (!userCustomCompat) {
+                    NSString *guestExecName = earlyGuestInfoPlist[@"CFBundleExecutable"] ?: @"";
+                    if (guestExecName.length > 0) {
+                        NSString *guestExecPath = [expectedAppPath stringByAppendingPathComponent:guestExecName];
+                        uint32_t currentSdk = [mutableGuestLCInfo[@"spoofSDKVersion"] unsignedIntValue];
+                        if (currentSdk == 0) {
+                            uint32_t guestSdk = gnoix_guest_sdk_version_for_executable(guestExecPath);
+                            if (guestSdk > 0) {
+                                mutableGuestLCInfo[@"spoofSDKVersion"] = @(guestSdk);
+                                lcInfoDirty = YES;
+                                writeBootLog(@"🛡️ 已按客态原始 SDK 版本设置 spoofSDKVersion=0x%08x（对齐官方 LiveContainer）", guestSdk);
+                            } else if (earlyGuestInfoPlist[@"UIApplicationSceneManifest"] == nil) {
+                                mutableGuestLCInfo[@"spoofSDKVersion"] = @(0x00120500);
+                                lcInfoDirty = YES;
+                                writeBootLog(@"🛡️ 无法读取客态 SDK，已为无 SceneManifest 的客态兜底设置 spoofSDKVersion=18.5 (0x00120500)");
+                            }
+                        }
+                    }
                 }
                 if (lcInfoDirty) {
                     [mutableGuestLCInfo writeToFile:lcAppInfoPath atomically:YES];

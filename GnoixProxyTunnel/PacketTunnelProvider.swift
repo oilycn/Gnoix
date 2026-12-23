@@ -9,21 +9,60 @@ import NetworkExtension
 /// - 共享模式：存在共同 App Group 时从共享容器读写运行配置与日志；
 /// - 单描述文件模式：无 App Group 时自动使用扩展私有目录 + `providerConfiguration` / `options` + IPC 通信。
 final class PacketTunnelProvider: NEPacketTunnelProvider {
-    private var commandServer: LibboxCommandServer?
-    private var platformInterface: ExtensionPlatformInterface?
-    private var ringLogger: ExtensionRingLogger?
-    private let coreQueue = DispatchQueue(label: "cn.oily.gnoix.proxy.core", qos: .userInitiated)
+    private let stateLock = NSLock()
+    private var _commandServer: LibboxCommandServer?
+    private var _platformInterface: ExtensionPlatformInterface?
+    private var _isServiceRunning: Bool = false
+    private var _isLoopbackOnlyRunning: Bool = false
+    private var _startedAt: Date?
+    private var _activeNodeName: String = "未选择节点"
+    private var _activeModeRaw: String = "rule"
+    private var _activeClashAPISecret: String?
+    private var _lastErrorMessage: String?
 
+    private var commandServer: LibboxCommandServer? {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _commandServer }
+        set { stateLock.lock(); _commandServer = newValue; stateLock.unlock() }
+    }
+    private var platformInterface: ExtensionPlatformInterface? {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _platformInterface }
+        set { stateLock.lock(); _platformInterface = newValue; stateLock.unlock() }
+    }
+    private var isServiceRunning: Bool {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _isServiceRunning }
+        set { stateLock.lock(); _isServiceRunning = newValue; stateLock.unlock() }
+    }
+    private var isLoopbackOnlyRunning: Bool {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _isLoopbackOnlyRunning }
+        set { stateLock.lock(); _isLoopbackOnlyRunning = newValue; stateLock.unlock() }
+    }
+    private var startedAt: Date? {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _startedAt }
+        set { stateLock.lock(); _startedAt = newValue; stateLock.unlock() }
+    }
+    private var activeNodeName: String {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _activeNodeName }
+        set { stateLock.lock(); _activeNodeName = newValue; stateLock.unlock() }
+    }
+    private var activeModeRaw: String {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _activeModeRaw }
+        set { stateLock.lock(); _activeModeRaw = newValue; stateLock.unlock() }
+    }
+    private var activeClashAPISecret: String? {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _activeClashAPISecret }
+        set { stateLock.lock(); _activeClashAPISecret = newValue; stateLock.unlock() }
+    }
+    private var lastErrorMessage: String? {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _lastErrorMessage }
+        set { stateLock.lock(); _lastErrorMessage = newValue; stateLock.unlock() }
+    }
+
+    private let coreQueue = DispatchQueue(label: "cn.oily.gnoix.proxy.core", qos: .userInitiated)
+    private var ringLogger: ExtensionRingLogger?
     private var workingDir: URL?
     private var usingAppGroup: Bool = false
-    private var isLoopbackOnlyRunning: Bool = false
     private let localLoopbackIPBytes: [UInt8] = [10, 7, 0, 2]
     private let peerLoopbackIPBytes: [UInt8] = [10, 7, 0, 1]
-    private var startedAt: Date?
-    private var activeNodeName: String = "未选择节点"
-    private var activeModeRaw: String = "rule"
-    private var activeClashAPISecret: String?
-    private var lastErrorMessage: String?
 
     override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
         let protoConfig = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
@@ -51,7 +90,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // 纯回环模式：不启动 Go/libbox，零内存开销完成 10.7.0.2 <-> 10.7.0.1 三层反射
         if activeModeRaw == "loopback" {
             self.activeNodeName = "仅本地回环 (10.7.0.1)"
-            let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "10.7.0.1")
+            // 使用与反射目标 10.7.0.1 不同的保留地址，避免内核将 10.7.0.1 排除出隧道
+            let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "127.0.0.1")
             let ipv4 = NEIPv4Settings(addresses: ["10.7.0.2"], subnetMasks: ["255.255.255.0"])
             ipv4.includedRoutes = [NEIPv4Route(destinationAddress: "10.7.0.1", subnetMask: "255.255.255.255")]
             settings.ipv4Settings = ipv4
@@ -136,6 +176,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 // 因此不调用 server.start()（不创建 command.sock），直接通过 startOrReloadService 启动内核并使用 NE IPC 控制。
                 try server.startOrReloadService(resolvedConfig, options: LibboxOverrideOptions())
 
+                self.isServiceRunning = true
                 self.activeClashAPISecret = configSecret
                 self.startedAt = Date()
                 self.lastErrorMessage = nil
@@ -161,12 +202,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     override func sleep(completionHandler: @escaping () -> Void) {
-        commandServer?.pause()
-        completionHandler()
+        coreQueue.async { [weak self] in
+            self?.commandServer?.pause()
+            completionHandler()
+        }
     }
 
     override func wake() {
-        commandServer?.wake()
+        coreQueue.async { [weak self] in
+            self?.commandServer?.wake()
+        }
     }
 
     override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
@@ -178,7 +223,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         switch req.action {
         case .status:
             let snap = ProxyIPCStatusSnapshot(
-                isRunning: commandServer != nil || isLoopbackOnlyRunning,
+                isRunning: isServiceRunning || isLoopbackOnlyRunning,
                 startedAt: startedAt,
                 activeNodeName: activeNodeName,
                 modeRaw: activeModeRaw,
@@ -207,7 +252,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 reply(ProxyIPCResponse(ok: false, message: "NEED_RESTART"), to: completionHandler)
                 return
             }
-            guard commandServer != nil,
+            guard isServiceRunning, commandServer != nil,
                   let secret = activeClashAPISecret ?? req.clashSecret,
                   !secret.isEmpty else {
                 reply(ProxyIPCResponse(ok: false, message: "SELECTOR_UNAVAILABLE"), to: completionHandler)
@@ -244,7 +289,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         case .urlTest:
             // 第二延迟代测：主 App 重启后内存中的 clashAPISecret 可能与运行中隧道不一致，
             // 优先使用扩展自身在加载配置时解析到的 activeClashAPISecret
-            guard commandServer != nil, !isLoopbackOnlyRunning,
+            guard isServiceRunning, commandServer != nil, !isLoopbackOnlyRunning,
                   let nodeID = req.urlTestNodeID,
                   let secret = self.activeClashAPISecret ?? req.clashSecret,
                   !secret.isEmpty else {
@@ -278,9 +323,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     return
                 }
                 do {
-                    // 先关闭旧服务释放内存并触发 GC，避免 50MB iOS Extension 限制下新旧实例内存叠加被 Jetsam 强杀
+                    // 先标记未运行并关闭旧服务释放内存，避免 50MB iOS Extension 限制下新旧叠加；
+                    // 只有新配置启动成功后才恢复 isServiceRunning，防止热载失败时 status 误报“已连接”。
+                    self.isServiceRunning = false
                     try? server.closeService()
                     try server.startOrReloadService(resolvedConfig, options: LibboxOverrideOptions())
+                    self.isServiceRunning = true
                     if let reloadSecret, !reloadSecret.isEmpty {
                         self.activeClashAPISecret = reloadSecret
                     }
@@ -300,6 +348,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     )
                     self.reply(ProxyIPCResponse(ok: true, snapshot: snap), to: completionHandler)
                 } catch {
+                    self.isServiceRunning = false
                     let msg = ProxyLogRedactor.redact(error.localizedDescription)
                     let elapsedMs = Int(Date().timeIntervalSince(reloadStartedAt) * 1000)
                     self.lastErrorMessage = msg
@@ -313,6 +362,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     // MARK: - 内部辅助
 
     private func stopCore() {
+        isServiceRunning = false
         isLoopbackOnlyRunning = false
         activeClashAPISecret = nil
         try? commandServer?.closeService()
@@ -327,6 +377,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         guard isLoopbackOnlyRunning else { return }
         packetFlow.readPackets { [weak self] packets, protocols in
             guard let self, self.isLoopbackOnlyRunning else { return }
+            if packets.isEmpty {
+                // 系统挂起恢复或网络切换时偶发空回调，不能中止递归读包，否则 10.7.0.1 反射会永久失联。
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.05) { [weak self] in
+                    self?.reflectLoopbackPackets()
+                }
+                return
+            }
 
             var outPackets: [Data] = []
             var outProtocols: [NSNumber] = []

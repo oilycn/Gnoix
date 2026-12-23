@@ -341,8 +341,24 @@ struct GnoixWidgetEntry: TimelineEntry {
         return snapshot.certDaysRemaining
     }
 
+    var effectiveCertIsValid: Bool {
+        if let expiry = snapshot.certExpiryDate {
+            return expiry > date
+        }
+        return snapshot.certIsValid
+    }
+
+    func effectiveDaysRemaining(for app: GnoixWidgetApp) -> Int {
+        if let expiry = app.expirationDate {
+            let seconds = expiry.timeIntervalSince(date)
+            if seconds <= 0 { return 0 }
+            return Int(ceil(seconds / 86400.0))
+        }
+        return app.daysRemaining
+    }
+
     var ringProgress: Double {
-        guard snapshot.hasData, snapshot.certIsValid else { return 0.04 }
+        guard snapshot.hasData, effectiveCertIsValid else { return 0.04 }
         if let days = snapshot.certExpiryDate == nil ? Optional(snapshot.certDaysRemaining) : Optional(daysRemaining) {
             return max(0.08, min(1.0, Double(days) / 7.0))
         }
@@ -350,13 +366,13 @@ struct GnoixWidgetEntry: TimelineEntry {
     }
 
     var displayDaysText: String {
-        guard snapshot.hasData, snapshot.certIsValid else { return "—" }
+        guard snapshot.hasData, effectiveCertIsValid else { return "—" }
         return "\(daysRemaining)"
     }
 
     var statusText: String {
         if !snapshot.hasData { return "等待同步" }
-        if !snapshot.certIsValid { return "证书已过期" }
+        if !effectiveCertIsValid { return "证书已过期" }
         if daysRemaining <= 2 { return "即将到期" }
         return "正常"
     }
@@ -379,13 +395,13 @@ struct GnoixWidgetEntry: TimelineEntry {
 
     var ringColor: Color {
         if !snapshot.hasData { return Color.gray.opacity(0.55) }
-        if !snapshot.certIsValid { return GnoixWidgetColors.danger }
+        if !effectiveCertIsValid { return GnoixWidgetColors.danger }
         if daysRemaining <= 1 { return GnoixWidgetColors.warnOrange }
         return GnoixWidgetColors.mint
     }
 
     var isWarning: Bool {
-        !snapshot.hasData || !snapshot.certIsValid || daysRemaining <= 2
+        !snapshot.hasData || !effectiveCertIsValid || daysRemaining <= 2
     }
 
     var appleIDActiveCount: Int {
@@ -493,7 +509,7 @@ struct GnoixWidgetEntry: TimelineEntry {
         switch renewFeedbackState {
         case .running, .succeeded: return true
         case .failed: return false
-        case nil: return snapshot.hasData && snapshot.certIsValid && daysRemaining > 1
+        case nil: return snapshot.hasData && effectiveCertIsValid && daysRemaining > 1
         }
     }
 
@@ -667,7 +683,7 @@ private struct GnoixStatusSmallView: View {
 
     // 顶部右侧到期日（照图「到期日 12月24日」）；仅展示格式，不动续签逻辑。
     private var headerExpiryText: String? {
-        guard entry.snapshot.hasData, entry.snapshot.certIsValid, let expiry = entry.snapshot.certExpiryDate else { return nil }
+        guard entry.snapshot.hasData, entry.effectiveCertIsValid, let expiry = entry.snapshot.certExpiryDate else { return nil }
         let f = DateFormatter()
         f.locale = Locale(identifier: "zh_CN")
         f.dateFormat = "'到期日' M月d日"
@@ -678,10 +694,10 @@ private struct GnoixStatusSmallView: View {
         VStack(spacing: 0) {
             HStack(spacing: 0) {
                 GnoixStatusChip(
-                    text: entry.snapshot.hasData ? (entry.snapshot.certIsValid ? "自签有效" : "证书已过期") : "等待同步",
+                    text: entry.snapshot.hasData ? (entry.effectiveCertIsValid ? "自签有效" : "证书已过期") : "等待同步",
                     palette: palette,
-                    warn: entry.snapshot.hasData && entry.snapshot.certIsValid && entry.daysRemaining <= 1,
-                    expired: entry.snapshot.hasData && !entry.snapshot.certIsValid,
+                    warn: entry.snapshot.hasData && entry.effectiveCertIsValid && entry.daysRemaining <= 1,
+                    expired: entry.snapshot.hasData && !entry.effectiveCertIsValid,
                     fontSize: 12,
                     dotSize: 6,
                     spacing: 4
@@ -787,11 +803,11 @@ private struct GnoixStatusMediumView: View {
 
                 GnoixStatusChip(
                     text: entry.snapshot.hasData
-                        ? (entry.snapshot.certIsValid ? (entry.expiryText ?? "自签有效") : "证书已过期")
+                        ? (entry.effectiveCertIsValid ? (entry.expiryText ?? "自签有效") : "证书已过期")
                         : "等待同步",
                     palette: palette,
-                    warn: entry.snapshot.hasData && entry.snapshot.certIsValid && entry.daysRemaining <= 1,
-                    expired: entry.snapshot.hasData && !entry.snapshot.certIsValid,
+                    warn: entry.snapshot.hasData && entry.effectiveCertIsValid && entry.daysRemaining <= 1,
+                    expired: entry.snapshot.hasData && !entry.effectiveCertIsValid,
                     fontSize: 11
                 )
                 .frame(height: 13)
@@ -889,10 +905,10 @@ private struct GnoixStatusLargeView: View {
                     .lineLimit(1)
                 Spacer(minLength: 4)
                 GnoixStatusChip(
-                    text: entry.snapshot.hasData ? (entry.snapshot.certIsValid ? "自签有效" : "证书已过期") : "等待同步",
+                    text: entry.snapshot.hasData ? (entry.effectiveCertIsValid ? "自签有效" : "证书已过期") : "等待同步",
                     palette: palette,
-                    warn: entry.snapshot.hasData && entry.snapshot.certIsValid && entry.daysRemaining <= 1,
-                    expired: entry.snapshot.hasData && !entry.snapshot.certIsValid,
+                    warn: entry.snapshot.hasData && entry.effectiveCertIsValid && entry.daysRemaining <= 1,
+                    expired: entry.snapshot.hasData && !entry.effectiveCertIsValid,
                     fontSize: 11
                 )
             }
@@ -1028,7 +1044,8 @@ private struct GnoixStatusLargeView: View {
     }
 
     private func appRow(_ app: GnoixWidgetApp) -> some View {
-        let urgent = app.daysRemaining <= 1
+        let appDays = entry.effectiveDaysRemaining(for: app)
+        let urgent = appDays <= 1
         let barGradient = urgent
             ? LinearGradient(colors: [GnoixWidgetColors.warnOrange, Color(red: 0.898, green: 0.360, blue: 0.118)],
                              startPoint: .leading, endPoint: .trailing)
@@ -1060,7 +1077,7 @@ private struct GnoixStatusLargeView: View {
                             .font(.system(size: 10, weight: .bold))
                             .foregroundColor(GnoixWidgetColors.warnOrange)
                     }
-                    Text("\(max(0, app.daysRemaining)) 天")
+                    Text("\(max(0, appDays)) 天")
                         .font(.system(size: 13.5, weight: .heavy, design: .rounded))
                         .foregroundColor(urgent ? GnoixWidgetColors.warnOrange : palette.text)
                 }
@@ -1076,7 +1093,7 @@ private struct GnoixStatusLargeView: View {
                                 .fill(barGradient)
                                 .shadow(color: (urgent ? GnoixWidgetColors.warnOrange : GnoixWidgetColors.mint).opacity(0.35),
                                         radius: 2.5, x: 0, y: 0)
-                                .frame(width: max(4, geo.size.width * min(1, max(0.06, Double(app.daysRemaining) / 7.0))))
+                                .frame(width: max(4, geo.size.width * min(1, max(0.06, Double(appDays) / 7.0))))
                         }
                     }
                     .frame(height: 4)
@@ -1516,7 +1533,7 @@ private struct GnoixAccessoryRectangularView: View {
                 Text("Gnoix 自签")
                     .font(.system(size: 13, weight: .heavy))
                 if entry.snapshot.hasData {
-                    Text(entry.snapshot.certIsValid ? "证书有效 · \(entry.daysRemaining) 天后到期" : "证书已过期")
+                    Text(entry.effectiveCertIsValid ? "证书有效 · \(entry.daysRemaining) 天后到期" : "证书已过期")
                         .font(.system(size: 11, weight: .bold))
                         .lineLimit(1)
                         .opacity(0.82)
@@ -1546,8 +1563,8 @@ private struct GnoixAccessoryInlineView: View {
         Group {
             if entry.snapshot.hasData {
                 Label(
-                    entry.snapshot.certIsValid ? "自签有效 · \(entry.daysRemaining) 天" : "自签已过期",
-                    systemImage: entry.snapshot.certIsValid ? "checkmark.shield.fill" : "exclamationmark.triangle.fill"
+                    entry.effectiveCertIsValid ? "自签有效 · \(entry.daysRemaining) 天" : "自签已过期",
+                    systemImage: entry.effectiveCertIsValid ? "checkmark.shield.fill" : "exclamationmark.triangle.fill"
                 )
                 .widgetURL(GnoixWidgetLinks.open)
             } else {
@@ -1601,7 +1618,7 @@ private struct GnoixMusicEntryView: View {
     }
 }
 
-private struct GnoixWidgetProvider: TimelineProvider {
+private struct GnoixStatusWidgetProvider: TimelineProvider {
     func placeholder(in context: Context) -> GnoixWidgetEntry {
         GnoixWidgetEntry(date: Date(), snapshot: .preview, isPlaceholder: true)
     }
@@ -1616,16 +1633,13 @@ private struct GnoixWidgetProvider: TimelineProvider {
         let now = Date()
         var entries = [GnoixWidgetEntry(date: now, snapshot: snapshot, isPlaceholder: false)]
 
-        // 续签状态机时间线（优先于音乐进度条目；回落后 policy 触发重建恢复原策略）：
-        // running 预生成 0.5 秒粒度条目驱动高光旋转/呼吸，45 秒后 reload 续命
-        // （阶段 publish 也会 reload 重置）；成功/失败预生成定点回落条目，
-        // 到时 entry.date 越过停留窗自动显示空闲天数，不依赖宿主存活清快照。
+        // 续签状态机时间线（回落后 policy 触发重建恢复原策略）：
+        // running 预生成 0.5 秒粒度条目驱动高光旋转/呼吸，45 秒后 reload 续命；
+        // 成功/失败预生成定点回落条目，到时自动回到空闲天数显示。
         let renewEntry = entries[0]
         if let state = renewEntry.renewFeedbackState, let at = snapshot.renewUpdatedAt {
             switch state {
             case .running:
-                // 0.5 秒粒度驱动高光旋转（WidgetKit 步进帧，系统可能合并条目；
-                // 再细会被合并且耗 reload 预算，0.5 秒是实际下限附近）。
                 for step in 1...90 {
                     entries.append(GnoixWidgetEntry(date: now.addingTimeInterval(TimeInterval(step) * 0.5), snapshot: snapshot, isPlaceholder: false))
                 }
@@ -1641,12 +1655,31 @@ private struct GnoixWidgetProvider: TimelineProvider {
             }
         }
 
+        let calendar = Calendar.current
+        if let tomorrow = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: now)) {
+            entries.append(GnoixWidgetEntry(date: tomorrow, snapshot: snapshot, isPlaceholder: false))
+        }
+        let nextRefresh = Date().addingTimeInterval(15 * 60)
+        completion(Timeline(entries: entries, policy: .after(nextRefresh)))
+    }
+}
+
+private struct GnoixMusicWidgetProvider: TimelineProvider {
+    func placeholder(in context: Context) -> GnoixWidgetEntry {
+        GnoixWidgetEntry(date: Date(), snapshot: .preview, isPlaceholder: true)
+    }
+
+    func getSnapshot(in context: Context, completion: @escaping (GnoixWidgetEntry) -> Void) {
+        let snapshot = GnoixWidgetShared.loadSnapshot() ?? (context.isPreview ? .preview : .empty)
+        completion(GnoixWidgetEntry(date: Date(), snapshot: snapshot, isPlaceholder: context.isPreview))
+    }
+
+    func getTimeline(in context: Context, completion: @escaping (Timeline<GnoixWidgetEntry>) -> Void) {
+        let snapshot = GnoixWidgetShared.loadSnapshot() ?? .empty
+        let now = Date()
+        var entries = [GnoixWidgetEntry(date: now, snapshot: snapshot, isPlaceholder: false)]
+
         if let music = snapshot.music, music.hasTrack, music.isPlaying, music.duration > 0 {
-            // 播放中进度由 ProgressView(timerInterval:) 系统实时推进，
-            // 不再预生成逐秒/10 秒条目；timeline 只需在播完时 reload 校准下一首
-            // （切歌/暂停/拖动由宿主 publish 主动 reload，不等这里）。
-            // 歌词逐行切换：按 upcomingLyrics 行时间预生成条目（上限 80 行/未来 12 分钟），
-            // 条目到期系统自动换行显示，不占 reload 预算；播完/超窗后 reload 校准。
             if let lines = music.upcomingLyrics, !lines.isEmpty {
                 let anchor = snapshot.updatedAt.addingTimeInterval(-max(0, music.currentTime))
                 var added = 0
@@ -1669,10 +1702,6 @@ private struct GnoixWidgetProvider: TimelineProvider {
             return
         }
 
-        let calendar = Calendar.current
-        if let tomorrow = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: now)) {
-            entries.append(GnoixWidgetEntry(date: tomorrow, snapshot: snapshot, isPlaceholder: false))
-        }
         let nextRefresh = Date().addingTimeInterval(15 * 60)
         completion(Timeline(entries: entries, policy: .after(nextRefresh)))
     }
@@ -1682,7 +1711,7 @@ struct GnoixStatusWidget: Widget {
     let kind = GnoixWidgetKinds.status
 
     var body: some WidgetConfiguration {
-        StaticConfiguration(kind: kind, provider: GnoixWidgetProvider()) { entry in
+        StaticConfiguration(kind: kind, provider: GnoixStatusWidgetProvider()) { entry in
             GnoixWidgetEntryView(entry: entry)
         }
         .configurationDisplayName("Gnoix 自签")
@@ -1702,7 +1731,7 @@ struct GnoixMusicWidget: Widget {
     let kind = GnoixWidgetKinds.music
 
     var body: some WidgetConfiguration {
-        StaticConfiguration(kind: kind, provider: GnoixWidgetProvider()) { entry in
+        StaticConfiguration(kind: kind, provider: GnoixMusicWidgetProvider()) { entry in
             GnoixMusicEntryView(entry: entry)
         }
         .configurationDisplayName("Gnoix 音乐")

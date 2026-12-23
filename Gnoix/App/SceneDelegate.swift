@@ -894,6 +894,13 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
             print("[GnoixContainer] 收到 livecontainer-relaunch 唤醒信号")
             return
         }
+        // 分享扩展「用 Gnoix 打开」及小组件深链必须由宿主处理，不能转发给正在运行的客态应用
+        if url.scheme?.lowercased() == "gnoix",
+           let host = url.host?.lowercased(),
+           host == "open-in-gnoix" || host == "widget" {
+            AutoSignManager.shared.handleURLScheme(url: url)
+            return
+        }
         // 桌面快捷方式 / WebClip 的宿主级启动指令必须由 Gnoix 处理。
         // 若当前有沙盒应用在运行，原逻辑会把所有 URL 先转交给客态，
         // 导致「从桌面切到另一个沙盒应用」毫无反应。

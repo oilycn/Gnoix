@@ -36,11 +36,20 @@ struct GnoixShareLaunchRequest: Codable {
     let timestamp: Double
 }
 
+struct GnoixHostOpenRequest: Codable {
+    let fileBookmark: String?
+    let payloadURL: String?
+    let fileName: String?
+    let requestID: String
+    let timestamp: Double
+}
+
 @MainActor
 enum GnoixShareBridge {
     static let snapshotFileName = "GnoixShareApps.json"
     static let iconsDirectoryName = "GnoixShareIcons"
     static let requestFileName = "GnoixLaunchRequest.json"
+    static let hostOpenRequestFileName = "GnoixHostOpenRequest.json"
     static let docsBookmarkFileName = "GnoixShareDocsBookmark.data"
     static let bookmarkDefaultsKey = "GnoixShareDocsBookmark"
 
@@ -50,6 +59,7 @@ enum GnoixShareBridge {
         "group.cn.oily.Gnoix",
         "group.com.kdt.livecontainer.shared"
     ]
+    private static var retainedHostOpenURLs: [URL] = []
 
     // MARK: - App Group 发现
 
@@ -266,17 +276,110 @@ enum GnoixShareBridge {
         return found
     }
 
+    /// 读取并消费分享扩展「用 Gnoix 打开」请求，返回已激活安全作用域的文件 URL。
+    /// 宿主可能通过冷启动/热启动 URL 进入，这里只消费短时效请求，避免误用陈旧书签。
+    static func consumeHostOpenFileRequest(requestID: String?) -> URL? {
+        let fm = FileManager.default
+        let now = Date().timeIntervalSince1970
+        let containers = accessibleGroupContainers()
+        var request: GnoixHostOpenRequest?
+        var matchedRequestURL: URL?
+
+        for (_, container) in containers {
+            let reqURL = container.appendingPathComponent(hostOpenRequestFileName)
+            guard fm.fileExists(atPath: reqURL.path) else { continue }
+            guard let data = try? Data(contentsOf: reqURL),
+                  let decoded = try? JSONDecoder().decode(GnoixHostOpenRequest.self, from: data) else {
+                try? fm.removeItem(at: reqURL)
+                continue
+            }
+            if now - decoded.timestamp > 20.0 || decoded.timestamp > now + 5.0 {
+                try? fm.removeItem(at: reqURL)
+                continue
+            }
+            if let requestID, !requestID.isEmpty, decoded.requestID != requestID {
+                continue
+            }
+            request = decoded
+            matchedRequestURL = reqURL
+            break
+        }
+
+        func resolveBookmark(_ bookmark: Data) -> URL? {
+            var isStale = false
+            guard let resolved = try? URL(
+                resolvingBookmarkData: bookmark,
+                options: [],
+                relativeTo: nil,
+                bookmarkDataIsStale: &isStale
+            ) else { return nil }
+            let accessed = resolved.startAccessingSecurityScopedResource()
+            guard fm.fileExists(atPath: resolved.path), fm.isReadableFile(atPath: resolved.path) else {
+                if accessed { resolved.stopAccessingSecurityScopedResource() }
+                return nil
+            }
+            retainedHostOpenURLs.append(resolved)
+            return resolved
+        }
+
+        func clearArtifacts() {
+            if let matchedRequestURL {
+                try? fm.removeItem(at: matchedRequestURL)
+            }
+            for (gid, container) in containers {
+                try? fm.removeItem(at: container.appendingPathComponent(hostOpenRequestFileName))
+                try? fm.removeItem(at: container.appendingPathComponent("GnoixShareFileBookmark.data"))
+                UserDefaults(suiteName: gid)?.removeObject(forKey: "LCLaunchExtensionFileBookmark")
+            }
+            UserDefaults.standard.removeObject(forKey: "LCLaunchExtensionFileBookmark")
+        }
+
+        if let request {
+            if let bookmarkBase64 = request.fileBookmark,
+               let bookmark = Data(base64Encoded: bookmarkBase64), !bookmark.isEmpty,
+               let resolved = resolveBookmark(bookmark) {
+                clearArtifacts()
+                return resolved
+            }
+            if let payload = request.payloadURL,
+               let url = URL(string: payload), url.isFileURL,
+               fm.fileExists(atPath: url.path), fm.isReadableFile(atPath: url.path) {
+                clearArtifacts()
+                return url
+            }
+        }
+
+        // 兜底：请求文件未写入成功时，仅接受 20 秒内的新鲜共享文件书签，避免误消费陈旧文件
+        if let bookmark = pendingFileBookmarkData(maxAge: 20.0), !bookmark.isEmpty,
+           let resolved = resolveBookmark(bookmark) {
+            clearArtifacts()
+            return resolved
+        }
+        return nil
+    }
+
     /// 读取扩展写入 App Group 的文件书签并转存到宿主标准 defaults（LC 官方扩展协议）
-    static func pendingFileBookmarkData() -> Data? {
+    static func pendingFileBookmarkData(maxAge: TimeInterval? = nil) -> Data? {
+        let fm = FileManager.default
+        let now = Date()
         for (_, container) in accessibleGroupContainers() {
             let url = container.appendingPathComponent("GnoixShareFileBookmark.data")
+            guard fm.fileExists(atPath: url.path) else { continue }
+            if let maxAge {
+                guard let attrs = try? fm.attributesOfItem(atPath: url.path),
+                      let mtime = attrs[.modificationDate] as? Date else { continue }
+                let age = now.timeIntervalSince(mtime)
+                if age > maxAge || age < -5.0 { continue }
+            }
             if let data = try? Data(contentsOf: url), !data.isEmpty {
                 return data
             }
         }
-        for gid in candidateGroupIDs() {
-            if let data = UserDefaults(suiteName: gid)?.data(forKey: "LCLaunchExtensionFileBookmark"), !data.isEmpty {
-                return data
+        if maxAge == nil {
+            for gid in candidateGroupIDs() {
+                if let data = UserDefaults(suiteName: gid)?.data(forKey: "LCLaunchExtensionFileBookmark"), !data.isEmpty {
+                    return data
+                }
             }
         }
         return nil

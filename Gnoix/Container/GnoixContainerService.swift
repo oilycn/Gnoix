@@ -110,13 +110,23 @@ public final class GnoixContainerService {
     public func normalizeLegacyMultiTaskAppInfo(folderName: String) -> Bool {
         guard var info = readAppInfo(folderName: folderName) else { return false }
         var dirty = false
-        if (info["fixFilePicker"] as? Bool) != true ||
-            (info["fixFilePickerNew"] as? Bool) != true ||
-            (info["doSymlinkInbox"] as? Bool) != true {
-            info["fixFilePicker"] = true
-            info["fixFilePickerNew"] = true
-            info["doSymlinkInbox"] = true
-            dirty = true
+        let isUserCustomCompat = (info["GnoixUserCustomCompat"] as? Bool) == true
+        if !isUserCustomCompat {
+            // 保留已有文件选择器兼容开关值，仅对尚未设置 spoofSDKVersion 的客态补齐原始 SDK 伪装。
+            if let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
+                let appDir = docs.appendingPathComponent("Applications").appendingPathComponent(folderName)
+                if let data = try? Data(contentsOf: appDir.appendingPathComponent("Info.plist")),
+                   let plist = (try? PropertyListSerialization.propertyList(from: data, options: [], format: nil)) as? [String: Any],
+                   let execName = plist["CFBundleExecutable"] as? String, !execName.isEmpty {
+                    let execPath = appDir.appendingPathComponent(execName).path
+                    if GnoixContainerManager.applyAutoSpoofSDKVersionIfNeeded(
+                        to: &info,
+                        executablePath: execPath
+                    ) {
+                        dirty = true
+                    }
+                }
+            }
         }
         if (info["hideLiveContainer"] as? Bool) == true &&
             (info["GnoixUserExplicitHideLC"] as? Bool) != true {

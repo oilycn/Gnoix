@@ -61,3 +61,7 @@ Tweaks/LCSwitcher/
 # Reloc plugin MFi credentials (never commit)
 RelocPlugin/Resources/MFi/*
 !RelocPlugin/Resources/MFi/.gitkeep
+
+# Xcode / tooling caches and local design previews
+.zsign_cache/
+design-preview/

@@ -65,6 +65,11 @@ public final class AutoSignManager: ObservableObject {
     @Published public var twoFactorTrustedPhones: [(id: Int, display: String)] = []
     @Published public var twoFactorSelectedPhoneID: Int = 1
     @Published public var isSendingTwoFactorCode: Bool = false
+    // 短信投递失败恢复（对齐 apple-auth v0.1.5）：可重新选择手机号或在允许时切回受信任设备
+    @Published public var showingTwoFactorSMSRecovery: Bool = false
+    @Published public var twoFactorSMSRecoveryMessage: String = ""
+    @Published public var twoFactorSMSAllowsTrustedDevice: Bool = true
+    @Published public var twoFactorSMSAttemptsRemaining: Int = 3
     
     // UI 控制与交互绑定
     @Published public var showingShortcutsHelp: Bool = false
@@ -106,7 +111,66 @@ public final class AutoSignManager: ObservableObject {
         case manualRenewAll
         case performRenew(force: Bool)
         case renewSingleApp(SideloadedApp)
-        case installExternalIPA(url: URL, targetBundleIDOverride: String?, keepExtensionsOverride: Bool?, signingRouteOverride: SigningRoute?)
+        case installExternalIPA(
+            url: URL,
+            stagedCopyURL: URL?,
+            targetBundleIDOverride: String?,
+            keepExtensionsOverride: Bool?,
+            signingRouteOverride: SigningRoute?,
+            displayNameOverride: String?
+        )
+    }
+
+    private func cleanupStagedRetryIPA(for context: CertReuseRetryContext?) {
+        guard case .installExternalIPA(_, let stagedCopyURL, _, _, _, _) = context,
+              let stagedCopyURL else { return }
+        try? FileManager.default.removeItem(at: stagedCopyURL)
+    }
+
+    private func stageIPAForCertReuseRetry(_ sourceURL: URL) -> URL? {
+        let accessed = sourceURL.startAccessingSecurityScopedResource()
+        defer {
+            if accessed {
+                sourceURL.stopAccessingSecurityScopedResource()
+            }
+        }
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: sourceURL.path) else {
+            NSLog("[AutoSignManager] ⚠️ 暂存重试 IPA 失败，源文件不存在: %@", sourceURL.path)
+            return nil
+        }
+        let stageDir = fm.temporaryDirectory.appendingPathComponent("CertReuseRetryPending", isDirectory: true)
+        do {
+            try fm.createDirectory(at: stageDir, withIntermediateDirectories: true)
+            // 顺手清理超过 24 小时的遗留暂存包
+            let cutoff = Date().addingTimeInterval(-86400)
+            if let existing = try? fm.contentsOfDirectory(
+                at: stageDir,
+                includingPropertiesForKeys: [.contentModificationDateKey],
+                options: .skipsHiddenFiles
+            ) {
+                for item in existing {
+                    if let modDate = (try? item.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
+                       modDate < cutoff {
+                        try? fm.removeItem(at: item)
+                    }
+                }
+            }
+            let stagedURL = stageDir.appendingPathComponent("\(UUID().uuidString)_\(sourceURL.lastPathComponent)")
+            try? fm.removeItem(at: stagedURL)
+            // 优先使用 APFS 硬链接实现零拷贝保活（调用方删掉原路径后仍可读取）
+            do {
+                try fm.linkItem(at: sourceURL, to: stagedURL)
+            } catch {
+                try fm.copyItem(at: sourceURL, to: stagedURL)
+            }
+            guard fm.fileExists(atPath: stagedURL.path) else { return nil }
+            NSLog("[AutoSignManager] 📦 已暂存待重试 IPA 副本: %@", stagedURL.lastPathComponent)
+            return stagedURL
+        } catch {
+            NSLog("[AutoSignManager] ⚠️ 暂存重试 IPA 失败: %@", error.localizedDescription)
+            return nil
+        }
     }
 
     /// 前台入口在操作失败后调用：若本次操作期间发生过云端预检拦截（以 AppleAuthService 旁路记录的时间窗判定），
@@ -120,8 +184,23 @@ public final class AutoSignManager: ObservableObject {
             certReuseRetrySuppressed = false
             return false
         }
+        cleanupStagedRetryIPA(for: pendingCertReuseContext)
+        let resolvedContext: CertReuseRetryContext
+        if case .installExternalIPA(let url, nil, let targetBundleIDOverride, let keepExtensionsOverride, let signingRouteOverride, let displayNameOverride) = context {
+            let stagedURL = stageIPAForCertReuseRetry(url)
+            resolvedContext = .installExternalIPA(
+                url: url,
+                stagedCopyURL: stagedURL,
+                targetBundleIDOverride: targetBundleIDOverride,
+                keepExtensionsOverride: keepExtensionsOverride,
+                signingRouteOverride: signingRouteOverride,
+                displayNameOverride: displayNameOverride
+            )
+        } else {
+            resolvedContext = context
+        }
         pendingCertReuseInfo = (count: block.count, nearestExpiration: block.nearestExpiration)
-        pendingCertReuseContext = context
+        pendingCertReuseContext = resolvedContext
         showingCertReuseDecision = true
         return true
     }
@@ -148,11 +227,20 @@ public final class AutoSignManager: ObservableObject {
                 defer { self.certReuseRetrySuppressed = false }
                 _ = await renewSingleApp(app)
             }
-        case .installExternalIPA(let url, let targetBundleIDOverride, let keepExtensionsOverride, let signingRouteOverride):
+        case .installExternalIPA(let url, let stagedCopyURL, let targetBundleIDOverride, let keepExtensionsOverride, let signingRouteOverride, let displayNameOverride):
+            let retryURL = stagedCopyURL ?? url
+            if let displayNameOverride, !displayNameOverride.isEmpty {
+                self.pendingInstallDisplayName = displayNameOverride
+            }
             Task {
-                defer { self.certReuseRetrySuppressed = false }
+                defer {
+                    self.certReuseRetrySuppressed = false
+                    if let stagedCopyURL {
+                        try? FileManager.default.removeItem(at: stagedCopyURL)
+                    }
+                }
                 _ = await installExternalIPA(
-                    url: url,
+                    url: retryURL,
                     targetBundleIDOverride: targetBundleIDOverride,
                     keepExtensionsOverride: keepExtensionsOverride,
                     signingRouteOverride: signingRouteOverride
@@ -163,6 +251,7 @@ public final class AutoSignManager: ObservableObject {
 
     /// 决策页「取消」：收起决策页并给出状态文案，不重试
     public func cancelCertReuseDecision() {
+        cleanupStagedRetryIPA(for: pendingCertReuseContext)
         pendingCertReuseContext = nil
         pendingCertReuseInfo = nil
         showingCertReuseDecision = false
@@ -371,6 +460,10 @@ public final class AutoSignManager: ObservableObject {
     @Published public var pendingInstallSigningRoute: SigningRoute? = nil
     /// #26：安装/签名前允许用户自定义应用显示名称（仅覆盖 CFBundleDisplayName/CFBundleName，不改 Bundle ID）
     @Published public var pendingInstallDisplayName: String? = nil
+
+    /// 分享扩展「用 Gnoix 打开」最近一次处理的请求 ID / 时间，避免冷启动时 AppDelegate 与 SceneDelegate 重复消费
+    var lastHandledHostOpenRequestID: String? = nil
+    var lastHandledHostOpenRequestTime: Date? = nil
     
     /// 当前 Apple ID 下可用于“借壳复用安装其他应用”的已占用 App ID 列表（排除宿主自身、多任务子进程扩展及通配符）
     public var reusableRegisteredAppIDs: [RegisteredAppID] {
@@ -714,7 +807,7 @@ public final class AutoSignManager: ObservableObject {
             // 同步独立证书 (Ad Hoc / 企业一年证书) 真实到期时间（仅影响 P12 通道应用，不能覆盖 Apple ID 7 天签名应用）
             if hasCustomCertificate,
                signingRoute(for: fixedApp) == .customCertificate,
-               let realCertExp = self.certInfo.expirationDate {
+               let realCertExp = SigningEngine.shared.getCustomCertificateInfo()?.expirationDate {
                 fixedApp.expirationDate = realCertExp
             }
             

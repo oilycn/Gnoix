@@ -837,6 +837,115 @@ static BOOL LCMKeyboardArbiterUsesDeferringGraph(void) {
     return bundleID.length > 0 ? bundleID : nil;
 }
 
++ (nullable NSData *)createWorkerSecurityScopedBookmarkForURL:(NSURL *)url {
+    if (!url) return nil;
+    NSError *err = nil;
+    NSData *data = [url bookmarkDataWithOptions:(NSURLBookmarkCreationOptions)0x800
+                 includingResourceValuesForKeys:nil
+                                  relativeToURL:nil
+                                          error:&err];
+    if (!data) {
+        NSLog(@"[HeadlessWorker] ⚠️ 创建 0x800 安全作用域书签失败 (%@): %@", url.path, err.localizedDescription ?: @"unknown");
+        err = nil;
+        data = [url bookmarkDataWithOptions:NSURLBookmarkCreationMinimalBookmark
+             includingResourceValuesForKeys:nil
+                              relativeToURL:nil
+                                      error:&err];
+        if (!data) {
+            NSLog(@"[HeadlessWorker] ⚠️ 创建 minimal 书签失败 (%@): %@", url.path, err.localizedDescription ?: @"unknown");
+        }
+    }
+    return data;
+}
+
++ (int)spawnHeadlessWorkerExtensionWithUserInfo:(NSDictionary *)userInfo
+                                  onTermination:(void (^_Nullable)(int pid))onTermination
+                                   outExtension:(id _Nullable * _Nullable)outExtension
+                                   outRequestID:(NSUUID * _Nullable * _Nullable)outRequestID {
+    [[self class] installRBSTargetHookIfNeeded];
+
+    NSString *liveProcessID = [self liveProcessBundleIdentifier];
+    if (liveProcessID.length == 0) return 0;
+
+    Class extCls = NSClassFromString(@"NSExtension");
+    if (!extCls) return 0;
+
+    NSError *err = nil;
+    GnoixPrivateNSExtension *ext = [extCls extensionWithIdentifier:liveProcessID error:&err];
+    if (!ext) {
+        NSLog(@"[HeadlessWorker] 创建 NSExtension 失败: %@", err.localizedDescription ?: @"unknown");
+        return 0;
+    }
+    ext.preferredLanguages = @[];
+
+    __block int resolvedPID = 0;
+    __block BOOL didNotifyTermination = NO;
+    __weak GnoixPrivateNSExtension *weakExt = ext;
+    ext.requestCancellationBlock = ^(NSUUID *uuid, NSError * _Nullable error) {
+        (void)uuid;
+        (void)weakExt;
+        NSLog(@"[HeadlessWorker] Worker 扩展取消 (pid=%d, err=%@)", resolvedPID, error.localizedDescription ?: @"none");
+        if (!didNotifyTermination && onTermination) {
+            didNotifyTermination = YES;
+            onTermination(resolvedPID);
+        }
+    };
+    ext.requestInterruptionBlock = ^(NSUUID *uuid) {
+        (void)uuid;
+        (void)weakExt;
+        NSLog(@"[HeadlessWorker] Worker 扩展中断 (pid=%d)", resolvedPID);
+        if (!didNotifyTermination && onTermination) {
+            didNotifyTermination = YES;
+            onTermination(resolvedPID);
+        }
+    };
+
+    NSExtensionItem *item = [[NSExtensionItem alloc] init];
+    item.userInfo = [userInfo copy];
+
+    dispatch_semaphore_t sema = dispatch_semaphore_create(0);
+    __block NSUUID *reqID = nil;
+    void (^beginBlock)(void) = ^{
+        [ext beginExtensionRequestWithInputItems:@[item]
+                                      completion:^(NSUUID * _Nullable requestIdentifier) {
+            reqID = requestIdentifier;
+            if (requestIdentifier) {
+                resolvedPID = [ext pidForRequestIdentifier:requestIdentifier];
+                NSLog(@"[HeadlessWorker] beginExtensionRequest 完成: reqID=%@, pid=%d", requestIdentifier.UUIDString, resolvedPID);
+            } else {
+                NSLog(@"[HeadlessWorker] ⚠️ beginExtensionRequest 返回空 requestIdentifier");
+            }
+            dispatch_semaphore_signal(sema);
+        }];
+    };
+
+    if ([NSThread isMainThread]) {
+        beginBlock();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), beginBlock);
+    }
+
+    long waitRes = dispatch_semaphore_wait(sema, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)));
+    if (waitRes != 0 || !reqID || resolvedPID <= 0) {
+        NSLog(@"[HeadlessWorker] 启动 Worker 扩展超时或无有效 PID (waitRes=%ld, pid=%d)", waitRes, resolvedPID);
+        if ([ext respondsToSelector:@selector(_kill:)]) {
+            [ext _kill:SIGKILL];
+        }
+        return 0;
+    }
+
+    if (outExtension) *outExtension = ext;
+    if (outRequestID) *outRequestID = reqID;
+    return resolvedPID;
+}
+
++ (void)killHeadlessWorkerExtension:(id)extension {
+    if (!extension) return;
+    if ([extension respondsToSelector:@selector(_kill:)]) {
+        [(GnoixPrivateNSExtension *)extension _kill:SIGKILL];
+    }
+}
+
 + (NSDictionary<NSString *, id> *)liveProcessDiagnostics {
     static NSDictionary<NSString *, id> *sCachedDiag = nil;
     static dispatch_once_t onceToken;

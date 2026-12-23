@@ -40,6 +40,18 @@ typedef struct aauth_http_response {
     aauth_client_buffer headers_json; // JSON array of [name, value] pairs; allocate like body.
 } aauth_http_response;
 
+typedef struct aauth_download_response {
+    long status;
+    int64_t content_length; // -1 when unknown.
+} aauth_download_response;
+
+// Download the signed HTTPS CDN URL into the supplied new UTF-8 path.
+// Verify TLS, allow only HTTPS redirects and omit account cookies/headers.
+// Return zero on success, nonzero on failure/cancellation. The SDK owns the
+// temporary path, validates status/length and removes partial files on failure.
+typedef int (*aauth_download_callback)(void* context, const char* url,
+                                      const char* destination, aauth_download_response* response);
+
 // All callbacks are synchronous. Request pointers are valid for the callback only.
 // A custom transport allocates its response with aauth_client_buffer_alloc;
 // the library takes ownership, including when the callback returns an error.
@@ -108,7 +120,9 @@ typedef enum aauth_verification_method {
     AAUTH_VERIFY_SMS = 2
 } aauth_verification_method;
 
-// phones_json is an array of {id, display_number}; return a listed ID, or cancel with nonzero.
+// phones_json is an array of {id, display_number}; recovery also supplies
+// sms_delivery_status and allows_trusted_device. Select a listed ID, or zero to
+// switch methods when allows_trusted_device is true. Nonzero callback result cancels.
 typedef int (*aauth_phone_selection_callback)(void* context,
                                               const char* phones_json,
                                               int64_t* selected);
@@ -159,6 +173,12 @@ aauth_client_login(aauth_client* client,
                       const char* password,
                       const aauth_verification_options* verification,
                       aauth_account_session** output);
+// Optional flags for login_ex(); the original options layout and login ABI are unchanged.
+#define AAUTH_LOGIN_RECOVER_SMS_DELIVERY 1U
+APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_client_login_ex(
+    aauth_client* client, const char* email, const char* password,
+    const aauth_verification_options* verification, uint32_t flags,
+    aauth_account_session** output);
 // JSON: account_id, token, expires_at_ms. The account must retain its authenticated sk/c fields.
 APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_client_developer_session(
     aauth_client* client, const aauth_account_session* account, aauth_client_buffer* output);
@@ -189,6 +209,11 @@ typedef struct aauth_store_session aauth_store_session;
 APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_client_store_provision(aauth_client* client);
 APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_client_store_headers(aauth_client* client,
                                                                  aauth_client_buffer* output);
+// Android Apple Music Store protocol, independent of the GrandSlam device preset.
+APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_client_android_music_store_login(
+    aauth_client* client, const char* email, const char* password,
+    aauth_two_factor_callback callback, void* context, aauth_store_session** output);
+// Compatibility alias for aauth_client_android_music_store_login().
 APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_client_store_login(aauth_client* client,
                                                                const char* email,
                                                                const char* password,
@@ -227,12 +252,21 @@ typedef struct aauth_appstore_ios_client aauth_appstore_ios_client;
 typedef struct aauth_appstore_mac_client aauth_appstore_mac_client;
 
 // JSON feature flags, including "downloads". Download symbols are always present;
-// builds without APPLE_AUTH_WITH_TESTFLIGHT return AAUTH_UNSUPPORTED.
+// builds without APPLE_AUTH_WITH_DOWNLOADS return AAUTH_UNSUPPORTED.
 APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_client_features(aauth_client_buffer *output);
 APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_store_client_create(
     const char *directory, aauth_store_protocol protocol, const aauth_client_options *options,
     const aauth_device_headers *headers, const char *headers_json, aauth_store_client **output);
 APPLE_AUTH_CLIENT_EXPORT void aauth_store_client_free(aauth_store_client *client);
+// create() accepts directory=NULL for RAM. State snapshots contain identity/ADI,
+// not account sessions or live HTTP/SAP state. Restore chooses the saved protocol.
+APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_store_client_from_state(
+    const uint8_t* data, size_t size, const aauth_client_options* options,
+    const aauth_device_headers* headers, const char* headers_json, aauth_store_client** output);
+APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_store_client_state(
+    const aauth_store_client* client, aauth_client_buffer* output);
+APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_store_client_protocol(
+    const aauth_store_client* client, aauth_store_protocol* output);
 APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_store_client_provision(aauth_store_client *client);
 APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_store_client_headers(aauth_store_client *client,
                                                                  aauth_client_buffer *output);
@@ -259,6 +293,15 @@ APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_store_session_testflight_context(
 // JSON inputs use explicit lengths. options_json for TestFlight is an optional object
 // with headers (string map), deviceModel and deviceName. Returned query buffers contain
 // the original JSON/plist bytes; download results are JSON metadata, never archive bytes.
+// Serialize setters with all other calls on the client. Keep callback/context alive
+// until the client is freed or replaced. NULL selects curl, when compiled in.
+APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_testflight_client_set_download_transport(
+    aauth_testflight_client* client, aauth_download_callback download, void* context);
+APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_appstore_ios_client_set_download_transport(
+    aauth_appstore_ios_client* client, aauth_download_callback download, void* context);
+APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_appstore_mac_client_set_download_transport(
+    aauth_appstore_mac_client* client, aauth_download_callback download, void* context);
+
 APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_testflight_client_create(
     const uint8_t *session_json, size_t size, const aauth_client_options *transport,
     const char *options_json, aauth_testflight_client **output);
@@ -307,7 +350,20 @@ APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_appstore_mac_client_offer(
 APPLE_AUTH_CLIENT_EXPORT aauth_status
 aauth_appstore_mac_client_download(aauth_appstore_mac_client *client, uint64_t app_id,
                                    const char *path, int package, aauth_client_buffer *output);
-// Offline helpers; hardware must match the original download metadata.
+// Store core helpers are available without APPLE_AUTH_WITH_DOWNLOADS or curl.
+typedef enum aauth_store_transport_kind {
+    AAUTH_STORE_TRANSPORT_TESTFLIGHT = 0,
+    AAUTH_STORE_TRANSPORT_APPSTORE_MAC = 1
+} aauth_store_transport_kind;
+typedef struct aauth_store_transport aauth_store_transport;
+APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_store_transport_create(
+    aauth_store_transport_kind kind, const uint8_t* hardware, size_t hardware_size,
+    const uint8_t* dp_info, size_t dp_info_size, aauth_store_transport** output);
+// In-place; consecutive chunks must be 32768 bytes except the final shorter chunk.
+APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_store_transport_decrypt_chunk(
+    aauth_store_transport* transport, uint8_t* data, size_t size);
+APPLE_AUTH_CLIENT_EXPORT void aauth_store_transport_free(aauth_store_transport* transport);
+// Hardware must match the original download metadata.
 APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_generate_kbsync(uint64_t dsid, const uint8_t *hardware,
                                                             size_t hardware_size,
                                                             const uint8_t *entropy,

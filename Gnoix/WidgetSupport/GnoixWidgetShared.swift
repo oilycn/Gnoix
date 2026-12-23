@@ -341,7 +341,6 @@ public enum GnoixWidgetShared {
         snapshot.renewUpdatedAt = Date()
         snapshot.renewStage = stage
         snapshot.renewProgress = progress
-        snapshot.updatedAt = Date()
         _ = writeSnapshot(snapshot)
     }
 
@@ -462,7 +461,7 @@ public enum GnoixWidgetMusicCommandBridge {
             guard let data = try? Data(contentsOf: url),
                   let command = try? JSONDecoder().decode(GnoixWidgetPendingMusicCommand.self, from: data) else { continue }
             let age = Date().timeIntervalSince(command.timestamp)
-            guard age >= 0, age <= maxAge else { continue }
+            guard age >= -60, age <= maxAge else { continue }
             result = GnoixWidgetMusicCommandAction(rawValue: command.action)
         }
         return result
@@ -625,7 +624,7 @@ public enum GnoixWidgetRenewCommandBridge {
             guard let data = try? Data(contentsOf: url),
                   let command = try? JSONDecoder().decode(GnoixWidgetPendingRenewCommand.self, from: data) else { continue }
             let age = Date().timeIntervalSince(command.timestamp)
-            guard age >= 0, age <= maxAge else { continue }
+            guard age >= -60, age <= maxAge else { continue }
             result = command.id
         }
         return result

@@ -206,10 +206,10 @@ struct ContentView: View {
             // 模块装配：外壳在此认识一次具体模块，其余位置一律走注册表
             // 模块请求搜索/历史时，转发给对应模块自有的弹层
             ShellModuleRouter.shared.onSearch = {
-                ModuleRegistry.shared.surface(for: GnoixBuiltinModuleID.video)?.openSearch()
+                ModuleRegistry.shared.surface(for: GnoixBuiltinModuleID.yingmu)?.openSearch()
             }
             ShellModuleRouter.shared.onHistory = {
-                ModuleRegistry.shared.surface(for: GnoixBuiltinModuleID.video)?.openHistory()
+                ModuleRegistry.shared.surface(for: GnoixBuiltinModuleID.yingmu)?.openHistory()
             }
             // 宿主 ID 迁移：必须完全异步探测。App Group / 目录枚举在部分 iOS 17 版本上
             // 可能长时间阻塞，绝不能占用宿主首帧，否则会表现为「卡在启动画面」。
@@ -241,6 +241,12 @@ struct ContentView: View {
                 markCurrentTabLoadedIfNeeded(selectedTab)
             }
             updateCurrentCustomPageName()
+
+            // 冷启动时分享扩展可能在 ContentView 出现前就设置了待安装 IPA；
+            // 主动切到容器页，确保安装目标选择弹窗不会因为错过一次性通知而不显示。
+            if autoSignManager.showingInstallTargetPicker || autoSignManager.showingURLInstallTargetPicker {
+                switchToContainerForPendingInstall()
+            }
             
             // 启动 2 秒后后台静默检查最新版本 (应用打开后仅执行一次，避免频繁请求)
             if updateService.isAutoCheckEnabled && !hasCheckedUpdateOnLaunch {
@@ -338,12 +344,13 @@ struct ContentView: View {
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("SwitchToContainerTab"))) { _ in
-            if preferencesManager.isTabHidden(.container) {
-                preferencesManager.setTabHidden(false, for: .container)
-            }
-            withAnimation(.easeInOut(duration: 0.25)) {
-                openPage(.container)
-            }
+            switchToContainerForPendingInstall()
+        }
+        .onChange(of: autoSignManager.showingInstallTargetPicker) { showing in
+            if showing { switchToContainerForPendingInstall() }
+        }
+        .onChange(of: autoSignManager.showingURLInstallTargetPicker) { showing in
+            if showing { switchToContainerForPendingInstall() }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("SwitchToSettingsTab"))) { _ in
             if preferencesManager.isTabHidden(.settings) {
@@ -655,6 +662,16 @@ struct ContentView: View {
         ensureFolderDefaultPage()
         if barTabs.contains(selectedTab) { return }
         selectedTab = barTabs.first(where: { !ShellTabLayout.isFolderPage($0) }) ?? barTabs.first ?? .settings
+    }
+
+    /// 切到容器页并确保容器 Tab 可见，用于外部打开 IPA 后展示安装目标选择器
+    private func switchToContainerForPendingInstall() {
+        if preferencesManager.isTabHidden(.container) {
+            preferencesManager.setTabHidden(false, for: .container)
+        }
+        withAnimation(.easeInOut(duration: 0.25)) {
+            openPage(.container)
+        }
     }
 
     /// 统一的页面跳转：底部栏直接切；溢出模块切入第 1 个文件夹槽位直接展示（和点击导航栏完全一致）

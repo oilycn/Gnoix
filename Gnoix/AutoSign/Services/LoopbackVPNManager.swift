@@ -30,6 +30,7 @@ public final class LoopbackVPNManager: ObservableObject {
     private let vpnQueue = DispatchQueue(label: "cn.oily.Gnoix.vpn.queue", qos: .utility)
     private let pathMonitor = NWPathMonitor()
     private var pathDebounceWorkItem: DispatchWorkItem?
+    private var retryProbeWorkItem: DispatchWorkItem?
     private var lastNetworkFingerprint: String = ""
     private var lastSoftRouterReachable: Bool = false
     private var lastSoftRouterProbeTime: Date = .distantPast
@@ -67,6 +68,7 @@ public final class LoopbackVPNManager: ObservableObject {
 
     deinit {
         pathDebounceWorkItem?.cancel()
+        retryProbeWorkItem?.cancel()
         pathMonitor.cancel()
         NotificationCenter.default.removeObserver(self)
     }
@@ -77,25 +79,31 @@ public final class LoopbackVPNManager: ObservableObject {
 
     // MARK: - 状态刷新与全方位检测
 
-    /// 同步用户主动触发的「回环 VPN」实测结果，实时刷新状态栏 ON / OFF 显示
+    /// 同步用户主动触发的「本机通道」实测结果，实时刷新状态栏 ON / OFF 显示
     public func recordProbeResult(_ probe: ChannelProbe) {
         vpnQueue.async { [weak self] in
             guard let self = self else { return }
-            if probe.utunAddress == nil || probe.kind == .routerReflect {
-                self.lastSoftRouterReachable = probe.verified
-                self.lastSoftRouterProbeTime = Date()
-            }
+            self.lastSoftRouterReachable = probe.verified
+            self.lastSoftRouterProbeTime = Date()
         }
         let update = {
-            if self.lastVerifiedReachable != probe.verified {
-                self.lastVerifiedReachable = probe.verified
-            }
-            if let addr = probe.utunAddress, !addr.isEmpty, !self.isConnected {
+            self.lastVerifiedReachable = probe.verified
+            if probe.verified {
                 self.isConnected = true
-                self.activeVPNName = "回环网卡已连接 (\(addr))"
-            } else if probe.verified && !self.isConnected {
-                self.isConnected = true
-                self.activeVPNName = "\(probe.kind.rawValue) (\(probe.endpoint))"
+                if probe.kind == .directMapped {
+                    self.activeVPNName = "免 VPN 直连 (\(probe.endpoint))"
+                } else if let addr = probe.utunAddress, !addr.isEmpty, probe.kind == .loopbackVPN {
+                    self.activeVPNName = "回环 VPN 已就绪 (\(addr))"
+                } else {
+                    self.activeVPNName = "\(probe.kind.rawValue) (\(probe.endpoint))"
+                }
+            } else {
+                self.isConnected = false
+                if let addr = probe.utunAddress, !addr.isEmpty {
+                    self.activeVPNName = "接口无响应 (\(addr))"
+                } else {
+                    self.activeVPNName = "未就绪"
+                }
             }
         }
         if Thread.isMainThread {
@@ -105,10 +113,11 @@ public final class LoopbackVPNManager: ObservableObject {
         }
     }
 
-    /// 刷新当前通道状态：
-    /// 1. 优先零开销读取 utun 虚拟网卡；
-    /// 2. 在 Wi-Fi 环境下（且未处于签名安装或断网卡点窗口期）轻量探测软路由 10.7.0.1 回环；
-    /// 3. 通过网络指纹防抖，避免 NWPathMonitor 路由抖动把已打通状态误重置为 OFF。
+    /// 刷新当前通道状态（完全基于真实 TCP 握手，杜绝假阳性与飞行模式残留）：
+    /// 1. 网络指纹变化时联动清理 SideRemoteInstallerService 的僵死隧道/心跳；
+    /// 2. 无任何可用接口（如飞行模式无 Wi-Fi 无 utun）时立即置 OFF，跳过冷却；
+    /// 3. 依次实测免 VPN 直连 (::ffff:<en0/bridge100>:62078) 与 10.7.0.1 回环，均未响应则严格置 OFF；
+    /// 4. 接口刚恢复但 lockdownd 尚未响应时自动安排 1.2s 延迟复探。
     public func refreshStatus(forceProbe: Bool = false) {
         Task { @MainActor [weak self] in
             guard let self = self else { return }
@@ -120,69 +129,58 @@ public final class LoopbackVPNManager: ObservableObject {
                 let utunInfo = self.getActiveUtunInfo()
                 let isWiFi = NetworkInterface.isWiFiActive()
                 let lanIP = NetworkInterface.primaryLANIPv4() ?? ""
-                let fingerprint = "\(utunInfo.active)|\(utunInfo.ipAddress ?? "")|\(isWiFi)|\(lanIP)"
+                let directList = NetworkInterface.directLockdownCandidates()
+                let directKey = directList.map { "\($0.name)=\($0.address)" }.joined(separator: ",")
+                let fingerprint = "\(utunInfo.active)|\(utunInfo.ipAddress ?? "")|\(isWiFi)|\(lanIP)|\(directKey)"
                 let networkChanged = !self.lastNetworkFingerprint.isEmpty && self.lastNetworkFingerprint != fingerprint
                 self.lastNetworkFingerprint = fingerprint
 
-                if utunInfo.active {
-                    // 分支 A：utun 虚拟网卡在线（LocalDevVPN / 内置 VPN / WireGuard）
-                    let newName = "回环网卡已连接 (\(utunInfo.ipAddress ?? "utun"))"
-                    DispatchQueue.main.async {
-                        if !self.isConnected || self.isConnecting || self.activeVPNName != newName {
-                            self.isConnected = true
-                            self.isConnecting = false
-                            self.activeVPNName = newName
-                        }
-                        if networkChanged && self.lastVerifiedReachable != nil {
-                            self.lastVerifiedReachable = nil
-                        }
-                    }
-                    return
+                if networkChanged {
+                    SideRemoteInstallerService.shared.invalidateIfStaleAfterNetworkChange()
                 }
 
                 if isBusySigningOrGlitch {
-                    // 分支 B：签名安装 / 断网卡点引导期间严格禁止任何 TCP 探测，且保持现有状态不动
+                    // 签名安装 / 断网卡点引导期间不主动打断探测
                     return
                 }
 
-                if isWiFi {
-                    // 分支 C：Wi-Fi 下无 utun，检查是否命中软路由 10.7.0.1 回流
-                    // 进入前台时 didBecomeActive / willEnterForeground 会连续触发两次 forceProbe：
-                    // 1 秒内的强制探测合并一次，避免短时间内重复发起最多 2×0.6s 的 Socket poll。
-                    let cooldownWindow: TimeInterval = forceProbe ? 1.0 : 3.0
-                    let withinCooldown = !networkChanged
-                        && Date().timeIntervalSince(self.lastSoftRouterProbeTime) < cooldownWindow
-                    let didFreshProbe = !withinCooldown
-                    let softRouterReady: Bool
-                    if withinCooldown {
-                        softRouterReady = self.lastSoftRouterReachable
-                    } else {
-                        softRouterReady = LoopbackVPNManager.isHostPortReachable(
-                            host: "10.7.0.1",
-                            ports: [62078, 49152],
-                            timeoutSeconds: 0.3
-                        )
-                        self.lastSoftRouterReachable = softRouterReady
-                        self.lastSoftRouterProbeTime = Date()
-                    }
-                    let newName = softRouterReady ? "软路由回环已就绪 (10.7.0.1)" : "局域网直连模式"
+                // 无任何可用接口（如飞行模式且未开 Wi-Fi、无 utun）：立即置 OFF，不走冷却窗口
+                if directList.isEmpty && !isWiFi && !utunInfo.active {
+                    self.retryProbeWorkItem?.cancel()
+                    self.retryProbeWorkItem = nil
+                    self.lastSoftRouterReachable = false
+                    self.lastSoftRouterProbeTime = Date()
                     DispatchQueue.main.async {
-                        if self.isConnected != softRouterReady || self.isConnecting || self.activeVPNName != newName {
-                            self.isConnected = softRouterReady
+                        if self.isConnected || self.isConnecting || self.activeVPNName != "未就绪" {
+                            self.isConnected = false
                             self.isConnecting = false
-                            self.activeVPNName = newName
+                            self.activeVPNName = "未就绪"
                         }
-                        if (networkChanged || forceProbe || didFreshProbe) && self.lastVerifiedReachable != nil {
+                        if self.lastVerifiedReachable != nil {
                             self.lastVerifiedReachable = nil
                         }
                     }
-                } else {
-                    // 分支 D：纯蜂窝且无 VPN 虚拟网卡，不发起 Socket 探测
-                    self.lastSoftRouterReachable = false
-                    let newName = "局域网直连模式"
+                    return
+                }
+
+                // 冷却窗口仅用于合并 willEnterForeground / didBecomeActive 的双触发
+                let cooldownWindow: TimeInterval = forceProbe ? 0.4 : 2.0
+                let withinCooldown = !networkChanged
+                    && Date().timeIntervalSince(self.lastSoftRouterProbeTime) < cooldownWindow
+                if withinCooldown {
+                    return
+                }
+
+                // 1) 实测免 VPN 本机直连（::ffff:<en0/bridge100>:62078）
+                if let cand = self.directLockdownCandidate(timeoutSeconds: 0.25) {
+                    self.retryProbeWorkItem?.cancel()
+                    self.retryProbeWorkItem = nil
+                    self.lastSoftRouterReachable = true
+                    self.lastSoftRouterProbeTime = Date()
+                    let newName = "免 VPN 直连 (\(cand.interfaceName))"
                     DispatchQueue.main.async {
-                        if self.isConnected || self.isConnecting || self.activeVPNName != newName {
-                            self.isConnected = false
+                        if !self.isConnected || self.isConnecting || self.activeVPNName != newName {
+                            self.isConnected = true
                             self.isConnecting = false
                             self.activeVPNName = newName
                         }
@@ -190,6 +188,59 @@ public final class LoopbackVPNManager: ObservableObject {
                             self.lastVerifiedReachable = nil
                         }
                     }
+                    return
+                }
+
+                // 2) 实测 10.7.0.1 回环端口（62078 / 49152）
+                let loopbackReachable = LoopbackVPNManager.isHostPortReachable(
+                    host: "10.7.0.1",
+                    ports: [62078, 49152],
+                    timeoutSeconds: 0.25
+                )
+                self.lastSoftRouterReachable = loopbackReachable
+                self.lastSoftRouterProbeTime = Date()
+
+                if loopbackReachable {
+                    self.retryProbeWorkItem?.cancel()
+                    self.retryProbeWorkItem = nil
+                    let isDedicatedLoopback = utunInfo.active && (utunInfo.ipAddress?.hasPrefix("10.7.") == true)
+                    let newName = isDedicatedLoopback ? "回环 VPN 已就绪 (10.7.0.1)" : "软路由/代理回环 (10.7.0.1)"
+                    DispatchQueue.main.async {
+                        if !self.isConnected || self.isConnecting || self.activeVPNName != newName {
+                            self.isConnected = true
+                            self.isConnecting = false
+                            self.activeVPNName = newName
+                        }
+                        if self.lastVerifiedReachable != nil {
+                            self.lastVerifiedReachable = nil
+                        }
+                    }
+                    return
+                }
+
+                // 3) 均未真实握手成功：严格置 OFF（绝不因存在未响应的 utun 误亮绿灯）
+                let newName = utunInfo.active ? "VPN 接口未打通回环" : "未就绪"
+                DispatchQueue.main.async {
+                    if self.isConnected || self.isConnecting || self.activeVPNName != newName {
+                        self.isConnected = false
+                        self.isConnecting = false
+                        self.activeVPNName = newName
+                    }
+                    if self.lastVerifiedReachable != nil {
+                        self.lastVerifiedReachable = nil
+                    }
+                }
+
+                // 4) 刚关闭飞行模式 / 刚连 Wi-Fi 时，en0 拿到 IP 但 lockdownd 可能滞后响应：安排一次 1.2s 后无冷却复探
+                if (!directList.isEmpty || utunInfo.active) && (networkChanged || forceProbe) {
+                    self.retryProbeWorkItem?.cancel()
+                    let retry = DispatchWorkItem { [weak self] in
+                        guard let self = self else { return }
+                        self.lastSoftRouterProbeTime = .distantPast
+                        self.refreshStatus(forceProbe: true)
+                    }
+                    self.retryProbeWorkItem = retry
+                    self.vpnQueue.asyncAfter(deadline: .now() + 1.2, execute: retry)
                 }
             }
         }
@@ -197,34 +248,37 @@ public final class LoopbackVPNManager: ObservableObject {
 
     // MARK: - 核心前置接口：确保通信通道就绪 (全面放行，零阻断)
 
-    /// 检查通道状态：兼容 10.7.0.1 回环、小火箭/Loon 代理、软路由 NAT 回环及局域网直连
+    /// 检查通道状态：严格以真实握手为准（免 VPN 直连 -> 10.7.0.1 回环 -> 放行）
     @discardableResult
     public func ensureVPNConnected() async -> (success: Bool, message: String) {
-        let utunInfo = getActiveUtunInfo()
-        if utunInfo.active {
-            let label = utunInfo.ipAddress?.hasPrefix("10.7.") == true ? "回环已就绪 (10.7.0.1)" : "VPN代理已就绪 (\(utunInfo.ipAddress ?? "utun"))"
+        if let cand = directLockdownCandidate(timeoutSeconds: 0.25) {
+            await MainActor.run {
+                self.isConnected = true
+                self.isConnecting = false
+                self.activeVPNName = "免 VPN 直连 (\(cand.interfaceName))"
+            }
+            return (true, "检测到免 VPN 本机直连通道 (\(cand.interfaceName))")
+        }
+
+        let isLoopbackReady = LoopbackVPNManager.isHostPortReachable(host: "10.7.0.1", ports: [62078, 49152], timeoutSeconds: 0.25)
+        if isLoopbackReady {
+            let utunInfo = getActiveUtunInfo()
+            let isDedicated = utunInfo.active && (utunInfo.ipAddress?.hasPrefix("10.7.") == true)
+            let label = isDedicated ? "回环 VPN 已就绪 (10.7.0.1)" : "软路由/代理回环 (10.7.0.1)"
             await MainActor.run {
                 self.isConnected = true
                 self.isConnecting = false
                 self.activeVPNName = label
             }
-            return (true, "检测到外部回环/VPN接口畅通")
+            return (true, isDedicated ? "检测到回环 VPN 通道畅通" : "检测到 10.7.0.1 回环通道畅通")
         }
 
-        let isSoftRouterReady = LoopbackVPNManager.isHostPortReachable(host: "10.7.0.1", ports: [49152, 62078], timeoutSeconds: 0.25)
-        if isSoftRouterReady {
-            await MainActor.run {
-                self.isConnected = true
-                self.isConnecting = false
-                self.activeVPNName = "软路由回环已就绪 (10.7.0.1)"
-            }
-            return (true, "检测到软路由 10.7.0.1 回环通道畅通")
-        }
-
+        let utunInfo = getActiveUtunInfo()
+        let failLabel = utunInfo.active ? "VPN 接口未打通回环" : "未就绪"
         await MainActor.run {
             self.isConnected = false
             self.isConnecting = false
-            self.activeVPNName = "局域网/直连模式"
+            self.activeVPNName = failLabel
         }
         // 全面放行：ID 签走局域网配对直连，一年证书走本地 OTA 直装，绝不硬性阻断流程
         return (true, "局域网直连与本地 OTA 通道就绪")
@@ -247,23 +301,38 @@ public final class LoopbackVPNManager: ObservableObject {
         return getActiveUtunInfo().active
     }
 
-    /// 当前是否处于有效的回环状态 (支持 10.7 专用回环、外部 VPN 代理或软路由回环)
-    /// 注意：保持"实时、不缓存"的原始语义 —— 断网卡点通道依赖瞬时状态，
-    /// 任何缓存都会让门禁在网络变化后给出过期的 true，把流程带向死路。
-    public var is10_7_LoopbackActive: Bool {
-        let utun = getActiveUtunInfo()
-        if utun.active { return true }
-        // 若没有本地 utun 虚拟网卡，尝试快速非阻塞探测 10.7.0.1 (软路由 NAT 转发模式)
-        if LoopbackVPNManager.isHostPortReachable(host: "10.7.0.1", ports: [49152, 62078], timeoutSeconds: 0.25) {
-            return true
+    /// 按优先级探测首个可达的免 VPN 本机直连接口（IPv4-mapped IPv6 ::ffff:<en0/bridge100>:62078）
+    public func directLockdownCandidate(timeoutSeconds: Double = 0.2) -> (interfaceName: String, ip: String, mappedHost: String)? {
+        for entry in NetworkInterface.directLockdownCandidates() {
+            let mapped = "::ffff:\(entry.address)"
+            if LoopbackVPNManager.isHostPortReachable(host: mapped, ports: [62078], timeoutSeconds: timeoutSeconds) {
+                return (entry.name, entry.address, mapped)
+            }
         }
-        return false
+        return nil
+    }
+
+    /// 当前是否存在可用的免 VPN 本机直连通道
+    public var hasDirectLockdownChannel: Bool {
+        directLockdownCandidate() != nil
+    }
+
+    /// 仅判断 10.7.0.1 回环端口是否真实可达（不含免 VPN 直连）
+    public var has10_7LoopbackOnly: Bool {
+        LoopbackVPNManager.isHostPortReachable(host: "10.7.0.1", ports: [62078, 49152], timeoutSeconds: 0.25)
+    }
+
+    /// 当前是否存在已实测可达的本机通道（与左上角标志完全同源，避免任何假阳性）
+    public var is10_7_LoopbackActive: Bool {
+        directLockdownCandidate(timeoutSeconds: 0.2) != nil || has10_7LoopbackOnly
     }
 
     // MARK: - 通道探测：说出"到底命中了哪条路"
 
     /// 命中的通道类型。用于 UI 展示与排障，避免"连上了但其实不知道连的是什么"。
     public enum ChannelKind: String {
+        /// 免 VPN 本机直连（IPv4-mapped IPv6 ::ffff:<en0/bridge100>:62078）
+        case directMapped = "免 VPN 本机直连"
         /// utun 虚拟网卡（LocalDevVPN / WireGuard / 小火箭等）
         case loopbackVPN = "回环 VPN"
         /// 无 utun，但 10.7.0.1 可达：软路由 nft 地址交换 / 路由器回流
@@ -275,8 +344,10 @@ public final class LoopbackVPNManager: ObservableObject {
         /// 全部不可达
         case none = "未就绪"
 
-        /// 是否属于标准回环通道（可写回签名安装门禁）
-        public var isStandardLoopback: Bool { self == .loopbackVPN || self == .routerReflect }
+        /// 是否属于标准本机通道（可写回签名安装门禁）
+        public var isStandardLoopback: Bool {
+            self == .directMapped || self == .loopbackVPN || self == .routerReflect
+        }
     }
 
     public struct ChannelProbe {
@@ -331,7 +402,16 @@ public final class LoopbackVPNManager: ObservableObject {
         let utunInfo = getActiveUtunInfo()
         let utunAddress = utunInfo.ipAddress
 
-        // 1) 10.7.0.1：软路由反射 / 本地回环 VPN 的出口地址
+        // 1) 免 VPN 本机直连（::ffff:<en0/bridge100>:62078）
+        if let cand = directLockdownCandidate(timeoutSeconds: 0.25) {
+            return ChannelProbe(
+                kind: .directMapped,
+                endpoint: "\(cand.interfaceName) [\(cand.mappedHost)]:62078",
+                utunAddress: utunAddress
+            )
+        }
+
+        // 2) 10.7.0.1：软路由反射 / 本地回环 VPN 的出口地址
         if let port = Self.firstReachablePort(host: "10.7.0.1", ports: [62078, 49152]) {
             let kind: ChannelKind = (utunInfo.active && (utunAddress?.hasPrefix("10.7.") ?? false))
                 ? .loopbackVPN
@@ -339,7 +419,7 @@ public final class LoopbackVPNManager: ObservableObject {
             return ChannelProbe(kind: kind, endpoint: "10.7.0.1:\(port)", utunAddress: utunAddress)
         }
 
-        // 2) 存在 utun 但 10.7.0.1 不可达（代理软件，或 VPN 半通）
+        // 3) 存在 utun 但 10.7.0.1 不可达（代理软件，或 VPN 半通）
         if utunInfo.active {
             return ChannelProbe(kind: .loopbackVPN,
                                 endpoint: utunAddress ?? "utun",
@@ -376,11 +456,11 @@ public final class LoopbackVPNManager: ObservableObject {
         return nil
     }
 
-    /// 毫秒级非阻塞探测关键回环端口是否畅通
+    /// 毫秒级非阻塞探测关键回环端口是否畅通（同时支持 IPv4 与 ::ffff:<ip> IPv6 映射地址）
     public static func isHostPortReachable(host: String = "10.7.0.1", ports: [Int] = [49152, 62078], timeoutSeconds: Double = 0.25) -> Bool {
         for port in ports {
             var hints = addrinfo()
-            hints.ai_family = AF_INET
+            hints.ai_family = AF_UNSPEC
             hints.ai_socktype = SOCK_STREAM
 
             var servinfo: UnsafeMutablePointer<addrinfo>?

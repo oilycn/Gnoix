@@ -106,13 +106,15 @@ extension AutoSignManager {
             completion?(false, alertMessage)
             return
         }
-        if config.anisetteServerURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if config.anisetteMode == .remoteOnly,
+           config.anisetteServerURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             alertMessage = "请先填写 Anisette 服务器地址"
             showingAlert = true
             completion?(false, alertMessage)
             return
         }
         
+        resetTwoFactorRecoveryState()
         isLoggingInApple = true
         isProcessing = true
         progress = 0.2
@@ -244,12 +246,21 @@ extension AutoSignManager {
         }
     }
     
+    /// 重置 2FA 短信投递恢复状态
+    private func resetTwoFactorRecoveryState() {
+        showingTwoFactorSMSRecovery = false
+        twoFactorSMSRecoveryMessage = ""
+        twoFactorSMSAllowsTrustedDevice = true
+        twoFactorSMSAttemptsRemaining = 3
+    }
+
     /// 拉取当前 Apple ID 绑定的受信任手机号列表（供 2FA 弹窗切换短信验证；若为无受信任设备的纯短信账号自动切到 sms 通道，不重复发短信）
     public func loadTwoFactorTrustedPhones() {
         ALTAppleAPI.shared.fetchTrustedPhoneNumbers { [weak self] phones, _ in
             guard let self else { return }
             let rawList = phones ?? []
             let noTrusted = (rawList.first?["noTrustedDevices"] as? NSNumber)?.boolValue ?? false
+            let allowsTrusted = (rawList.first?["allowsTrustedDevice"] as? NSNumber)?.boolValue ?? !noTrusted
             let mapped: [(id: Int, display: String)] = rawList.compactMap { dict in
                 let pid = (dict["id"] as? NSNumber)?.intValue ?? 1
                 let num = (dict["numberWithDialCode"] as? String) ?? "受信任手机号"
@@ -261,6 +272,7 @@ extension AutoSignManager {
                    !self.twoFactorTrustedPhones.contains(where: { $0.id == self.twoFactorSelectedPhoneID }) {
                     self.twoFactorSelectedPhoneID = first.id
                 }
+                self.twoFactorSMSAllowsTrustedDevice = allowsTrusted && !noTrusted
                 if noTrusted {
                     self.twoFactorMethod = "sms"
                 }
@@ -273,6 +285,7 @@ extension AutoSignManager {
         guard !isSendingTwoFactorCode else { return }
         let targetID = phoneID ?? twoFactorSelectedPhoneID
         twoFactorSelectedPhoneID = targetID
+        showingTwoFactorSMSRecovery = false
         isSendingTwoFactorCode = true
         statusMessage = "正在发送短信验证码..."
 
@@ -283,12 +296,51 @@ extension AutoSignManager {
                 if success {
                     self.twoFactorMethod = "sms"
                     self.twoFactorCode = ""
+                    self.resetTwoFactorRecoveryState()
                     self.statusMessage = "✅ 短信验证码已发送，请输入收到的 6 位数字"
                 } else {
-                    self.statusMessage = "⚠️ 短信发送失败：\(error?.localizedDescription ?? "请稍后重试")"
+                    let nsErr = error as NSError?
+                    let info = nsErr?.userInfo ?? [:]
+                    let recoverable = (info["ALTAppleAPISMSRecoverable"] as? NSNumber)?.boolValue ?? false
+                    let allowsTrusted = (info["ALTAppleAPISMSAllowsTrustedDevice"] as? NSNumber)?.boolValue ?? self.twoFactorSMSAllowsTrustedDevice
+                    let remaining = (info["ALTAppleAPISMSAttemptsRemaining"] as? NSNumber)?.intValue ?? 0
+                    let httpStatus = (info["ALTAppleAPISMSHTTPStatus"] as? NSNumber)?.intValue ?? 0
+                    let msg = error?.localizedDescription ?? "请稍后重试"
+                    if recoverable {
+                        self.twoFactorSMSAllowsTrustedDevice = allowsTrusted
+                        self.twoFactorSMSAttemptsRemaining = remaining
+                        self.twoFactorSMSRecoveryMessage = httpStatus > 0
+                            ? "短信发送失败（HTTP \(httpStatus)）：\(msg)"
+                            : "短信发送失败：\(msg)"
+                        self.statusMessage = "⚠️ 短信发送失败，请重新选择手机号或改用受信任设备"
+                        self.showingTwoFactorSMSRecovery = true
+                    } else {
+                        self.statusMessage = "⚠️ 短信发送失败：\(msg)"
+                    }
                 }
             }
         }
+    }
+
+    /// 短信投递失败后重试指定手机号
+    public func retryTwoFactorSMSAfterRecovery(phoneID: Int) {
+        guard twoFactorSMSAttemptsRemaining > 0 else {
+            showingTwoFactorSMSRecovery = false
+            return
+        }
+        showingTwoFactorSMSRecovery = false
+        requestTwoFactorSMS(phoneID: phoneID)
+    }
+
+    /// 短信投递失败后切换回受信任设备弹窗验证
+    public func switchToTrustedDeviceAfterSMSFailure() {
+        showingTwoFactorSMSRecovery = false
+        resendTrustedDeviceTwoFactor()
+    }
+
+    /// 取消本次短信投递恢复选择
+    public func cancelTwoFactorSMSRecovery() {
+        showingTwoFactorSMSRecovery = false
     }
 
     /// 切换回受信任设备弹窗并重新推送 6 位验证码
@@ -304,6 +356,7 @@ extension AutoSignManager {
                 if success {
                     self.twoFactorMethod = "trusteddevice"
                     self.twoFactorCode = ""
+                    self.resetTwoFactorRecoveryState()
                     self.statusMessage = "✅ 已重新推送至受信任设备弹窗"
                 } else {
                     self.statusMessage = "⚠️ 弹窗推送失败：\(error?.localizedDescription ?? "可改用短信验证")"
@@ -319,8 +372,7 @@ extension AutoSignManager {
         }
         let cleanCode = twoFactorCode.trimmingCharacters(in: .whitespacesAndNewlines)
         guard cleanCode.count == 6 else { return }
-        print("📱 [AutoSignManager] 用户提交 2FA 验证码: \(cleanCode)")
-        NSLog("[AutoSignManager] 📱 用户提交 2FA 验证码: %@", cleanCode)
+        NSLog("[AutoSignManager] 📱 正在提交 6 位双重认证验证码")
         
         isProcessing = true
         progress = 0.5
@@ -357,6 +409,7 @@ extension AutoSignManager {
                     UserDefaults.standard.set(true, forKey: self.isLoggedInAppleKey)
                     self.showingTwoFactorInput = false
                     self.twoFactorCode = ""
+                    self.resetTwoFactorRecoveryState()
                     self.progress = 1.0
                     self.alertMessage = "双重认证通过，已保存开发者会话，正在后台同步账号配额与证书。"
                     self.showingAlert = true
@@ -411,10 +464,12 @@ extension AutoSignManager {
         if SigningBackendRegistry.shared.current.isWaitingForTwoFactor {
             SigningBackendRegistry.shared.current.cancelTwoFactor()
         }
+        AppleAuthService.shared.cancelTwoFactor()
         pendingAppleID = nil
         pendingPassword = nil
         showingTwoFactorInput = false
         twoFactorCode = ""
+        resetTwoFactorRecoveryState()
         isProcessing = false
     }
     
@@ -431,6 +486,7 @@ extension AutoSignManager {
         SecureStore.removeValue(for: "wftv_apple_session_token")
         applePassword = ""
         config.appleID = ""
+        resetTwoFactorRecoveryState()
         saveConfig()
         isLoggedInApple = false
         UserDefaults.standard.set(false, forKey: isLoggedInAppleKey)
@@ -507,6 +563,11 @@ extension AutoSignManager {
     public func resetAnisetteState() {
         SigningBackendRegistry.shared.current.resetAnisetteState()
         AppleAuthService.shared.logout()
+        isLoggedInApple = false
+        UserDefaults.standard.set(false, forKey: isLoggedInAppleKey)
+        Task {
+            await OnDeviceAnisetteProvider.shared.resetIdentity()
+        }
         alertMessage = "已彻底重置本地 adi.pb、设备身份、会话缓存与 Keychain 状态，可重新尝试认证。"
         showingAlert = true
     }

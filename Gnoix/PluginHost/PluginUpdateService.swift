@@ -174,18 +174,36 @@ public final class PluginUpdateService: ObservableObject {
 
     // MARK: - 下载并安装单个 / 全部更新
 
+    /// 通用插件包下载、SHA-256 校验与安装管线（供自更新与插件商店共同复用）
     @discardableResult
-    public func installUpdate(for pluginID: String) async throws -> GnoixPluginManifest {
-        guard let candidate = availableUpdates[pluginID] else {
-            throw PluginUpdateError.invalidMetadata("未找到该插件的可用更新信息")
-        }
-        guard candidate.isAPICompatible else {
-            let err = PluginUpdateError.incompatibleAPI(pluginAPI: candidate.apiVersion, hostAPI: ModulePluginLoader.apiVersion)
+    public func downloadAndInstallPackage(
+        pluginID: String,
+        downloadURL: URL,
+        expectedSHA256: String?,
+        expectedBytes: Int64?,
+        apiVersion: Int
+    ) async throws -> GnoixPluginManifest {
+        guard apiVersion == ModulePluginLoader.apiVersion else {
+            let err = PluginUpdateError.incompatibleAPI(pluginAPI: apiVersion, hostAPI: ModulePluginLoader.apiVersion)
             installStates[pluginID] = .failed(message: err.localizedDescription)
             throw err
         }
-        guard candidate.downloadURL.scheme?.lowercased() == "https" else {
-            let err = PluginUpdateError.insecureURL(candidate.downloadURL.absoluteString)
+        guard downloadURL.scheme?.lowercased() == "https" else {
+            let err = PluginUpdateError.insecureURL(downloadURL.absoluteString)
+            installStates[pluginID] = .failed(message: err.localizedDescription)
+            throw err
+        }
+
+        // SHA-256 必填且必须为 64 位十六进制，缺失或格式非法一律拒绝安装
+        guard let normalizedHash = expectedSHA256?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !normalizedHash.isEmpty else {
+            let err = PluginUpdateError.invalidMetadata("插件索引缺少 SHA-256 校验值（index 中 sha256 为必填项），已拒绝安装")
+            installStates[pluginID] = .failed(message: err.localizedDescription)
+            throw err
+        }
+        let hexSet = CharacterSet(charactersIn: "0123456789abcdef")
+        guard normalizedHash.count == 64, normalizedHash.unicodeScalars.allSatisfy({ hexSet.contains($0) }) else {
+            let err = PluginUpdateError.invalidMetadata("插件索引 SHA-256 校验值格式非法，已拒绝安装")
             installStates[pluginID] = .failed(message: err.localizedDescription)
             throw err
         }
@@ -196,16 +214,16 @@ public final class PluginUpdateService: ObservableObject {
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        let filename = candidate.downloadURL.lastPathComponent.isEmpty
+        let filename = downloadURL.lastPathComponent.isEmpty
             ? "\(pluginID).gnoixplugin"
-            : candidate.downloadURL.lastPathComponent
+            : downloadURL.lastPathComponent
         let destFile = tempDir.appendingPathComponent(filename)
 
         do {
             try await downloadFile(
-                from: candidate.downloadURL,
+                from: downloadURL,
                 to: destFile,
-                expectedBytes: candidate.fileSize
+                expectedBytes: expectedBytes
             ) { [weak self] progress in
                 Task { @MainActor [weak self] in
                     guard let self, case .downloading = self.installStates[pluginID] else { return }
@@ -213,32 +231,44 @@ public final class PluginUpdateService: ObservableObject {
                 }
             }
 
-            // 第 4 批 hotd0g：SHA-256 必填，缺失或校验不匹配一律拒绝安装
-            guard let expectedHash = candidate.sha256?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-                  !expectedHash.isEmpty else {
-                throw PluginUpdateError.invalidMetadata("插件索引缺少 SHA-256 校验值（index 中 sha256 为必填项），已拒绝安装")
-            }
             installStates[pluginID] = .verifying
             let actualHash = try await Task.detached(priority: .userInitiated) {
                 try Self.sha256Hex(of: destFile)
             }.value
-            guard actualHash == expectedHash else {
-                throw PluginUpdateError.checksumMismatch(expected: expectedHash, actual: actualHash)
+            guard actualHash == normalizedHash else {
+                throw PluginUpdateError.checksumMismatch(expected: normalizedHash, actual: actualHash)
             }
 
             installStates[pluginID] = .installing
-            // 第 4 批 hotd0g：安装前/后均校验 manifest.id 与索引 id 一致
+            // 安装前/后均校验 manifest.id 与索引 id 一致
             let installedManifest = try ModulePluginLoader.shared.installPlugin(from: destFile, expectedID: pluginID)
             guard installedManifest.id.caseInsensitiveCompare(pluginID) == .orderedSame else {
                 throw PluginUpdateError.invalidMetadata("已下载插件 manifest.id（\(installedManifest.id)）与索引 id（\(pluginID)）不一致，已拒绝安装")
             }
             availableUpdates.removeValue(forKey: pluginID)
+            if let matchedKey = availableUpdates.keys.first(where: { $0.caseInsensitiveCompare(pluginID) == .orderedSame }) {
+                availableUpdates.removeValue(forKey: matchedKey)
+            }
             installStates[pluginID] = .completed(version: installedManifest.version)
             return installedManifest
         } catch {
             installStates[pluginID] = .failed(message: error.localizedDescription)
             throw error
         }
+    }
+
+    @discardableResult
+    public func installUpdate(for pluginID: String) async throws -> GnoixPluginManifest {
+        guard let candidate = availableUpdates[pluginID] else {
+            throw PluginUpdateError.invalidMetadata("未找到该插件的可用更新信息")
+        }
+        return try await downloadAndInstallPackage(
+            pluginID: pluginID,
+            downloadURL: candidate.downloadURL,
+            expectedSHA256: candidate.sha256,
+            expectedBytes: candidate.fileSize,
+            apiVersion: candidate.apiVersion
+        )
     }
 
     public func installAllAvailableUpdates() async -> (succeeded: Int, failed: Int) {
@@ -260,7 +290,7 @@ public final class PluginUpdateService: ObservableObject {
 
     // MARK: - 网络请求与元数据解析
 
-    nonisolated private static func fetchMetadataData(urlString: String) async throws -> Data {
+    nonisolated static func fetchMetadataData(urlString: String) async throws -> Data {
         guard let url = URL(string: urlString), url.scheme?.lowercased() == "https" else {
             throw PluginUpdateError.insecureURL(urlString)
         }

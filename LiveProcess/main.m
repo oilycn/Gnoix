@@ -21,6 +21,8 @@
 #import <mach-o/dyld.h>
 #import <pthread.h>
 #include <stdbool.h>
+#include <sys/clonefile.h>
+#include <sys/stat.h>
 
 // MARK: - 客态主线程同步派发主队列兼容保护
 // 部分大型 App（如美图秀秀）在 dyld 执行静态初始化器期间会在主线程同步派发到主队列；
@@ -119,6 +121,13 @@ extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
 #ifndef CS_DEBUGGED
 #define CS_DEBUGGED 0x10000000
 #endif
+
+static BOOL g_lpHasTXM = NO;
+
+__attribute__((used, visibility("default")))
+bool DeviceHasTXM(void) {
+    return g_lpHasTXM ? true : false;
+}
 
 static BOOL GnoixGuestIsJITEnabled(void) {
     uint32_t flags = 0;
@@ -361,7 +370,7 @@ static void GnoixGuestLoadAllTweaks(NSDictionary *appInfo) {
     NSString *dataUUID = appInfo[@"LCDataUUID"];
     if (docs.length > 0 && dataUUID.length > 0) {
         NSString *reportPath = [[docs stringByAppendingPathComponent:@"Data/Application"]
-                                stringByAppendingPathComponent:[dataUUID stringByAppendingString:@".gnoix_tweak_load_report.plist"]];
+                                stringByAppendingPathComponent:[dataUUID stringByAppendingPathComponent:@".gnoix_tweak_load_report.plist"]];
         [[NSFileManager defaultManager] createDirectoryAtPath:[reportPath stringByDeletingLastPathComponent]
                                   withIntermediateDirectories:YES attributes:nil error:nil];
         [report writeToFile:reportPath atomically:YES];
@@ -994,6 +1003,146 @@ static NSDictionary *retrievedAppInfo;
 }
 @end
 
+static void GnoixWorkerAppendStatus(NSString *statusPath, NSString *stage);
+
+static BOOL GnoixStageMachOFile(NSString *srcPath, NSString *dstPath) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    struct stat srcStat;
+    if (stat(srcPath.fileSystemRepresentation, &srcStat) != 0) {
+        return NO;
+    }
+    struct stat dstStat;
+    if (stat(dstPath.fileSystemRepresentation, &dstStat) == 0 &&
+        dstStat.st_size == srcStat.st_size &&
+        dstStat.st_mtimespec.tv_sec == srcStat.st_mtimespec.tv_sec) {
+        return YES;
+    }
+    NSString *parent = [dstPath stringByDeletingLastPathComponent];
+    if (parent.length > 0 && ![fm fileExistsAtPath:parent]) {
+        [fm createDirectoryAtPath:parent withIntermediateDirectories:YES attributes:nil error:nil];
+    }
+    unlink(dstPath.fileSystemRepresentation);
+    if (clonefile(srcPath.fileSystemRepresentation, dstPath.fileSystemRepresentation, 0) == 0) {
+        return YES;
+    }
+    NSError *copyErr = nil;
+    if ([fm copyItemAtPath:srcPath toPath:dstPath error:&copyErr]) {
+        return YES;
+    }
+    NSLog(@"[GnoixGuest] ⚠️ [WorkerStage] 复制 Mach-O 失败 (%@ -> %@): %@", srcPath.lastPathComponent, dstPath, copyErr.localizedDescription ?: @"unknown");
+    return NO;
+}
+
+static BOOL GnoixEnsureSymlink(NSString *targetPath, NSString *linkPath) {
+    char buf[PATH_MAX];
+    ssize_t n = readlink(linkPath.fileSystemRepresentation, buf, sizeof(buf) - 1);
+    if (n > 0) {
+        buf[n] = '\0';
+        if (strcmp(buf, targetPath.fileSystemRepresentation) == 0) {
+            return YES;
+        }
+    }
+    [[NSFileManager defaultManager] removeItemAtPath:linkPath error:nil];
+    return symlink(targetPath.fileSystemRepresentation, linkPath.fileSystemRepresentation) == 0;
+}
+
+/// iOS Seatbelt 只允许 App Extension 对自身容器 (LP_HOME_PATH/Documents) 内的 Mach-O 执行 mmap(PROT_EXEC)。
+/// 将需要 dlopen 的 dylib（以及 HotSpot21 目录下的所有 .dylib）APFS clonefile 零拷贝暂存到 LP 容器内，
+/// 对非可执行大文件（如 94MB lib/modules）建立符号链接以避免双倍磁盘占用。
+static NSString *GnoixWorkerStageDylibIntoLPContainer(NSString *dylibPath, NSString *statusPath, NSString **outStagedHotSpotDir) {
+    if (outStagedHotSpotDir) *outStagedHotSpotDir = nil;
+    const char *lpHomeC = getenv("LP_HOME_PATH");
+    if (!lpHomeC || lpHomeC[0] == '\0' || dylibPath.length == 0) {
+        return dylibPath;
+    }
+    NSString *lpDocs = [[NSString stringWithUTF8String:lpHomeC] stringByAppendingPathComponent:@"Documents"];
+    NSString *stageRoot = [lpDocs stringByAppendingPathComponent:@"GnoixWorkerStage"];
+    NSFileManager *fm = [NSFileManager defaultManager];
+
+    NSString *parentDir = [dylibPath stringByDeletingLastPathComponent];
+    if ([parentDir.lastPathComponent isEqualToString:@"HotSpot21"]) {
+        NSString *stagedHS = [stageRoot stringByAppendingPathComponent:@"HotSpot21"];
+        NSString *stagedLib = [stagedHS stringByAppendingPathComponent:@"lib"];
+        NSString *stagedServer = [stagedLib stringByAppendingPathComponent:@"server"];
+        [fm createDirectoryAtPath:stagedServer withIntermediateDirectories:YES attributes:nil error:nil];
+
+        // 1. 暂存 HotSpot21 根目录下所有条目（dylib 走 clonefile/copy，数据目录/文件走 symlink）
+        NSArray<NSString *> *topEntries = [fm contentsOfDirectoryAtPath:parentDir error:nil];
+        for (NSString *name in topEntries) {
+            if ([name isEqualToString:@"lib"]) continue;
+            NSString *src = [parentDir stringByAppendingPathComponent:name];
+            NSString *dst = [stagedHS stringByAppendingPathComponent:name];
+            if ([name hasSuffix:@".dylib"]) {
+                if (!GnoixStageMachOFile(src, dst)) {
+                    GnoixWorkerAppendStatus(statusPath, [NSString stringWithFormat:@"stage_failed:%@", name]);
+                    return nil;
+                }
+            } else {
+                GnoixEnsureSymlink(src, dst);
+            }
+        }
+
+        // 2. 暂存 HotSpot21/lib 下所有条目（*.dylib 走 clonefile/copy，94MB modules 等走 symlink）
+        NSString *srcLib = [parentDir stringByAppendingPathComponent:@"lib"];
+        NSArray<NSString *> *libEntries = [fm contentsOfDirectoryAtPath:srcLib error:nil];
+        for (NSString *name in libEntries) {
+            if ([name isEqualToString:@"server"]) continue;
+            NSString *src = [srcLib stringByAppendingPathComponent:name];
+            NSString *dst = [stagedLib stringByAppendingPathComponent:name];
+            if ([name hasSuffix:@".dylib"]) {
+                if (!GnoixStageMachOFile(src, dst)) {
+                    GnoixWorkerAppendStatus(statusPath, [NSString stringWithFormat:@"stage_failed:lib/%@", name]);
+                    return nil;
+                }
+            } else {
+                GnoixEnsureSymlink(src, dst);
+            }
+        }
+
+        // 3. 暂存 HotSpot21/lib/server 下所有条目（libjvm.dylib 等）
+        NSString *srcServer = [srcLib stringByAppendingPathComponent:@"server"];
+        NSArray<NSString *> *serverEntries = [fm contentsOfDirectoryAtPath:srcServer error:nil];
+        for (NSString *name in serverEntries) {
+            NSString *src = [srcServer stringByAppendingPathComponent:name];
+            NSString *dst = [stagedServer stringByAppendingPathComponent:name];
+            if ([name hasSuffix:@".dylib"]) {
+                if (!GnoixStageMachOFile(src, dst)) {
+                    GnoixWorkerAppendStatus(statusPath, [NSString stringWithFormat:@"stage_failed:lib/server/%@", name]);
+                    return nil;
+                }
+            } else {
+                GnoixEnsureSymlink(src, dst);
+            }
+        }
+
+        if (outStagedHotSpotDir) *outStagedHotSpotDir = stagedHS;
+        return [stagedHS stringByAppendingPathComponent:dylibPath.lastPathComponent];
+    }
+
+    NSString *singleDir = [stageRoot stringByAppendingPathComponent:@"Single"];
+    [fm createDirectoryAtPath:singleDir withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *dstSingle = [singleDir stringByAppendingPathComponent:dylibPath.lastPathComponent];
+    if (!GnoixStageMachOFile(dylibPath, dstSingle)) {
+        GnoixWorkerAppendStatus(statusPath, [NSString stringWithFormat:@"stage_failed:%@", dylibPath.lastPathComponent]);
+        return nil;
+    }
+    return dstSingle;
+}
+
+static void GnoixWorkerAppendStatus(NSString *statusPath, NSString *stage) {
+    if (!stage) return;
+    GnoixGuestBootLog(@"[WorkerStage] %@", stage);
+    if (![statusPath isKindOfClass:[NSString class]] || statusPath.length == 0) return;
+    NSString *line = [NSString stringWithFormat:@"[%.3f] %@\n", [[NSDate date] timeIntervalSince1970], stage];
+    NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
+    if (!data) return;
+    int fd = open(statusPath.fileSystemRepresentation, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd >= 0) {
+        write(fd, data.bytes, data.length);
+        close(fd);
+    }
+}
+
 extern void litehook_rebind_symbol(const void *targetHeader, void *replacee, void *replacement, bool (*exceptionFilter)(const void *header));
 
 int LiveProcessMain(int argc, char *argv[]) {
@@ -1018,6 +1167,121 @@ int LiveProcessMain(int argc, char *argv[]) {
         setenv("LC_HOME_PATH", lcHomePath.fileSystemRepresentation, 1);
     }
 
+    // 2.0 通用无界面后台插件子进程模式（不加载客态 App UI，支持可选端内真 JIT + TXM）
+    if ([appInfo[@"GnoixHeadlessWorkerMode"] boolValue]) {
+        if ([lcHomePath isKindOfClass:[NSString class]] && lcHomePath.length > 0) {
+            NSString *workerCrashPath = [[lcHomePath stringByAppendingPathComponent:@"Documents"]
+                                         stringByAppendingPathComponent:@"GnoixWorkerCrash.txt"];
+            lp_install_crash_handler(workerCrashPath);
+        }
+
+        NSString *workerStatusPath = [appInfo[@"workerStatusPath"] isKindOfClass:[NSString class]]
+            ? appInfo[@"workerStatusPath"]
+            : nil;
+
+        static NSMutableArray<NSURL *> *sWorkerRetainedURLs = nil;
+        sWorkerRetainedURLs = [NSMutableArray array];
+        NSArray *workerBookmarks = appInfo[@"workerBookmarks"];
+        NSUInteger totalBookmarks = 0;
+        NSUInteger okBookmarks = 0;
+        if ([workerBookmarks isKindOfClass:[NSArray class]]) {
+            for (NSData *bm in workerBookmarks) {
+                if (![bm isKindOfClass:[NSData class]]) continue;
+                totalBookmarks++;
+                BOOL isStale = NO;
+                NSError *bmErr = nil;
+                // 与多任务主链路保持一致使用 options:0，避免 iOS 26/27 下 WithoutUI 触发书签解析失败
+                NSURL *url = [NSURL URLByResolvingBookmarkData:bm
+                                                       options:0
+                                                 relativeToURL:nil
+                                           bookmarkDataIsStale:&isStale
+                                                         error:&bmErr];
+                if (url) {
+                    if ([url startAccessingSecurityScopedResource]) {
+                        okBookmarks++;
+                    }
+                    [sWorkerRetainedURLs addObject:url];
+                } else {
+                    NSLog(@"[GnoixGuest] ⚠️ [Worker] 解析书签失败: %@", bmErr.localizedDescription ?: @"unknown");
+                }
+            }
+        }
+
+        GnoixWorkerAppendStatus(workerStatusPath, [NSString stringWithFormat:@"liveprocess_entered:pid=%d", getpid()]);
+        GnoixWorkerAppendStatus(workerStatusPath, [NSString stringWithFormat:@"bookmarks_ok:%lu/%lu", (unsigned long)okBookmarks, (unsigned long)totalBookmarks]);
+
+        BOOL hasTXM = [appInfo[@"GnoixHasTXM"] boolValue];
+        g_lpHasTXM = hasTXM;
+        setenv("XNU_HAS_TXM", hasTXM ? "1" : "0", 1);
+
+        NSString *abortPath = [appInfo[@"jitAbortPath"] isKindOfClass:[NSString class]] ? appInfo[@"jitAbortPath"] : nil;
+        if ([appInfo[@"GnoixWaitForJIT"] boolValue] && !GnoixGuestIsJITEnabled()) {
+            GnoixWorkerAppendStatus(workerStatusPath, @"waiting_jit");
+            GnoixGuestBootLog(@"⚡️ [WorkerJIT] 等待宿主挂载 debug_proxy / TXM 调试器 (pid=%d, hasTXM=%d)...", getpid(), hasTXM);
+            NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:12.0];
+            BOOL aborted = NO;
+            while (!GnoixGuestIsJITEnabled() && [deadline timeIntervalSinceNow] > 0) {
+                if (abortPath && abortPath.length > 0 && access(abortPath.fileSystemRepresentation, F_OK) == 0) {
+                    aborted = YES;
+                    break;
+                }
+                usleep(25000);
+            }
+            if (GnoixGuestIsJITEnabled()) {
+                GnoixWorkerAppendStatus(workerStatusPath, @"jit_ready");
+                GnoixGuestBootLog(@"✅ [WorkerJIT] JIT 挂载就绪 (pid=%d, CS_DEBUGGED=1, hasTXM=%d)", getpid(), hasTXM);
+            } else if (aborted) {
+                GnoixWorkerAppendStatus(workerStatusPath, @"jit_aborted");
+                GnoixGuestBootLog(@"⚠️ [WorkerJIT] 收到宿主挂载失败信号，以 jitEnabled=0 通知 Worker");
+            } else {
+                GnoixWorkerAppendStatus(workerStatusPath, @"jit_wait_timeout");
+                GnoixGuestBootLog(@"⚠️ [WorkerJIT] 等待宿主 JIT 挂载超时 (12s)，以 jitEnabled=0 通知 Worker");
+            }
+        }
+
+        NSString *dylibPath = [appInfo[@"workerDylibPath"] isKindOfClass:[NSString class]] ? appInfo[@"workerDylibPath"] : nil;
+        NSString *entrySym = [appInfo[@"workerEntrySymbol"] isKindOfClass:[NSString class]] ? appInfo[@"workerEntrySymbol"] : nil;
+        NSString *configJSON = [appInfo[@"workerConfigJSON"] isKindOfClass:[NSString class]] ? appInfo[@"workerConfigJSON"] : @"{}";
+        if (dylibPath.length == 0 || entrySym.length == 0) {
+            GnoixWorkerAppendStatus(workerStatusPath, @"missing_dylib_or_entry");
+            GnoixGuestBootLog(@"❌ [Worker] 缺少 workerDylibPath 或 workerEntrySymbol");
+            _exit(2);
+        }
+        NSString *stagedHotSpotDir = nil;
+        NSString *stagedDylibPath = GnoixWorkerStageDylibIntoLPContainer(dylibPath, workerStatusPath, &stagedHotSpotDir);
+        if (stagedDylibPath.length == 0) {
+            GnoixWorkerAppendStatus(workerStatusPath, @"stage_failed");
+            GnoixGuestBootLog(@"❌ [Worker] 暂存 dylib 到 LP 容器失败: %@", dylibPath);
+            _exit(5);
+        }
+        if (stagedHotSpotDir.length > 0) {
+            setenv("GNOIX_WORKER_HOTSPOT_DIR", stagedHotSpotDir.fileSystemRepresentation, 1);
+        }
+        GnoixWorkerAppendStatus(workerStatusPath, [NSString stringWithFormat:@"stage_ok:%@", stagedDylibPath.lastPathComponent]);
+        GnoixWorkerAppendStatus(workerStatusPath, [NSString stringWithFormat:@"dlopen_begin:%@", stagedDylibPath.lastPathComponent]);
+        void *handle = dlopen(stagedDylibPath.fileSystemRepresentation, RTLD_NOW | RTLD_GLOBAL);
+        if (!handle) {
+            const char *dlErr = dlerror();
+            NSString *errMsg = dlErr ? @(dlErr) : @"unknown";
+            GnoixWorkerAppendStatus(workerStatusPath, [NSString stringWithFormat:@"dlopen_failed:%@", errMsg]);
+            GnoixGuestBootLog(@"❌ [Worker] dlopen 失败: %@", errMsg);
+            _exit(3);
+        }
+        typedef int (*GnoixWorkerEntryFn)(const char *configJSON, int jitEnabled, int hasTXM);
+        GnoixWorkerEntryFn entry = (GnoixWorkerEntryFn)dlsym(handle, entrySym.UTF8String);
+        if (!entry) {
+            GnoixWorkerAppendStatus(workerStatusPath, [NSString stringWithFormat:@"dlsym_failed:%@", entrySym]);
+            GnoixGuestBootLog(@"❌ [Worker] dlsym 找不到入口符号: %@", entrySym);
+            _exit(4);
+        }
+        int jitReady = GnoixGuestIsJITEnabled() ? 1 : 0;
+        GnoixWorkerAppendStatus(workerStatusPath, [NSString stringWithFormat:@"entry_begin:jit=%d,txm=%d", jitReady, hasTXM ? 1 : 0]);
+        int rc = entry(configJSON.UTF8String ?: "{}", jitReady, hasTXM ? 1 : 0);
+        GnoixWorkerAppendStatus(workerStatusPath, [NSString stringWithFormat:@"entry_exit:%d", rc]);
+        GnoixGuestBootLog(@"🏁 [Worker] 入口函数返回 %d", rc);
+        _exit(rc);
+    }
+
     GnoixGuestBootLog(@"环境变量就绪 LC_HOME_PATH=%@", lcHomePath);
     if ([lcHomePath isKindOfClass:[NSString class]] && lcHomePath.length > 0) {
         NSString *lpCrashPath = [[lcHomePath stringByAppendingPathComponent:@"Documents"] stringByAppendingPathComponent:@"GnoixLiveProcessCrash.txt"];
@@ -1032,10 +1296,15 @@ int LiveProcessMain(int argc, char *argv[]) {
     // 2.2 多任务客态插件加载（官方 TweakLoader 在 dontInjectTweakLoader=YES 时会跳过）
     GnoixGuestInstallTweakLoader(appInfo);
 
-    // 3. 写入官方标准启动凭据至 NSUserDefaults（同时同步到 App Group 的 lcSharedDefaults，
-    //    因为官方 LCSharedUtils.certificatePassword 优先读 lcSharedDefaults，新装首次未走过单开时该库为空，
-    //    会导致 iOS 26+ 误报 "JITLess mode is required since iOS 26"）
-    NSUserDefaults *lcUserDefaults = NSUserDefaults.standardUserDefaults;
+    // 3. 写入官方标准启动凭据至宿主域 defaults，并把 lcSharedDefaults / certificatePassword 固定到该对象。
+    //    原因：NUDGuestHooksInit 会替换 [NSUserDefaults standardUserDefaults] 为客态域；
+    //    若 lcSharedDefaults 动态返回 standardUserDefaults 或无 App Group 时落到空 suite，
+    //    官方 LCSharedUtils.certificatePassword 会读不到密码，iOS 26+ 误报 "JITLess mode is required since iOS 26"。
+    static NSUserDefaults *gLPHostDefaults = nil;
+    if (!gLPHostDefaults) {
+        gLPHostDefaults = [NSUserDefaults standardUserDefaults];
+    }
+    NSUserDefaults *lcUserDefaults = gLPHostDefaults;
     if (appInfo[@"hostUrlScheme"])         [lcUserDefaults setObject:appInfo[@"hostUrlScheme"] forKey:@"hostUrlScheme"];
     if (appInfo[@"launchAppUrlScheme"])    [lcUserDefaults setObject:appInfo[@"launchAppUrlScheme"] forKey:@"launchAppUrlScheme"];
     if (appInfo[@"selected"])              [lcUserDefaults setObject:appInfo[@"selected"] forKey:@"selected"];
@@ -1046,12 +1315,25 @@ int LiveProcessMain(int argc, char *argv[]) {
     [lcUserDefaults synchronize];
 
     SEL sharedDefaultsSel = sel_registerName("lcSharedDefaults");
-    if ([NSUserDefaults respondsToSelector:sharedDefaultsSel]) {
-        NSUserDefaults *sharedDefaults = ((NSUserDefaults *(*)(id, SEL))objc_msgSend)([NSUserDefaults class], sharedDefaultsSel);
-        if (sharedDefaults && sharedDefaults != lcUserDefaults) {
-            if (appInfo[@"LCCertificateData"])     [sharedDefaults setObject:appInfo[@"LCCertificateData"] forKey:@"LCCertificateData"];
-            if (appInfo[@"LCCertificatePassword"]) [sharedDefaults setObject:appInfo[@"LCCertificatePassword"] forKey:@"LCCertificatePassword"];
-            [sharedDefaults synchronize];
+    Method sharedDefaultsMethod = class_getClassMethod([NSUserDefaults class], sharedDefaultsSel);
+    if (sharedDefaultsMethod) {
+        method_setImplementation(sharedDefaultsMethod, imp_implementationWithBlock(^NSUserDefaults *(id self) {
+            return gLPHostDefaults;
+        }));
+    }
+    NSData *lpSnapshotCertData = appInfo[@"LCCertificateData"] ?: [gLPHostDefaults dataForKey:@"LCCertificateData"];
+    NSString *lpRawCertPass = appInfo[@"LCCertificatePassword"] ?: [gLPHostDefaults stringForKey:@"LCCertificatePassword"];
+    NSString *lpSnapshotCertPassword = (lpSnapshotCertData.length > 0)
+        ? [(lpRawCertPass ?: @"") copy]
+        : (lpRawCertPass.length > 0 ? [lpRawCertPass copy] : nil);
+    Class certSharedUtilsCls = objc_lookUpClass("LCSharedUtils");
+    if (certSharedUtilsCls) {
+        Method certPassMethod = class_getClassMethod(certSharedUtilsCls, sel_registerName("certificatePassword"));
+        if (certPassMethod) {
+            method_setImplementation(certPassMethod, imp_implementationWithBlock(^NSString *(id self) {
+                (void)self;
+                return lpSnapshotCertPassword;
+            }));
         }
     }
 

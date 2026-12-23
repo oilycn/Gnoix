@@ -79,6 +79,19 @@ NS_ASSUME_NONNULL_BEGIN
 /// 获取多任务扩展环境的完整诊断参数（路径、BundleID、对齐状态、权限、描述文件等）
 + (NSDictionary<NSString *, id> *)liveProcessDiagnostics;
 
+/// 签发跨进程安全作用域书签（0x800，失败时降级 minimal bookmark）
++ (nullable NSData *)createWorkerSecurityScopedBookmarkForURL:(NSURL *)url NS_SWIFT_NAME(createWorkerSecurityScopedBookmark(for:));
+
+/// 启动无界面后台 LiveProcess Worker 子进程，同步等待最多 5 秒返回 PID（失败返回 0）
++ (int)spawnHeadlessWorkerExtensionWithUserInfo:(NSDictionary *)userInfo
+                                  onTermination:(void (^_Nullable)(int pid))onTermination
+                                   outExtension:(id _Nullable * _Nullable)outExtension
+                                   outRequestID:(NSUUID * _Nullable * _Nullable)outRequestID
+    NS_SWIFT_NAME(spawnHeadlessWorkerExtension(userInfo:onTermination:outExtension:outRequestID:));
+
+/// 强制终止无界面后台 LiveProcess Worker 子进程
++ (void)killHeadlessWorkerExtension:(id)extension NS_SWIFT_NAME(killHeadlessWorkerExtension(_:));
+
 /// 设置/清除接收顶部状态栏点击回顶事件的目标多任务控制器
 + (void)setActiveStatusBarTargetVC:(nullable LCMultitaskSceneViewController *)vc;
 + (nullable LCMultitaskSceneViewController *)activeStatusBarTargetVC;

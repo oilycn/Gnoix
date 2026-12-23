@@ -229,13 +229,18 @@ public final class BuiltInLoopbackVPNManager: ObservableObject {
             await ProxyVPNManager.shared.stop()
             return
         }
-        guard !isBusy else { return }
+        var waitTicks = 0
+        while isBusy && waitTicks < 50 {
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            waitTicks += 1
+        }
+        guard !isBusy else {
+            NSLog("[BuiltInLoopback] ⚠️ 前序操作仍未结束，暂缓停止请求")
+            return
+        }
         isBusy = true
         lastError = nil
         defer { isBusy = false }
-
-        // iOS 同时仅允许一个活跃 Packet Tunnel，开启内置回环前先断开内置网络代理
-        _ = await ProxyVPNManager.shared.stopAndWaitUntilDisconnected()
 
         do {
             var target = manager
@@ -357,12 +362,6 @@ public final class BuiltInLoopbackVPNManager: ObservableObject {
                 return lower == "packet-tunnel-provider" || lower == "packet-tunnel-provider-systemextension"
             }
             if matched { return true }
-        }
-        if let vpnBool = entitlements["com.apple.developer.networking.vpn"] as? Bool, vpnBool {
-            return true
-        }
-        if let vpnNumber = entitlements["com.apple.developer.networking.vpn"] as? NSNumber, vpnNumber.boolValue {
-            return true
         }
         return false
     }

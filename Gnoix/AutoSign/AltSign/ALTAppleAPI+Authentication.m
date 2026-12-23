@@ -22,9 +22,26 @@
 #import <corecrypto/ccpbkdf2.h>
 #import <corecrypto/cchmac.h>
 #import <corecrypto/ccaes.h>
+#import <string.h>
 #import <corecrypto/ccpad.h>
 
 static const char ALTHexCharacters[] = "0123456789abcdef";
+
+static void ALTWipeBuffer(void *buf, size_t len)
+{
+    if (buf != NULL && len > 0) {
+        (void)memset_s(buf, len, 0, len);
+    }
+}
+
+static void ALTWipeMutableData(NSMutableData *data)
+{
+    if ([data isKindOfClass:[NSMutableData class]] && data.length > 0) {
+        ALTWipeBuffer(data.mutableBytes, data.length);
+    }
+}
+
+static void ALTClearActive2FAContext(void);
 
 struct ccrng_state *ccDRBGGetRngState(void);
 
@@ -66,8 +83,14 @@ NSData *ALTPBKDF2SRP(const struct ccdigest_info *di_info, BOOL isS2k, NSString *
 
     NSMutableData *data = [NSMutableData dataWithLength:di_info->output_size];
     
-    if (ccpbkdf2_hmac(di_info, final_digest_len, digest, salt.length, salt.bytes, iterations, di_info->output_size, data.mutableBytes) != 0)
+    int status = ccpbkdf2_hmac(di_info, final_digest_len, digest, salt.length, salt.bytes, iterations, di_info->output_size, data.mutableBytes);
+    ALTWipeBuffer(digest_raw, password_di_info->output_size);
+    free(digest_raw);
+    ALTWipeBuffer(digest, final_digest_len);
+    free(digest);
+    if (status != 0)
     {
+        ALTWipeMutableData(data);
         return nil;
     }
     
@@ -83,9 +106,12 @@ NSData *ALTCreateSessionKey(ccsrp_ctx_t srp_ctx, const char *key_name)
     
     size_t hmac_len = di_info->output_size;
     unsigned char *hmac_bytes = (unsigned char *)malloc(hmac_len);
+    if (!hmac_bytes) return nil;
     cchmac(di_info, key_len, session_key, strlen(key_name), key_name, hmac_bytes);
     
-    NSData *sessionKey = [NSData dataWithBytes:hmac_bytes length:hmac_len];
+    NSMutableData *sessionKey = [NSMutableData dataWithBytes:hmac_bytes length:hmac_len];
+    ALTWipeBuffer(hmac_bytes, hmac_len);
+    free(hmac_bytes);
     return sessionKey;
 }
 
@@ -99,6 +125,11 @@ NSData *ALTDecryptDataCBC(ccsrp_ctx_t srp_ctx, NSData *spd)
     const struct ccmode_cbc *decrypt_mode = ccaes_cbc_decrypt_mode();
     
     cccbc_iv *iv = (cccbc_iv *)malloc(decrypt_mode->block_size);
+    if (!iv) {
+        if ([extraDataKey isKindOfClass:[NSMutableData class]]) ALTWipeMutableData((NSMutableData *)extraDataKey);
+        if ([extraDataIV isKindOfClass:[NSMutableData class]]) ALTWipeMutableData((NSMutableData *)extraDataIV);
+        return nil;
+    }
     if (extraDataIV.bytes)
     {
         memcpy(iv, extraDataIV.bytes, decrypt_mode->block_size);
@@ -109,11 +140,25 @@ NSData *ALTDecryptDataCBC(ccsrp_ctx_t srp_ctx, NSData *spd)
     }
 
     cccbc_ctx *ctx_buf = (cccbc_ctx *)malloc(decrypt_mode->size);
+    if (!ctx_buf) {
+        ALTWipeBuffer(iv, decrypt_mode->block_size);
+        free(iv);
+        if ([extraDataKey isKindOfClass:[NSMutableData class]]) ALTWipeMutableData((NSMutableData *)extraDataKey);
+        if ([extraDataIV isKindOfClass:[NSMutableData class]]) ALTWipeMutableData((NSMutableData *)extraDataIV);
+        return nil;
+    }
     decrypt_mode->init(decrypt_mode, ctx_buf, extraDataKey.length, extraDataKey.bytes);
 
     size_t length = ccpad_pkcs7_decrypt(decrypt_mode, ctx_buf, iv, spd.length, spd.bytes, decryptedData.mutableBytes);
+    ALTWipeBuffer(iv, decrypt_mode->block_size);
+    free(iv);
+    ALTWipeBuffer(ctx_buf, decrypt_mode->size);
+    free(ctx_buf);
+    if ([extraDataKey isKindOfClass:[NSMutableData class]]) ALTWipeMutableData((NSMutableData *)extraDataKey);
+    if ([extraDataIV isKindOfClass:[NSMutableData class]]) ALTWipeMutableData((NSMutableData *)extraDataIV);
     if (length > spd.length)
     {
+        ALTWipeMutableData(decryptedData);
         return nil;
     }
 
@@ -123,9 +168,6 @@ NSData *ALTDecryptDataCBC(ccsrp_ctx_t srp_ctx, NSData *spd)
 NSData *ALTDecryptDataGCM(NSData *sk, NSData *encryptedData)
 {
     const struct ccmode_gcm *decrypt_mode = ccaes_gcm_decrypt_mode();
-    
-    ccgcm_ctx *gcm_ctx = (ccgcm_ctx *)malloc(decrypt_mode->size);
-    decrypt_mode->init(decrypt_mode, gcm_ctx, sk.length, sk.bytes);
     
     if (encryptedData.length < 35)
     {
@@ -139,6 +181,10 @@ NSData *ALTDecryptDataGCM(NSData *sk, NSData *encryptedData)
         return nil;
     }
     
+    ccgcm_ctx *gcm_ctx = (ccgcm_ctx *)malloc(decrypt_mode->size);
+    if (!gcm_ctx) return nil;
+    decrypt_mode->init(decrypt_mode, gcm_ctx, sk.length, sk.bytes);
+    
     decrypt_mode->set_iv(gcm_ctx, 16, encryptedData.bytes + 3);
     decrypt_mode->gmac(gcm_ctx, 3, encryptedData.bytes);
 
@@ -150,9 +196,15 @@ NSData *ALTDecryptDataGCM(NSData *sk, NSData *encryptedData)
     char tag[16];
     decrypt_mode->finalize(gcm_ctx, 16, tag);
     
-    if (cc_cmp_safe(16, encryptedData.bytes + decrypted_len + 19, tag))
+    ALTWipeBuffer(gcm_ctx, decrypt_mode->size);
+    free(gcm_ctx);
+    
+    int tagMismatch = cc_cmp_safe(16, encryptedData.bytes + decrypted_len + 19, tag);
+    ALTWipeBuffer(tag, sizeof(tag));
+    if (tagMismatch)
     {
         NSLog(@"Invalid tag version");
+        ALTWipeMutableData(decryptedData);
         return nil;
     }
 
@@ -164,6 +216,7 @@ NSData *ALTCreateAppTokensChecksum(NSData *sk, NSString *adsid, NSArray<NSString
     const struct ccdigest_info *di_info = ccsha256_di();
     size_t hmac_size = cchmac_di_size(di_info);
     struct cchmac_ctx *hmac_ctx = (struct cchmac_ctx *)malloc(hmac_size);
+    if (!hmac_ctx) return nil;
     cchmac_init(di_info, hmac_ctx, sk.length, sk.bytes);
 
     const char *key = "apptokens";
@@ -179,6 +232,8 @@ NSData *ALTCreateAppTokensChecksum(NSData *sk, NSString *adsid, NSArray<NSString
     
     NSMutableData *checksum = [NSMutableData dataWithLength:di_info->output_size];
     cchmac_final(di_info, hmac_ctx, checksum.mutableBytes);
+    ALTWipeBuffer(hmac_ctx, hmac_size);
+    free(hmac_ctx);
 
     return checksum;
 }
@@ -246,14 +301,26 @@ static NSString * const kNativeUserAgent = @"AuthKit/1 (Macintosh; Mac OS X 15.3
     ccsrp_const_gp_t gp = ccsrp_gp_rfc5054_2048();
     
     const struct ccdigest_info *di_info = ccsha256_di();
-    struct ccdigest_ctx *di_ctx = (struct ccdigest_ctx *)malloc(ccdigest_di_size(di_info));
+    size_t di_size = ccdigest_di_size(di_info);
+    struct ccdigest_ctx *di_ctx = (struct ccdigest_ctx *)malloc(di_size);
     ccdigest_init(di_info, di_ctx);
     
     const struct ccdigest_info *srp_di = ccsha256_di();
-    struct ccsrp_ctx *srp_ctx = (struct ccsrp_ctx *)malloc(ccsrp_sizeof_srp(di_info, gp));
+    size_t srp_size = ccsrp_sizeof_srp(di_info, gp);
+    struct ccsrp_ctx *srp_ctx = (struct ccsrp_ctx *)malloc(srp_size);
     ccsrp_ctx_init(srp_ctx, srp_di, gp);
     ccsrp_client_set_noUsernameInX(srp_ctx, true);
     SRP_RNG(srp_ctx) = ccrng(NULL);
+    
+    __block BOOL cryptoCleaned = NO;
+    void (^cleanupCrypto)(void) = ^{
+        if (cryptoCleaned) return;
+        cryptoCleaned = YES;
+        ALTWipeBuffer(di_ctx, di_size);
+        free(di_ctx);
+        ALTWipeBuffer(srp_ctx, srp_size);
+        free(srp_ctx);
+    };
     
     NSArray<NSString *> *ps = @[@"s2k", @"s2k_fo"];
     ALTDigestUpdateString(di_info, di_ctx, ps[0]);
@@ -265,6 +332,8 @@ static NSString * const kNativeUserAgent = @"AuthKit/1 (Macintosh; Mac OS X 15.3
     ccsrp_client_start_authentication(srp_ctx, ccDRBGGetRngState(), A_bytes);
     
     NSData *A_data = [NSData dataWithBytes:A_bytes length:A_size];
+    ALTWipeBuffer(A_bytes, A_size);
+    free(A_bytes);
     
     ALTDigestUpdateString(di_info, di_ctx, @"|");
     
@@ -280,13 +349,13 @@ static NSString * const kNativeUserAgent = @"AuthKit/1 (Macintosh; Mac OS X 15.3
     [self sendAuthenticationRequestWithParameters:parameters anisetteData:anisetteData completionHandler:^(NSDictionary *responseDictionary, NSError *requestError) {
         if (responseDictionary == nil)
         {
+            cleanupCrypto();
             completionHandler(nil, nil, requestError);
             return;
         }
         
         size_t M_size = ccsrp_get_session_key_length(srp_ctx);
-        char *M_bytes = (char *)malloc(A_size);
-        NSData *M_data = [NSData dataWithBytes:M_bytes length:M_size];
+        NSMutableData *M_data = [NSMutableData dataWithLength:M_size];
         
         NSString *sp = responseDictionary[@"sp"];
         BOOL isS2K = [sp isEqualToString:@"s2k"];
@@ -305,6 +374,7 @@ static NSString * const kNativeUserAgent = @"AuthKit/1 (Macintosh; Mac OS X 15.3
         
         if (c == nil || salt == nil || iterations == nil || B_data == nil)
         {
+            cleanupCrypto();
             completionHandler(nil, nil, [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorBadServerResponse userInfo:nil]);
             return;
         }
@@ -312,14 +382,21 @@ static NSString * const kNativeUserAgent = @"AuthKit/1 (Macintosh; Mac OS X 15.3
         NSData *passwordKey = ALTPBKDF2SRP(di_info, isS2K, password, salt, [iterations intValue]);
         if (passwordKey == nil)
         {
+            cleanupCrypto();
             completionHandler(nil, nil, [NSError errorWithDomain:ALTAppleAPIErrorDomain code:ALTAppleAPIErrorAuthenticationHandshakeFailed userInfo:nil]);
             return;
         }
         
         int result = ccsrp_client_process_challenge(srp_ctx, appleID.UTF8String, passwordKey.length, passwordKey.bytes,
-                                                    salt.length, salt.bytes, B_data.bytes, (void *)M_data.bytes);
+                                                    salt.length, salt.bytes, B_data.bytes, M_data.mutableBytes);
+        if ([passwordKey isKindOfClass:[NSMutableData class]])
+        {
+            ALTWipeMutableData((NSMutableData *)passwordKey);
+        }
         if (result != 0)
         {
+            ALTWipeMutableData(M_data);
+            cleanupCrypto();
             completionHandler(nil, nil, [NSError errorWithDomain:ALTAppleAPIErrorDomain code:ALTAppleAPIErrorAuthenticationHandshakeFailed userInfo:nil]);
             return;
         }
@@ -334,8 +411,10 @@ static NSString * const kNativeUserAgent = @"AuthKit/1 (Macintosh; Mac OS X 15.3
         
         // 2nd Request
         [self sendAuthenticationRequestWithParameters:parameters anisetteData:anisetteData completionHandler:^(NSDictionary *responseDictionary, NSError *requestError) {
+            ALTWipeMutableData(M_data);
             if (responseDictionary == nil)
             {
+                cleanupCrypto();
                 completionHandler(nil, nil, requestError);
                 return;
             }
@@ -344,7 +423,7 @@ static NSString * const kNativeUserAgent = @"AuthKit/1 (Macintosh; Mac OS X 15.3
             if (M2_data == nil)
             {
                 NSLog(@"ERROR: M2 data not found!");
-                
+                cleanupCrypto();
                 completionHandler(nil, nil,  [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorBadServerResponse userInfo:nil]);
                 return;
             }
@@ -352,7 +431,7 @@ static NSString * const kNativeUserAgent = @"AuthKit/1 (Macintosh; Mac OS X 15.3
             if (!ccsrp_client_verify_session(srp_ctx, M2_data.bytes))
             {
                 NSLog(@"ERROR: Failed to verify session.");
-                
+                cleanupCrypto();
                 completionHandler(nil, nil, [NSError errorWithDomain:ALTAppleAPIErrorDomain code:ALTAppleAPIErrorAuthenticationHandshakeFailed userInfo:nil]);
                 return;
             }
@@ -379,7 +458,7 @@ static NSString * const kNativeUserAgent = @"AuthKit/1 (Macintosh; Mac OS X 15.3
             if (np == nil)
             {
                 NSLog(@"ERROR: Missing np dictionary.");
-                
+                cleanupCrypto();
                 completionHandler(nil, nil, [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorBadServerResponse userInfo:nil]);
                 return;
             }
@@ -388,7 +467,7 @@ static NSString * const kNativeUserAgent = @"AuthKit/1 (Macintosh; Mac OS X 15.3
             if (np.length != digest_len)
             {
                 NSLog(@"ERROR: Neg proto hash is too short.");
-                
+                cleanupCrypto();
                 completionHandler(nil, nil, [NSError errorWithDomain:ALTAppleAPIErrorDomain code:ALTAppleAPIErrorAuthenticationHandshakeFailed userInfo:nil]);
                 return;
             }
@@ -399,26 +478,39 @@ static NSString * const kNativeUserAgent = @"AuthKit/1 (Macintosh; Mac OS X 15.3
             NSData *hmacKey = ALTCreateSessionKey(srp_ctx, "HMAC key:");
             unsigned char *hmac_out = (unsigned char *)malloc(digest_len);
             cchmac(di_info, hmacKey.length, hmacKey.bytes, digest_len, digest, hmac_out);
+            if ([hmacKey isKindOfClass:[NSMutableData class]])
+            {
+                ALTWipeMutableData((NSMutableData *)hmacKey);
+            }
+            int npMismatch = cc_cmp_safe(digest_len, hmac_out, np.bytes);
+            ALTWipeBuffer(digest, digest_len);
+            free(digest);
+            ALTWipeBuffer(hmac_out, digest_len);
+            free(hmac_out);
             
-            if (cc_cmp_safe(digest_len, hmac_out, np.bytes))
+            if (npMismatch)
             {
                 NSLog(@"ERROR: Invalid neg prot hmac.");
-                
+                cleanupCrypto();
                 completionHandler(nil, nil, [NSError errorWithDomain:ALTAppleAPIErrorDomain code:ALTAppleAPIErrorAuthenticationHandshakeFailed userInfo:nil]);
                 return;
             }
             
             NSData *decryptedData = ALTDecryptDataCBC(srp_ctx, spd);
+            cleanupCrypto();
             if (decryptedData == nil)
             {
                 NSLog(@"ERROR: Could not decrypt login response.");
-                
                 completionHandler(nil, nil, [NSError errorWithDomain:ALTAppleAPIErrorDomain code:ALTAppleAPIErrorAuthenticationHandshakeFailed userInfo:nil]);
                 return;
             }
             
             NSError *parseError = nil;
             NSDictionary *decryptedDictionary = [NSPropertyListSerialization propertyListWithData:decryptedData options:0 format:nil error:&parseError];
+            if ([decryptedData isKindOfClass:[NSMutableData class]])
+            {
+                ALTWipeMutableData((NSMutableData *)decryptedData);
+            }
             if (decryptedDictionary == nil)
             {
                 NSLog(@"ERROR: Could not parse decrypted login response plist!");
@@ -432,7 +524,7 @@ static NSString * const kNativeUserAgent = @"AuthKit/1 (Macintosh; Mac OS X 15.3
             
             if (adsid == nil || idmsToken == nil)
             {
-                NSLog(@"ERROR: adsid and/or idmsToken is nil. adsid: %@. idmsToken: %@", adsid, idmsToken);
+                NSLog(@"ERROR: adsid and/or idmsToken is nil. adsid: %@. idmsToken: %@", adsid ? @"<present>" : @"nil", idmsToken ? @"<present>" : @"nil");
                 
                 completionHandler(nil, nil, [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorBadServerResponse userInfo:nil]);
                 return;
@@ -487,6 +579,7 @@ static NSString * const kNativeUserAgent = @"AuthKit/1 (Macintosh; Mac OS X 15.3
             }
             else
             {
+                ALTClearActive2FAContext();
                 // Fetch Auth Token
                 
                 NSData *sk = decryptedDictionary[@"sk"];
@@ -727,6 +820,21 @@ static NSString *s_active2FAIdmsToken = nil;
 static ALTAnisetteData *s_active2FAAnisette = nil;
 static NSString *s_active2FAMode = @"trusteddevice";
 static NSInteger s_active2FAPhoneID = 1;
+static NSInteger s_active2FASMSAttemptCount = 0;
+static NSInteger s_active2FASMSAlreadySentPhoneID = 0;
+static BOOL s_active2FASMSAllowsTrustedDevice = YES;
+
+static void ALTClearActive2FAContext(void)
+{
+    s_active2FADSID = nil;
+    s_active2FAIdmsToken = nil;
+    s_active2FAAnisette = nil;
+    s_active2FAMode = @"trusteddevice";
+    s_active2FAPhoneID = 1;
+    s_active2FASMSAttemptCount = 0;
+    s_active2FASMSAlreadySentPhoneID = 0;
+    s_active2FASMSAllowsTrustedDevice = YES;
+}
 
 - (void)fetchTrustedPhoneNumbersWithCompletionHandler:(void (^)(NSArray<NSDictionary<NSString *, id> *> *_Nullable phones, NSError *_Nullable error))completionHandler
 {
@@ -735,7 +843,7 @@ static NSInteger s_active2FAPhoneID = 1;
     ALTAnisetteData *anisette = s_active2FAAnisette;
     if (!dsid.length || !idmsToken.length || !anisette) {
         if (completionHandler) {
-            completionHandler(@[@{@"id": @(1), @"numberWithDialCode": @"默认受信任手机号"}], nil);
+            completionHandler(@[@{@"id": @(1), @"numberWithDialCode": @"默认受信任手机号", @"allowsTrustedDevice": @YES}], nil);
         }
         return;
     }
@@ -757,22 +865,63 @@ static NSInteger s_active2FAPhoneID = 1;
         [[self.session dataTaskWithRequest:req completionHandler:^(NSData * _Nullable data, NSURLResponse * _Nullable response, NSError * _Nullable error) {
             NSMutableArray<NSDictionary<NSString *, id> *> *result = [NSMutableArray array];
             BOOL noTrustedDevices = NO;
+            BOOL allowsTrustedDevice = YES;
+            NSHTTPURLResponse *httpResp = [response isKindOfClass:[NSHTTPURLResponse class]] ? (NSHTTPURLResponse *)response : nil;
+            NSInteger status = httpResp ? httpResp.statusCode : 0;
+            NSInteger alreadySentPhoneID = 0;
             if (data.length > 0 && !error) {
                 id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
                 if ([obj isKindOfClass:[NSDictionary class]]) {
-                    noTrustedDevices = [obj[@"noTrustedDevices"] boolValue];
-                    NSArray *phones = obj[@"trustedPhoneNumbers"];
+                    NSDictionary *outer = (NSDictionary *)obj;
+                    NSDictionary *config = [outer[@"phoneNumberVerification"] isKindOfClass:[NSDictionary class]] ? outer[@"phoneNumberVerification"] : outer;
+                    NSNumber *outerNoTrusted = [outer[@"noTrustedDevices"] isKindOfClass:[NSNumber class]] ? outer[@"noTrustedDevices"] : nil;
+                    NSNumber *configNoTrusted = [config[@"noTrustedDevices"] isKindOfClass:[NSNumber class]] ? config[@"noTrustedDevices"] : nil;
+                    noTrustedDevices = (outerNoTrusted ? [outerNoTrusted boolValue] : NO) || (configNoTrusted ? [configNoTrusted boolValue] : NO);
+                    NSArray *phones = [config[@"trustedPhoneNumbers"] isKindOfClass:[NSArray class]] ? config[@"trustedPhoneNumbers"] : ([outer[@"trustedPhoneNumbers"] isKindOfClass:[NSArray class]] ? outer[@"trustedPhoneNumbers"] : nil);
+                    void (^appendPhone)(NSDictionary *) = ^(NSDictionary *item) {
+                        if (![item isKindOfClass:[NSDictionary class]]) return;
+                        NSNumber *pid = [item[@"id"] isKindOfClass:[NSNumber class]] ? item[@"id"] : @(1);
+                        NSString *num = nil;
+                        for (NSString *key in @[@"numberWithDialCode", @"obfuscatedNumber", @"lastTwoDigits"]) {
+                            id value = item[key];
+                            if ([value isKindOfClass:[NSString class]] && [(NSString *)value length] > 0) {
+                                num = (NSString *)value;
+                                if ([key isEqualToString:@"lastTwoDigits"]) {
+                                    num = [@"**" stringByAppendingString:num];
+                                }
+                                break;
+                            }
+                        }
+                        if (num.length == 0) num = @"受信任手机号";
+                        NSMutableDictionary *entry = [@{@"id": pid, @"numberWithDialCode": num, @"noTrustedDevices": @(noTrustedDevices)} mutableCopy];
+                        if (item[@"smsDeliveryStatus"] != nil) entry[@"smsDeliveryStatus"] = item[@"smsDeliveryStatus"];
+                        if (item[@"allowsTrustedDevice"] != nil) entry[@"allowsTrustedDevice"] = item[@"allowsTrustedDevice"];
+                        [result addObject:entry];
+                    };
                     if ([phones isKindOfClass:[NSArray class]]) {
-                        for (id item in phones) {
-                            if ([item isKindOfClass:[NSDictionary class]]) {
-                                NSNumber *pid = item[@"id"] ?: @(1);
-                                NSString *num = item[@"numberWithDialCode"] ?: @"受信任手机号";
-                                [result addObject:@{@"id": pid, @"numberWithDialCode": num, @"noTrustedDevices": @(noTrustedDevices)}];
+                        for (id item in phones) appendPhone(item);
+                    }
+                    NSDictionary *selectedPhone = [config[@"phoneNumber"] isKindOfClass:[NSDictionary class]] ? config[@"phoneNumber"] : ([outer[@"phoneNumber"] isKindOfClass:[NSDictionary class]] ? outer[@"phoneNumber"] : nil);
+                    if (result.count == 0 && selectedPhone) appendPhone(selectedPhone);
+                    if (status == 201) {
+                        NSNumber *selectedId = [selectedPhone[@"id"] isKindOfClass:[NSNumber class]] ? selectedPhone[@"id"] : nil;
+                        NSInteger candidate = selectedId ? [selectedId integerValue] : (result.count == 1 ? [[result.firstObject objectForKey:@"id"] integerValue] : 0);
+                        if (candidate > 0) {
+                            for (NSDictionary *entry in result) {
+                                if ([entry[@"id"] integerValue] == candidate) {
+                                    alreadySentPhoneID = candidate;
+                                    break;
+                                }
                             }
                         }
                     }
+                    NSNumber *allowValue = [config[@"allowsTrustedDevice"] isKindOfClass:[NSNumber class]] ? config[@"allowsTrustedDevice"] : ([outer[@"allowsTrustedDevice"] isKindOfClass:[NSNumber class]] ? outer[@"allowsTrustedDevice"] : nil);
+                    if (allowValue) allowsTrustedDevice = [allowValue boolValue];
                 }
             }
+            allowsTrustedDevice = allowsTrustedDevice && !noTrustedDevices;
+            s_active2FASMSAllowsTrustedDevice = allowsTrustedDevice;
+            s_active2FASMSAlreadySentPhoneID = alreadySentPhoneID;
             if (noTrustedDevices) {
                 // 账号无受信任设备：苹果登录时已自动下发短信，直接切换校验通道为 sms，绝不重复发送第二条短信
                 s_active2FAMode = @"sms";
@@ -781,7 +930,12 @@ static NSInteger s_active2FAPhoneID = 1;
                 }
             }
             if (result.count == 0) {
-                [result addObject:@{@"id": @(1), @"numberWithDialCode": @"默认受信任手机号", @"noTrustedDevices": @(noTrustedDevices)}];
+                [result addObject:@{@"id": @(1), @"numberWithDialCode": @"默认受信任手机号", @"noTrustedDevices": @(noTrustedDevices), @"allowsTrustedDevice": @(allowsTrustedDevice), @"alreadySentPhoneID": @(alreadySentPhoneID)}];
+            } else {
+                for (NSMutableDictionary *entry in result) {
+                    entry[@"allowsTrustedDevice"] = @(allowsTrustedDevice);
+                    entry[@"alreadySentPhoneID"] = @(alreadySentPhoneID);
+                }
             }
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (completionHandler) completionHandler(result, nil);
@@ -808,6 +962,21 @@ static NSInteger s_active2FAPhoneID = 1;
     NSString *targetMode = mode.length > 0 ? mode : @"sms";
     NSInteger targetPhoneID = phoneID > 0 ? phoneID : 1;
 
+    // 若 GET /auth 返回 201 表明苹果已自动向该手机号下发短信，直接复用避免重复 PUT 作废验证码触发限流
+    if (s_active2FASMSAlreadySentPhoneID > 0 &&
+        s_active2FASMSAlreadySentPhoneID == targetPhoneID &&
+        [targetMode isEqualToString:@"sms"]) {
+        s_active2FASMSAlreadySentPhoneID = 0;
+        s_active2FASMSAttemptCount = 0;
+        s_active2FAMode = targetMode;
+        s_active2FAPhoneID = targetPhoneID;
+        NSLog(@"[AltSign 2FA] ✅ 苹果已自动向 phoneID=%ld 下发短信，跳过重复发送", (long)targetPhoneID);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (completionHandler) completionHandler(YES, nil);
+        });
+        return;
+    }
+
     [self refreshAnisetteDataIfNeeded:anisette completionHandler:^(ALTAnisetteData * _Nonnull refreshedData) {
         s_active2FAAnisette = refreshedData;
         NSMutableDictionary<NSString *, NSString *> *headers = [self twoFactorHeadersForDSID:dsid idmsToken:idmsToken anisetteData:refreshedData];
@@ -833,7 +1002,7 @@ static NSInteger s_active2FAPhoneID = 1;
         [[self.session dataTaskWithRequest:req completionHandler:^(NSData * _Nullable data, NSURLResponse * _Nullable response, NSError * _Nullable error) {
             NSHTTPURLResponse *httpResp = [response isKindOfClass:[NSHTTPURLResponse class]] ? (NSHTTPURLResponse *)response : nil;
             NSInteger status = httpResp ? httpResp.statusCode : 0;
-            if (error || (status != 200 && status != 204 && status != 202)) {
+            if (error || status < 200 || status >= 300) {
                 NSString *msg = error.localizedDescription ?: [NSString stringWithFormat:@"短信验证码发送失败 (HTTP %ld)", (long)status];
                 if (data.length > 0) {
                     id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
@@ -845,12 +1014,26 @@ static NSInteger s_active2FAPhoneID = 1;
                         }
                     }
                 }
-                NSError *err = [NSError errorWithDomain:ALTAppleAPIErrorDomain code:ALTAppleAPIErrorUnknown userInfo:@{NSLocalizedDescriptionKey: msg}];
+                // 对齐 apple-auth v0.1.5 的短信投递失败恢复：423/429/5xx 最多允许重新选择 3 次，
+                // 并告知上层当前账号是否允许切回受信任设备验证。
+                BOOL recoverableStatus = !error && (status == 423 || status == 429 || (status >= 500 && status < 600));
+                if (recoverableStatus) {
+                    s_active2FASMSAttemptCount += 1;
+                }
+                NSInteger remaining = MAX(0, 3 - s_active2FASMSAttemptCount);
+                BOOL recoverable = recoverableStatus && (s_active2FASMSAttemptCount <= 3 || s_active2FASMSAllowsTrustedDevice);
+                NSMutableDictionary *userInfo = [@{NSLocalizedDescriptionKey: msg} mutableCopy];
+                userInfo[@"ALTAppleAPISMSRecoverable"] = @(recoverable);
+                userInfo[@"ALTAppleAPISMSHTTPStatus"] = @(status);
+                userInfo[@"ALTAppleAPISMSAllowsTrustedDevice"] = @(s_active2FASMSAllowsTrustedDevice);
+                userInfo[@"ALTAppleAPISMSAttemptsRemaining"] = @(remaining);
+                NSError *err = [NSError errorWithDomain:ALTAppleAPIErrorDomain code:ALTAppleAPIErrorUnknown userInfo:userInfo];
                 dispatch_async(dispatch_get_main_queue(), ^{
                     if (completionHandler) completionHandler(NO, err);
                 });
                 return;
             }
+            s_active2FASMSAttemptCount = 0;
             s_active2FAMode = targetMode;
             s_active2FAPhoneID = targetPhoneID;
             NSLog(@"[AltSign 2FA] ✅ 短信验证码发送成功 (HTTP %ld)", (long)status);
@@ -886,11 +1069,19 @@ static NSInteger s_active2FAPhoneID = 1;
         }];
 
         [[self.session dataTaskWithRequest:pushReq completionHandler:^(NSData * _Nullable data, NSURLResponse * _Nullable response, NSError * _Nullable error) {
-            if (!error) {
+            NSHTTPURLResponse *httpResp = [response isKindOfClass:[NSHTTPURLResponse class]] ? (NSHTTPURLResponse *)response : nil;
+            NSInteger status = httpResp ? httpResp.statusCode : 0;
+            BOOL ok = !error && status >= 200 && status < 300;
+            NSError *finalErr = error;
+            if (ok) {
                 s_active2FAMode = @"trusteddevice";
+                s_active2FASMSAttemptCount = 0;
+            } else if (!finalErr) {
+                NSString *msg = [NSString stringWithFormat:@"受信任设备弹窗推送失败 (HTTP %ld)", (long)status];
+                finalErr = [NSError errorWithDomain:ALTAppleAPIErrorDomain code:ALTAppleAPIErrorUnknown userInfo:@{NSLocalizedDescriptionKey: msg}];
             }
             dispatch_async(dispatch_get_main_queue(), ^{
-                if (completionHandler) completionHandler(error == nil, error);
+                if (completionHandler) completionHandler(ok, ok ? nil : finalErr);
             });
         }] resume];
     }];
@@ -906,11 +1097,15 @@ static NSInteger s_active2FAPhoneID = 1;
     s_active2FAAnisette = anisetteData;
     s_active2FAMode = @"trusteddevice";
     s_active2FAPhoneID = 1;
+    s_active2FASMSAttemptCount = 0;
+    s_active2FASMSAlreadySentPhoneID = 0;
+    s_active2FASMSAllowsTrustedDevice = YES;
 
     // 构建输入回调：根据当前模式（受信任设备弹窗 / 短信验证）向对应苹果接口校验 6 位验证码
     void (^responseHandler)(NSString *) = ^(NSString *_Nullable verificationCode) {
         if (verificationCode == nil || verificationCode.length == 0)
         {
+            ALTClearActive2FAContext();
             completionHandler(NO, [NSError errorWithDomain:ALTAppleAPIErrorDomain code:ALTAppleAPIErrorRequiresTwoFactorAuthentication userInfo:@{NSLocalizedDescriptionKey: @"用户取消了验证码输入"}]);
             return;
         }
@@ -931,7 +1126,8 @@ static NSInteger s_active2FAPhoneID = 1;
                     @"securityCode": @{@"code": cleanCode},
                     @"mode": currentMode
                 };
-                NSData *bodyData = [NSJSONSerialization dataWithJSONObject:bodyDict options:0 error:nil];
+                NSData *encodedBody = [NSJSONSerialization dataWithJSONObject:bodyDict options:0 error:nil];
+                NSMutableData *bodyData = [NSMutableData dataWithData:encodedBody ?: [NSData data]];
                 NSURL *smsVerifyURL = [NSURL URLWithString:@"https://gsa.apple.com/auth/verify/phone/securitycode"];
                 NSMutableURLRequest *smsReq = [NSMutableURLRequest requestWithURL:smsVerifyURL];
                 smsReq.HTTPMethod = @"POST";
@@ -943,6 +1139,7 @@ static NSInteger s_active2FAPhoneID = 1;
 
                 NSLog(@"[AltSign 2FA] 📩 正在向 Apple 校验短信验证码 (phoneID=%ld)...", (long)currentPhoneID);
                 [[self.session dataTaskWithRequest:smsReq completionHandler:^(NSData * _Nullable data, NSURLResponse * _Nullable response, NSError * _Nullable error) {
+                    ALTWipeMutableData(bodyData);
                     if (error != nil) {
                         completionHandler(NO, error);
                         return;
@@ -950,6 +1147,7 @@ static NSInteger s_active2FAPhoneID = 1;
                     NSHTTPURLResponse *httpResp = [response isKindOfClass:[NSHTTPURLResponse class]] ? (NSHTTPURLResponse *)response : nil;
                     NSInteger status = httpResp ? httpResp.statusCode : 0;
                     if (status == 200 || status == 204) {
+                        ALTClearActive2FAContext();
                         NSLog(@"[AltSign 2FA] ✅ 短信验证码校验成功！准备重新拉取 Xcode 开发者 Token");
                         completionHandler(YES, nil);
                         return;
@@ -1020,6 +1218,7 @@ static NSInteger s_active2FAPhoneID = 1;
                 }
                 else
                 {
+                    ALTClearActive2FAContext();
                     NSLog(@"[AltSign 2FA] ✅ 验证码校验成功！准备重新拉取 Xcode 开发者 Token");
                     completionHandler(YES, nil);
                 }

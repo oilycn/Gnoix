@@ -29,6 +29,15 @@ struct HttpResponse {
 };
 
 using Transport = std::function<HttpResponse(const HttpRequest&)>;
+struct DownloadResponse {
+    long status = 0;
+    std::int64_t content_length = -1; // -1 when the server does not supply a length.
+};
+// Fetch the signed HTTPS CDN URL into the supplied new file, using bounded memory.
+// Do not forward account headers/cookies. Verify TLS and HTTPS redirects.
+// The SDK validates the response and publishes the file only after success.
+using DownloadTransport =
+    std::function<DownloadResponse(const std::string&, const std::filesystem::path&)>;
 using TwoFactor = std::function<std::string()>;
 
 enum class VerificationMethod {
@@ -40,6 +49,8 @@ enum class VerificationMethod {
 struct TrustedPhoneNumber {
     std::int64_t id;
     std::string display_number;
+    int sms_delivery_status = 0;
+    bool allows_trusted_device = false;
 };
 
 struct VerificationOptions {
@@ -47,6 +58,8 @@ struct VerificationOptions {
     VerificationMethod method = VerificationMethod::automatic;
     std::int64_t phone_number_id = 0;
     std::function<std::int64_t(const std::vector<TrustedPhoneNumber>&)> select_phone;
+    // Re-enter select_phone after delivery failure; zero can select trusted-device verification.
+    bool recover_sms_delivery = false;
 };
 
 // Device identity platform, independent of the host OS.
@@ -175,6 +188,13 @@ class StoreSession {
 // The default protocol is Android Music.
 class StoreClient {
   public:
+    APPLE_AUTH_CLIENT_EXPORT explicit StoreClient(ClientOptions options = {});
+    APPLE_AUTH_CLIENT_EXPORT explicit StoreClient(StoreProtocol protocol, ClientOptions options = {});
+    // Restore identity/Store ADI into RAM; Store sessions are serialized separately.
+    APPLE_AUTH_CLIENT_EXPORT StoreClient(ByteView state, ClientOptions options = {},
+                                         std::optional<ByteView> encryption_key = {});
+    APPLE_AUTH_CLIENT_EXPORT Bytes serialize_state(std::optional<ByteView> encryption_key = {}) const;
+    APPLE_AUTH_CLIENT_EXPORT StoreProtocol protocol() const noexcept;
     APPLE_AUTH_CLIENT_EXPORT explicit StoreClient(std::filesystem::path directory,
                                                   ClientOptions options = {});
     APPLE_AUTH_CLIENT_EXPORT StoreClient(std::filesystem::path directory,
@@ -245,6 +265,11 @@ class Client {
     APPLE_AUTH_CLIENT_EXPORT Headers developer_headers(const DeveloperSession& session);
     APPLE_AUTH_CLIENT_EXPORT void provision_store();
     APPLE_AUTH_CLIENT_EXPORT Headers store_headers();
+    // Android Apple Music Store protocol, independent of the GrandSlam device preset.
+    APPLE_AUTH_CLIENT_EXPORT StoreSession login_android_music_store(const std::string& email,
+                                                                  const std::string& password,
+                                                                  const TwoFactor& two_factor);
+    // Compatibility alias for login_android_music_store().
     APPLE_AUTH_CLIENT_EXPORT StoreSession login_store(const std::string& email,
                                                       const std::string& password,
                                                       const TwoFactor& two_factor);

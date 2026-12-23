@@ -42,6 +42,14 @@ private struct ShareLaunchRequest: Codable {
     let timestamp: Double
 }
 
+private struct ShareHostOpenRequest: Codable {
+    let fileBookmark: String?
+    let payloadURL: String?
+    let fileName: String?
+    let requestID: String
+    let timestamp: Double
+}
+
 private enum LoadedPayloadKind {
     case none
     case url(String)
@@ -52,6 +60,7 @@ private enum ShareBridgeConstants {
     static let snapshotFileName = "GnoixShareApps.json"
     static let iconsDirectoryName = "GnoixShareIcons"
     static let requestFileName = "GnoixLaunchRequest.json"
+    static let hostOpenRequestFileName = "GnoixHostOpenRequest.json"
     static let docsBookmarkFileName = "GnoixShareDocsBookmark.data"
     static let bookmarkDefaultsKey = "GnoixShareDocsBookmark"
     static let fallbackGroupIDs = [
@@ -96,6 +105,8 @@ private enum GnoixShareHostLauncher {
             return false
         }
 
+        // 与官方 LCShareExtensionLauncher 保持一致：等待 SpringBoard 真正接受打开请求后再结束扩展。
+        // 首次冷启动 Gnoix 可能超过 2.5 秒，过早超时并走被系统拦截的 openURL 兜底会导致“第一次选择没反应”。
         let openWithConfigSel = NSSelectorFromString("openApplicationWithBundleIdentifier:usingConfiguration:completionHandler:")
         if let configCls = NSClassFromString("_LSOpenConfiguration") as? NSObject.Type,
            workspace.responds(to: openWithConfigSel) {
@@ -111,29 +122,7 @@ private enum GnoixShareHostLauncher {
                     succeeded = ok.boolValue
                     sema.signal()
                 }
-                _ = sema.wait(timeout: .now() + 2.5)
-            }
-            if succeeded {
-                return true
-            }
-        }
-
-        // 兼容旧 API：openApplicationWithBundleIdentifier:configuration:completionHandler:
-        let openLegacySel = NSSelectorFromString("openApplicationWithBundleIdentifier:configuration:completionHandler:")
-        if workspace.responds(to: openLegacySel),
-           let configCls = NSClassFromString("_LSOpenConfiguration") as? NSObject.Type {
-            let config = configCls.init()
-            config.setValue([payloadKey: url as NSURL], forKey: "frontBoardOptions")
-            let sema = DispatchSemaphore(value: 0)
-            var succeeded = false
-            typealias OpenLegacyIMP = @convention(c) (AnyObject, Selector, NSString, AnyObject?, @escaping @convention(block) (ObjCBool, NSError?) -> Void) -> Void
-            if let method = class_getInstanceMethod(type(of: workspace), openLegacySel) {
-                let imp = unsafeBitCast(method_getImplementation(method), to: OpenLegacyIMP.self)
-                imp(workspace, openLegacySel, hostID as NSString, config) { ok, _ in
-                    succeeded = ok.boolValue
-                    sema.signal()
-                }
-                _ = sema.wait(timeout: .now() + 2.5)
+                _ = sema.wait(timeout: .distantFuture)
             }
             if succeeded {
                 return true
@@ -160,6 +149,8 @@ private final class ShareExtensionViewModel: ObservableObject {
     @Published var icons: [String: UIImage] = [:]
     @Published var payloadURLString: String?
     @Published var sharedPreviewText: String?
+    @Published var payloadIsFile = false
+    @Published var payloadIsIPA = false
     @Published var isLoadingApps = true
     @Published var isLaunching = false
     @Published var errorMessage: String?
@@ -172,8 +163,8 @@ private final class ShareExtensionViewModel: ObservableObject {
     private var retainedBookmarkURL: URL?
     private var didLoadPayload = false
     private var remoteRecommendedBundleIDs: [String] = []
-    private var payloadIsFile = false
     private var payloadFileBookmarkData: Data?
+    private var stagedInboxDirectoryURL: URL?
     private var groupEntries: [(gid: String, url: URL)] = []
 
     init() {
@@ -194,21 +185,35 @@ private final class ShareExtensionViewModel: ObservableObject {
             switch extracted.kind {
             case .file(let fileURL):
                 let originalName = fileURL.lastPathComponent
-                let stagedURL = self.stageFileCopyIfNeeded(from: fileURL)
-                let bookmark = Self.makeBookmarkData(for: stagedURL) ?? Self.makeBookmarkData(for: fileURL)
+                // 对齐官方 LC：优先保存原始分享文件的 security-scoped bookmark，
+                // 后台拷贝大文件至 App Group 暂存目录，避免阻塞分享面板主线程。
+                let originalBookmark = Self.makeBookmarkData(for: fileURL)
+                let inboxURL = self.stagingInboxURL()
+                let groupPaths = self.groupContainers.map { $0.standardizedFileURL.path }
+                let (stagedURL, createdDir) = await Task.detached(priority: .userInitiated) {
+                    Self.stageFileCopyOffMain(from: fileURL, inbox: inboxURL, groupPaths: groupPaths)
+                }.value
+                if let createdDir {
+                    self.stagedInboxDirectoryURL = createdDir
+                }
+                let stagedBookmark = Self.makeBookmarkData(for: stagedURL)
+                let bookmark = originalBookmark ?? stagedBookmark
                 self.payloadFileBookmarkData = bookmark
                 self.payloadIsFile = true
+                let isIPA = stagedURL.pathExtension.lowercased() == "ipa" || originalName.lowercased().hasSuffix(".ipa")
+                self.payloadIsIPA = isIPA
                 self.payloadURLString = stagedURL.absoluteString
                 self.sharedPreviewText = originalName
-                self.persistFileBookmarkForBridge()
             case .url(let urlString):
                 self.payloadFileBookmarkData = nil
                 self.payloadIsFile = false
+                self.payloadIsIPA = false
                 self.payloadURLString = urlString
                 self.sharedPreviewText = urlString
             case .none:
                 self.payloadFileBookmarkData = nil
                 self.payloadIsFile = false
+                self.payloadIsIPA = false
                 self.payloadURLString = nil
                 self.sharedPreviewText = nil
             }
@@ -219,12 +224,12 @@ private final class ShareExtensionViewModel: ObservableObject {
         }
     }
 
-    /// 将共享文件复制到 App Group Inbox，避免源 App tmp/fileCache 安全作用域在宿主/多任务子进程失效
-    private func stageFileCopyIfNeeded(from source: URL) -> URL {
-        guard let inbox = stagingInboxURL() else { return source }
+    /// 将共享文件复制到 App Group Inbox（后台线程执行，避免大 IPA 阻塞分享面板 UI）
+    nonisolated private static func stageFileCopyOffMain(from source: URL, inbox: URL?, groupPaths: [String]) -> (url: URL, createdDirectory: URL?) {
+        guard let inbox else { return (source, nil) }
         let sourceStd = source.standardizedFileURL.path
-        if groupContainers.contains(where: { sourceStd.hasPrefix($0.standardizedFileURL.path) }) {
-            return source
+        if groupPaths.contains(where: { sourceStd.hasPrefix($0) }) {
+            return (source, nil)
         }
         let accessed = source.startAccessingSecurityScopedResource()
         defer { if accessed { source.stopAccessingSecurityScopedResource() } }
@@ -235,9 +240,10 @@ private final class ShareExtensionViewModel: ObservableObject {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             try? FileManager.default.removeItem(at: dest)
             try FileManager.default.copyItem(at: source, to: dest)
-            return dest
+            return (dest, folder)
         } catch {
-            return source
+            try? FileManager.default.removeItem(at: folder)
+            return (source, nil)
         }
     }
 
@@ -257,6 +263,26 @@ private final class ShareExtensionViewModel: ObservableObject {
             let url = pair.url.appendingPathComponent("GnoixShareFileBookmark.data")
             try? bookmark.write(to: url, options: [.atomic])
             UserDefaults(suiteName: pair.gid)?.set(bookmark, forKey: "LCLaunchExtensionFileBookmark")
+        }
+        // 对齐 LC：即使首次启动宿主尚未创建快照/目录，也尽量写入候选 App Group 的 UserDefaults
+        for gid in Self.candidateGroupIDs() {
+            UserDefaults(suiteName: gid)?.set(bookmark, forKey: "LCLaunchExtensionFileBookmark")
+        }
+    }
+
+    private func clearPendingFileBookmarkForBridge() {
+        let fm = FileManager.default
+        if let dir = stagedInboxDirectoryURL {
+            try? fm.removeItem(at: dir)
+            stagedInboxDirectoryURL = nil
+        }
+        for pair in groupEntries {
+            try? fm.removeItem(at: pair.url.appendingPathComponent("GnoixShareFileBookmark.data"))
+            try? fm.removeItem(at: pair.url.appendingPathComponent(ShareBridgeConstants.hostOpenRequestFileName))
+            UserDefaults(suiteName: pair.gid)?.removeObject(forKey: "LCLaunchExtensionFileBookmark")
+        }
+        for gid in Self.candidateGroupIDs() {
+            UserDefaults(suiteName: gid)?.removeObject(forKey: "LCLaunchExtensionFileBookmark")
         }
     }
 
@@ -525,7 +551,9 @@ private final class ShareExtensionViewModel: ObservableObject {
                     return (.file(staged), staged.lastPathComponent)
                 }
                 if let item = try? await provider.loadItem(forTypeIdentifier: type) {
-                    if let data = item as? Data, let staged = Self.stageData(data, suggestedName: provider.suggestedName, typeIdentifier: type, inbox: stagingInboxURL()) {
+                    if let data = item as? Data,
+                       data.count <= 15 * 1024 * 1024,
+                       let staged = Self.stageData(data, suggestedName: provider.suggestedName, typeIdentifier: type, inbox: stagingInboxURL()) {
                         return (.file(staged), staged.lastPathComponent)
                     }
                     if let url = item as? URL {
@@ -797,6 +825,53 @@ private final class ShareExtensionViewModel: ObservableObject {
         }
     }
 
+    private func writeHostOpenRequest(_ request: ShareHostOpenRequest) -> Bool {
+        guard let data = try? JSONEncoder().encode(request) else { return false }
+        var wrote = false
+        for container in editableContainers {
+            let url = container.appendingPathComponent(ShareBridgeConstants.hostOpenRequestFileName)
+            do {
+                try data.write(to: url, options: [.atomic])
+                wrote = true
+            } catch {}
+        }
+        return wrote
+    }
+
+    /// 选择「用 Gnoix 打开」：把共享文件书签写入 App Group 请求文件，并打开 Gnoix 宿主走正常导入/安装流程
+    func openInGnoix() {
+        guard !isLaunching else { return }
+        persistFileBookmarkForBridge()
+        let requestID = UUID().uuidString
+        let request = ShareHostOpenRequest(
+            fileBookmark: payloadFileBookmarkData?.base64EncodedString(),
+            payloadURL: payloadURLString,
+            fileName: sharedPreviewText,
+            requestID: requestID,
+            timestamp: Date().timeIntervalSince1970
+        )
+        _ = writeHostOpenRequest(request)
+        var components = URLComponents()
+        components.scheme = "gnoix"
+        components.host = "open-in-gnoix"
+        components.queryItems = [URLQueryItem(name: "requestID", value: requestID)]
+        guard let launchURL = components.url else {
+            errorMessage = "无法生成打开链接"
+            return
+        }
+        isLaunching = true
+        let context = extensionContext
+        GnoixShareHostLauncher.openHost(launchURL) { [weak self] ok in
+            if !ok {
+                context?.open(launchURL, completionHandler: nil)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + (ok ? 0.25 : 0.35)) {
+                self?.isLaunching = false
+                context?.completeRequest(returningItems: nil, completionHandler: nil)
+            }
+        }
+    }
+
     /// 无应用快照时的兜底：沿用旧版 open-url 路由交给宿主弹应用选择器
     func openHostFallbackPicker() {
         let context = extensionContext
@@ -819,6 +894,7 @@ private final class ShareExtensionViewModel: ObservableObject {
     }
 
     func cancel() {
+        clearPendingFileBookmarkForBridge()
         extensionContext?.cancelRequest(withError: NSError(domain: "GnoixShareExtension", code: NSUserCancelledError, userInfo: [NSLocalizedDescriptionKey: "Cancelled"]))
     }
 }
@@ -834,8 +910,17 @@ private struct ShareExtensionRootView: View {
             ZStack {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
-                        if let preview = viewModel.sharedPreviewText, !preview.isEmpty {
+                        if !viewModel.payloadIsIPA, let preview = viewModel.sharedPreviewText, !preview.isEmpty {
                             sharedURLPreview(preview)
+                        }
+
+                        let suggestedApps = viewModel.recommendedApps
+                        if viewModel.payloadIsIPA && suggestedApps.isEmpty {
+                            // IPA 且没有其他推荐应用时使用大区域入口
+                            gnoixOpenCard
+                        } else if viewModel.payloadIsIPA || !suggestedApps.isEmpty {
+                            // 存在 URL/域名推荐应用时保留 LC 风格「推荐」网格，并兼容展示安装入口
+                            suggestedSection(apps: suggestedApps, showsInstallAction: viewModel.payloadIsIPA)
                         }
 
                         if viewModel.isLoadingApps {
@@ -848,12 +933,18 @@ private struct ShareExtensionRootView: View {
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 32)
                         } else if viewModel.apps.isEmpty {
-                            emptyStateView
-                        } else {
-                            if !viewModel.recommendedApps.isEmpty {
-                                appSection(title: "推荐", apps: viewModel.recommendedApps)
+                            if viewModel.payloadIsIPA {
+                                Text("请先在 Gnoix 中添加容器应用；也可以点击上方「用 Gnoix 打开」直接安装 IPA。")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                                    .multilineTextAlignment(.center)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 24)
+                            } else {
+                                emptyStateView
                             }
-                            appSection(title: "选择应用打开", apps: viewModel.apps)
+                        } else {
+                            appSection(title: "应用", apps: viewModel.apps)
                         }
                     }
                     .padding(.horizontal, 18)
@@ -885,6 +976,108 @@ private struct ShareExtensionRootView: View {
                 Text(viewModel.errorMessage ?? "")
             }
         }
+    }
+
+    private var gnoixOpenCard: some View {
+        Button {
+            viewModel.openInGnoix()
+        } label: {
+            HStack(spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: [
+                                    Color(red: 0.30, green: 0.55, blue: 1.0),
+                                    Color(red: 0.08, green: 0.37, blue: 0.87)
+                                ],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                        .frame(width: 44, height: 44)
+                    Image(systemName: "arrow.down.app.fill")
+                        .font(.system(size: 20, weight: .semibold))
+                        .foregroundStyle(.white)
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("用 Gnoix 打开")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.primary)
+                    Text("选择沙盒容器或签名至主屏幕安装此 IPA")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 11)
+            .background(Color(.secondarySystemBackground))
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func suggestedSection(apps: [ShareAppItem], showsInstallAction: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("推荐")
+                .font(.headline)
+            LazyVGrid(columns: columns, alignment: .leading, spacing: 12) {
+                if showsInstallAction {
+                    installGridEntry
+                }
+                ForEach(apps) { app in
+                    appGridEntry(app)
+                }
+            }
+        }
+    }
+
+    private var installGridEntry: some View {
+        Button {
+            viewModel.openInGnoix()
+        } label: {
+            VStack(spacing: 7) {
+                Image(systemName: "square.and.arrow.down")
+                    .font(.system(size: 25, weight: .semibold))
+                    .frame(width: 52, height: 52)
+                    .foregroundStyle(.primary)
+                    .background(Color(.secondarySystemBackground))
+                    .clipShape(RoundedRectangle(cornerRadius: 52 * 0.2667, style: .continuous))
+                Text("用 Gnoix 打开")
+                    .font(.caption)
+                    .multilineTextAlignment(.center)
+                    .lineLimit(2)
+                    .foregroundStyle(.primary)
+                    .frame(width: 64, height: 32, alignment: .top)
+            }
+            .frame(width: 64)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func appGridEntry(_ app: ShareAppItem) -> some View {
+        Button {
+            viewModel.launch(app: app)
+        } label: {
+            VStack(spacing: 7) {
+                appIconView(app)
+                    .frame(width: 52, height: 52)
+                Text(app.name)
+                    .font(.caption)
+                    .foregroundStyle(.primary)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.center)
+                    .frame(width: 64, height: 32, alignment: .top)
+            }
+            .frame(width: 64)
+        }
+        .buttonStyle(.plain)
     }
 
     private func sharedURLPreview(_ text: String) -> some View {
@@ -939,22 +1132,7 @@ private struct ShareExtensionRootView: View {
                 .font(.headline)
             LazyVGrid(columns: columns, alignment: .leading, spacing: 12) {
                 ForEach(apps) { app in
-                    Button {
-                        viewModel.launch(app: app)
-                    } label: {
-                        VStack(spacing: 7) {
-                            appIconView(app)
-                                .frame(width: 52, height: 52)
-                            Text(app.name)
-                                .font(.caption)
-                                .foregroundStyle(.primary)
-                                .lineLimit(2)
-                                .multilineTextAlignment(.center)
-                                .frame(width: 64, height: 32, alignment: .top)
-                        }
-                        .frame(width: 64)
-                    }
-                    .buttonStyle(.plain)
+                    appGridEntry(app)
                 }
             }
         }
@@ -1009,5 +1187,11 @@ final class ShareViewController: UIViewController {
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         viewModel.loadPayloadIfNeeded(from: extensionContext)
+    }
+
+    override func beginRequest(with context: NSExtensionContext) {
+        super.beginRequest(with: context)
+        viewModel.bindContext(context)
+        viewModel.loadPayloadIfNeeded(from: context)
     }
 }

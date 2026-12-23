@@ -890,12 +890,6 @@ public final class SigningEngine {
                 return true
             }
         }
-        if let vpnBool = entitlements["com.apple.developer.networking.vpn"] as? Bool, vpnBool {
-            return true
-        }
-        if let vpnNum = entitlements["com.apple.developer.networking.vpn"] as? NSNumber, vpnNum.boolValue {
-            return true
-        }
         return false
     }
 }

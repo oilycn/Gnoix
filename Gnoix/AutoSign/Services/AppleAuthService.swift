@@ -186,9 +186,22 @@ public final class AppleAuthService {
     private let legacyAccountNameKey = "wftv_apple_account_name"
     private let legacySavedSessionAnisetteKey = "wftv_apple_session_anisette_data"
     
-    // 2FA 流程暂存回调
+    // 2FA 流程暂存回调（使用锁保护多线程并发读写，防止 continuation 泄漏或重复 resume）
+    private let twoFactorStateLock = NSLock()
     private var pendingTwoFactorCompletion: ((String?) -> Void)?
     private var pendingAuthContinuation: CheckedContinuation<Void, Error>?
+
+    public func cancelTwoFactor() {
+        twoFactorStateLock.lock()
+        let completion = pendingTwoFactorCompletion
+        let continuation = pendingAuthContinuation
+        pendingTwoFactorCompletion = nil
+        pendingAuthContinuation = nil
+        twoFactorStateLock.unlock()
+
+        completion?(nil)
+        continuation?.resume(throwing: CancellationError())
+    }
     
     public init() {
         migrateLegacyCredentialsIfNeeded()
@@ -509,8 +522,7 @@ public final class AppleAuthService {
         UserDefaults.standard.removeObject(forKey: legacyAccountIDKey)
         UserDefaults.standard.removeObject(forKey: legacyAccountNameKey)
         UserDefaults.standard.removeObject(forKey: legacySavedSessionAnisetteKey)
-        pendingTwoFactorCompletion = nil
-        pendingAuthContinuation = nil
+        cancelTwoFactor()
     }
     
     /// 认证错误类型
@@ -942,6 +954,31 @@ public final class AppleAuthService {
     ) async throws {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             var continuationResumed = false
+            let resumeAuth: (Result<Void, Error>) -> Void = { [weak self] result in
+                guard let self else { return }
+                self.twoFactorStateLock.lock()
+                let initialContinuation: CheckedContinuation<Void, Error>?
+                let secondContinuation: CheckedContinuation<Void, Error>?
+                if !continuationResumed {
+                    continuationResumed = true
+                    initialContinuation = continuation
+                    secondContinuation = nil
+                } else {
+                    initialContinuation = nil
+                    secondContinuation = self.pendingAuthContinuation
+                    self.pendingAuthContinuation = nil
+                }
+                self.twoFactorStateLock.unlock()
+
+                if let target = initialContinuation ?? secondContinuation {
+                    switch result {
+                    case .success:
+                        target.resume(returning: ())
+                    case .failure(let err):
+                        target.resume(throwing: err)
+                    }
+                }
+            }
             
             ALTAppleAPI.shared.anisetteDataAsyncProvider = { [weak self] (callback: @escaping (ALTAnisetteData?) -> Void) in
                 guard let self = self else { callback(nil); return }
@@ -963,15 +1000,11 @@ public final class AppleAuthService {
                 verificationHandler: { [weak self] (submitVerificationCode: (@escaping (String?) -> Void)) in
                     guard let self = self else { return }
                     
+                    self.twoFactorStateLock.lock()
                     self.pendingTwoFactorCompletion = submitVerificationCode
+                    self.twoFactorStateLock.unlock()
                     
-                    if !continuationResumed {
-                        continuationResumed = true
-                        continuation.resume(throwing: AuthError.requiresTwoFactor(securityCodeLength: 6))
-                    } else if let secondContinuation = self.pendingAuthContinuation {
-                        self.pendingAuthContinuation = nil
-                        secondContinuation.resume(throwing: AuthError.requiresTwoFactor(securityCodeLength: 6))
-                    }
+                    resumeAuth(.failure(AuthError.requiresTwoFactor(securityCodeLength: 6)))
                 },
                 completionHandler: { [weak self] (account: ALTAccount?, session: ALTAppleAPISession?, error: Error?) in
                     guard let self = self else { return }
@@ -1000,25 +1033,13 @@ public final class AppleAuthService {
                             throwErr = AuthError.invalidCredentials(error.localizedDescription)
                         }
                         
-                        if !continuationResumed {
-                            continuationResumed = true
-                            continuation.resume(throwing: throwErr)
-                        } else if let secondContinuation = self.pendingAuthContinuation {
-                            self.pendingAuthContinuation = nil
-                            secondContinuation.resume(throwing: throwErr)
-                        }
+                        resumeAuth(.failure(throwErr))
                         return
                     }
                     
                     guard let session = session, !session.authToken.isEmpty else {
                         let err = AuthError.invalidCredentials("苹果服务器未返回有效的 Session Token")
-                        if !continuationResumed {
-                            continuationResumed = true
-                            continuation.resume(throwing: err)
-                        } else if let secondContinuation = self.pendingAuthContinuation {
-                            self.pendingAuthContinuation = nil
-                            secondContinuation.resume(throwing: err)
-                        }
+                        resumeAuth(.failure(err))
                         return
                     }
                     
@@ -1072,13 +1093,7 @@ public final class AppleAuthService {
                         appleID: cleanAppleID
                     )
                     
-                    if !continuationResumed {
-                        continuationResumed = true
-                        continuation.resume(returning: ())
-                    } else if let secondContinuation = self.pendingAuthContinuation {
-                        self.pendingAuthContinuation = nil
-                        secondContinuation.resume(returning: ())
-                    }
+                    resumeAuth(.success(()))
                 }
             )
         }
@@ -1095,16 +1110,24 @@ public final class AppleAuthService {
         NSLog("[AppleAuthService] 正在向 Apple GrandSlam 提交 6 位验证码...")
         print("[AppleAuthService] 正在向 Apple GrandSlam 提交 6 位验证码...")
         
-        guard let pendingCompletion = self.pendingTwoFactorCompletion else {
+        twoFactorStateLock.lock()
+        let pendingCompletion = self.pendingTwoFactorCompletion
+        self.pendingTwoFactorCompletion = nil
+        twoFactorStateLock.unlock()
+
+        guard let pendingCompletion else {
             throw AuthError.invalidCredentials("认证上下文已过期，请重新点击登录")
         }
         
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            twoFactorStateLock.lock()
+            let previousContinuation = self.pendingAuthContinuation
             self.pendingAuthContinuation = continuation
+            twoFactorStateLock.unlock()
+            previousContinuation?.resume(throwing: CancellationError())
             
             // 提交 6 位验证码至苹果 validate 接口
             pendingCompletion(cleanCode)
-            self.pendingTwoFactorCompletion = nil
         }
     }
     

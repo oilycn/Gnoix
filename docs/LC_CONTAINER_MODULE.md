@@ -31,6 +31,14 @@
 - 官方本地化文案由 `scripts/merge_lc_localization.py` 增量合并到 `Gnoix/Resources/Localizable.xcstrings`（只补充缺失 key/语言，不覆盖 Gnoix 已有文案），同步脚本会自动执行。
 - 若上游 `LiveContainerSwiftUI` 新增文件，fileSystemSynchronizedGroup 会自动纳入新文件；Gnoix 侧只维护桥接与 catalog 适配文件。
 
+## 与官方 LiveContainer 行为对齐
+
+- `LCContainerInfo.plist` 按官方结构维护 `appIdentifier`、`name`、`keychainGroupId`、`isolateAppGroup`、`spoofIdentifierForVendor`；新建数据容器随机分配空闲的隔离 Keychain 组（0...127），旧容器缺少该字段时保留组 0 避免已有登录态丢失。
+- 上游 LiveContainer 与 Gnoix 当前均以 Xcode 27.2 / iOS 27 SDK 构建；官方 LC 在新装应用时默认对所有客态按自身主二进制原始构建 SDK 版本设置 `spoofSDKVersion`（`LC_BUILD_VERSION.sdk` / `LC_VERSION_MIN_IPHONEOS.version`，最低抬升到 iOS 11）。Gnoix 现对尚未设置该值的客态补齐原始 SDK 伪装，已有值保持不动以减少升级回归。
+- 新安装应用的文件选择器兼容修复 `fixFilePicker` / `fixFilePickerNew` / `doSymlinkInbox` 默认与官方一致保持关闭，已有应用保留历史配置并可在兼容设置中手动切换；清空容器数据、删除数据容器或卸载删除数据时会同步清理带 `alis = dataUUID` 标记的系统 Keychain 条目。
+- 单开与多任务客态均把 `lcSharedDefaults` / `certificatePassword` 固定到宿主域 UserDefaults 对象，防止 `NUDGuestHooksInit` 替换 `standardUserDefaults` 后证书密码丢失导致 iOS 26+ 误报免 JIT 失败。
+- 安装容器时为保留的 `PlugIns/*.appex` 写入独立 `LCAppExtension.plist`（`segCountMismatch`），与官方 `patchGuestExtensions` 对齐。
+
 ## 数据兼容
 
 - 继续使用 `Documents/Applications`、`LCAppInfo.plist`、`Documents/Data/Application` 与 `Documents/Tweaks`，与 Build 154 已有容器数据布局一致，不做迁移。

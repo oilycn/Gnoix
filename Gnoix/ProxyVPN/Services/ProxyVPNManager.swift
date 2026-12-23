@@ -37,8 +37,20 @@ public final class ProxyVPNManager: ObservableObject {
     private var lifecycleGeneration: Int = 0
     /// 主动断开期间置位，避免系统对正常 stop 返回的校验错误被展示为“开启失败”
     private var suppressDisconnectError: Bool = false
-    /// 本次会话内 sing-box Clash API 的本机临时鉴权密钥（仅内存保存，随 IPC 下发给扩展）
-    private let clashAPISecret: String = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+    /// 持久化在 GnoixVault 中的 Clash API 本机鉴权密钥：避免重启主 App 后密钥变化导致配置重复写入与隧道不一致。
+    private let clashAPISecret: String = {
+        let purpose = "proxy.vpn.clash_secret.v1"
+        if let data = GnoixVault.shared.read(purpose: purpose),
+           let saved = String(data: data, encoding: .utf8),
+           !saved.isEmpty {
+            return saved
+        }
+        let generated = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+        if let data = generated.data(using: .utf8) {
+            try? GnoixVault.shared.store(purpose: purpose, data: data)
+        }
+        return generated
+    }()
     /// 用户取消测速标志（第一延迟逐节点探测，第二延迟逐节点 IPC 请求时检查）
     private var latencyTestCancelRequested: Bool = false
     /// 连接建立/切换过程中收到的节点、模式、规则变更：连上后立即补发一次热重载
@@ -293,15 +305,17 @@ public final class ProxyVPNManager: ObservableObject {
                         }
                     }
 
+                    var wroteToAppGroup = false
                     if let groupID = eligibility.resolvedAppGroupID, !configJSON.isEmpty {
-                        writeActiveConfigToAppGroup(configJSON, groupID: groupID)
+                        wroteToAppGroup = writeActiveConfigToAppGroup(configJSON, groupID: groupID)
                     }
 
                     var startOptions: [String: NSObject] = [
                         ProxySharedConstants.providerConfigModeKey: settings.mode.rawValue as NSString,
                         ProxySharedConstants.providerConfigNodeNameKey: displayNodeName as NSString
                     ]
-                    if !configJSON.isEmpty {
+                    // 已成功写入 App Group 时不再在 startOptions 中重复携带大体积 configJSON，降低跨进程内存拷贝。
+                    if !wroteToAppGroup && !configJSON.isEmpty {
                         startOptions[ProxySharedConstants.providerConfigJSONKey] = configJSON as NSString
                     }
                     try activeMgr.connection.startVPNTunnel(options: startOptions)
@@ -1144,12 +1158,17 @@ public final class ProxyVPNManager: ObservableObject {
         ProxyStorage.shared.saveSettings(settings)
     }
 
-    private func writeActiveConfigToAppGroup(_ configJSON: String, groupID: String) {
+    @discardableResult
+    private func writeActiveConfigToAppGroup(_ configJSON: String, groupID: String) -> Bool {
         let dir = ProxySharedConstants.localPrivateWorkingDirectory(appGroupID: groupID)
         let url = dir.appendingPathComponent(ProxySharedConstants.activeConfigFileName)
-        if let data = configJSON.data(using: .utf8) {
-            try? data.write(to: url, options: [.atomic])
+        guard let data = configJSON.data(using: .utf8) else { return false }
+        do {
+            try data.write(to: url, options: [.atomic])
             ProxySharedConstants.applySensitiveFileProtection(at: url)
+            return true
+        } catch {
+            return false
         }
     }
 

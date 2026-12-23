@@ -76,13 +76,7 @@ public final class ProxyVPNEligibility: ObservableObject {
             ProxySharedConstants.readProvisionEntitlements(at: $0.appendingPathComponent("embedded.mobileprovision"))
         }
 
-        let customProxyProfileVPN: Bool = {
-            guard let data = SigningEngine.shared.getCustomProxyExtensionProvisionData(),
-                  let meta = SigningEngine.parseProvisionMetadata(from: data) else { return false }
-            if let exp = meta.expirationDate, exp <= Date() { return false }
-            return meta.hasVPN
-        }()
-        let hostVPN = ProxySharedConstants.entitlementsHavePacketTunnel(hostEntitlements) || customProxyProfileVPN
+        let hostVPN = ProxySharedConstants.entitlementsHavePacketTunnel(hostEntitlements)
         let extVPN: Bool = {
             if let extEntitlements {
                 return ProxySharedConstants.entitlementsHavePacketTunnel(extEntitlements)

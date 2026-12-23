@@ -9,12 +9,26 @@ import NetworkExtension
 /// 从而支持 lockdownd (62078) / remoted (49152) 完成真实 TCP 握手；
 /// 不承载任何外部网络流量，不做 DNS 劫持，也不接管默认路由。
 final class LoopbackTunnelProvider: NEPacketTunnelProvider {
-    private var isRunning = false
+    private let stateLock = NSLock()
+    private var _isRunning = false
+    private var isRunning: Bool {
+        get {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return _isRunning
+        }
+        set {
+            stateLock.lock()
+            _isRunning = newValue
+            stateLock.unlock()
+        }
+    }
     private let localIPBytes: [UInt8] = [10, 7, 0, 2]
     private let peerIPBytes: [UInt8] = [10, 7, 0, 1]
 
     override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
-        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "10.7.0.1")
+        // 使用与反射目标 10.7.0.1 不同的保留地址，避免内核 scoped route 将 10.7.0.1 排除出隧道
+        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "127.0.0.1")
 
         let ipv4 = NEIPv4Settings(addresses: ["10.7.0.2"], subnetMasks: ["255.255.255.0"])
         ipv4.includedRoutes = [NEIPv4Route(destinationAddress: "10.7.0.1", subnetMask: "255.255.255.255")]
@@ -39,6 +53,13 @@ final class LoopbackTunnelProvider: NEPacketTunnelProvider {
         guard isRunning else { return }
         packetFlow.readPackets { [weak self] packets, protocols in
             guard let self, self.isRunning else { return }
+            if packets.isEmpty {
+                // 系统挂起恢复或网络切换时偶发空回调，不能中止递归读包，否则 10.7.0.1 反射会永久失联。
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.05) { [weak self] in
+                    self?.reflectPackets()
+                }
+                return
+            }
 
             var outPackets: [Data] = []
             var outProtocols: [NSNumber] = []

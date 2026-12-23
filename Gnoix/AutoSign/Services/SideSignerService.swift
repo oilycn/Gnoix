@@ -627,8 +627,7 @@ public final class SideSignerService {
     
     private func handleTwoFactorCallback(requestJSON: String, outBuf: UnsafeMutablePointer<CChar>, bufLen: Int) -> Int32 {
         print("\n📱 ==================== [Apple 2FA 双重认证请求] ====================")
-        print("📩 苹果 2FA 请求报文: \(requestJSON)")
-        NSLog("[SideSigner] 收到 Apple 2FA 双重认证请求: %@", requestJSON)
+        NSLog("[SideSigner] 收到 Apple 2FA 双重认证请求（已隐藏敏感内容）")
         
         Task { @MainActor in
             AutoSignManager.shared.showingTwoFactorInput = true
@@ -648,14 +647,20 @@ public final class SideSignerService {
         }
         
         let code = waiter.code!.trimmingCharacters(in: .whitespacesAndNewlines)
-        let answerJson = "{\"action\": \"code\", \"code\": \"\(code)\"}"
-        print("📤 正在向 Apple 提交 2FA 验证码: \(code)")
-        NSLog("[SideSigner] 提交 2FA 验证码至 Apple: %@", answerJson)
-        
-        guard let cStr = answerJson.cString(using: .utf8) else { return 0 }
-        let copyLen = min(cStr.count, bufLen)
-        memcpy(outBuf, cStr, copyLen)
+        NSLog("[SideSigner] 正在向 Apple 提交 6 位双重认证验证码")
+        // 直接在字节数组里构造应答并在写回 C 缓冲区后清零，避免在 Swift 字符串中残留可读验证码。
+        var answerBytes = Array("{\"action\": \"code\", \"code\": \"".utf8) + Array(code.utf8) + Array("\"}".utf8)
+        answerBytes.append(0)
+        let copyLen = min(answerBytes.count, bufLen)
+        guard copyLen > 0 else { return 0 }
+        answerBytes.withUnsafeBufferPointer { pointer in
+            if let base = pointer.baseAddress {
+                memcpy(outBuf, base, copyLen)
+            }
+        }
         outBuf[copyLen - 1] = 0
+        for idx in answerBytes.indices { answerBytes[idx] = 0 }
+        waiter.code = nil
         return 1
     }
     

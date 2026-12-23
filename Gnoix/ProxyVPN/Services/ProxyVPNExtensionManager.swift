@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import CryptoKit
 import ZIPFoundation
 import GnoixPluginKit
 
@@ -38,6 +39,34 @@ public final class ProxyVPNExtensionManager: ObservableObject {
 
     public var hasStoredExtension: Bool {
         storedExtensionURL != nil
+    }
+
+    /// 当前已内嵌到宿主 `PlugIns/GnoixProxyTunnel.appex` 的版本文案，未内嵌返回 nil。
+    public var installedExtensionVersionText: String? {
+        guard let infoURL = Bundle.main.builtInPlugInsURL?
+            .appendingPathComponent(ProxySharedConstants.extensionBundleName, isDirectory: true)
+            .appendingPathComponent("Info.plist"),
+              let data = try? Data(contentsOf: infoURL),
+              let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] else {
+            return nil
+        }
+        let short = (plist["CFBundleShortVersionString"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let build = (plist["CFBundleVersion"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !short.isEmpty && !build.isEmpty {
+            return "v\(short) (Build \(build))"
+        } else if !short.isEmpty {
+            return "v\(short)"
+        } else if !build.isEmpty {
+            return "Build \(build)"
+        }
+        return nil
+    }
+
+    /// 清理非进行中的进度/错误提示。
+    public func clearFeedback() {
+        guard !isWorking else { return }
+        statusMessage = nil
+        lastError = nil
     }
 
     // MARK: - 下载 / 导入
@@ -89,10 +118,16 @@ public final class ProxyVPNExtensionManager: ObservableObject {
                     NSLocalizedDescriptionKey: "下载的 VPN 扩展组件为空文件，请稍后重试。"
                 ])
             }
+            guard data.count <= 64 * 1024 * 1024 else {
+                throw NSError(domain: "ProxyVPNExtension", code: 13, userInfo: [
+                    NSLocalizedDescriptionKey: "下载的 VPN 扩展组件体积异常（超过 64 MB），已终止安装。"
+                ])
+            }
+            let sha256Hex = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
             let localZip = tempDir.appendingPathComponent("GnoixVPNExtension.zip")
             try data.write(to: localZip, options: .atomic)
             statusMessage = "下载完成，正在校验并解压 VPN 扩展..."
-            Self.log("下载完成，大小 \(data.count) 字节，开始校验与解压")
+            Self.log("下载完成，大小 \(data.count) 字节，SHA-256=\(sha256Hex)，开始校验与解压")
             return try await installPackageCore(from: localZip)
         } catch {
             let msg = error.localizedDescription
@@ -154,6 +189,11 @@ public final class ProxyVPNExtensionManager: ObservableObject {
             ProxySharedConstants.applySensitiveFileProtection(at: dest.appendingPathComponent("Info.plist"))
         }.value
         Self.log("扩展组件已保存到持久化组件库，开始内嵌重签")
+
+        if ProxyVPNManager.shared.isEnabled {
+            statusMessage = "正在断开当前 VPN 以准备覆盖重签..."
+            _ = await ProxyVPNManager.shared.stopAndWaitUntilDisconnected()
+        }
 
         statusMessage = "扩展组件已保存，正在内嵌并重签宿主..."
         let embedResult = await AutoSignManager.shared.embedVPNExtensionAndInstallViaOTA { [weak self] step, _ in
@@ -275,7 +315,11 @@ public final class ProxyVPNExtensionManager: ObservableObject {
             }
         }
         if fallback != nil {
-            NSLog("[ProxyVPNExtension] 未找到匹配 %@ 的专属描述文件，回退使用含 VPN 权限的主描述文件 (pattern=%@)", extensionBundleID, fallbackPattern)
+            if fallbackPattern.contains("*") {
+                NSLog("[ProxyVPNExtension] 未找到匹配 %@ 的专属描述文件，回退使用通配 VPN 描述文件 (pattern=%@)", extensionBundleID, fallbackPattern)
+            } else {
+                NSLog("[ProxyVPNExtension] ⚠️ 未找到匹配 %@ 的专属或通配描述文件，回退至显式主描述文件 (pattern=%@)，安装时可能因 App ID 不匹配被拒", extensionBundleID, fallbackPattern)
+            }
         }
         return fallback
     }

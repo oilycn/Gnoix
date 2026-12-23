@@ -3,7 +3,7 @@ import Security
 import GnoixPluginKit
 import apple_auth
 
-/// 端内 Anisette 设备指纹提供方（基于 apple-auth v0.1.4 C API）。
+/// 端内 Anisette 设备指纹提供方（基于 apple-auth v0.1.5 C API）。
 ///
 /// 职责：
 /// - 首次使用时直连 `*.apple.com` 完成 `lookup -> midStart -> midFinish` 设备激活；
@@ -107,11 +107,11 @@ public final class OnDeviceAnisetteProvider: @unchecked Sendable {
         }
     }
 
-    /// 读取当前端内身份持久化状态（Keychain 单轨；不触发联网）。
+    /// 读取当前端内身份持久化状态（Keychain 只读查询；不触发懒迁移写副作用与联网）。
     public func identityStatus() -> IdentityStatus {
-        let data = KeychainBridge.load(account: KeychainBridge.stateAccount)
+        let data = KeychainBridge.loadReadOnly(account: KeychainBridge.stateAccount)
         let bytes = data?.count ?? 0
-        let prefix = KeychainBridge.loadMidPrefix()
+        let prefix = KeychainBridge.loadMidPrefixReadOnly()
         return IdentityStatus(
             isProvisioned: bytes > 0,
             midPrefix: prefix,
@@ -149,15 +149,31 @@ public final class OnDeviceAnisetteProvider: @unchecked Sendable {
             return existing
         }
 
-        // 第 0 批 hotd0g：Keychain 单轨；锁定状态绝不当成缺失而重新激活
+        // 第 0 批 hotd0g：Keychain 单轨；新旧轨任意一项处于锁定状态都绝不当成缺失而删除/重建身份
         let stateStatus = SecureStore.readStatus(for: KeychainBridge.stateStoreKey)
-        if stateStatus == errSecInteractionNotAllowed {
+        let keyStatus = SecureStore.readStatus(for: KeychainBridge.keyStoreKey)
+        let legacyStateStatus = KeychainBridge.legacyReadStatus(account: KeychainBridge.stateAccount)
+        let legacyKeyStatus = KeychainBridge.legacyReadStatus(account: KeychainBridge.keyAccount)
+        if stateStatus == errSecInteractionNotAllowed ||
+            keyStatus == errSecInteractionNotAllowed ||
+            legacyStateStatus == errSecInteractionNotAllowed ||
+            legacyKeyStatus == errSecInteractionNotAllowed {
             throw ProviderError.keychainError(errSecInteractionNotAllowed)
         }
 
         // 1. 仅从 Keychain 加密快照恢复（不再有沙盒双备份轨）
         if let encryptedState = KeychainBridge.load(account: KeychainBridge.stateAccount) {
             let keychainKey = KeychainBridge.load(account: KeychainBridge.keyAccount)
+            if keychainKey == nil {
+                let currentKeyStatus = SecureStore.readStatus(for: KeychainBridge.keyStoreKey)
+                let currentLegacyKeyStatus = KeychainBridge.legacyReadStatus(account: KeychainBridge.keyAccount)
+                if currentKeyStatus != errSecItemNotFound && currentKeyStatus != errSecSuccess {
+                    throw ProviderError.keychainError(currentKeyStatus)
+                }
+                if currentLegacyKeyStatus != errSecItemNotFound && currentLegacyKeyStatus != errSecSuccess {
+                    throw ProviderError.keychainError(currentLegacyKeyStatus)
+                }
+            }
             do {
                 let plainState = try decryptState(encryptedState, key: keychainKey)
                 let restored = try Self.createNativeClient(initialState: plainState)
@@ -165,6 +181,14 @@ public final class OnDeviceAnisetteProvider: @unchecked Sendable {
                 self.isProvisionedInMemory = true
                 NSLog("[OnDeviceAnisette] 🔐 已从 Keychain 加密快照恢复端内身份（%d 字节）", encryptedState.count)
                 return restored
+            } catch let providerError as ProviderError {
+                if case .keychainError = providerError {
+                    throw providerError
+                }
+                NSLog("[OnDeviceAnisette] ⚠️ Keychain 加密快照恢复失败（%@），清理损坏快照并重建身份", providerError.localizedDescription)
+                KeychainBridge.delete(account: KeychainBridge.stateAccount)
+                KeychainBridge.delete(account: KeychainBridge.keyAccount)
+                KeychainBridge.deleteMidPrefix()
             } catch {
                 NSLog("[OnDeviceAnisette] ⚠️ Keychain 加密快照恢复失败（%@），清理损坏快照并重建身份", error.localizedDescription)
                 KeychainBridge.delete(account: KeychainBridge.stateAccount)
@@ -264,7 +288,8 @@ public final class OnDeviceAnisetteProvider: @unchecked Sendable {
     // MARK: - 静态加密（AES-256-GCM，使用 apple_auth 原生实现）
 
     private static func loadOrCreateEncryptionKey() throws -> Data {
-        if SecureStore.readStatus(for: KeychainBridge.keyStoreKey) == errSecInteractionNotAllowed {
+        if SecureStore.readStatus(for: KeychainBridge.keyStoreKey) == errSecInteractionNotAllowed ||
+            KeychainBridge.legacyReadStatus(account: KeychainBridge.keyAccount) == errSecInteractionNotAllowed {
             throw ProviderError.keychainError(errSecInteractionNotAllowed)
         }
         if let existing = KeychainBridge.load(account: KeychainBridge.keyAccount), existing.count == 32 {
@@ -377,8 +402,17 @@ private let gnoixAppleAuthTransportCallback: aauth_transport_callback = { _, inp
     request.httpMethod = String(cString: methodCStr)
 
     let headersJSONData = Data(String(cString: headersCStr).utf8)
-    if let headerDict = try? JSONDecoder().decode([String: String].self, from: headersJSONData) {
-        request.allHTTPHeaderFields = headerDict
+    if !headersJSONData.isEmpty {
+        if let headerDict = try? JSONDecoder().decode([String: String].self, from: headersJSONData) {
+            request.allHTTPHeaderFields = headerDict
+        } else if let pairs = try? JSONSerialization.jsonObject(with: headersJSONData) as? [[String]] {
+            for pair in pairs where pair.count == 2 {
+                request.addValue(pair[1], forHTTPHeaderField: pair[0])
+            }
+        } else {
+            NSLog("[OnDeviceAnisette] ❌ headers_json 解码失败 (host: %@)", host)
+            return -1
+        }
     }
     if let bodyPtr = input.pointee.body, input.pointee.body_size > 0 {
         request.httpBody = Data(bytes: bodyPtr, count: input.pointee.body_size)
@@ -429,7 +463,7 @@ private let gnoixAppleAuthTransportCallback: aauth_transport_callback = { _, inp
         return -1
     }
     guard aauth_client_buffer_alloc(encodedHeaders.count, &output.pointee.headers_json) == AAUTH_OK else {
-        aauth_client_buffer_free(&output.pointee.body)
+        // 按 client_c_api.h 契约：返回错误时库侧会回收已分配的 output buffer，调用方不得重复释放
         return -1
     }
 
@@ -548,6 +582,14 @@ private enum KeychainBridge {
         deleteLegacy(account: account)
     }
 
+    static func loadReadOnly(account: String) -> Data? {
+        let key = storeKey(for: account)
+        if let b64 = SecureStore.value(for: key), let data = Data(base64Encoded: b64) {
+            return data
+        }
+        return loadLegacy(account: account)
+    }
+
     static func load(account: String) -> Data? {
         let key = storeKey(for: account)
         if let b64 = SecureStore.value(for: key), let data = Data(base64Encoded: b64) {
@@ -579,6 +621,16 @@ private enum KeychainBridge {
         UserDefaults.standard.removeObject(forKey: midPrefixDefaultsKey)
     }
 
+    static func loadMidPrefixReadOnly() -> String? {
+        if let v = SecureStore.value(for: midPrefixStoreKey), !v.isEmpty {
+            return v
+        }
+        if let legacy = UserDefaults.standard.string(forKey: midPrefixDefaultsKey), !legacy.isEmpty {
+            return legacy
+        }
+        return nil
+    }
+
     static func loadMidPrefix() -> String? {
         if let v = SecureStore.value(for: midPrefixStoreKey), !v.isEmpty {
             if UserDefaults.standard.object(forKey: midPrefixDefaultsKey) != nil {
@@ -598,6 +650,19 @@ private enum KeychainBridge {
     static func deleteMidPrefix() {
         SecureStore.removeValue(for: midPrefixStoreKey)
         UserDefaults.standard.removeObject(forKey: midPrefixDefaultsKey)
+    }
+
+    static func legacyReadStatus(account: String) -> OSStatus {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: legacyService,
+            kSecAttrAccount as String: account,
+            kSecAttrSynchronizable as String: false,
+            kSecReturnAttributes as String: false,
+            kSecReturnData as String: false,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        return SecItemCopyMatching(query as CFDictionary, nil)
     }
 
     private static func loadLegacy(account: String) -> Data? {

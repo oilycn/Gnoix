@@ -24,6 +24,23 @@ public enum SingBoxConfigGenerator {
         }
     }
 
+    /// geosite-cn 包含 google-cn 分类，部分 Google 系域名在当前网络直连会重置，必须在国内直连规则前强制走代理。
+    private static let proxyFirstDomains: [String] = {
+        let bases = [
+            "google.com", "googleapis.com", "gstatic.com", "googleusercontent.com",
+            "googlevideo.com", "google.cn", "gvt1.com", "gvt2.com", "1e100.net",
+            "ggpht.com", "ytimg.com", "youtube.com", "youtu.be",
+            "googlesyndication.com", "googleadservices.com", "doubleclick.net",
+            "android.com", "chrome.com", "chromium.org", "gmail.com"
+        ]
+        var list: [String] = []
+        for base in bases {
+            list.append(base)
+            list.append("." + base)
+        }
+        return list
+    }()
+
     public static func generateConfigJSON(
         node: ProxyNode?,
         settings: ProxySettings,
@@ -38,8 +55,8 @@ public enum SingBoxConfigGenerator {
             throw ConfigError.missingNode
         }
 
+        // 全局模式不需要加载 geosite-cn / geoip-cn 二进制规则集，节省 iOS 50MB 扩展内存。
         let needsRuleSets = (settings.mode == .rule && settings.domesticDirectEnabled)
-            || (settings.mode != .direct && settings.fakeIPEnabled)
 
         let outbounds = try buildOutbounds(node: node, allNodes: allNodes, mode: settings.mode)
         let hasProxyOutbound = outbounds.contains { ($0["tag"] as? String) == "proxy" }
@@ -50,7 +67,7 @@ public enum SingBoxConfigGenerator {
                 "timestamp": true
             ],
             "experimental": buildExperimental(settings: settings, cacheDBPath: cacheDBPath, clashAPISecret: clashAPISecret),
-            "dns": buildDNS(settings: settings, includeDomesticRuleSet: needsRuleSets),
+            "dns": buildDNS(settings: settings, rules: rules, includeDomesticRuleSet: needsRuleSets),
             "inbounds": [buildTunInbound(settings: settings)],
             "outbounds": outbounds,
             "route": buildRoute(
@@ -173,9 +190,10 @@ public enum SingBoxConfigGenerator {
         var outbounds: [[String: Any]] = []
         var seen = Set<String>()
         var memberTags: [String] = []
+        /// 节点数上限 64 控制 iOS 50MB appex 内存；构建失败的非选中节点跳过，选中节点失败仍抛错。
         var candidates: [ProxyNode] = []
         if let node { candidates.append(node) }
-        candidates.append(contentsOf: allNodes.prefix(128))
+        candidates.append(contentsOf: allNodes.prefix(64))
         for candidate in candidates where seen.insert(candidate.id).inserted {
             let isSelected = candidate.id == node?.id
             do {
@@ -395,7 +413,7 @@ public enum SingBoxConfigGenerator {
 
     // MARK: - DNS（双通道防污染 + 可选 FakeIP）
 
-    private static func buildDNS(settings: ProxySettings, includeDomesticRuleSet: Bool) -> [String: Any] {
+    private static func buildDNS(settings: ProxySettings, rules: [ProxyRule], includeDomesticRuleSet: Bool) -> [String: Any] {
         var localServer = parseDNSServer(settings.localDNS, tag: "local-dns", detour: nil)
         let localServerHost = (localServer["server"] as? String) ?? ""
         let localNeedsBootstrap = !localServerHost.isEmpty && !isIPAddress(localServerHost) && (localServer["type"] as? String) != "local"
@@ -430,7 +448,22 @@ public enum SingBoxConfigGenerator {
         var dnsRules: [[String: Any]] = [
             ["domain_suffix": [".local", ".lan"], "server": "local-dns"]
         ]
+        // 自定义直连域名同步走本地 DNS，避免被 FakeIP 分配 198.18.x.x 假地址。
+        for rule in rules where rule.isEnabled && rule.action == .direct {
+            let trimmedVal = rule.value.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedVal.isEmpty else { continue }
+            switch rule.matchType {
+            case .domainExact, .domainSuffix, .domainKeyword:
+                dnsRules.append([rule.matchType.rawValue: [trimmedVal], "server": "local-dns"])
+            case .ipCIDR:
+                break
+            }
+        }
         if settings.mode == .rule && settings.domesticDirectEnabled && includeDomesticRuleSet {
+            dnsRules.append([
+                "domain_suffix": proxyFirstDomains,
+                "server": settings.fakeIPEnabled ? "fakeip-dns" : "remote-dns"
+            ])
             dnsRules.append(["rule_set": ["geosite-cn"], "server": "local-dns"])
         }
         if settings.fakeIPEnabled && settings.mode != .direct {
@@ -532,7 +565,14 @@ public enum SingBoxConfigGenerator {
         for rule in rules where rule.isEnabled {
             let trimmedVal = rule.value.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmedVal.isEmpty else { continue }
-            var r: [String: Any] = [rule.matchType.rawValue: [trimmedVal]]
+            let ruleValue: String
+            if rule.matchType == .ipCIDR {
+                guard let normalized = normalizeIPCIDR(trimmedVal) else { continue }
+                ruleValue = normalized
+            } else {
+                ruleValue = trimmedVal
+            }
+            var r: [String: Any] = [rule.matchType.rawValue: [ruleValue]]
             switch rule.action {
             case .direct:
                 r["outbound"] = "direct"
@@ -545,6 +585,12 @@ public enum SingBoxConfigGenerator {
         }
 
         if settings.mode == .rule && settings.domesticDirectEnabled {
+            if hasProxyOutbound {
+                routeRules.append([
+                    "domain_suffix": proxyFirstDomains,
+                    "outbound": "proxy"
+                ])
+            }
             routeRules.append([
                 "rule_set": ["geosite-cn", "geoip-cn"],
                 "outbound": "direct"
@@ -580,5 +626,34 @@ public enum SingBoxConfigGenerator {
             route["rule_set"] = ruleSets
         }
         return route
+    }
+
+    /// 归一化用户输入的 IP / CIDR：裸 IPv4 补 `/32`，裸 IPv6 补 `/128`，非法格式返回 nil。
+    private static func normalizeIPCIDR(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.contains("/") {
+            let parts = trimmed.split(separator: "/", omittingEmptySubsequences: false)
+            guard parts.count == 2, let prefix = Int(parts[1]) else { return nil }
+            let ipStr = String(parts[0])
+            var addr4 = in_addr()
+            var addr6 = in6_addr()
+            if ipStr.withCString({ inet_pton(AF_INET, $0, &addr4) == 1 }) {
+                return (0...32).contains(prefix) ? "\(ipStr)/\(prefix)" : nil
+            }
+            if ipStr.withCString({ inet_pton(AF_INET6, $0, &addr6) == 1 }) {
+                return (0...128).contains(prefix) ? "\(ipStr)/\(prefix)" : nil
+            }
+            return nil
+        }
+        var addr4 = in_addr()
+        var addr6 = in6_addr()
+        if trimmed.withCString({ inet_pton(AF_INET, $0, &addr4) == 1 }) {
+            return "\(trimmed)/32"
+        }
+        if trimmed.withCString({ inet_pton(AF_INET6, $0, &addr6) == 1 }) {
+            return "\(trimmed)/128"
+        }
+        return nil
     }
 }

@@ -26,7 +26,10 @@ public struct GnoixPluginManifest: Codable, Identifiable, Equatable {
     public let details: String?
     /// 插件自更新地址（可选，HTTPS）：支持聚合索引 JSON、单插件元数据 JSON 或 GitHub Releases API
     public let updateURL: String?
+    /// 最低要求的 iOS 系统版本（可选，如 "17.0"）；低于该版本时宿主将跳过加载
+    public let minIOSVersion: String?
 
+    /// 保留原有 9 参数构造器以维持既有 .gnoixplugin 的 ABI 符号兼容。
     public init(
         id: String,
         name: String,
@@ -38,6 +41,32 @@ public struct GnoixPluginManifest: Codable, Identifiable, Equatable {
         details: String? = nil,
         updateURL: String? = nil
     ) {
+        self.init(
+            id: id,
+            name: name,
+            version: version,
+            apiVersion: apiVersion,
+            entryClass: entryClass,
+            binaryPath: binaryPath,
+            author: author,
+            details: details,
+            updateURL: updateURL,
+            minIOSVersion: nil
+        )
+    }
+
+    public init(
+        id: String,
+        name: String,
+        version: String,
+        apiVersion: Int,
+        entryClass: String,
+        binaryPath: String? = nil,
+        author: String? = nil,
+        details: String? = nil,
+        updateURL: String? = nil,
+        minIOSVersion: String?
+    ) {
         self.id = id
         self.name = name
         self.version = version
@@ -47,9 +76,10 @@ public struct GnoixPluginManifest: Codable, Identifiable, Equatable {
         self.author = author
         self.details = details
         self.updateURL = updateURL
+        self.minIOSVersion = minIOSVersion
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, name, version, apiVersion, entryClass, binaryPath, author, details, updateURL
+        case id, name, version, apiVersion, entryClass, binaryPath, author, details, updateURL, minIOSVersion
     }
 }

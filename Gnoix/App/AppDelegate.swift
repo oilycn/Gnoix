@@ -283,6 +283,10 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
             NSLog("[GnoixContainer] AppDelegate 收到自启交接信号: %@", url.absoluteString)
             return true
         }
+        if url.scheme?.lowercased() == "gnoix" && url.host?.lowercased() == "open-in-gnoix" {
+            AutoSignManager.shared.handleURLScheme(url: url)
+            return true
+        }
         if GnoixContainerManager.shared.handleLaunchURL(url) {
             return true
         }

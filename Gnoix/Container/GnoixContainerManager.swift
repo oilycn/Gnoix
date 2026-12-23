@@ -1919,12 +1919,81 @@ public final class GnoixContainerManager: ObservableObject {
         }
     }
 
+    nonisolated private static func existingKeychainGroupIDs(
+        in baseDirectory: URL,
+        excludingUUID: String,
+        fileManager fm: FileManager
+    ) -> Set<Int> {
+        var used = Set<Int>()
+        guard let entries = try? fm.contentsOfDirectory(at: baseDirectory, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else {
+            return used
+        }
+        for dir in entries {
+            if dir.lastPathComponent == excludingUUID { continue }
+            let infoURL = dir.appendingPathComponent("LCContainerInfo.plist")
+            guard let data = try? Data(contentsOf: infoURL),
+                  let dict = (try? PropertyListSerialization.propertyList(from: data, options: [], format: nil)) as? [String: Any] else { continue }
+            if let number = dict["keychainGroupId"] as? NSNumber {
+                let value = number.intValue
+                if value >= 0 && value < 128 {
+                    used.insert(value)
+                }
+            } else if dict["bundleId"] != nil || dict["appIdentifier"] != nil {
+                // 旧版 Gnoix 容器缺少 keychainGroupId，此前实际隐式落在组 0；新容器分配时需避开组 0。
+                used.insert(0)
+            }
+        }
+        return used
+    }
+
+    nonisolated private static func allocateKeychainGroupID(preferZero: Bool, used: Set<Int>) -> Int {
+        if preferZero && !used.contains(0) { return 0 }
+        let free = (0..<128).filter { !used.contains($0) }
+        if let pick = free.randomElement() { return pick }
+        return 0
+    }
+
+    /// 读取客态可执行文件原始构建 SDK 版本，并按官方 LC 规则生成 spoofSDKVersion 值。
+    nonisolated static func autoGuestSpoofSDKValue(forExecutablePath path: String) -> UInt32 {
+        guard !path.isEmpty else { return 0 }
+        let sdk = LCMachOHelper.guestSDKVersion(forExecutable: path)
+        guard sdk > 0 else { return 0 }
+        return max(sdk, UInt32(0x000b0000))
+    }
+
+    /// 对齐官方 LiveContainer：未手动修改兼容选项且尚未设置 spoofSDKVersion 的客态，
+    /// 使用自身主二进制原始 SDK 版本伪装；已有值一律保留，避免升级迁移给原本正常的应用引入回归。
+    @discardableResult
+    nonisolated static func applyAutoSpoofSDKVersionIfNeeded(
+        to lcInfo: inout [String: Any],
+        executablePath: String
+    ) -> Bool {
+        guard !executablePath.isEmpty else { return false }
+        if (lcInfo["GnoixUserCustomCompat"] as? Bool) == true { return false }
+        let current = (lcInfo["spoofSDKVersion"] as? NSNumber)?.uint32Value ?? 0
+        guard current == 0 else { return false }
+        let autoSdk = autoGuestSpoofSDKValue(forExecutablePath: executablePath)
+        guard autoSdk > 0 else { return false }
+        lcInfo["spoofSDKVersion"] = NSNumber(value: autoSdk)
+        return true
+    }
+
     nonisolated public static func createContainerDataDirectory(uuid: String, bundleId: String, baseDirectory: URL, fileManager: FileManager = .default) throws -> URL {
         guard UUID(uuidString: uuid) != nil else {
             throw NSError(domain: "GnoixContainer", code: 1, userInfo: [NSLocalizedDescriptionKey: "容器数据 UUID 无效"])
         }
 
         let appDataDir = baseDirectory.appendingPathComponent(uuid, isDirectory: true)
+        let containerInfoURL = appDataDir.appendingPathComponent("LCContainerInfo.plist")
+        let existedBefore = fileManager.fileExists(atPath: appDataDir.path)
+        let containerInfoExisted = fileManager.fileExists(atPath: containerInfoURL.path)
+        var originalInfo: [String: Any] = [:]
+        if containerInfoExisted,
+           let data = try? Data(contentsOf: containerInfoURL),
+           let dict = (try? PropertyListSerialization.propertyList(from: data, options: [], format: nil)) as? [String: Any] {
+            originalInfo = dict
+        }
+
         let directories = [
             "Documents",
             "Documents/Inbox",
@@ -1957,9 +2026,49 @@ public final class GnoixContainerManager: ObservableObject {
             }
         }
 
-        let containerInfoURL = appDataDir.appendingPathComponent("LCContainerInfo.plist")
-        if !fileManager.fileExists(atPath: containerInfoURL.path) {
-            let data = try PropertyListSerialization.data(fromPropertyList: ["bundleId": bundleId], format: .xml, options: 0)
+        // 对齐官方 LiveContainer 的 LCContainerInfo.plist 结构：
+        // appIdentifier / name / keychainGroupId / isolateAppGroup / spoofIdentifierForVendor。
+        // 其中 keychainGroupId 决定客态 SecItem hook 使用的隔离 Keychain 组（0...127），
+        // 必须每个数据容器唯一，否则多个微信/不同应用会共享同一 Keychain 命名空间。
+        var info = originalInfo
+        let usedGroups = existingKeychainGroupIDs(in: baseDirectory, excludingUUID: uuid, fileManager: fileManager)
+        var preservedGroup: Int? = nil
+        if let number = info["keychainGroupId"] as? NSNumber {
+            let value = number.intValue
+            if value >= 0 && value < 128 {
+                // 已有容器永远保留自己的 Keychain 组，避免升级后登录态/加密密钥丢失。
+                preservedGroup = value
+            }
+        }
+        if let group = preservedGroup {
+            info["keychainGroupId"] = NSNumber(value: group)
+        } else if existedBefore || containerInfoExisted {
+            // 旧版 Gnoix 容器没有 keychainGroupId，此前实际隐式落在组 0；沿用组 0 保证已有登录态不丢。
+            info["keychainGroupId"] = NSNumber(value: 0)
+        } else {
+            // 新容器随机分配空闲组，避免与已有容器/已删除容器历史 Keychain 数据串用。
+            let allocated = allocateKeychainGroupID(preferZero: false, used: usedGroups)
+            info["keychainGroupId"] = NSNumber(value: allocated)
+        }
+
+        let currentAppId = (info["appIdentifier"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if currentAppId.isEmpty {
+            info["appIdentifier"] = bundleId
+        }
+        let currentName = (info["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if currentName.isEmpty {
+            let fallback = (info["profileName"] as? String)
+                ?? (info["appName"] as? String)
+                ?? bundleId
+            info["name"] = fallback.isEmpty ? bundleId : fallback
+        }
+        if info["isolateAppGroup"] == nil { info["isolateAppGroup"] = false }
+        if info["spoofIdentifierForVendor"] == nil { info["spoofIdentifierForVendor"] = false }
+        info["bundleId"] = bundleId
+
+        let changed = !containerInfoExisted || !NSDictionary(dictionary: info).isEqual(to: originalInfo)
+        if changed {
+            let data = try PropertyListSerialization.data(fromPropertyList: info, format: .binary, options: 0)
             try data.write(to: containerInfoURL, options: .atomic)
         }
         return appDataDir
@@ -2683,23 +2792,17 @@ public final class GnoixContainerManager: ObservableObject {
                 let userCustomCompat = (lcDict["GnoixUserCustomCompat"] as? Bool) == true
                 var needsUpdate = false
                 if !userCustomCompat {
-                    if lcDict["fixFilePicker"] as? Bool != true {
-                        lcDict["fixFilePicker"] = true
-                        needsUpdate = true
-                    }
-                    if lcDict["fixFilePickerNew"] as? Bool != true {
-                        lcDict["fixFilePickerNew"] = true
-                        needsUpdate = true
-                    }
                     // 对齐官方 LiveContainer：微信/企业微信等大型 App 严禁篡改 CFBundleIdentifier 为宿主 ID，默认统一为 false
                     if (lcDict["doUseLCBundleId"] as? Bool) == true {
                         lcDict["doUseLCBundleId"] = false
                         needsUpdate = true
                     }
-                }
-                if lcDict["doSymlinkInbox"] as? Bool != true {
-                    lcDict["doSymlinkInbox"] = true
-                    needsUpdate = true
+                    if let execName = plist["CFBundleExecutable"] as? String, !execName.isEmpty {
+                        let execPath = appBundleURL.appendingPathComponent(execName).path
+                        if Self.applyAutoSpoofSDKVersionIfNeeded(to: &lcDict, executablePath: execPath) {
+                            needsUpdate = true
+                        }
+                    }
                 }
                 // 自动修复：如果客态自身的 Info.plist 曾被改写为宿主 ID，恢复为其真实原始 Bundle ID
                 let guestInfoPlistURL = appBundleURL.appendingPathComponent("Info.plist")
@@ -2750,9 +2853,16 @@ public final class GnoixContainerManager: ObservableObject {
                 lcDict["dontInjectTweakLoader"] = true
                 lcDict["dontLoadTweakLoader"] = false
                 lcDict["hideLiveContainer"] = false
-                lcDict["fixFilePicker"] = true
-                lcDict["fixFilePickerNew"] = true
-                lcDict["doSymlinkInbox"] = true
+                for pickerKey in ["fixFilePicker", "fixFilePickerNew", "doSymlinkInbox"] where lcDict[pickerKey] == nil {
+                    lcDict[pickerKey] = false
+                }
+                if (lcDict["GnoixUserCustomCompat"] as? Bool) != true {
+                    let execName = (plist["CFBundleExecutable"] as? String) ?? ""
+                    let autoSDK = Self.autoGuestSpoofSDKValue(forExecutablePath: appBundleURL.appendingPathComponent(execName).path)
+                    if autoSDK > 0 {
+                        lcDict["spoofSDKVersion"] = NSNumber(value: autoSDK)
+                    }
+                }
 
                 _ = GnoixContainerService.shared.writeAppInfo(folderName: lcFolderName, info: lcDict)
             }
@@ -3341,6 +3451,7 @@ public final class GnoixContainerManager: ObservableObject {
                     let appexURLs = (try? fm.contentsOfDirectory(at: plugIns, includingPropertiesForKeys: nil))?.filter { $0.pathExtension.lowercased() == "appex" } ?? []
                     for appexURL in appexURLs {
                         var keepAppex = false
+                        var appexSegCountMismatch = false
                         let appexInfoURL = appexURL.appendingPathComponent("Info.plist")
                         if let aData = try? Data(contentsOf: appexInfoURL),
                            let aPlist = (try? PropertyListSerialization.propertyList(from: aData, options: [], format: nil)) as? [String: Any],
@@ -3349,9 +3460,20 @@ public final class GnoixContainerManager: ObservableObject {
                             if fm.fileExists(atPath: aExecURL.path),
                                LCMachOHelper.containerPreflightStatus(forExecutable: aExecURL.path) == .OK {
                                 keepAppex = (try? LCMachOHelper.patchExecutable(forContainer: aExecURL.path)) != nil
+                                if keepAppex {
+                                    appexSegCountMismatch = LCMachOHelper.hasChainedFixupsSegmentCountMismatch(aExecURL.path)
+                                }
                             }
                         }
                         if keepAppex {
+                            // 对齐官方 LC patchGuestExtensions：为每个保留扩展写入独立 LCAppExtension.plist，
+                            // iOS 27 上 LCRunGuestExtension 依赖该文件决定是否绕过 linkedit 校验。
+                            let extMeta: [String: Any] = [
+                                "segCountMismatch": appexSegCountMismatch
+                            ]
+                            if let metaData = try? PropertyListSerialization.data(fromPropertyList: extMeta, format: .binary, options: 0) {
+                                try? metaData.write(to: appexURL.appendingPathComponent("LCAppExtension.plist"), options: .atomic)
+                            }
                             NSLog("[GnoixContainer] 🧩 已保留并完成扩展动态库化: %@", appexURL.lastPathComponent)
                         } else {
                             try? fm.removeItem(at: appexURL)
@@ -3411,9 +3533,16 @@ public final class GnoixContainerManager: ObservableObject {
                 // 对齐官方 LC：免静态 Mach-O 注入架构下，dontInjectTweakLoader 设为 true 指示 LCBootstrap 动态加载 TweakLoader
                 lcAppInfo["dontInjectTweakLoader"] = true
                 lcAppInfo["dontLoadTweakLoader"] = false
-                lcAppInfo["fixFilePicker"] = true
-                lcAppInfo["fixFilePickerNew"] = true
-                lcAppInfo["doSymlinkInbox"] = true
+                for pickerKey in ["fixFilePicker", "fixFilePickerNew", "doSymlinkInbox"] where lcAppInfo[pickerKey] == nil {
+                    lcAppInfo[pickerKey] = false
+                }
+                if (lcAppInfo["GnoixUserCustomCompat"] as? Bool) != true,
+                   ((lcAppInfo["spoofSDKVersion"] as? NSNumber)?.uint32Value ?? 0) == 0 {
+                    let autoGuestSDK = Self.autoGuestSpoofSDKValue(forExecutablePath: destExecutableURL.path)
+                    if autoGuestSDK > 0 {
+                        lcAppInfo["spoofSDKVersion"] = NSNumber(value: autoGuestSDK)
+                    }
+                }
                 lcAppInfo["segCountMismatch"] = LCMachOHelper.hasChainedFixupsSegmentCountMismatch(destExecutableURL.path)
                 if lcAppInfo["LCContainers"] == nil {
                     lcAppInfo["LCContainers"] = [
@@ -4080,15 +4209,30 @@ public final class GnoixContainerManager: ObservableObject {
             return (false, "未在沙盒容器中找到应用《\(folderName)》，请确认应用是否已安装。")
         }
 
+        let targetUUID = (dataUUID?.isEmpty == false) ? dataUUID! : app.dataUUID
         if multitask {
             if GnoixMultitaskManager.shared.isMultitaskSupported {
-                launchAppInMultitask(app)
+                GnoixMultitaskManager.shared.launchOrFocus(app: app, dataUUID: targetUUID)
             } else {
                 // 当前安装包缺少多任务扩展时，平滑降级为经典单开，避免官方 LC 侧卡住。
-                launchApp(app, forceClassic: true)
+                var classicApp = app
+                if targetUUID != app.dataUUID {
+                    ContainerDataProfileManager.shared.setActiveProfile(targetUUID, for: app)
+                    classicApp = installedApps.first(where: { $0.folderName == app.folderName && $0.dataUUID == targetUUID })
+                        ?? installedApps.first(where: { $0.folderName == app.folderName })
+                        ?? app
+                }
+                launchApp(classicApp, forceClassic: true)
             }
         } else {
-            launchApp(app, forceClassic: true)
+            var classicApp = app
+            if targetUUID != app.dataUUID {
+                ContainerDataProfileManager.shared.setActiveProfile(targetUUID, for: app)
+                classicApp = installedApps.first(where: { $0.folderName == app.folderName && $0.dataUUID == targetUUID })
+                    ?? installedApps.first(where: { $0.folderName == app.folderName })
+                    ?? app
+            }
+            launchApp(classicApp, forceClassic: true)
         }
         return (true, nil)
     }
@@ -4203,6 +4347,10 @@ public final class GnoixContainerManager: ObservableObject {
         let guestExecPath = appBundleURL.appendingPathComponent(guestExecName).path
         if fm.fileExists(atPath: guestExecPath) {
             lcInfo["segCountMismatch"] = LCMachOHelper.hasChainedFixupsSegmentCountMismatch(guestExecPath)
+            _ = Self.applyAutoSpoofSDKVersionIfNeeded(to: &lcInfo, executablePath: guestExecPath)
+        }
+        if (lcInfo["GnoixUserCustomCompat"] as? Bool) != true {
+            lcInfo["doUseLCBundleId"] = false
         }
         // 安全模式（禁用插件注入）：仅认独立开关 GnoixUserSafeMode，避免被内部 dontInjectTweakLoader=true 误伤
         let userSafeMode = (lcInfo["GnoixUserSafeMode"] as? Bool) == true
@@ -4212,16 +4360,22 @@ public final class GnoixContainerManager: ObservableObject {
         let appTweaksDir = getTweaksDirectory(for: app)
         let enabledTweaks = getTweaks(for: app).filter { $0.isEnabled }
         let sharedPaths = enabledSharedTweakPaths(for: app)
-        if !enabledTweaks.isEmpty {
-            lcInfo[UDKey.Container.tweakFolder] = appTweaksDir.path
-            lcInfo["dontLoadTweakLoader"] = false
+        if !userSafeMode {
+            if !enabledTweaks.isEmpty {
+                lcInfo[UDKey.Container.tweakFolder] = appTweaksDir.path
+                lcInfo["dontLoadTweakLoader"] = false
+            } else {
+                lcInfo.removeValue(forKey: UDKey.Container.tweakFolder)
+            }
+            if !sharedPaths.isEmpty {
+                lcInfo[UDKey.Container.sharedTweaks] = sharedPaths
+                lcInfo["dontLoadTweakLoader"] = false
+            } else {
+                lcInfo.removeValue(forKey: UDKey.Container.sharedTweaks)
+            }
         } else {
+            lcInfo["dontLoadTweakLoader"] = true
             lcInfo.removeValue(forKey: UDKey.Container.tweakFolder)
-        }
-        if !sharedPaths.isEmpty {
-            lcInfo[UDKey.Container.sharedTweaks] = sharedPaths
-            lcInfo["dontLoadTweakLoader"] = false
-        } else {
             lcInfo.removeValue(forKey: UDKey.Container.sharedTweaks)
         }
 
@@ -4501,6 +4655,7 @@ public final class GnoixContainerManager: ObservableObject {
         // 除 chained fixups 段数外，还检测 iOS 27 的 LC_SYMTAB 字符串池未 8 字节对齐，
         // 避免旧安装数据里的 segCountMismatch=0 漏掉 bypass_linkedit_checks。
         lcDict["segCountMismatch"] = LCMachOHelper.hasChainedFixupsSegmentCountMismatch(executableURL.path)
+        _ = Self.applyAutoSpoofSDKVersionIfNeeded(to: &lcDict, executablePath: executableURL.path)
 
         if !fastPathEligible {
             // 仅在首次启动、证书切换或上次签名异常时执行深度清理与 Mach-O 校验（日常启动 0 毫秒跳过）
@@ -4569,14 +4724,17 @@ public final class GnoixContainerManager: ObservableObject {
         }
         let tweakLoaderStaticActive = needsStaticTweakLoader && tweakLoaderInjected
         lcDict["dontInjectTweakLoader"] = !tweakLoaderStaticActive
-        lcDict["dontLoadTweakLoader"] = false
+        lcDict["dontLoadTweakLoader"] = userSafeMode
         GnoixWriteContainerBootLog("TweakLoader 策略: local=\(enabledTweaks.count) shared=\(sharedPaths.count) safe=\(userSafeMode) static=\(tweakLoaderStaticActive)")
         lcDict["hideLiveContainer"] = (lcDict["GnoixUserExplicitHideLC"] as? Bool) == true ? (lcDict["hideLiveContainer"] ?? false) : false
         lcDict["doUseLCBundleId"] = (isUserCustomCompat ? ((lcDict["doUseLCBundleId"] as? Bool) ?? false) : false)
-        let userFixPicker = (isUserCustomCompat ? ((lcDict["fixFilePicker"] as? Bool) ?? true) : true)
+        // 已有应用保留其历史选择（避免升级引入文件导入回归）；新安装应用默认按官方 LC 保持关闭。
+        let userFixPicker = (lcDict["fixFilePicker"] as? Bool) ?? false
+        let userFixPickerNew = (lcDict["fixFilePickerNew"] as? Bool) ?? userFixPicker
+        let userDoSymlinkInbox = (lcDict["doSymlinkInbox"] as? Bool) ?? userFixPicker
         lcDict["fixFilePicker"] = userFixPicker
-        lcDict["fixFilePickerNew"] = userFixPicker
-        lcDict["doSymlinkInbox"] = true
+        lcDict["fixFilePickerNew"] = userFixPickerNew
+        lcDict["doSymlinkInbox"] = userDoSymlinkInbox
         // 去自锁存：此处不得按 withJIT 回写 isJITNeeded/isJITEnabled。
         // 这两个键是用户在详情页显式设置的默认 JIT 偏好（唯一合法写入口是 setJITEnabled）；
         // withJIT 是一次性启动参数，回写会把一次性选择固化为默认偏好，或反过来抹掉用户偏好。
@@ -4856,19 +5014,17 @@ public final class GnoixContainerManager: ObservableObject {
     public func resetAppData(_ app: ContainerAppItem) {
         let fm = FileManager.default
         let dataFolderURL = dataDirectory.appendingPathComponent(app.dataUUID)
+
+        // 对齐官方 LiveContainer：清空数据时必须同时删除该容器在系统 Keychain 中的条目（alis = dataUUID），
+        // 避免微信等强依赖 Keychain 加密密钥的 App 拿着旧密钥打开全新数据库导致异常/闪退。
+        ContainerDataProfileManager.shared.clearIsolatedKeychain(for: app.dataUUID, app: app)
         try? fm.removeItem(at: dataFolderURL)
-
-        try? fm.createDirectory(at: dataFolderURL.appendingPathComponent("Documents"), withIntermediateDirectories: true)
-        try? fm.createDirectory(at: dataFolderURL.appendingPathComponent("Library/Preferences"), withIntermediateDirectories: true)
-        try? fm.createDirectory(at: dataFolderURL.appendingPathComponent("Library/Caches"), withIntermediateDirectories: true)
-        try? fm.createDirectory(at: dataFolderURL.appendingPathComponent("SystemData"), withIntermediateDirectories: true)
-        try? fm.createDirectory(at: dataFolderURL.appendingPathComponent("tmp"), withIntermediateDirectories: true)
-
-        let containerInfoURL = dataFolderURL.appendingPathComponent("LCContainerInfo.plist")
-        let containerInfo: [String: Any] = ["bundleId": app.bundleId]
-        if let cData = try? PropertyListSerialization.data(fromPropertyList: containerInfo, format: .xml, options: 0) {
-            try? cData.write(to: containerInfoURL)
-        }
+        _ = try? Self.createContainerDataDirectory(
+            uuid: app.dataUUID,
+            bundleId: app.bundleId,
+            baseDirectory: dataDirectory,
+            fileManager: fm
+        )
 
         alertMessage = "🎉 已清空《\(app.name)》的所有本地沙盒缓存与偏好数据！"
         showingAlert = true

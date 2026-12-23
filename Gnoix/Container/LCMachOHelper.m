@@ -1145,12 +1145,19 @@ static void guest_scenePerformActionForShortcutItem(id self, SEL _cmd, UIWindowS
 static void injectShortcutInterceptor(Class targetClass, SEL sel, BOOL isSceneAction) {
     if (!targetClass || !sel) return;
     
-    // 避免重复对同一个类同一个方法进行 swizzle
-    NSString *key = [NSString stringWithFormat:@"Gnoix_Swizzled_%@_%@", NSStringFromClass(targetClass), NSStringFromSelector(sel)];
-    if (objc_getAssociatedObject(targetClass, (__bridge const void *)(key))) {
-        return;
+    // 使用静态集合按 "ClassName#selectorName" 去重（严禁用临时 NSString 指针做 associatedObject key）
+    static NSMutableSet<NSString *> *s_swizzledShortcutKeys = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        s_swizzledShortcutKeys = [NSMutableSet set];
+    });
+    NSString *key = [NSString stringWithFormat:@"%@#%@", NSStringFromClass(targetClass), NSStringFromSelector(sel)];
+    @synchronized(s_swizzledShortcutKeys) {
+        if ([s_swizzledShortcutKeys containsObject:key]) {
+            return;
+        }
+        [s_swizzledShortcutKeys addObject:key];
     }
-    objc_setAssociatedObject(targetClass, (__bridge const void *)(key), @(YES), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     
     Method origMethod = class_getInstanceMethod(targetClass, sel);
     if (!origMethod) {
@@ -1162,8 +1169,9 @@ static void injectShortcutInterceptor(Class targetClass, SEL sel, BOOL isSceneAc
         }
         NSLog(@"[GnoixContainer] ✅ 动态添加快捷菜单拦截器至类 %@, selector: %@", NSStringFromClass(targetClass), NSStringFromSelector(sel));
     } else {
-        // 类本身已实现，进行 Swizzle 包装拦截
+        // 类本身已实现，进行 Swizzle 包装拦截（优先 class_addMethod 避免污染父类实现）
         __block IMP origIMP = method_getImplementation(origMethod);
+        IMP newIMP = NULL;
         if (isSceneAction) {
             id block = ^(id self, UIWindowScene *scene, UIApplicationShortcutItem *item, void (^completion)(BOOL)) {
                 if (item && [item.type hasPrefix:@"cn.oily.gnoix.container"]) {
@@ -1172,8 +1180,7 @@ static void injectShortcutInterceptor(Class targetClass, SEL sel, BOOL isSceneAc
                     ((void (*)(id, SEL, UIWindowScene *, UIApplicationShortcutItem *, void (^)(BOOL)))origIMP)(self, sel, scene, item, completion);
                 }
             };
-            IMP newIMP = imp_implementationWithBlock(block);
-            method_setImplementation(origMethod, newIMP);
+            newIMP = imp_implementationWithBlock(block);
         } else {
             id block = ^(id self, UIApplication *app, UIApplicationShortcutItem *item, void (^completion)(BOOL)) {
                 if (item && [item.type hasPrefix:@"cn.oily.gnoix.container"]) {
@@ -1182,7 +1189,9 @@ static void injectShortcutInterceptor(Class targetClass, SEL sel, BOOL isSceneAc
                     ((void (*)(id, SEL, UIApplication *, UIApplicationShortcutItem *, void (^)(BOOL)))origIMP)(self, sel, app, item, completion);
                 }
             };
-            IMP newIMP = imp_implementationWithBlock(block);
+            newIMP = imp_implementationWithBlock(block);
+        }
+        if (!class_addMethod(targetClass, sel, newIMP, method_getTypeEncoding(origMethod))) {
             method_setImplementation(origMethod, newIMP);
         }
         NSLog(@"[GnoixContainer] ✅ 成功 Swizzle 快捷菜单拦截器至类 %@, selector: %@", NSStringFromClass(targetClass), NSStringFromSelector(sel));
@@ -2836,8 +2845,8 @@ static BOOL lc_patchTweakDylibSlice(struct mach_header_64 *hdr, uint64_t sliceLi
             uint32_t cputype = (magic == FAT_CIGAM) ? OSSwapInt32(archs[i].cputype) : archs[i].cputype;
             uint32_t offset = (magic == FAT_CIGAM) ? OSSwapInt32(archs[i].offset) : archs[i].offset;
             uint32_t size = (magic == FAT_CIGAM) ? OSSwapInt32(archs[i].size) : archs[i].size;
-            if (cputype != CPU_TYPE_ARM64 || offset + sizeof(struct mach_header_64) > (uint64_t)st.st_size) continue;
-            if (offset + size > (uint64_t)st.st_size) continue;
+            if (cputype != CPU_TYPE_ARM64 || (uint64_t)offset + sizeof(struct mach_header_64) > (uint64_t)st.st_size) continue;
+            if ((uint64_t)offset + (uint64_t)size > (uint64_t)st.st_size) continue;
             struct mach_header_64 *slice = (struct mach_header_64 *)((uint8_t *)map + offset);
             if (slice->magic != MH_MAGIC_64) continue;
             struct dylib_command *existing = lc_findTweakLoaderCommand(slice, size);
@@ -3729,6 +3738,85 @@ extern void GnoixLCContainerSetInternalRelaunch(bool active);
     return mismatch;
 }
 
+static uint32_t LCSDKVersionInMachOSlice(const uint8_t *slice, uint64_t limit) {
+    if (!slice || limit < sizeof(struct mach_header_64)) return 0;
+    const struct mach_header_64 *hdr = (const struct mach_header_64 *)slice;
+    if (hdr->magic != MH_MAGIC_64) return 0;
+    const uint8_t *end = slice + limit;
+    const struct load_command *cmd = (const struct load_command *)(hdr + 1);
+    for (uint32_t i = 0; i < hdr->ncmds; i++) {
+        if ((const uint8_t *)cmd + sizeof(struct load_command) > end) break;
+        if (cmd->cmdsize < sizeof(struct load_command) || (const uint8_t *)cmd + cmd->cmdsize > end) break;
+        if (cmd->cmd == LC_BUILD_VERSION && cmd->cmdsize >= sizeof(struct build_version_command)) {
+            const struct build_version_command *bv = (const struct build_version_command *)cmd;
+            if (bv->sdk != 0) return bv->sdk;
+        } else if (cmd->cmd == LC_VERSION_MIN_IPHONEOS && cmd->cmdsize >= sizeof(struct version_min_command)) {
+            const struct version_min_command *vm = (const struct version_min_command *)cmd;
+            if (vm->sdk != 0) return vm->sdk;
+            if (vm->version != 0) return vm->version;
+        }
+        cmd = (const struct load_command *)((const uint8_t *)cmd + cmd->cmdsize);
+    }
+    return 0;
+}
+
++ (uint32_t)guestSDKVersionForExecutable:(NSString *)path {
+    if (path.length == 0 || ![[NSFileManager defaultManager] fileExistsAtPath:path]) return 0;
+    int fd = open(path.fileSystemRepresentation, O_RDONLY);
+    if (fd < 0) return 0;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < (off_t)sizeof(struct mach_header_64)) {
+        close(fd);
+        return 0;
+    }
+    const uint8_t *map = (const uint8_t *)mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (map == MAP_FAILED) return 0;
+
+    uint32_t sdk = 0;
+    uint32_t magic = *(const uint32_t *)map;
+    if (magic == MH_MAGIC_64) {
+        sdk = LCSDKVersionInMachOSlice(map, (uint64_t)st.st_size);
+    } else if (magic == FAT_MAGIC || magic == FAT_CIGAM) {
+        const struct fat_header *fat = (const struct fat_header *)map;
+        uint32_t nfat = (magic == FAT_CIGAM) ? OSSwapInt32(fat->nfat_arch) : fat->nfat_arch;
+        uint64_t archsEnd = sizeof(struct fat_header) + (uint64_t)nfat * sizeof(struct fat_arch);
+        if (archsEnd <= (uint64_t)st.st_size) {
+            const struct fat_arch *archs = (const struct fat_arch *)(map + sizeof(struct fat_header));
+            for (uint32_t i = 0; i < nfat && sdk == 0; i++) {
+                uint32_t cputype = (magic == FAT_CIGAM) ? OSSwapInt32(archs[i].cputype) : archs[i].cputype;
+                uint32_t offset = (magic == FAT_CIGAM) ? OSSwapInt32(archs[i].offset) : archs[i].offset;
+                uint32_t size = (magic == FAT_CIGAM) ? OSSwapInt32(archs[i].size) : archs[i].size;
+                if (cputype != CPU_TYPE_ARM64) continue;
+                if (offset > (uint64_t)st.st_size || size > (uint64_t)st.st_size - offset) continue;
+                sdk = LCSDKVersionInMachOSlice(map + offset, size);
+            }
+        }
+    } else if (magic == FAT_MAGIC_64 || magic == FAT_CIGAM_64) {
+        const struct fat_header *fat = (const struct fat_header *)map;
+        uint32_t nfat = (magic == FAT_CIGAM_64) ? OSSwapInt32(fat->nfat_arch) : fat->nfat_arch;
+        uint64_t archsEnd = sizeof(struct fat_header) + (uint64_t)nfat * sizeof(struct fat_arch_64);
+        if (archsEnd <= (uint64_t)st.st_size) {
+            const struct fat_arch_64 *archs = (const struct fat_arch_64 *)(map + sizeof(struct fat_header));
+            for (uint32_t i = 0; i < nfat && sdk == 0; i++) {
+                uint32_t cputype = (magic == FAT_CIGAM_64) ? OSSwapInt32(archs[i].cputype) : archs[i].cputype;
+                uint64_t offset = (magic == FAT_CIGAM_64) ? OSSwapInt64(archs[i].offset) : archs[i].offset;
+                uint64_t size = (magic == FAT_CIGAM_64) ? OSSwapInt64(archs[i].size) : archs[i].size;
+                if (cputype != CPU_TYPE_ARM64) continue;
+                if (offset > (uint64_t)st.st_size || size > (uint64_t)st.st_size - offset) continue;
+                sdk = LCSDKVersionInMachOSlice(map + offset, size);
+            }
+        }
+    }
+    munmap((void *)map, (size_t)st.st_size);
+
+    // 对齐官方 LiveContainer：低于 iOS 11 SDK 的 32 位/极老 App 统一抬升到 0xb0000
+    if (sdk != 0 && sdk < 0xb0000) {
+        sdk = 0xb0000;
+    }
+    return sdk;
+}
+
 + (BOOL)isMachOFile:(NSString *)path {
     int fd = open([path UTF8String], O_RDONLY);
     if (fd < 0) return NO;
@@ -4486,12 +4574,30 @@ extern CFTypeRef SecTaskCopyValueForEntitlement(GnoixSecTaskRef task, CFStringRe
         struct fat_header fat;
         lseek(fd, 0, SEEK_SET);
         if (read(fd, &fat, sizeof(fat)) == sizeof(fat)) {
-            uint32_t nfat = OSSwapBigToHostInt32(fat.nfat_arch);
-            for (uint32_t i = 0; i < nfat && i < 8; i++) {
+            uint32_t nfat = (magic == FAT_CIGAM) ? OSSwapBigToHostInt32(fat.nfat_arch) : fat.nfat_arch;
+            for (uint32_t i = 0; i < nfat && i < 16; i++) {
                 struct fat_arch arch;
                 if (read(fd, &arch, sizeof(arch)) != sizeof(arch)) break;
-                if (OSSwapBigToHostInt32(arch.cputype) == CPU_TYPE_ARM64) {
-                    sliceOffset = OSSwapBigToHostInt32(arch.offset);
+                uint32_t cputype = (magic == FAT_CIGAM) ? OSSwapBigToHostInt32(arch.cputype) : arch.cputype;
+                uint32_t offset = (magic == FAT_CIGAM) ? OSSwapBigToHostInt32(arch.offset) : arch.offset;
+                if (cputype == CPU_TYPE_ARM64) {
+                    sliceOffset = (uint64_t)offset;
+                    break;
+                }
+            }
+        }
+    } else if (magic == FAT_MAGIC_64 || magic == FAT_CIGAM_64) {
+        struct fat_header fat;
+        lseek(fd, 0, SEEK_SET);
+        if (read(fd, &fat, sizeof(fat)) == sizeof(fat)) {
+            uint32_t nfat = (magic == FAT_CIGAM_64) ? OSSwapBigToHostInt32(fat.nfat_arch) : fat.nfat_arch;
+            for (uint32_t i = 0; i < nfat && i < 16; i++) {
+                struct fat_arch_64 arch;
+                if (read(fd, &arch, sizeof(arch)) != sizeof(arch)) break;
+                uint32_t cputype = (magic == FAT_CIGAM_64) ? OSSwapBigToHostInt32(arch.cputype) : arch.cputype;
+                uint64_t offset = (magic == FAT_CIGAM_64) ? OSSwapBigToHostInt64(arch.offset) : arch.offset;
+                if (cputype == CPU_TYPE_ARM64) {
+                    sliceOffset = offset;
                     break;
                 }
             }

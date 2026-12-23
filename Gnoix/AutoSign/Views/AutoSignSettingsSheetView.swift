@@ -712,8 +712,8 @@ struct AutoSignSettingsSheetView: View {
                             autoSignListRowLabel(
                                 icon: "lock.shield.fill",
                                 iconColor: .teal,
-                                title: "回环 VPN",
-                                subtitle: "检测 10.7.0.1 回环通道、配对凭证与网络状态"
+                                title: "本机通道",
+                                subtitle: "Wi-Fi / 热点自动免 VPN 直连，纯蜂窝回退回环"
                             )
                             Spacer()
                             Image(systemName: "chevron.right")
@@ -1628,7 +1628,7 @@ struct AppleLoginSheetView: View {
                 .padding(.horizontal, 28)
             
             VStack(spacing: 7) {
-                if manager.statusMessage.contains("过期") || manager.statusMessage.contains("失效") || manager.statusMessage.contains("新验证码") || manager.statusMessage.contains("不正确") || manager.statusMessage.contains("重新获取") {
+                if manager.statusMessage.contains("过期") || manager.statusMessage.contains("失效") || manager.statusMessage.contains("新验证码") || manager.statusMessage.contains("不正确") || manager.statusMessage.contains("重新获取") || manager.statusMessage.contains("短信发送失败") {
                     HStack(spacing: 5) {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .foregroundColor(.orange)
@@ -1713,6 +1713,30 @@ struct AppleLoginSheetView: View {
         }
         .padding(.horizontal, 16)
         .padding(.top, 16)
+        .confirmationDialog(
+            manager.twoFactorSMSRecoveryMessage.isEmpty ? "短信发送失败" : manager.twoFactorSMSRecoveryMessage,
+            isPresented: $manager.showingTwoFactorSMSRecovery,
+            titleVisibility: .visible
+        ) {
+            smsRecoveryActions
+        }
+    }
+
+    @ViewBuilder
+    private var smsRecoveryActions: some View {
+        ForEach(manager.twoFactorTrustedPhones, id: \.id) { phone in
+            Button("重试 \(phone.display)") {
+                manager.retryTwoFactorSMSAfterRecovery(phoneID: phone.id)
+            }
+        }
+        if manager.twoFactorSMSAllowsTrustedDevice {
+            Button("改用受信任设备验证") {
+                manager.switchToTrustedDeviceAfterSMSFailure()
+            }
+        }
+        Button("取消", role: .cancel) {
+            manager.cancelTwoFactorSMSRecovery()
+        }
     }
     
     @ViewBuilder

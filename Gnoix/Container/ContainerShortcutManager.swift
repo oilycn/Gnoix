@@ -286,16 +286,27 @@ public final class ContainerShortcutManager {
         if isUserCustomCompat {
             lcInfo["hideLiveContainer"] = (lcInfo["hideLiveContainer"] as? Bool) ?? false
             lcInfo["doUseLCBundleId"] = (lcInfo["doUseLCBundleId"] as? Bool) ?? false
-            let userFixPicker = (lcInfo["fixFilePicker"] as? Bool) ?? true
-            lcInfo["fixFilePicker"] = userFixPicker
-            lcInfo["fixFilePickerNew"] = userFixPicker
         } else {
             lcInfo["hideLiveContainer"] = false
             lcInfo["doUseLCBundleId"] = false
-            lcInfo["fixFilePicker"] = true
-            lcInfo["fixFilePickerNew"] = true
+            if let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
+                let appDir = docs.appendingPathComponent("Applications").appendingPathComponent(resolvedFolderName)
+                if let plistData = try? Data(contentsOf: appDir.appendingPathComponent("Info.plist")),
+                   let plist = (try? PropertyListSerialization.propertyList(from: plistData, options: [], format: nil)) as? [String: Any],
+                   let execName = plist["CFBundleExecutable"] as? String, !execName.isEmpty {
+                    let execPath = appDir.appendingPathComponent(execName).path
+                    _ = GnoixContainerManager.applyAutoSpoofSDKVersionIfNeeded(
+                        to: &lcInfo,
+                        executablePath: execPath
+                    )
+                }
+            }
         }
-        lcInfo["doSymlinkInbox"] = true
+        // 已有应用保留历史文件选择器兼容选择；未设置的新应用保持官方默认关闭。
+        let userFixPicker = (lcInfo["fixFilePicker"] as? Bool) ?? false
+        lcInfo["fixFilePicker"] = userFixPicker
+        lcInfo["fixFilePickerNew"] = (lcInfo["fixFilePickerNew"] as? Bool) ?? userFixPicker
+        lcInfo["doSymlinkInbox"] = (lcInfo["doSymlinkInbox"] as? Bool) ?? userFixPicker
         _ = GnoixContainerService.shared.writeAppInfo(folderName: resolvedFolderName, info: lcInfo)
         
         // 6. 记录最近启动应用以持续优化桌面菜单排序

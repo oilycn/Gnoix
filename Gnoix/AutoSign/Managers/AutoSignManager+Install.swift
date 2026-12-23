@@ -170,6 +170,11 @@ extension AutoSignManager {
             return nil
         }()
         self.pendingTargetBundleIDOverride = nil
+        let capturedDisplayName: String? = {
+            let raw = self.pendingInstallDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.pendingInstallDisplayName = nil
+            return (raw?.isEmpty == false) ? raw : nil
+        }()
 
         let operationStart = Date()
         isProcessing = true
@@ -193,7 +198,7 @@ extension AutoSignManager {
             if !LoopbackVPNManager.shared.is10_7_LoopbackActive {
                 isProcessing = false
                 progress = 0.0
-                let msg = "Apple ID 7 天签名需要本地回环通道 (10.7.0.1)，当前未就绪。\n• 内置回环：在设置页开启「内置回环 VPN」（需宿主分发证书含 VPN 权限）；\n• 外部回环：开启 LocalDevVPN / WireGuard 或确认软路由回流规则生效。"
+                let msg = "本机通道未就绪：连接 Wi-Fi 或开个人热点可免 VPN 直连，纯蜂窝请开启 10.7.0.1 回环 VPN。"
                 statusMessage = msg
                 logSigning(">>> ❌ \(msg)")
                 return (false, nil, msg)
@@ -218,10 +223,8 @@ extension AutoSignManager {
         do {
             // A. 毫秒级提取元数据
             let metadata = try IPAParserService.shared.inspectIPA(at: url)
-            let requestedDisplayName = self.pendingInstallDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines)
-            self.pendingInstallDisplayName = nil
             let effectiveAppName: String = {
-                if let requestedDisplayName, !requestedDisplayName.isEmpty { return requestedDisplayName }
+                if let capturedDisplayName, !capturedDisplayName.isEmpty { return capturedDisplayName }
                 return metadata.appName
             }()
             let displayNameOverride: String? = effectiveAppName == metadata.appName ? nil : effectiveAppName
@@ -262,23 +265,24 @@ extension AutoSignManager {
                       let data = SigningEngine.shared.getCustomProxyExtensionProvisionData() else { return nil }
                 return SigningEngine.parseProvisionMetadata(from: data)
             }()
-            let hostHasCompatibleVPNExtProfile: Bool = {
+            func hostHasCompatibleVPNExtProfile(for extName: String) -> Bool {
                 guard isTargetHostApp, let meta = customProvMeta else { return false }
-                for extName in ["GnoixLoopbackTunnel.appex", "GnoixProxyTunnel.appex"] {
-                    if let extURL = Bundle.main.builtInPlugInsURL?.appendingPathComponent("\(extName)/embedded.mobileprovision"),
-                       let extData = try? Data(contentsOf: extURL),
-                       let extMeta = SigningEngine.parseProvisionMetadata(from: extData) {
-                        if let exp = extMeta.expirationDate, exp <= Date() { continue }
-                        let sameTeam = meta.teamID.isEmpty || extMeta.teamID.isEmpty || meta.teamID == extMeta.teamID
-                        if sameTeam && extMeta.hasVPN { return true }
-                    }
+                guard let extURL = Bundle.main.builtInPlugInsURL?.appendingPathComponent("\(extName)/embedded.mobileprovision"),
+                      let extData = try? Data(contentsOf: extURL),
+                      let extMeta = SigningEngine.parseProvisionMetadata(from: extData) else {
+                    return false
                 }
-                return false
-            }()
-            let hostCanKeepVPNExtension: Bool = {
+                if let exp = extMeta.expirationDate, exp <= Date() { return false }
+                let sameTeam = meta.teamID.isEmpty || extMeta.teamID.isEmpty || meta.teamID == extMeta.teamID
+                return sameTeam && extMeta.hasVPN
+            }
+            func canKeepVPNExtension(named extName: String) -> Bool {
                 if resolvedRoute == .appleID { return false }
-                return customProvMeta?.hasVPN == true || customProxyProvMeta?.hasVPN == true || hostHasCompatibleVPNExtProfile
-            }()
+                if customProvMeta?.hasVPN == true { return true }
+                let isProxyExt = extName.caseInsensitiveCompare("GnoixProxyTunnel.appex") == .orderedSame
+                if isProxyExt && customProxyProvMeta?.hasVPN == true { return true }
+                return hostHasCompatibleVPNExtProfile(for: extName)
+            }
 
             var detectedExtensions: [String] = []
             var disabledExtensionsForSheet: [(name: String, badge: String, reason: String)] = []
@@ -292,7 +296,7 @@ extension AutoSignManager {
                     ))
                     continue
                 }
-                if isVPNPacketTunnelExt(ext) && !hostCanKeepVPNExtension {
+                if isVPNPacketTunnelExt(ext) && !canKeepVPNExtension(named: ext) {
                     let isProxy = ext.lowercased().contains("proxy")
                     let badge: String
                     let reason: String
@@ -375,6 +379,13 @@ extension AutoSignManager {
             var packageToInstall = url
             var finalBundleID = effectiveBundleIDOverride ?? (isTargetHostApp ? hostBundleID : metadata.bundleID)
             var removedExtensionsByProfile: [(name: String, reason: String)] = []
+
+            // 🛡️ 核心防覆盖安全防火墙（必须在 B 阶段签名前执行，确保包内 Info.plist 与签名身份一致）
+            if !isTargetHostApp && (finalBundleID.caseInsensitiveCompare(hostBundleID) == .orderedSame || cleanTargetID == cleanHostID) {
+                let randomSuffix = String(UUID().uuidString.prefix(4)).lowercased()
+                finalBundleID = "\(metadata.bundleID).\(randomSuffix)"
+                logSigning(">>> 🛡️ 防覆盖安全机制生效：第三方应用 Bundle ID 与宿主冲突，已安全隔离重定向为: \(finalBundleID)")
+            }
 
             // 永久备份原始 IPA 文件到 Application Support/AutoSignIPAs，保证后续一键续签永久可用
             let persistentDir = getPersistentIPADirectory()
@@ -656,13 +667,6 @@ extension AutoSignManager {
                 return (false, nil, noCertMsg)
             }
 
-            // 🛡️ 核心防覆盖安全防火墙：第三方应用绝对禁止与宿主 Gnoix 共享相同 Bundle ID！
-            if !isTargetHostApp && (finalBundleID.caseInsensitiveCompare(hostBundleID) == .orderedSame || cleanTargetID == cleanHostID) {
-                let randomSuffix = String(UUID().uuidString.prefix(4)).lowercased()
-                finalBundleID = "\(metadata.bundleID).\(randomSuffix)"
-                logSigning(">>> 🛡️ 防覆盖安全机制生效：第三方应用 Bundle ID 与宿主冲突，已安全隔离重定向为: \(finalBundleID)")
-            }
-
             // C. 加入管理列表 (保存应用真实图标)
             logSigning(">>> 注册应用元数据至已安装列表...")
             let iconData = metadata.iconImage?.pngData() ?? metadata.iconImage?.jpegData(compressionQuality: 0.85)
@@ -902,7 +906,17 @@ extension AutoSignManager {
             // 不显示普通失败文案；决策完成（导入/吊销）后以原参数自动重试一次。
             // 注：拦截判定走 AppleAuthService 旁路记录的时间窗——官方通道的错误在内层 catch 里可能被
             // SideSigner 兜底错误覆盖，靠错误类型/文案识别并不可靠，故不依赖本次 catch 到的 error 本身。
-            if consumeCertReuseBlock(since: operationStart, context: .installExternalIPA(url: url, targetBundleIDOverride: targetBundleIDOverride, keepExtensionsOverride: keepExtensionsOverride, signingRouteOverride: resolvedRoute)) {
+            if consumeCertReuseBlock(
+                since: operationStart,
+                context: .installExternalIPA(
+                    url: url,
+                    stagedCopyURL: nil,
+                    targetBundleIDOverride: effectiveBundleIDOverride,
+                    keepExtensionsOverride: keepExtensionsOverride,
+                    signingRouteOverride: resolvedRoute,
+                    displayNameOverride: capturedDisplayName
+                )
+            ) {
                 let pausedMsg = "⏸ 已暂停安装：云端已有开发证书但本机缺少对应私钥，请在弹窗中选择导入备份或吊销旧证书后自动重试。"
                 statusMessage = pausedMsg
                 logSigning(">>> ⏸ 证书获取被云端预检拦截，已转入证书复用决策弹窗")
@@ -1210,7 +1224,7 @@ extension AutoSignManager {
         // 2. Apple ID 7 天签名通道应用：若配置了本地配对凭证，走局域网/RemotePairing 原生隧道连接系统 installation_proxy
         if let pairing = pairingFile, pairing.hasValidCredentials {
             if !LoopbackVPNManager.shared.is10_7_LoopbackActive {
-                let tipMsg = "本地回环通道 (10.7.0.1) 未就绪。\n• 软路由用户：确认 10.7.0.1 反射规则生效；\n• 其他用户：开启 LocalDevVPN / WireGuard。"
+                let tipMsg = "本机通道未就绪：连接 Wi-Fi 或开个人热点可免 VPN 直连，纯蜂窝请开启 10.7.0.1 回环 VPN。"
                 await MainActor.run {
                     self.alertMessage = tipMsg
                     self.showingAlert = true
@@ -1670,6 +1684,28 @@ extension AutoSignManager {
             return
         }
 
+        // 0.05 分享扩展「用 Gnoix 打开」：消费扩展写入的共享文件请求并走正常 IPA/文件导入流程
+        if scheme == "gnoix" && host == "open-in-gnoix" {
+            let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+            let requestID = components?.queryItems?.first(where: { $0.name.lowercased() == "requestid" })?.value
+            if let requestID, !requestID.isEmpty,
+               requestID == lastHandledHostOpenRequestID,
+               let handledAt = lastHandledHostOpenRequestTime,
+               Date().timeIntervalSince(handledAt) < 15.0 {
+                return
+            }
+            lastHandledHostOpenRequestID = requestID
+            lastHandledHostOpenRequestTime = Date()
+            NotificationCenter.default.post(name: NSNotification.Name("SwitchToContainerTab"), object: nil)
+            if let fileURL = GnoixShareBridge.consumeHostOpenFileRequest(requestID: requestID) {
+                handleExternalOpenFile(url: fileURL)
+            } else {
+                self.alertMessage = "未能读取分享的文件，请重新从分享面板选择「用 Gnoix 打开」，或直接在 Gnoix 内选择 IPA 导入。"
+                self.showingAlert = true
+            }
+            return
+        }
+
         // 0.1 优先拦截外部打开或隔空投送的本地 IPA 文件
         if url.isFileURL || scheme == "file" || url.pathExtension.lowercased() == "ipa" {
             if url.pathExtension.lowercased() == "ipa" {
@@ -1886,12 +1922,15 @@ extension AutoSignManager {
             do {
                 var p12Data: Data? = nil
                 var password = ""
+                var loadedFromLocalJITLessCache = false
 
-                // 1. 优先从本地沙盒持久化数据读取
+                // 1. 优先从本地沙盒持久化数据读取，密码优先取 Keychain 主存储
                 if let cached = UserDefaults.standard.data(forKey: "LCCertificateData"),
                    cached.count >= 500 && cached.first == 0x30 {
                     p12Data = cached
-                    password = UserDefaults.standard.string(forKey: "LCCertificatePassword") ?? ""
+                    loadedFromLocalJITLessCache = true
+                    let keychainPass = GnoixContainerManager.loadJITLessCertificatePassword()
+                    password = keychainPass.isEmpty ? (UserDefaults.standard.string(forKey: "LCCertificatePassword") ?? "") : keychainPass
                 }
 
                 // 第 3 批 hotd0g：已停写并删除 Documents/cert.p12 与 pass.txt 明文双文件轨，不再兼容读取存量。
@@ -1926,7 +1965,13 @@ extension AutoSignManager {
                     return
                 }
 
-                // 确保内置与外部容器环境同时拥有最新证书
+                // 确保内置与外部容器环境同时拥有最新证书（绝不用空密码覆写 Keychain 既有真实密码）
+                if password.isEmpty && loadedFromLocalJITLessCache {
+                    let existingKeychainPass = GnoixContainerManager.loadJITLessCertificatePassword()
+                    if !existingKeychainPass.isEmpty {
+                        password = existingKeychainPass
+                    }
+                }
                 GnoixContainerManager.shared.saveJITLessCertificate(p12Data: validP12Data, password: password)
 
                 let certBase64 = validP12Data.base64EncodedString()

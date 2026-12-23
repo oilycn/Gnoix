@@ -44,13 +44,15 @@ public struct ProxyHomeView: View {
 
                 if showsVPNExtensionInstallCard {
                     vpnExtensionInstallCard
+                } else if showsVPNExtensionUpdateStatusCard {
+                    vpnExtensionUpdateStatusCard
                 }
 
                 modeSegmentedControl
 
                 mainListCard
 
-                Text("内核：sing-box v1.13.21 · 通道存储：\(eligibility.storageMode.summaryText)")
+                Text(footerInfoLine)
                     .font(.system(size: 11))
                     .foregroundColor(.secondary)
             }
@@ -156,6 +158,28 @@ public struct ProxyHomeView: View {
                     showingAddNodeSheet = true
                 } label: {
                     Label("手动添加节点", systemImage: "server.rack")
+                }
+                if eligibility.hostHasVPNEntitlement {
+                    Divider()
+                    Button {
+                        runDownloadAndInstallVPNExtension()
+                    } label: {
+                        Label(
+                            eligibility.extensionPresent ? "更新 VPN 扩展组件" : "下载安装 VPN 扩展组件",
+                            systemImage: eligibility.extensionPresent ? "arrow.triangle.2.circlepath" : "arrow.down.circle"
+                        )
+                    }
+                    .disabled(extensionManager.isWorking)
+
+                    Button {
+                        pickVPNExtensionPackage()
+                    } label: {
+                        Label(
+                            eligibility.extensionPresent ? "从文件更新 VPN 扩展" : "从文件导入 VPN 扩展",
+                            systemImage: "folder.badge.plus"
+                        )
+                    }
+                    .disabled(extensionManager.isWorking)
                 }
             } label: {
                 Image(systemName: "plus")
@@ -292,6 +316,90 @@ public struct ProxyHomeView: View {
         !eligibility.extensionPresent && eligibility.hostHasVPNEntitlement
     }
 
+    private var showsVPNExtensionUpdateStatusCard: Bool {
+        !showsVPNExtensionInstallCard && (
+            extensionManager.isWorking
+            || !(extensionManager.statusMessage ?? "").isEmpty
+            || !(extensionManager.lastError ?? "").isEmpty
+        )
+    }
+
+    private var footerInfoLine: String {
+        let base = "内核：sing-box v1.13.21 · 通道存储：\(eligibility.storageMode.summaryText)"
+        if let extVer = extensionManager.installedExtensionVersionText {
+            return "\(base) · 扩展：\(extVer)"
+        }
+        return base
+    }
+
+    private var vpnExtensionUpdateStatusCard: some View {
+        HStack(alignment: .top, spacing: 10) {
+            if extensionManager.isWorking {
+                ProgressView()
+                    .controlSize(.small)
+                    .padding(.top, 2)
+            } else if let err = extensionManager.lastError, !err.isEmpty {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundColor(.orange)
+                    .padding(.top, 1)
+            } else {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundColor(.green)
+                    .padding(.top, 1)
+            }
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(extensionManager.isWorking ? "正在更新 VPN 扩展组件" : "VPN 扩展组件")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(.primary)
+                if let status = extensionManager.statusMessage, !status.isEmpty {
+                    Text(status)
+                        .font(.system(size: 11.5))
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let err = extensionManager.lastError, !err.isEmpty {
+                    Text(err)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundColor(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            if !extensionManager.isWorking {
+                Button {
+                    extensionManager.clearFeedback()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(.secondary)
+                        .padding(6)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭提示")
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .gnoixCard(radius: 16, accentBorder: Color.blue.opacity(0.16), tintWash: .blue)
+    }
+
+    private func runDownloadAndInstallVPNExtension() {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        Task {
+            let result = await extensionManager.downloadAndInstall()
+            eligibility.refresh(force: true)
+            if !result.success {
+                extensionInstallAlertMessage = result.message
+                showingExtensionInstallAlert = true
+            }
+        }
+    }
+
     private var vpnExtensionInstallCard: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 11) {
@@ -332,15 +440,7 @@ public struct ProxyHomeView: View {
 
             HStack(spacing: 10) {
                 Button {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    Task {
-                        let result = await extensionManager.downloadAndInstall()
-                        eligibility.refresh(force: true)
-                        if !result.success {
-                            extensionInstallAlertMessage = result.message
-                            showingExtensionInstallAlert = true
-                        }
-                    }
+                    runDownloadAndInstallVPNExtension()
                 } label: {
                     Label(extensionManager.isWorking ? "处理中..." : "下载并安装", systemImage: "arrow.down.circle.fill")
                         .font(.system(size: 13, weight: .semibold))
