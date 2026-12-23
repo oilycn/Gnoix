@@ -45,7 +45,8 @@ protocol SigningBackend: AnyObject {
         pairingFile: PairingFile?,
         appName: String,
         keepExtensions: Bool,
-        allowedExtensionNames: Set<String>?
+        allowedExtensionNames: Set<String>?,
+        displayNameOverride: String?
     ) async throws -> (signedAppURL: URL, signedIPAURL: URL)
 
     func fetchRenewedProvisioningProfile(
@@ -84,7 +85,8 @@ extension SigningBackend {
             pairingFile: pairingFile,
             appName: appName,
             keepExtensions: keepExtensions,
-            allowedExtensionNames: nil
+            allowedExtensionNames: nil,
+            displayNameOverride: nil
         )
     }
 
@@ -154,7 +156,8 @@ final class OfficialSigningBackend: SigningBackend {
         pairingFile: PairingFile?,
         appName: String,
         keepExtensions: Bool,
-        allowedExtensionNames: Set<String>?
+        allowedExtensionNames: Set<String>?,
+        displayNameOverride: String?
     ) async throws -> (signedAppURL: URL, signedIPAURL: URL) {
         let metadata = try IPAParserService.shared.inspectIPA(at: ipaURL)
         if let pairingFile {
@@ -167,7 +170,8 @@ final class OfficialSigningBackend: SigningBackend {
             appName: appName.isEmpty ? metadata.appName : appName,
             originalBundleID: metadata.bundleID,
             keepExtensions: keepExtensions,
-            allowedExtensionNames: allowedExtensionNames
+            allowedExtensionNames: allowedExtensionNames,
+            displayNameOverride: displayNameOverride
         )
     }
 

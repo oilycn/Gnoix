@@ -19,6 +19,9 @@ public final class SideRemoteInstallerService {
     private var lastConnectFailError: Error?
     private var lastConnectedPairingUDID: String?
     private var connectedDeviceIP: String?
+    /// 正在执行的安装操作数。安装期间网络切换 / 心跳退出只能标记失效，
+    /// 不能在后台释放仍被 AFC、installation_proxy 或 RSD 使用的原生句柄。
+    private var activeInstallOperations: Int = 0
     
     public static let rsdPort: UInt16 = 49152
     public static let lockdownPort: UInt16 = 62078
@@ -117,6 +120,35 @@ public final class SideRemoteInstallerService {
         NotificationCenter.default.removeObserver(self)
         disconnect()
     }
+
+    private func beginInstallOperation() {
+        connectionLock.lock()
+        activeInstallOperations += 1
+        connectionLock.unlock()
+    }
+
+    private func endInstallOperation() {
+        connectionLock.lock()
+        activeInstallOperations = max(0, activeInstallOperations - 1)
+        connectionLock.unlock()
+    }
+
+    private var hasActiveInstallOperation: Bool {
+        connectionLock.lock()
+        defer { connectionLock.unlock() }
+        return activeInstallOperations > 0
+    }
+
+    /// 与 beginInstallOperation 共用 connectionLock 原子判定，避免“刚检查完空闲、安装随即开始”
+    /// 的竞态导致安装中的隧道句柄被 disconnect() 释放。
+    @discardableResult
+    fileprivate func disconnectIfNoActiveInstall() -> Bool {
+        connectionLock.lock()
+        defer { connectionLock.unlock() }
+        guard activeInstallOperations == 0 else { return false }
+        disconnect()
+        return true
+    }
     
     @objc @MainActor private func handleAppForegroundOrNetworkChange() {
         // 清除失败冷却计时，并在后台校验当前持久隧道是否依然健康；
@@ -162,12 +194,14 @@ public final class SideRemoteInstallerService {
                 let currentHeartbeat = self.heartbeat
                 self.connectionLock.unlock()
 
+                // 安装期间不重启 Bonjour 浏览器，也不释放任何正在使用的资源。
+                guard !isBusy, !self.hasActiveInstallOperation else { return }
                 RemotePairingPortDiscoverer.shared.invalidateAndRefresh()
-                guard hasTunnel, !isBusy else { return }
+                guard hasTunnel else { return }
 
                 if self.isTunnelEndpointStale(ip: currentIP, heartbeat: currentHeartbeat, timeoutSeconds: 0.2) {
                     NSLog("[SideRemoteInstaller] 🔄 检测到网络变更后旧隧道/心跳已失效 (%@)，自动清理待重建", currentIP ?? "未知")
-                    self.disconnect()
+                    _ = self.disconnectIfNoActiveInstall()
                 }
             }
         }
@@ -185,6 +219,14 @@ public final class SideRemoteInstallerService {
                    lower.contains("unexpectedeof") ||
                    lower.contains("pair-verify") ||
                    lower.contains("pair_verify")
+        }
+
+        /// 设备端已不存在该 HostID 的信任记录。Windows 上最常见的是重新插入数据线时，
+        /// 旧版 GnoixPair 未把新记录写入本机 usbmuxd，Apple 服务重新套用了旧记录；
+        /// 重置隐私与位置、解除信任、抹除等也会清除记录。重试其它端口必然同样失败。
+        public var isInvalidHostID: Bool {
+            let lower = message.lowercased()
+            return lower.contains("invalidhostid") || lower.contains("invalid host id")
         }
         
         public var isConnectionResetOrVPNInterference: Bool {
@@ -241,6 +283,9 @@ public final class SideRemoteInstallerService {
         }
         
         public var errorDescription: String? {
+            if isInvalidHostID {
+                return "设备已不再信任当前配对凭证 (InvalidHostID)。这不是 VPN 或 Wi-Fi 故障。\n\n如果在 Windows 上重新插回数据线后出现，通常是旧版 GnoixPair 未把新配对记录写入本机 usbmuxd，电脑重新连接时又套用了旧记录并替换了新的 HostID。请改用 GnoixPair 1.0.2 或更高版本重新新建配对并导出 .mobiledevicepairing，再回到 Gnoix 的「容器 → 设置 → 设备配对凭证」重新导入。\n\n如果并未重新连接电脑，也可能是超过 30 天未使用、重置位置与隐私、解除信任或抹除设备导致。"
+            }
             if isConnectionResetOrVPNInterference {
                 return "本地连接被重置 (Connection reset by peer)。\n\n排查建议：\n1. 确认已开启 10.7.0.1 回环 VPN（LocalDevVPN / WireGuard），且未同时开启会抢占 VPN 位的代理软件；\n2. 确认设备配对文件有效（系统大版本升级或抹除后需重新生成）。"
             }
@@ -257,7 +302,7 @@ public final class SideRemoteInstallerService {
                 return "Bundle ID 冲突或无效。\n\n若桌面已存在同 Bundle ID 但不同签名的旧版应用，请先在桌面卸载该应用后重试。"
             }
             if isProvisioningProfileOrEntitlementsError {
-                return "应用签名或描述文件校验未通过 (0xe8008015 / 0xe8008016)。\n\n请检查当前设备 UDID 是否匹配，或该应用是否包含免费个人证书不支持的权限。"
+                return "应用签名或描述文件校验未通过 (0xe8008015 / 0xe8008016)。\n\n原始错误：\(message) (code=\(code), sub=\(subCode))\n\n请检查当前设备 UDID 是否匹配，或该应用是否包含免费个人证书不支持的权限。"
             }
             if isInvalidService {
                 return "当前 iOS 系统不支持该远程隧道子服务 (InvalidService)，系统将自动尝试兼容通道。"
@@ -290,6 +335,17 @@ public final class SideRemoteInstallerService {
     
     private func fail(_ message: String) -> FFIError {
         return FFIError(code: -1, subCode: 0, message: message)
+    }
+
+    private func isInvalidHostIDError(_ error: Error) -> Bool {
+        if let ffi = error as? FFIError { return ffi.isInvalidHostID }
+        return error.localizedDescription.lowercased().contains("invalidhostid")
+    }
+
+    private func flagPairingCredentialRejected() {
+        Task { @MainActor in
+            AutoSignManager.shared.markPairingCredentialRejected()
+        }
     }
     
     // MARK: - 网络接口探测
@@ -567,7 +623,7 @@ public final class SideRemoteInstallerService {
             self.connectionLock.unlock()
             if isCurrent {
                 NSLog("[SideRemoteInstaller] 🔄 lockdownd 心跳意外断开 (%@)，自动清理失效隧道待重建", deviceIP)
-                self.disconnect()
+                _ = self.disconnectIfNoActiveInstall()
             }
         }
         if !hb.waitUntilAnswered(timeout: 5.0) {
@@ -586,6 +642,14 @@ public final class SideRemoteInstallerService {
                 return
             } catch {
                 lastErr = error
+                if self.isInvalidHostIDError(error) {
+                    // 双协议配对里 Classic 记录失效不代表 RemotePairing 密钥失效，
+                    // 只有不含 RemotePairing 备选凭证时才把整份配对判死。
+                    if !pairing.hasRemotePairingCredentials {
+                        self.flagPairingCredentialRejected()
+                    }
+                    throw error
+                }
                 if let ffi = error as? FFIError, ffi.isPairVerifyExpiredOrMismatched {
                     NSLog("[SideRemoteInstaller] 🛑 系统明确挂断 pair-verify (early eof)，配对凭证在系统端已失效，终止盲目重试")
                     throw ffi
@@ -785,6 +849,14 @@ public final class SideRemoteInstallerService {
                 } catch {
                     lastErr = error
                     NSLog("[SideRemoteInstaller] 免 VPN 本机直连 %@ [%@] 未成功: %@", entry.name, mappedIP, error.localizedDescription)
+                    if self.isInvalidHostIDError(error) {
+                        if !hasRemote {
+                            self.flagPairingCredentialRejected()
+                            throw error
+                        }
+                        NSLog("[SideRemoteInstaller] Classic 配对记录已被设备清除，继续尝试可用的 RemotePairing 凭证")
+                        break
+                    }
                     if let ffi = error as? FFIError, ffi.isInvalidService {
                         break
                     }
@@ -816,6 +888,10 @@ public final class SideRemoteInstallerService {
                     } catch {
                         lastErr = error
                         NSLog("[SideRemoteInstaller] IP: %@:%d 的 RemotePairing 路由连接未成功: %@", ip, port, error.localizedDescription)
+                        if self.isInvalidHostIDError(error) {
+                            self.flagPairingCredentialRejected()
+                            throw error
+                        }
                         if let ffi = error as? FFIError, (ffi.isPairVerifyExpiredOrMismatched || ffi.isConnectionResetOrVPNInterference) {
                             // 端口可达但系统直接掐断握手，说明配对凭证在系统端失效或被 VPN 代理重置，立即中断其它无效端口探测
                             throw ffi
@@ -870,6 +946,12 @@ public final class SideRemoteInstallerService {
                         lastErr = error
                     }
                     NSLog("[SideRemoteInstaller] IP: %@ 的 CoreDeviceProxy 路由连接未成功: %@", ip, error.localizedDescription)
+                    if self.isInvalidHostIDError(error) {
+                        if !hasRemote {
+                            self.flagPairingCredentialRejected()
+                        }
+                        throw error
+                    }
                     if let ffi = error as? FFIError, ffi.isInvalidService {
                         break
                     }
@@ -1033,6 +1115,9 @@ public final class SideRemoteInstallerService {
         pairingFile: PairingFile,
         onProgress: @escaping (String, Double) -> Void
     ) async throws {
+        beginInstallOperation()
+        defer { endInstallOperation() }
+
         onProgress("正在准备应用安装包...", 0.05)
         
         let fileManager = FileManager.default
@@ -1121,6 +1206,12 @@ public final class SideRemoteInstallerService {
                 if let candidateProvider {
                     SideFFI.ideviceProviderFree(candidateProvider)
                 }
+                if isInvalidHostIDError(error) {
+                    if !pairingFile.hasRemotePairingCredentials {
+                        flagPairingCredentialRejected()
+                    }
+                    throw error
+                }
                 NSLog("[SideRemoteInstaller] 原生 Lockdown 62078 AFC 未就绪 (%@)，回退 RSD / OpenSSL 通道...", error.localizedDescription)
                 AutoSignManager.log(">>> [桌面安装] 原生 Lockdown 62078 未就绪，回退 RSD 隧道...")
             }
@@ -1137,12 +1228,18 @@ public final class SideRemoteInstallerService {
                 onProgress("正在连接 iOS 17 RSD 隧道 (CoreDeviceProxy / RemotePairing)...", 0.15)
                 AutoSignManager.log(">>> [桌面安装] 正在建立或复用 RSD 隧道 (CoreDeviceProxy / RemotePairing)...")
                 afcHandle = try await connectAfcWithPersistenceAndGlitchSupport(pairing: pairingFile, onProgress: onProgress)
-                guard self.adapter != nil, self.handshake != nil else {
+                guard self.isConnected else {
                     throw fail("设备未连接")
                 }
                 AutoSignManager.log(">>> [桌面安装] ✅ RSD 隧道与 AFC 传输通道已就绪")
                 NSLog("[SideRemoteInstaller] RSD AFC 客户端连接成功！")
             } catch let rsdError {
+                if isInvalidHostIDError(rsdError) {
+                    if !pairingFile.hasRemotePairingCredentials {
+                        flagPairingCredentialRejected()
+                    }
+                    throw rsdError
+                }
                 guard pairingFile.hasLockdownCredentials else {
                     throw rsdError
                 }
@@ -1176,6 +1273,12 @@ public final class SideRemoteInstallerService {
                     return
                 } catch let lockdownError {
                     NSLog("[SideRemoteInstaller] OpenSSL Lockdown 62078 安装失败: %@", lockdownError.localizedDescription)
+                    if isInvalidHostIDError(lockdownError) {
+                        if !pairingFile.hasRemotePairingCredentials {
+                            flagPairingCredentialRejected()
+                        }
+                        throw lockdownError
+                    }
                     if isPre174 {
                         throw lockdownError
                     }
@@ -1289,8 +1392,10 @@ public final class SideRemoteInstallerService {
             Unmanaged<ProgressBox>.fromOpaque(contextPtr).release()
         }
         
+        connectionLock.lock()
         let rsdAdapter = self.adapter
         let rsdHandshake = self.handshake
+        connectionLock.unlock()
         let capturedLockdownProvider = lockdownProvider
         let capturedUseLockdown = useLockdownProvider
         let installErr: UnsafeMutablePointer<IdeviceFfiError>? = await withCheckedContinuation { continuation in
@@ -1359,6 +1464,9 @@ public final class SideRemoteInstallerService {
             NSLog("[SideRemoteInstaller] 🎉 installation_proxy 回调进度已达 100%%，应用已成功安装至主屏幕！")
             AutoSignManager.log(">>> [桌面安装] 🎉 installation_proxy 回调 100%，已成功写入桌面！")
         } else if let err = installErr {
+            // ffiError 会读取 C 字符串并调用 idevice_error_free 接管这个错误指针的所有权。
+            // 同一个指针只能交给 ffiError 一次；再次 check(installErr) 会读取/释放已释放的
+            // IdeviceFfiError，导致 80% 处（installation_proxy 返回错误时）SIGSEGV。
             let ffi = ffiError(err, "桌面安装写入失败")
             let errMsg = (ffi?.message ?? "").lowercased()
             if contextBox.maxProgress >= 70 && (errMsg.contains("eof") || errMsg.contains("closed") || errMsg.contains("reset") || errMsg.contains("broken pipe")) {
@@ -1366,7 +1474,12 @@ public final class SideRemoteInstallerService {
                 AutoSignManager.log(">>> [桌面安装] 🎉 进度已达 \(contextBox.maxProgress)%，通道正常关闭，已成功写入桌面！")
             } else {
                 AutoSignManager.log(">>> [桌面安装] ❌ installation_proxy 报错: \(ffi?.description ?? "未知错误")")
-                try check(installErr, "桌面安装写入失败")
+                // 错误指针已经被 ffiError 消费并释放，绝不能再传给 check/ffiError。
+                // 直接把已经解析出的 FFIError 交给上层展示/记录，避免二次释放崩溃。
+                if let ffi {
+                    throw ffi
+                }
+                throw fail("桌面安装写入失败：未知错误")
             }
         }
         
@@ -1393,6 +1506,10 @@ public final class SideRemoteInstallerService {
         } catch {
             lastError = error
             disconnect()
+            if isInvalidHostIDError(error) {
+                flagPairingCredentialRejected()
+                throw error
+            }
             if let ffi = error as? FFIError, ffi.isInvalidService {
                 NSLog("[SideRemoteInstaller] ⚡️ 检测到系统不支持该远程隧道服务 (InvalidService)，跳过 VPN 回环与断网重试，秒级降级至兼容通道")
                 throw ffi
@@ -1414,6 +1531,10 @@ public final class SideRemoteInstallerService {
                 lastError = error
                 NSLog("[SideRemoteInstaller] VPN 回环通道重试未通过: %@", error.localizedDescription)
                 disconnect()
+                if isInvalidHostIDError(error) {
+                    flagPairingCredentialRejected()
+                    throw error
+                }
             }
         }
         
@@ -1463,6 +1584,10 @@ public final class SideRemoteInstallerService {
                     await MainActor.run {
                         AutoSignManager.shared.cellularGlitchStep = .idle
                     }
+                    if isInvalidHostIDError(error) {
+                        flagPairingCredentialRejected()
+                        throw error
+                    }
                 }
             } else {
                 NSLog("[SideRemoteInstaller] 等待关闭蜂窝网络超时或用户已取消")
@@ -1480,6 +1605,10 @@ public final class SideRemoteInstallerService {
         } catch {
             lastError = error
             disconnect()
+            if isInvalidHostIDError(error) {
+                flagPairingCredentialRejected()
+                throw error
+            }
         }
         
         if let err = lastError {
@@ -1554,6 +1683,10 @@ public final class SideRemoteInstallerService {
             lastError = error
             NSLog("[SideRemoteInstaller] 初次建立 AFC 通道未通过: %@", error.localizedDescription)
             disconnect()
+            if isInvalidHostIDError(error) {
+                flagPairingCredentialRejected()
+                throw error
+            }
             if let ffi = error as? FFIError, ffi.isPairVerifyExpiredOrMismatched {
                 throw ffi
             }
@@ -1570,6 +1703,10 @@ public final class SideRemoteInstallerService {
             } catch {
                 lastError = error
                 disconnect()
+                if isInvalidHostIDError(error) {
+                    flagPairingCredentialRejected()
+                    throw error
+                }
                 if let ffi = error as? FFIError, ffi.isPairVerifyExpiredOrMismatched {
                     throw ffi
                 }
@@ -1624,6 +1761,10 @@ public final class SideRemoteInstallerService {
                     await MainActor.run {
                         AutoSignManager.shared.cellularGlitchStep = .idle
                     }
+                    if isInvalidHostIDError(error) {
+                        flagPairingCredentialRejected()
+                        throw error
+                    }
                 }
             } else {
                 await MainActor.run {
@@ -1640,6 +1781,9 @@ public final class SideRemoteInstallerService {
         } catch {
             lastError = error
             disconnect()
+            if isInvalidHostIDError(error) {
+                flagPairingCredentialRejected()
+            }
             throw lastError ?? error
         }
     }
@@ -3720,7 +3864,11 @@ public final class RemotePairingPortDiscoverer: NSObject, NetServiceBrowserDeleg
     }
 
     private func startBrowsersOnMainRunLoop() {
+        // 先断开旧浏览器的 delegate 再 stop，避免已停止实例的延迟回调再次触发
+        // 端口记录 / 二次 stop 造成 Bonjour 浏览器反复创建。
+        self.browser?.delegate = nil
         self.browser?.stop()
+        self.remotedBrowser?.delegate = nil
         self.remotedBrowser?.stop()
         
         let b1 = NetServiceBrowser()
@@ -3744,7 +3892,8 @@ public final class RemotePairingPortDiscoverer: NSObject, NetServiceBrowserDeleg
     public func waitForDiscoveryIfNeeded(timeout: TimeInterval = 1.0) {
         if !allDiscoveredPorts.isEmpty { return }
         DispatchQueue.main.async { [weak self] in
-            self?.startBrowsersOnMainRunLoop()
+            // 统一走 start() 的幂等检查；已有浏览器在运行时不再重复创建一套。
+            self?.start()
         }
         guard !Thread.isMainThread else { return }
         let deadline = Date().addingTimeInterval(timeout)
@@ -4291,6 +4440,3 @@ final class TXMLazyScriptRuntime {
         return currentOutcome()
     }
 }
-
-
-

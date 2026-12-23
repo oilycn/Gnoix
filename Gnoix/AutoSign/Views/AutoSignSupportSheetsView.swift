@@ -339,7 +339,7 @@ struct HealthCheckSheetView: View {
                         // 2. 配对凭证
                         HStack(spacing: 12) {
                             Circle()
-                                .fill(manager.pairingFile != nil ? Color.green : Color.orange)
+                                .fill(manager.pairingFile == nil ? Color.orange : (manager.pairingCredentialRejected ? Color.red : Color.green))
                                 .frame(width: 8, height: 8)
                             
                             VStack(alignment: .leading, spacing: 3) {
@@ -351,6 +351,12 @@ struct HealthCheckSheetView: View {
                                         .foregroundColor(.secondary)
                                         .lineLimit(1)
                                         .truncationMode(.middle)
+                                    if manager.pairingCredentialRejected {
+                                        Text("配对记录已被设备清除或电脑重连覆盖 (InvalidHostID)，请用新版 GnoixPair 重新生成并导入")
+                                            .font(.system(size: 12))
+                                            .foregroundColor(.red)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
                                 } else {
                                     Text("未导入")
                                         .font(.system(size: 13))
@@ -989,11 +995,11 @@ struct EditUDIDSheetView: View {
                     .font(.system(size: 11.5))
                     .foregroundColor(.secondary)
                 Button {
-                    if let url = URL(string: "https://github.com/oilycn/GnoixPair") {
+                    if let url = URL(string: "https://github.com/Movesxml/GnoixPair/releases/tag/v1.0.2") {
                         UIApplication.shared.open(url)
                     }
                 } label: {
-                    Text("GnoixPair")
+                    Text("GnoixPair 1.0.2+")
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundColor(.accentColor)
                 }

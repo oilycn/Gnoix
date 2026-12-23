@@ -30,6 +30,14 @@ public final class LockdownInstallationClient {
         case completed
         case failed(reason: String)
     }
+
+    /// 轻量配对保活 / 体检的结果。只有设备明确返回 InvalidHostID 才判定凭证失效。
+    public enum PairingSessionValidation: Equatable {
+        case valid
+        case invalidHostID
+        case unreachable(String)
+        case failed(String)
+    }
     
     /// 检查配对文件与本地安装环境是否满足要求
     public func isReadyForLocalInstallation(pairingFile: PairingFile?) -> (ready: Bool, message: String) {
@@ -42,6 +50,90 @@ public final class LockdownInstallationClient {
         }
         
         return (true, "配对文件就绪 (UDID: \(String(pairing.udid.prefix(8)))...)")
+    }
+
+    /// 向 lockdownd 执行一次最小化的 QueryType → StartSession → 双向 TLS → StopSession。
+    /// 成功的会话会刷新设备端配对记录的最近使用时间，避免 iOS 将超过 30 天未使用的
+    /// Lockdown 配对记录回收；同时可提前发现 InvalidHostID，而不是等到安装时才失败。
+    public func validatePairingSession(pairingFile: PairingFile) async -> PairingSessionValidation {
+        await withCheckedContinuation { continuation in
+            workQueue.async {
+                continuation.resume(returning: self.validatePairingSessionSync(pairingFile))
+            }
+        }
+    }
+
+    private func validatePairingSessionSync(_ pairingFile: PairingFile) -> PairingSessionValidation {
+        do {
+            let (hostCert, hostKey) = try extractHostCredentials(from: pairingFile)
+            guard let hostID = pairingFile.hostID, !hostID.isEmpty else {
+                return .failed("配对文件缺少 HostID")
+            }
+            let targetHost = try discoverActiveHostSync()
+            let conn = try LockdownConnection(host: targetHost, port: 62078)
+            defer { conn.close() }
+
+            let queryResp = try conn.sendReceivePlist([
+                "Request": "QueryType",
+                "Label": "GnoixPairingKeepalive"
+            ], timeout: 8.0)
+            guard queryResp["Type"] as? String == "com.apple.mobile.lockdown" else {
+                return .unreachable("QueryType 返回了非 lockdownd 响应")
+            }
+
+            var request: [String: Any] = [
+                "Request": "StartSession",
+                "HostID": hostID,
+                "Label": "GnoixPairingKeepalive"
+            ]
+            if let systemBUID = pairingFile.systemBUID, !systemBUID.isEmpty {
+                request["SystemBUID"] = systemBUID
+            }
+            let response = try conn.sendReceivePlist(request, timeout: 10.0)
+            if let error = response["Error"] as? String, !error.isEmpty {
+                if Self.isInvalidHostIDMessage(error) { return .invalidHostID }
+                return .failed("StartSession 被拒: \(error)")
+            }
+
+            let sessionID = response["SessionID"] as? String ?? ""
+            let enableSSL = (response["EnableSessionSSL"] as? Bool)
+                ?? (response["EnableServiceSSL"] as? Bool)
+                ?? true
+            if enableSSL {
+                try conn.upgradeToTLS(hostCert: hostCert, hostKey: hostKey)
+            }
+            // StartSession 已成功即算一次真实使用；再读一次受保护字段确认双向 TLS 确实可用。
+            let valueResp = try conn.sendReceivePlist([
+                "Request": "GetValue",
+                "Key": "DeviceName",
+                "Label": "GnoixPairingKeepalive"
+            ], timeout: 8.0)
+            if let error = valueResp["Error"] as? String, !error.isEmpty {
+                if Self.isInvalidHostIDMessage(error) { return .invalidHostID }
+                return .failed("会话内读取失败: \(error)")
+            }
+            if !sessionID.isEmpty {
+                _ = try? conn.sendReceivePlist([
+                    "Request": "StopSession",
+                    "SessionID": sessionID,
+                    "Label": "GnoixPairingKeepalive"
+                ], timeout: 4.0)
+            }
+            return .valid
+        } catch {
+            let message = error.localizedDescription
+            if Self.isInvalidHostIDMessage(message) { return .invalidHostID }
+            let ns = error as NSError
+            if ns.domain == "LockdownInstallationClient" && ns.code == 7 {
+                return .unreachable(message)
+            }
+            return .failed(message)
+        }
+    }
+
+    private static func isInvalidHostIDMessage(_ message: String) -> Bool {
+        let lower = message.lowercased()
+        return lower.contains("invalidhostid") || lower.contains("invalid host id")
     }
     
     /// 执行应用签名后的本地安装流程

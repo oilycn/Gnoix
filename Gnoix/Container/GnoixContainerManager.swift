@@ -3410,17 +3410,11 @@ public final class GnoixContainerManager: ObservableObject {
                 try fm.moveItem(at: appFolder, to: appDestination)
                 destinationAppURL = appDestination
 
-                // #26：容器安装前修改的应用名称写入客态 Info.plist（不改 Bundle ID）
+                // #26：容器安装前修改的应用名称必须同时写入客态 Info.plist 与本地化
+                // InfoPlist.strings（后者优先级更高），否则列表仍会显示 IPA 的原名。
+                // 只覆盖名称，不改 Bundle ID 与可执行文件名。
                 if !cleanedOverrideName.isEmpty {
-                    let destInfoURL = appDestination.appendingPathComponent("Info.plist")
-                    if let d = try? Data(contentsOf: destInfoURL),
-                       var p = (try? PropertyListSerialization.propertyList(from: d, options: .mutableContainersAndLeaves, format: nil)) as? [String: Any] {
-                        p["CFBundleDisplayName"] = cleanedOverrideName
-                        p["CFBundleName"] = cleanedOverrideName
-                        if let out = try? PropertyListSerialization.data(fromPropertyList: p, format: .xml, options: 0) {
-                            try? out.write(to: destInfoURL)
-                        }
-                    }
+                    AppBundleDisplayName.applyOverride(cleanedOverrideName, toAppBundle: appDestination, fileManager: fm)
                 }
 
                 let destExecutableURL = appDestination.appendingPathComponent(executableName)

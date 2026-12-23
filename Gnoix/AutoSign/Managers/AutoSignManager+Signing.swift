@@ -2383,27 +2383,7 @@ extension AutoSignManager {
         
         // #26：如用户在安装前修改了应用名称，在签名前同步修改主 Info.plist 与本地化 InfoPlist.strings
         if let rawName = displayNameOverride?.trimmingCharacters(in: .whitespacesAndNewlines), !rawName.isEmpty {
-            let infoPlistURL = appURL.appendingPathComponent("Info.plist")
-            if let data = try? Data(contentsOf: infoPlistURL),
-               var info = (try? PropertyListSerialization.propertyList(from: data, options: .mutableContainersAndLeaves, format: nil)) as? [String: Any] {
-                info["CFBundleDisplayName"] = rawName
-                info["CFBundleName"] = rawName
-                if let out = try? PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0) {
-                    try? out.write(to: infoPlistURL)
-                }
-            }
-            if let items = try? FileManager.default.contentsOfDirectory(at: appURL, includingPropertiesForKeys: nil, options: .skipsHiddenFiles) {
-                for lproj in items where lproj.pathExtension.lowercased() == "lproj" {
-                    let stringsURL = lproj.appendingPathComponent("InfoPlist.strings")
-                    guard let raw = try? Data(contentsOf: stringsURL),
-                          var dict = (try? PropertyListSerialization.propertyList(from: raw, options: [], format: nil)) as? [String: String] else { continue }
-                    if dict["CFBundleDisplayName"] != nil { dict["CFBundleDisplayName"] = rawName }
-                    if dict["CFBundleName"] != nil { dict["CFBundleName"] = rawName }
-                    if let out = try? PropertyListSerialization.data(fromPropertyList: dict, format: .xml, options: 0) {
-                        try? out.write(to: stringsURL)
-                    }
-                }
-            }
+            AppBundleDisplayName.applyOverride(rawName, toAppBundle: appURL)
             self.logSigning(">>> ✏️ 已将应用显示名称修改为《\(rawName)》")
         }
 

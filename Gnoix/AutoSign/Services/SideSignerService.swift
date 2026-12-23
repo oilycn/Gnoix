@@ -477,7 +477,8 @@ public final class SideSignerService {
         pairingFile: PairingFile?,
         appName: String,
         keepExtensions: Bool = false,
-        allowedExtensionNames: Set<String>? = nil
+        allowedExtensionNames: Set<String>? = nil,
+        displayNameOverride: String? = nil
     ) async throws -> (signedAppURL: URL, signedIPAURL: URL) {
         guard SideFFI.isSideInstallerFFIAvailable else {
             throw SignerError.signingFailed("当前系统版本 (iOS < 18) 已自动使用原生 AppleAuthService + ZSign 签名通道")
@@ -522,7 +523,8 @@ public final class SideSignerService {
             teamID: currentTeamID,
             existingAppIDs: existingIDs,
             keepExtensions: keepExtensions,
-            allowedExtensionNames: allowedExtensionNames
+            allowedExtensionNames: allowedExtensionNames,
+            displayNameOverride: displayNameOverride
         )
         NSLog("[SideSigner] 预处理完成，规范化基础根 Bundle ID 为: %@ (供 isideload 自动追加单一 .%@)", cleanBundleID, currentTeamID)
         
