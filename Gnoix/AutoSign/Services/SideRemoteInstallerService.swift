@@ -11,6 +11,8 @@ public final class SideRemoteInstallerService {
     private var handshake: OpaquePointer?
     /// CoreDeviceProxy 隧道期间必须持续回答 lockdownd 的 Marco/Polo，否则系统会挂断隧道。
     private var heartbeat: LockdownHeartbeat?
+    /// 当前心跳对应的配对身份；换了 HostID / 配对文件时必须重建，不能盲目复用旧心跳。
+    private var heartbeatPairingIdentity: String?
     /// RemotePairing RSD 调试通道期间保持轻量 Marco/Polo 心跳，防止长时调试（如模拟器 JIT）被 remoted/lockdownd 挂断。
     private var rsdDebugHeartbeat: RSDDebugHeartbeatKeepAlive?
     private let connectionLock = NSRecursiveLock()
@@ -19,7 +21,7 @@ public final class SideRemoteInstallerService {
     private var lastConnectFailError: Error?
     private var lastConnectedPairingUDID: String?
     private var connectedDeviceIP: String?
-    /// 正在执行的安装操作数。安装期间网络切换 / 心跳退出只能标记失效，
+    /// 正在执行的安装或描述文件注入操作数。期间网络切换 / 心跳退出只能标记失效，
     /// 不能在后台释放仍被 AFC、installation_proxy 或 RSD 使用的原生句柄。
     private var activeInstallOperations: Int = 0
     
@@ -97,6 +99,7 @@ public final class SideRemoteInstallerService {
         if !keepAliveForTXM {
             oldLockdownHeartbeat = self.heartbeat
             self.heartbeat = nil
+            self.heartbeatPairingIdentity = nil
         } else {
             oldLockdownHeartbeat = nil
         }
@@ -557,7 +560,7 @@ public final class SideRemoteInstallerService {
         }
     }
 
-    private func connectCoreDeviceProxy(deviceIP: String, pairingFilePath: String, hostname: String) throws {
+    private func connectCoreDeviceProxy(deviceIP: String, pairingFilePath: String, pairingIdentity: String, hostname: String) throws {
         var pf: OpaquePointer?
         try pairingFilePath.withCString { p in
             try check(SideFFI.idevicePairingFileRead(p, &pf), "无法读取 Lockdown 凭证: \(pairingFilePath)")
@@ -598,6 +601,7 @@ public final class SideRemoteInstallerService {
         self.adapter = newAdapter
         self.handshake = newHandshake
         self.heartbeat = newHeartbeat
+        self.heartbeatPairingIdentity = newHeartbeat == nil ? nil : pairingIdentity
         self.connectedDeviceIP = deviceIP
         NSLog("[SideRemoteInstaller] 🎉 CoreDeviceProxy Lockdown 隧道已成功建立！")
     }
@@ -630,6 +634,46 @@ public final class SideRemoteInstallerService {
             NSLog("[SideRemoteInstaller] ⚠️ lockdownd heartbeat 5 秒内未收到首个 Marco，仍继续尝试隧道")
         }
         return hb
+    }
+
+    /// 原生 Lockdown 62078 的每个网络服务连接同样需要维护 `com.apple.mobile.heartbeat`。
+    /// 同一配对身份下优先复用存活心跳，避免反复启动导致设备替换掉旧心跳；
+    /// 心跳已退出、配对文件变更或调用方强制刷新时才重建。
+    private func ensureLockdownHeartbeat(provider: OpaquePointer, deviceIP: String, pairingIdentity: String) {
+        connectionLock.lock()
+        defer { connectionLock.unlock() }
+
+        if let current = heartbeat, current.isAlive, heartbeatPairingIdentity == pairingIdentity {
+            if adapter == nil && handshake == nil {
+                connectedDeviceIP = deviceIP
+            }
+            NSLog("[SideRemoteInstaller] 💓 复用原生 Lockdown 62078 心跳 (%@)", deviceIP)
+            return
+        }
+
+        heartbeat?.stop()
+        heartbeat = nil
+        heartbeatPairingIdentity = nil
+        heartbeat = startHeartbeat(provider, deviceIP: deviceIP)
+        if heartbeat != nil {
+            heartbeatPairingIdentity = pairingIdentity
+            if adapter == nil && handshake == nil {
+                connectedDeviceIP = deviceIP
+            }
+            NSLog("[SideRemoteInstaller] 💓 已为原生 Lockdown 62078 建立心跳 (%@)", deviceIP)
+        } else {
+            NSLog("[SideRemoteInstaller] ⚠️ 原生 Lockdown 62078 心跳未能建立 (%@)，继续尝试服务连接", deviceIP)
+        }
+    }
+
+    /// 仅用于 misagent 首次被旧心跳拖断后的强制刷新：清掉旧心跳，下一次建立 provider 时会创建新心跳。
+    private func resetLockdownHeartbeatForRefresh() {
+        connectionLock.lock()
+        let oldHeartbeat = heartbeat
+        heartbeat = nil
+        heartbeatPairingIdentity = nil
+        connectionLock.unlock()
+        oldHeartbeat?.stop()
     }
     
     // MARK: - 统一连接接口 (带 Single-Flight 并发合并互斥锁与防风暴冷却)
@@ -726,6 +770,7 @@ public final class SideRemoteInstallerService {
         
         let hasRemote = plistDict["alt_irk"] != nil || plistDict["private_key"] != nil
         let hasLockdown = plistDict["HostCertificate"] != nil && plistDict["HostPrivateKey"] != nil
+        let pairingIdentity = "\(pairing.udid)|\(pairing.hostID ?? "")|\(pairing.remoteIdentifier ?? "")"
         let identStr = (plistDict["identifier"] as? String) ?? "无"
         let pubKeyB64 = (plistDict["public_key"] as? Data)?.base64EncodedString() ?? "无"
         NSLog("[SideRemoteInstaller] 🔑 当前配对文件详情: identifier=%@, public_key=%@", identStr, pubKeyB64)
@@ -840,7 +885,7 @@ public final class SideRemoteInstallerService {
                 }
                 do {
                     NSLog("[SideRemoteInstaller] 尝试免 VPN 本机直连 CoreDeviceProxy: %@ [%@]:62078", entry.name, mappedIP)
-                    try connectCoreDeviceProxy(deviceIP: mappedIP, pairingFilePath: pairingPath, hostname: "Gnoix")
+                    try connectCoreDeviceProxy(deviceIP: mappedIP, pairingFilePath: pairingPath, pairingIdentity: pairingIdentity, hostname: "Gnoix")
                     self.lastConnectedPairingUDID = pairing.udid
                     self.lastConnectFailTime = nil
                     self.lastConnectFailError = nil
@@ -936,7 +981,7 @@ public final class SideRemoteInstallerService {
                 }
                 do {
                     NSLog("[SideRemoteInstaller] 尝试通过 CoreDeviceProxy 连接 IP: %@", ip)
-                    try connectCoreDeviceProxy(deviceIP: ip, pairingFilePath: pairingPath, hostname: "Gnoix")
+                    try connectCoreDeviceProxy(deviceIP: ip, pairingFilePath: pairingPath, pairingIdentity: pairingIdentity, hostname: "Gnoix")
                     self.lastConnectedPairingUDID = pairing.udid
                     self.lastConnectFailTime = nil
                     self.lastConnectFailError = nil
@@ -1488,6 +1533,9 @@ public final class SideRemoteInstallerService {
     
     // MARK: - 通过 iOS 17+ 原生 RemotePairing RSD 隧道直接注入 7 天描述文件 (SideStore 官方方案，免重装应用/秒级生效)
     public func installProvisioningProfile(profileData: Data, pairing: PairingFile, skipWaitForNetworkRestore: Bool = false) async throws {
+        beginInstallOperation()
+        defer { endInstallOperation() }
+
         var lastError: Error? = nil
         
         // 1. 常规快速尝试 (若处于 Wi-Fi，或本地 10.7.0.1 / WireGuard 隧道正处于活跃状态，毫秒级直接完成，绝不无故打扰用户)
@@ -1785,6 +1833,7 @@ public final class SideRemoteInstallerService {
         guard pairing.hasLockdownCredentials else {
             throw fail("配对文件不含传统 Lockdown 证书")
         }
+        let pairingIdentity = "\(pairing.udid)|\(pairing.hostID ?? "")|\(pairing.remoteIdentifier ?? "")"
         let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("SideRemoteInstaller")
         try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
         let pairingPath = tmpDir.appendingPathComponent("pairing_record_lockdown.plist").path
@@ -1856,6 +1905,9 @@ public final class SideRemoteInstallerService {
                 continue
             }
             if let provider = provResult.provider {
+                // 62078 服务连接必须伴随 com.apple.mobile.heartbeat：复用同一配对的存活心跳；
+                // 旧心跳已退出或配对文件已变化时，在这里重建。
+                ensureLockdownHeartbeat(provider: provider, deviceIP: ip, pairingIdentity: pairingIdentity)
                 NSLog("[SideRemoteInstaller] ✅ 已建立原生 Lockdown Provider 直连 (%@:62078)", ip)
                 return provider
             }
@@ -1968,30 +2020,53 @@ public final class SideRemoteInstallerService {
         // 1. 若具备 Classic Lockdown 凭证，优先走原生 IDevice Lockdown 62078 直连（内核 TCP，~50ms），
         //    彻底避开 CoreDeviceProxy 用户态 jktcp 栈在 misagent 写入时的 18s 超时，也不干扰 TXMDebugger 的 RSD 隧道。
         if pairing.hasLockdownCredentials, let lockdownMisagentFn = SideFFI.misagentConnect {
-            do {
-                NSLog("[SideRemoteInstaller] 正在通过原生 Lockdown 62078 建立 misagent 会话...")
-                let provider = try createLockdownProvider(pairing: pairing)
-                defer { SideFFI.ideviceProviderFree(provider) }
+            for attempt in 0..<2 {
+                let retrySuffix = attempt == 0 ? "" : "（强制刷新心跳重试）"
+                NSLog("[SideRemoteInstaller] 正在通过原生 Lockdown 62078 建立 misagent 会话%@...", retrySuffix)
 
-                var lockdownClient: OpaquePointer?
-                if let connErr = ffiError(lockdownMisagentFn(provider, &lockdownClient), "无法通过原生 Lockdown 建立 misagent 会话") {
-                    throw connErr
-                }
-                guard let validClient = lockdownClient else {
-                    throw fail("原生 Lockdown misagent 句柄为空")
-                }
-                defer { _ = SideFFI.misagentClientFree(validClient) }
-
-                try installProfileUsingMisagentClient(validClient, profileData: profileData, pairing: pairing, channelLabel: "Lockdown") {
-                    var cc: OpaquePointer? = nil
-                    if lockdownMisagentFn(provider, &cc) == nil {
-                        return cc
+                var candidateProvider: OpaquePointer?
+                var connectedClient: OpaquePointer?
+                defer {
+                    if let client = connectedClient {
+                        _ = SideFFI.misagentClientFree(client)
                     }
-                    return nil
+                    if let provider = candidateProvider {
+                        SideFFI.ideviceProviderFree(provider)
+                    }
                 }
-                return
-            } catch {
-                NSLog("[SideRemoteInstaller] 原生 Lockdown 62078 misagent 未就绪 (%@)，回退 RSD misagent...", error.localizedDescription)
+
+                do {
+                    let provider = try createLockdownProvider(pairing: pairing)
+                    candidateProvider = provider
+
+                    var lockdownClient: OpaquePointer?
+                    if let connErr = ffiError(lockdownMisagentFn(provider, &lockdownClient), "无法通过原生 Lockdown 建立 misagent 会话") {
+                        throw connErr
+                    }
+                    guard let validClient = lockdownClient else {
+                        throw fail("原生 Lockdown misagent 句柄为空")
+                    }
+                    connectedClient = validClient
+
+                    try installProfileUsingMisagentClient(validClient, profileData: profileData, pairing: pairing, channelLabel: "Lockdown") {
+                        var cc: OpaquePointer? = nil
+                        if lockdownMisagentFn(provider, &cc) == nil {
+                            return cc
+                        }
+                        return nil
+                    }
+                    return
+                } catch {
+                    // 旧心跳仍显示存活、但设备已不再接受时会表现为 early eof/连接被重置。
+                    // 首轮失败后强制丢弃旧心跳，下一次 createLockdownProvider 会新建心跳，重试一次。
+                    if attempt == 0 && !isInvalidHostIDError(error) {
+                        NSLog("[SideRemoteInstaller] 原生 Lockdown 62078 misagent 首次未就绪 (%@)，尝试刷新心跳重试...", error.localizedDescription)
+                        resetLockdownHeartbeatForRefresh()
+                        continue
+                    }
+                    NSLog("[SideRemoteInstaller] 原生 Lockdown 62078 misagent 未就绪 (%@)，回退 RSD misagent...", error.localizedDescription)
+                    break
+                }
             }
         }
 

@@ -125,7 +125,7 @@ jobs:
           BUILD_NUMBER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP/Info.plist")
           BUNDLE_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist")
           test "$VERSION" = "1.3.39"
-          test "$BUILD_NUMBER" = "178"
+          test "$BUILD_NUMBER" = "179"
           test "$BUNDLE_ID" = "cn.oily.gnoix"
 
           # 这是给用户后续自签的干净包：不得夹带描述文件，只保留可验证的 Ad-Hoc 签名。
@@ -169,7 +169,7 @@ jobs:
           TAG="$RELEASE_TAG"
           TITLE="Gnoix v${VERSION} (Build ${BUILD_NUMBER}) 修复版"
           NOTES_FILE="$(mktemp)"
-          cp "docs/release-notes-v1.3.39-build178.md" "$NOTES_FILE"
+          cp "docs/release-notes-v1.3.39-build179.md" "$NOTES_FILE"
           printf '\n\n---\n构建提交：`%s`\n' "$GITHUB_SHA" >> "$NOTES_FILE"
 
           if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
