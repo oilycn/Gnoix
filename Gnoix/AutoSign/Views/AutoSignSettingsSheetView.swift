@@ -669,8 +669,8 @@ struct AutoSignSettingsSheetView: View {
                             )
                             Spacer()
                             autoSignCapsuleBadge(
-                                manager.pairingFile != nil ? "已配对" : "待导入",
-                                color: manager.pairingFile != nil ? .teal : .orange
+                                manager.pairingFile == nil ? "待导入" : (manager.pairingCredentialRejected ? "已失效" : "已配对"),
+                                color: manager.pairingFile == nil ? .orange : (manager.pairingCredentialRejected ? .red : .teal)
                             )
                         }
                         .padding(.horizontal, 14)

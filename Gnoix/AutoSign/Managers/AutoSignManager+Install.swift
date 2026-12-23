@@ -490,7 +490,8 @@ extension AutoSignManager {
                                     pairingFile: pairingFile,
                                     appName: effectiveAppName,
                                     keepExtensions: resolvedKeepExtensions,
-                                    allowedExtensionNames: resolvedAllowedExtensionNames
+                                    allowedExtensionNames: resolvedAllowedExtensionNames,
+                                    displayNameOverride: displayNameOverride
                                 )
                             } else {
                                 throw error
@@ -504,7 +505,8 @@ extension AutoSignManager {
                             pairingFile: pairingFile,
                             appName: effectiveAppName,
                             keepExtensions: resolvedKeepExtensions,
-                            allowedExtensionNames: resolvedAllowedExtensionNames
+                            allowedExtensionNames: resolvedAllowedExtensionNames,
+                            displayNameOverride: displayNameOverride
                         )
                     } catch {
                         let errStr = error.localizedDescription
@@ -849,11 +851,16 @@ extension AutoSignManager {
                         } catch {
                             let rsdErr = (error as? SideRemoteInstallerService.FFIError)?.description ?? error.localizedDescription
                             lastInstallErrorDesc = rsdErr
+                            if rsdErr.lowercased().contains("invalidhostid"),
+                               self.pairingFile?.hasRemotePairingCredentials != true {
+                                self.markPairingCredentialRejected()
+                            }
                             NSLog("[AutoSignManager] IDevice 桌面安装失败: %@", rsdErr)
                         }
                     }
 
                     if installedSuccessfully {
+                        notePairingAccepted()
                         signingCompletedSuccessfully = true
                         installSuccessMessage = "《\(effectiveAppName)》已安装到桌面，请返回主屏幕查看。"
                         cleanupSignedOutputAfterInstall(
@@ -1124,11 +1131,16 @@ extension AutoSignManager {
             } catch {
                 let rsdErr = (error as? SideRemoteInstallerService.FFIError)?.description ?? error.localizedDescription
                 installErrorMessage = rsdErr
+                if rsdErr.lowercased().contains("invalidhostid"),
+                   pairingFile?.hasRemotePairingCredentials != true {
+                    markPairingCredentialRejected()
+                }
                 NSLog("[AutoSignManager] IDevice 写入桌面失败: %@", rsdErr)
             }
         }
 
         if installSuccess {
+            notePairingAccepted()
             progress = 1.0
             // 到期时间只在安装真正成功后落盘，避免出现“装失败却显示已续签”的假状态
             if didResignWithFreshProfile, let idx = sideloadedApps.firstIndex(where: { $0.appName == app.appName || $0.bundleID == app.bundleID }) {
@@ -1169,7 +1181,13 @@ extension AutoSignManager {
             }
         } else {
             progress = 0.0
-            let failMsg = "写入桌面失败：\(installErrorMessage)\n\n排查建议：\n1. 确认已开启 10.7.0.1 回环 VPN（LocalDevVPN / WireGuard），且未同时开启会抢占 VPN 位的代理软件；\n2. 确认设备配对文件有效（系统大版本升级或抹除后需重新生成）；\n3. 若桌面已有同 Bundle ID 的旧版应用，请先卸载后重试。"
+            let failMsg: String
+            if installErrorMessage.lowercased().contains("invalidhostid") {
+                // 凭证已被设备端清除，直接给出可执行的重新配对指引，不再误导用户排查 VPN。
+                failMsg = installErrorMessage
+            } else {
+                failMsg = "写入桌面失败：\(installErrorMessage)\n\n排查建议：\n1. 确认已开启 10.7.0.1 回环 VPN（LocalDevVPN / WireGuard），且未同时开启会抢占 VPN 位的代理软件；\n2. 确认设备配对文件有效（系统大版本升级或抹除后需重新生成）；\n3. 若桌面已有同 Bundle ID 的旧版应用，请先卸载后重试。"
+            }
             statusMessage = failMsg
             if showAlertOnFailure {
                 alertMessage = failMsg

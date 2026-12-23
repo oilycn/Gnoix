@@ -24,8 +24,19 @@ public final class AutoSignManager: ObservableObject {
     @Published public var config: AutoSignConfig = .default
     @Published public var certInfo: AppleCertInfo = AppleCertInfo()
     @Published public var pairingFile: PairingFile? = nil
+    /// 设备明确返回 InvalidHostID 后置位；重新导入有效配对文件或验证成功后自动清除。
+    @Published public private(set) var pairingCredentialRejected: Bool = false
     /// 配对状态变更代次：用于丢弃启动期异步 Keychain 恢复结果，避免覆盖用户新保存/移除的配对
     private var pairingStateGeneration: Int = 0
+    private let pairingRejectedKey = "gnoix_pairing_rejected_v1"
+    private let pairingLastValidatedKey = "gnoix_pairing_last_validated_at_v1"
+    private let pairingLastKeepaliveAttemptKey = "gnoix_pairing_last_keepalive_attempt_v1"
+    private var pairingKeepaliveInFlight = false
+    private var lastPairingKeepaliveAttempt: Date?
+    /// iOS 11+ 会让超过 30 天未使用的 Lockdown 配对记录过期。前台每 7 天做一次
+    /// 轻量 StartSession 以刷新“最近使用时间”，避免长期只用同一份文件却被系统回收。
+    private static let pairingKeepaliveInterval: TimeInterval = 7 * 24 * 60 * 60
+    private static let pairingKeepaliveRetryInterval: TimeInterval = 6 * 60 * 60
     
     /// 上次从设备同步真实已安装应用的时间戳 (用于防抖节流)
     var lastSyncInstalledAppsTime: Date?
@@ -665,6 +676,7 @@ public final class AutoSignManager: ObservableObject {
                 NSLog("[AutoSignManager] ⚠️ Keychain 中未找到有效配对凭证（UD 仅含索引）；请重新导入配对文件或重新配对")
             }
         }
+        self.pairingCredentialRejected = UserDefaults.standard.bool(forKey: pairingRejectedKey)
         
         // 读取已安装应用列表 (优先新键，兼容迁移旧键)
         reloadSideloadedAppsFromStorage()
@@ -690,6 +702,9 @@ public final class AutoSignManager: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
             self?.cleanupOrphanedAutoSignIPAs()
         }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) { [weak self] in
+            self?.schedulePairingRefreshIfNeeded()
+        }
         
         // 监听前台切回通知：解决快捷指令后台续签后切回主界面天数不实时刷新的问题
         NotificationCenter.default.addObserver(
@@ -701,6 +716,7 @@ public final class AutoSignManager: ObservableObject {
             self.refreshCertInfo()
             self.reloadSideloadedAppsFromStorage()
             self.cleanAndDeduplicateApps()
+            self.schedulePairingRefreshIfNeeded()
         }
     }
     
@@ -1142,9 +1158,78 @@ public final class AutoSignManager: ObservableObject {
             return
         }
         self.pairingFile = file
+        self.pairingCredentialRejected = false
+        UserDefaults.standard.removeObject(forKey: pairingRejectedKey)
+        UserDefaults.standard.set(Date(), forKey: pairingLastValidatedKey)
+        UserDefaults.standard.removeObject(forKey: pairingLastKeepaliveAttemptKey)
+        lastPairingKeepaliveAttempt = nil
         UserDefaults.standard.set(indexData, forKey: pairingKey)
         UserDefaults.standard.removeObject(forKey: legacyPairingKey)
         UserDefaults.standard.removeObject(forKey: "wftv_pairing_file")
+    }
+
+    /// 设备以 InvalidHostID 明确拒绝当前凭证时调用。与普通网络超时不同，
+    /// 这种情况只能由设备重新建立信任（重新生成并导入配对文件）恢复。
+    public func markPairingCredentialRejected() {
+        pairingCredentialRejected = true
+        UserDefaults.standard.set(true, forKey: pairingRejectedKey)
+        NSLog("[AutoSignManager] ⛔ 设备已拒绝当前配对凭证 (InvalidHostID)，标记为已失效并停止自动重试")
+    }
+
+    /// 记录一次成功认证 / 使用，供移除失效标记并刷新配对记录保活时间。
+    public func notePairingAccepted(at date: Date = Date()) {
+        pairingCredentialRejected = false
+        UserDefaults.standard.removeObject(forKey: pairingRejectedKey)
+        UserDefaults.standard.removeObject(forKey: pairingLastKeepaliveAttemptKey)
+        lastPairingKeepaliveAttempt = nil
+        UserDefaults.standard.set(date, forKey: pairingLastValidatedKey)
+    }
+
+    /// 前台低频保活：仅对 Classic Lockdown 配对生效；纯 RemotePairing 凭证无需处理。
+    /// 失败不会清除可用凭证，只有设备明确返回 InvalidHostID 才会标记失效。
+    private func schedulePairingRefreshIfNeeded() {
+        guard !isProcessing,
+              !pairingCredentialRejected,
+              let pairing = pairingFile,
+              pairing.hasLockdownCredentials,
+              !pairingKeepaliveInFlight else { return }
+
+        let now = Date()
+        let lastValidated = (UserDefaults.standard.object(forKey: pairingLastValidatedKey) as? Date) ?? pairing.importedDate
+        guard now.timeIntervalSince(lastValidated) >= Self.pairingKeepaliveInterval else { return }
+        let lastAttempt = lastPairingKeepaliveAttempt
+            ?? (UserDefaults.standard.object(forKey: pairingLastKeepaliveAttemptKey) as? Date)
+        if let lastAttempt,
+           now.timeIntervalSince(lastAttempt) < Self.pairingKeepaliveRetryInterval {
+            return
+        }
+
+        pairingKeepaliveInFlight = true
+        lastPairingKeepaliveAttempt = now
+        UserDefaults.standard.set(now, forKey: pairingLastKeepaliveAttemptKey)
+        let generation = pairingStateGeneration
+        let udid = pairing.udid
+        Task { @MainActor [weak self] in
+            let result = await LockdownInstallationClient.shared.validatePairingSession(pairingFile: pairing)
+            guard let self else { return }
+            self.pairingKeepaliveInFlight = false
+            guard self.pairingStateGeneration == generation, self.pairingFile?.udid == udid else { return }
+            switch result {
+            case .valid:
+                self.notePairingAccepted()
+                NSLog("[AutoSignManager] ✅ 配对记录保活验证通过 (UDID: %@)", udid)
+            case .invalidHostID:
+                if pairing.hasRemotePairingCredentials {
+                    NSLog("[AutoSignManager] ⚠️ 配对文件中的 Classic Lockdown 记录已失效，但仍保留可用的 RemotePairing 凭证")
+                } else {
+                    self.markPairingCredentialRejected()
+                }
+            case .unreachable(let reason):
+                NSLog("[AutoSignManager] ℹ️ 配对保活暂不可达（不代表凭证失效）: %@", reason)
+            case .failed(let reason):
+                NSLog("[AutoSignManager] ⚠️ 配对保活验证未完成（保留现有凭证）: %@", reason)
+            }
+        }
     }
 
     // MARK: - SibootRescue（第 0 批 hotd0g 防御：默认停同步，仅显式导出）
@@ -1297,6 +1382,11 @@ public final class AutoSignManager: ObservableObject {
     public func removePairingFile() {
         pairingStateGeneration &+= 1
         self.pairingFile = nil
+        self.pairingCredentialRejected = false
+        UserDefaults.standard.removeObject(forKey: pairingRejectedKey)
+        UserDefaults.standard.removeObject(forKey: pairingLastValidatedKey)
+        UserDefaults.standard.removeObject(forKey: pairingLastKeepaliveAttemptKey)
+        lastPairingKeepaliveAttempt = nil
         UserDefaults.standard.removeObject(forKey: pairingKey)
         UserDefaults.standard.removeObject(forKey: legacyPairingKey)
         UserDefaults.standard.removeObject(forKey: "wftv_pairing_file")

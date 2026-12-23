@@ -74,63 +74,34 @@ public final class IPAParserService {
         let bundleID = plist["CFBundleIdentifier"] as? String ?? "com.unknown.app"
         let version = plist["CFBundleShortVersionString"] as? String ?? (plist["CFBundleVersion"] as? String ?? "1.0")
         
-        // 3. 尝试多级按需提取应用图标
-        var icon: UIImage? = nil
-        var candidateIconNames: [String] = []
-        for iconsKey in ["CFBundleIcons", "CFBundleIcons~ipad"] {
-            if let iconFiles = plist[iconsKey] as? [String: Any],
-               let primaryIcon = iconFiles["CFBundlePrimaryIcon"] as? [String: Any] {
-                if let iconArray = primaryIcon["CFBundleIconFiles"] as? [String] {
-                    candidateIconNames.append(contentsOf: iconArray)
-                }
-                if let iconName = primaryIcon["CFBundleIconName"] as? String {
-                    candidateIconNames.append(iconName)
-                }
-            }
-        }
-        if let rootFiles = plist["CFBundleIconFiles"] as? [String] {
-            candidateIconNames.append(contentsOf: rootFiles)
-        }
-        if let rootFile = plist["CFBundleIconFile"] as? String {
-            candidateIconNames.append(rootFile)
-        }
-        candidateIconNames.append(contentsOf: ["AppIcon60x60", "AppIcon76x76", "AppIcon83.5x83.5", "AppIcon", "icon", "Icon"])
-        
-        // 3.1 优先倒序匹配声明的图标文件名
-        for name in candidateIconNames.reversed() {
-            let cleanName = name.replacingOccurrences(of: ".png", with: "")
-            if let entry = archive.first(where: {
-                let p = $0.path
-                return (p.contains("/\(cleanName)") || p.hasSuffix("/\(cleanName).png")) && p.hasSuffix(".png")
-            }) {
-                let iconDst = tempExtractDir.appendingPathComponent("icon.png")
-                try? fileManager.removeItem(at: iconDst)
-                if (try? archive.extract(entry, to: iconDst)) != nil {
-                    if let img = UIImage(contentsOfFile: iconDst.path) {
-                        icon = img
-                        break
-                    }
-                }
-            }
-        }
-        
-        // 3.2 若仍未提取到，扫描 Payload 内部符合 icon/iTunesArtwork 命名的 png 条目兜底
+        // 3. 按声明优先级解析图标。只读取主 .app 根目录，绝不从 PlugIns / Frameworks
+        // 里按“包含 icon”模糊匹配，否则会把扩展或依赖库的图标误当作主应用图标。
+        let appPrefix = Self.mainAppPrefix(for: targetPlistEntry.path)
+        let declaredFileNames = Self.iconFileNames(from: plist)
+        let declaredAssetNames = Self.iconAssetNames(from: plist)
+        let defaultIconNames = ["AppIcon", "AppIcon60x60", "AppIcon76x76", "AppIcon83.5x83.5"]
+        let assetNames = declaredAssetNames + declaredFileNames + defaultIconNames
+        var icon: UIImage? = Self.extractDeclaredIcon(
+            archive: archive,
+            appPrefix: appPrefix,
+            names: declaredFileNames + declaredAssetNames + defaultIconNames
+        )
+        // 现代 IPA 常把图标只编译进 Assets.car，磁盘上没有独立 PNG。
         if icon == nil {
-            let fallbackEntries = archive.filter {
-                let p = $0.path.lowercased()
-                return p.hasPrefix("payload/") && (p.contains("icon") || p.contains("itunesartwork")) && p.hasSuffix(".png")
-            }.sorted(by: { $0.uncompressedSize > $1.uncompressedSize })
-            
-            for entry in fallbackEntries {
-                let iconDst = tempExtractDir.appendingPathComponent("icon_fallback.png")
-                try? fileManager.removeItem(at: iconDst)
-                if (try? archive.extract(entry, to: iconDst)) != nil {
-                    if let img = UIImage(contentsOfFile: iconDst.path) {
-                        icon = img
-                        break
-                    }
-                }
-            }
+            icon = Self.extractAssetCatalogIcon(
+                archive: archive,
+                appPrefix: appPrefix,
+                plistEntry: targetPlistEntry,
+                assetNames: assetNames,
+                tempDirectory: tempExtractDir,
+                fileManager: fileManager
+            )
+        }
+        if icon == nil {
+            icon = Self.extractRootArtwork(archive: archive)
+        }
+        if icon == nil {
+            icon = Self.extractRootIconFallback(archive: archive, appPrefix: appPrefix)
         }
         
         return IPAMetadata(
@@ -1045,7 +1016,8 @@ public final class IPAParserService {
         teamID: String? = nil,
         existingAppIDs: [String] = [],
         keepExtensions: Bool = false,
-        allowedExtensionNames: Set<String>? = nil
+        allowedExtensionNames: Set<String>? = nil,
+        displayNameOverride: String? = nil
     ) throws -> (sanitizedIPAURL: URL, bundleID: String, appName: String) {
         let fileManager = FileManager.default
         let tempExtractDir = fileManager.temporaryDirectory.appendingPathComponent("sanitize_\(UUID().uuidString)")
@@ -1084,9 +1056,11 @@ public final class IPAParserService {
             throw NSError(domain: "IPAParserError", code: 22, userInfo: [NSLocalizedDescriptionKey: "无法解析应用 Info.plist 配置"])
         }
         
-        let appName = (plist["CFBundleDisplayName"] as? String)
+        let originalAppName = (plist["CFBundleDisplayName"] as? String)
             ?? (plist["CFBundleName"] as? String)
             ?? ipaURL.deletingPathExtension().lastPathComponent
+        let cleanedDisplayName = displayNameOverride?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let appName = cleanedDisplayName.isEmpty ? originalAppName : cleanedDisplayName
         
         let originalBundleID = plist["CFBundleIdentifier"] as? String ?? "com.unknown.app"
         let newBundleID = Self.sanitizeBundleID(
@@ -1097,8 +1071,16 @@ public final class IPAParserService {
         )
         
         plist["CFBundleIdentifier"] = newBundleID
+        if !cleanedDisplayName.isEmpty {
+            plist["CFBundleDisplayName"] = cleanedDisplayName
+            plist["CFBundleName"] = cleanedDisplayName
+        }
         let updatedPlistData = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
         try updatedPlistData.write(to: infoPlistURL)
+        if !cleanedDisplayName.isEmpty {
+            // 主 plist 已写入，这里再同步各本地化 InfoPlist.strings，避免界面仍读到原名。
+            AppBundleDisplayName.applyOverride(cleanedDisplayName, toAppBundle: appURL, fileManager: fileManager)
+        }
         
         // 4. 清理旧签名与 PlugIns
         let codeSigURL = appURL.appendingPathComponent("_CodeSignature")
@@ -1145,5 +1127,224 @@ public final class IPAParserService {
         try fileManager.zipItem(at: tempExtractDir, to: sanitizedIPAURL, shouldKeepParent: false)
         return (sanitizedIPAURL, newBundleID, appName)
     }
-}
 
+    // MARK: - IPA 图标解析（声明优先、主 Bundle 隔离、支持 Assets.car）
+
+    private static func mainAppPrefix(for plistPath: String) -> String {
+        let components = plistPath.split(separator: "/", omittingEmptySubsequences: false)
+        guard components.count >= 2 else { return "" }
+        return components.dropLast().joined(separator: "/") + "/"
+    }
+
+    private static func iconFileNames(from plist: [String: Any]) -> [String] {
+        var names: [String] = []
+        for key in ["CFBundleIcons", "CFBundleIcons~ipad"] {
+            guard let icons = plist[key] as? [String: Any],
+                  let primary = icons["CFBundlePrimaryIcon"] as? [String: Any] else { continue }
+            if let list = primary["CFBundleIconFiles"] as? [String] {
+                names.append(contentsOf: list)
+            } else if let one = primary["CFBundleIconFiles"] as? String {
+                names.append(one)
+            }
+        }
+        for key in ["CFBundleIconFiles", "CFBundleIconFiles~ipad"] {
+            if let list = plist[key] as? [String] {
+                names.append(contentsOf: list)
+            } else if let one = plist[key] as? String {
+                names.append(one)
+            }
+        }
+        if let file = plist["CFBundleIconFile"] as? String {
+            names.append(file)
+        }
+        return deduplicatedIconNames(names)
+    }
+
+    private static func iconAssetNames(from plist: [String: Any]) -> [String] {
+        var names: [String] = []
+        for key in ["CFBundleIcons", "CFBundleIcons~ipad"] {
+            guard let icons = plist[key] as? [String: Any],
+                  let primary = icons["CFBundlePrimaryIcon"] as? [String: Any],
+                  let name = primary["CFBundleIconName"] as? String else { continue }
+            names.append(name)
+        }
+        return deduplicatedIconNames(names)
+    }
+
+    private static func deduplicatedIconNames(_ rawNames: [String]) -> [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for raw in rawNames {
+            let name = (raw as NSString).lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty, seen.insert(name.lowercased()).inserted else { continue }
+            result.append(name)
+        }
+        return result
+    }
+
+    private static func imageExtensionRank(_ path: String) -> Int? {
+        switch (path as NSString).pathExtension.lowercased() {
+        case "png": return 3
+        case "jpg", "jpeg": return 2
+        case "webp": return 1
+        default: return nil
+        }
+    }
+
+    private static func iconStem(_ path: String) -> String {
+        let fileName = (path as NSString).lastPathComponent
+        guard imageExtensionRank(fileName) != nil else { return fileName }
+        return (fileName as NSString).deletingPathExtension
+    }
+
+    private static func iconScaleRank(_ path: String) -> Int {
+        let stem = iconStem(path).lowercased()
+        if stem.contains("@3x") { return 4 }
+        if stem.contains("@2x") { return 3 }
+        if stem.contains("@1x") { return 2 }
+        return 1
+    }
+
+    /// 只返回目标 .app 根目录下的普通文件（排除子目录、扩展、框架与符号链接）。
+    private static func mainAppRootEntries(archive: Archive, appPrefix: String) -> [Entry] {
+        guard !appPrefix.isEmpty else { return [] }
+        return archive.filter { entry in
+            guard entry.type == .file, entry.path.hasPrefix(appPrefix) else { return false }
+            let remainder = entry.path.dropFirst(appPrefix.count)
+            return !remainder.isEmpty && !remainder.contains("/")
+        }
+    }
+
+    private static func decodeIconEntry(_ entry: Entry, archive: Archive) -> UIImage? {
+        // 防止异常压缩包把超大资源读入内存；真实 IPA 图标远小于该上限。
+        guard entry.uncompressedSize > 0, entry.uncompressedSize <= 64 * 1024 * 1024 else { return nil }
+        var data = Data()
+        data.reserveCapacity(Int(min(entry.uncompressedSize, 1024 * 1024)))
+        do {
+            _ = try archive.extract(entry, bufferSize: 64 * 1024) { chunk in
+                data.append(chunk)
+            }
+        } catch {
+            return nil
+        }
+        guard !data.isEmpty, let image = UIImage(data: data), image.size.width > 0, image.size.height > 0 else {
+            return nil
+        }
+        return image
+    }
+
+    private static func extractDeclaredIcon(
+        archive: Archive,
+        appPrefix: String,
+        names: [String]
+    ) -> UIImage? {
+        let rootImages = mainAppRootEntries(archive: archive, appPrefix: appPrefix)
+            .filter { imageExtensionRank($0.path) != nil }
+        guard !rootImages.isEmpty else { return nil }
+
+        var seenEntries = Set<String>()
+        for rawName in names {
+            let base = iconStem(rawName).lowercased()
+            guard !base.isEmpty else { continue }
+            let matches = rootImages.filter { entry in
+                let stem = iconStem(entry.path).lowercased()
+                return stem == base || stem.hasPrefix(base + "@") || stem.hasPrefix(base + "~")
+            }.sorted { lhs, rhs in
+                let lScale = iconScaleRank(lhs.path)
+                let rScale = iconScaleRank(rhs.path)
+                if lScale != rScale { return lScale > rScale }
+                if lhs.uncompressedSize != rhs.uncompressedSize {
+                    return lhs.uncompressedSize > rhs.uncompressedSize
+                }
+                return lhs.path < rhs.path
+            }
+            for entry in matches where seenEntries.insert(entry.path).inserted {
+                if let image = decodeIconEntry(entry, archive: archive) {
+                    return image
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func extractAssetCatalogIcon(
+        archive: Archive,
+        appPrefix: String,
+        plistEntry: Entry,
+        assetNames: [String],
+        tempDirectory: URL,
+        fileManager: FileManager
+    ) -> UIImage? {
+        let rootEntries = mainAppRootEntries(archive: archive, appPrefix: appPrefix)
+        guard let assetsEntry = rootEntries.first(where: {
+            ($0.path as NSString).lastPathComponent.caseInsensitiveCompare("Assets.car") == .orderedSame
+        }) else {
+            return nil
+        }
+        let bundleURL = tempDirectory.appendingPathComponent("IconCatalog.app", isDirectory: true)
+        try? fileManager.removeItem(at: bundleURL)
+        do {
+            try fileManager.createDirectory(at: bundleURL, withIntermediateDirectories: true)
+            _ = try archive.extract(plistEntry, to: bundleURL.appendingPathComponent("Info.plist"))
+            _ = try archive.extract(assetsEntry, to: bundleURL.appendingPathComponent("Assets.car"))
+        } catch {
+            return nil
+        }
+        guard let bundle = Bundle(url: bundleURL) else { return nil }
+        for rawName in assetNames {
+            let name = (rawName as NSString).lastPathComponent
+            guard !name.isEmpty else { continue }
+            if let image = UIImage(named: name, in: bundle, compatibleWith: nil),
+               image.size.width > 0, image.size.height > 0 {
+                return image
+            }
+        }
+        return nil
+    }
+
+    private static func extractRootArtwork(archive: Archive) -> UIImage? {
+        // iTunesArtwork / iTunesArtwork@2x 位于 IPA 压缩包根目录（与 Payload 同级），
+        // 不在 Payload/*.app 内，因此这里不能复用 mainAppRootEntries。
+        let artwork = archive.filter { entry in
+            guard entry.type == .file, !entry.path.contains("/") else { return false }
+            let stem = iconStem(entry.path).lowercased()
+            return stem == "itunesartwork" || stem.hasPrefix("itunesartwork@")
+        }.sorted { lhs, rhs in
+            let lScale = iconScaleRank(lhs.path)
+            let rScale = iconScaleRank(rhs.path)
+            if lScale != rScale { return lScale > rScale }
+            return lhs.uncompressedSize > rhs.uncompressedSize
+        }
+        for entry in artwork {
+            if let image = decodeIconEntry(entry, archive: archive) { return image }
+        }
+        return nil
+    }
+
+    private static func extractRootIconFallback(archive: Archive, appPrefix: String) -> UIImage? {
+        let candidates = mainAppRootEntries(archive: archive, appPrefix: appPrefix)
+            .filter { entry in
+                guard imageExtensionRank(entry.path) != nil else { return false }
+                let stem = iconStem(entry.path).lowercased()
+                return stem.hasPrefix("appicon") || stem.hasPrefix("icon") || stem.hasPrefix("itunesartwork")
+            }
+        let sorted = candidates.sorted { lhs, rhs in
+            let lStem = iconStem(lhs.path).lowercased()
+            let rStem = iconStem(rhs.path).lowercased()
+            let lKind = lStem.hasPrefix("appicon") ? 2 : (lStem.hasPrefix("itunesartwork") ? 1 : 0)
+            let rKind = rStem.hasPrefix("appicon") ? 2 : (rStem.hasPrefix("itunesartwork") ? 1 : 0)
+            if lKind != rKind { return lKind > rKind }
+            let lScale = iconScaleRank(lhs.path)
+            let rScale = iconScaleRank(rhs.path)
+            if lScale != rScale { return lScale > rScale }
+            if lhs.uncompressedSize != rhs.uncompressedSize {
+                return lhs.uncompressedSize > rhs.uncompressedSize
+            }
+            return lhs.path < rhs.path
+        }
+        for entry in sorted {
+            if let image = decodeIconEntry(entry, archive: archive) { return image }
+        }
+        return nil
+    }
+}
