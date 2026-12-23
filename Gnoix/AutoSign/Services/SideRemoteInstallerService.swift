@@ -302,7 +302,7 @@ public final class SideRemoteInstallerService {
                 return "Bundle ID 冲突或无效。\n\n若桌面已存在同 Bundle ID 但不同签名的旧版应用，请先在桌面卸载该应用后重试。"
             }
             if isProvisioningProfileOrEntitlementsError {
-                return "应用签名或描述文件校验未通过 (0xe8008015 / 0xe8008016)。\n\n请检查当前设备 UDID 是否匹配，或该应用是否包含免费个人证书不支持的权限。"
+                return "应用签名或描述文件校验未通过 (0xe8008015 / 0xe8008016)。\n\n原始错误：\(message) (code=\(code), sub=\(subCode))\n\n请检查当前设备 UDID 是否匹配，或该应用是否包含免费个人证书不支持的权限。"
             }
             if isInvalidService {
                 return "当前 iOS 系统不支持该远程隧道子服务 (InvalidService)，系统将自动尝试兼容通道。"
@@ -1464,6 +1464,9 @@ public final class SideRemoteInstallerService {
             NSLog("[SideRemoteInstaller] 🎉 installation_proxy 回调进度已达 100%%，应用已成功安装至主屏幕！")
             AutoSignManager.log(">>> [桌面安装] 🎉 installation_proxy 回调 100%，已成功写入桌面！")
         } else if let err = installErr {
+            // ffiError 会读取 C 字符串并调用 idevice_error_free 接管这个错误指针的所有权。
+            // 同一个指针只能交给 ffiError 一次；再次 check(installErr) 会读取/释放已释放的
+            // IdeviceFfiError，导致 80% 处（installation_proxy 返回错误时）SIGSEGV。
             let ffi = ffiError(err, "桌面安装写入失败")
             let errMsg = (ffi?.message ?? "").lowercased()
             if contextBox.maxProgress >= 70 && (errMsg.contains("eof") || errMsg.contains("closed") || errMsg.contains("reset") || errMsg.contains("broken pipe")) {
@@ -1471,7 +1474,12 @@ public final class SideRemoteInstallerService {
                 AutoSignManager.log(">>> [桌面安装] 🎉 进度已达 \(contextBox.maxProgress)%，通道正常关闭，已成功写入桌面！")
             } else {
                 AutoSignManager.log(">>> [桌面安装] ❌ installation_proxy 报错: \(ffi?.description ?? "未知错误")")
-                try check(installErr, "桌面安装写入失败")
+                // 错误指针已经被 ffiError 消费并释放，绝不能再传给 check/ffiError。
+                // 直接把已经解析出的 FFIError 交给上层展示/记录，避免二次释放崩溃。
+                if let ffi {
+                    throw ffi
+                }
+                throw fail("桌面安装写入失败：未知错误")
             }
         }
         
