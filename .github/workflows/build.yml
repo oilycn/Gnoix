@@ -173,10 +173,10 @@ jobs:
           printf '\n\n---\n构建提交：`%s`\n' "$GITHUB_SHA" >> "$NOTES_FILE"
 
           if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
-            gh release edit "$TAG" --repo "$GH_REPO" --title "$TITLE" --notes-file "$NOTES_FILE" --latest
+            gh release edit "$TAG" --repo "$GH_REPO" --title "$TITLE" --notes-file "$NOTES_FILE"
             gh release upload "$TAG" "$IPA_ASSET" "$SHA_ASSET" --repo "$GH_REPO" --clobber
           else
             gh release create "$TAG" "$IPA_ASSET" "$SHA_ASSET" \
               --repo "$GH_REPO" --title "$TITLE" --notes-file "$NOTES_FILE" --latest
           fi
-          gh release view "$TAG" --repo "$GH_REPO" --json url,assets,tagName,isLatest
+          gh release view "$TAG" --repo "$GH_REPO"
