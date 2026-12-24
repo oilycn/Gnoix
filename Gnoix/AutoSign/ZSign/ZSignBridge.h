@@ -35,6 +35,11 @@ NS_ASSUME_NONNULL_BEGIN
                        bundleId:(nullable NSString *)bundleId
                           error:(NSError * _Nullable * _Nullable)error;
 
+/// 严格校验目录内全部非 MH_OBJECT Mach-O 的代码签名结构与内容：
+/// 校验 LC_CODE_SIGNATURE / SuperBlob / CodeDirectory 页哈希 / CMS CDHashes2 与所有 CodeDirectory 哈希一一对应，
+/// 防止半签名、旧版 ZSign 缺少主 CodeDirectory 哈希项或缓存脏文件被误认为签名成功。
++ (BOOL)verifyContainerMachOFiles:(NSString *)appFolderPath error:(NSError * _Nullable * _Nullable)error;
+
 /// 从 P12 证书的 X.509 Subject OU (Organizational Unit) 提取真实的 Apple Developer Team ID
 + (nullable NSString *)getTeamIdFromP12Data:(NSData *)p12Data password:(nullable NSString *)password;
 

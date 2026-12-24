@@ -1206,7 +1206,8 @@ int main(int argc, char *argv[]) {
                         jitErr = errMsg;
                         jitFinished = YES;
                     });
-                    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:10.0];
+                    // 首次运行可能触发宿主自动下载并挂载 DDI（约 20MB），等待放宽到 60s；失败时回调会立刻结束等待
+                    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:60.0];
                     while (!jitFinished && !gnoix_isJITEnabled() && [deadline timeIntervalSinceNow] > 0) {
                         [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
                     }

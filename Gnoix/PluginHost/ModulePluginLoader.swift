@@ -940,29 +940,39 @@ public final class ModulePluginLoader: ObservableObject {
         return SymmetricKey(data: data)
     }
 
-    /// 计算 Frameworks 依赖清单哈希（递归列出 <pluginDir>/Frameworks 与 <framework>/Frameworks 下全部文件，
-    /// 按相对路径排序后拼接 相对路径 + 文件 SHA256，再整体 SHA256）。
+    /// 计算插件嵌套依赖清单哈希：覆盖
+    /// 1) `<pluginDir>/Frameworks` 与 `<framework>/Frameworks` 下全部文件；
+    /// 2) 插件目录内任意层级的 `*.dylib`（如 HotSpot21 下的 libTvboxJITWorker / libjvm / 原生桥接库）。
+    /// 按相对路径排序后拼接 相对路径 + 文件 SHA256，再整体 SHA256。
     private func dependencyManifestHash(directory: URL, binaryURL: URL) -> String {
         let fm = FileManager.default
-        var roots: [URL] = [
-            directory.appendingPathComponent("Frameworks", isDirectory: true),
-            binaryURL.deletingLastPathComponent().appendingPathComponent("Frameworks", isDirectory: true)
-        ]
-        var seenRoots = Set<String>()
-        roots = roots.filter { seenRoots.insert($0.standardizedFileURL.path).inserted }
+        let rootPath = directory.standardizedFileURL.path
+        let mainBinaryPath = binaryURL.standardizedFileURL.path
+        guard let enumerator = fm.enumerator(
+            at: directory,
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey, .isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return "unreadable-root"
+        }
         var entries: [String: String] = [:]
-        for root in roots {
-            var isDir: ObjCBool = false
-            guard fm.fileExists(atPath: root.path, isDirectory: &isDir), isDir.boolValue else { continue }
-            let rootPath = root.standardizedFileURL.path
-            guard let enumerator = fm.enumerator(at: root, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey]) else { continue }
-            for case let url as URL in enumerator {
-                let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-                if values?.isDirectory == true || values?.isSymbolicLink == true { continue }
-                let rel = url.standardizedFileURL.path.replacingOccurrences(of: rootPath + "/", with: "")
-                let key = root.lastPathComponent == "Frameworks" ? rel : "\(root.deletingLastPathComponent().lastPathComponent)/\(rel)"
-                entries[key] = sha256Hex(ofFileAt: url) ?? "unreadable"
+        for case let url as URL in enumerator {
+            let name = url.lastPathComponent
+            let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .isRegularFileKey])
+            if values?.isSymbolicLink == true { continue }
+            if values?.isDirectory == true {
+                if name == "_CodeSignature" { enumerator.skipDescendants() }
+                continue
             }
+            guard values?.isRegularFile == true else { continue }
+            let stdPath = url.standardizedFileURL.path
+            guard stdPath.hasPrefix(rootPath + "/"), stdPath != mainBinaryPath else { continue }
+            let rel = String(stdPath.dropFirst(rootPath.count + 1))
+            let components = rel.split(separator: "/")
+            let underFrameworks = rel.hasPrefix("Frameworks/") || (components.count > 1 && components.dropLast().contains("Frameworks"))
+            let isDylib = url.pathExtension.lowercased() == "dylib"
+            guard underFrameworks || isDylib else { continue }
+            entries[rel] = sha256Hex(ofFileAt: url) ?? "unreadable"
         }
         var hasher = SHA256()
         if entries.isEmpty {
@@ -975,8 +985,8 @@ public final class ModulePluginLoader: ObservableObject {
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
-    /// 计算当前外部插件的签名指纹（v3：证书哈希 + 宿主 BundleID + 插件 id/版本 + 主二进制 SHA256 + Frameworks 依赖清单哈希），
-    /// 并用 Keychain 私有组中的 HMAC 密钥生成签名戳。旧 v1/v2 戳不再通过校验，升级后每插件自动重签一次。
+    /// 计算当前外部插件的签名指纹（v5：证书哈希 + 宿主 BundleID/版本 Build + 插件 id/版本 + 主二进制 SHA256 + 嵌套 Mach-O/Frameworks 清单哈希），
+    /// 并用 Keychain 私有组中的 HMAC 密钥生成签名戳。v5 同时使旧版 ZSign（CDHashes2 缺少主 CodeDirectory 哈希项）与旧缓存戳强制重签一次。
     private func computeSigningFingerprint(directory: URL, manifest: GnoixPluginManifest, binaryURL: URL) -> String? {
         guard let cred = resolvePluginSigningCredentials() else {
             return nil
@@ -990,8 +1000,10 @@ public final class ModulePluginLoader: ObservableObject {
         }
         let certHash = SHA256.hash(data: cred.p12Data).compactMap { String(format: "%02x", $0) }.joined()
         let hostBundleId = Bundle.main.bundleIdentifier ?? "cn.oily.gnoix"
+        let hostShortVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
+        let hostBuild = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""
         let depsHash = dependencyManifestHash(directory: directory, binaryURL: binaryURL)
-        let raw = "v3|\(certHash)|\(hostBundleId)|\(manifest.id)|\(manifest.version)|\(contentHash)|\(depsHash)"
+        let raw = "v5|\(certHash)|\(hostBundleId)|\(hostShortVersion)#\(hostBuild)|\(manifest.id)|\(manifest.version)|\(contentHash)|\(depsHash)"
         let code = HMAC<SHA256>.authenticationCode(for: Data(raw.utf8), using: hmacKey)
         let mac = code.map { String(format: "%02x", $0) }.joined()
         return "\(raw)|hmac=\(mac)"
@@ -1021,9 +1033,14 @@ public final class ModulePluginLoader: ObservableObject {
 
     private func resignIfPossible(directory: URL, manifest: GnoixPluginManifest? = nil, binaryURL: URL? = nil) -> Bool {
         guard let cred = resolvePluginSigningCredentials() else {
+            log("重签跳过：未找到与宿主同 Team ID 的可用签名证书", level: .error)
             return false
         }
         let hostBundleId = Bundle.main.bundleIdentifier ?? "cn.oily.gnoix"
+        let fm = FileManager.default
+        // 主动丢弃旧签名戳与文件级切片缓存，确保本次是完整重签而不是复用可能损坏的旧签名结果
+        try? fm.removeItem(at: directory.appendingPathComponent(Self.signStampFilename))
+        try? fm.removeItem(at: directory.appendingPathComponent(".gnoix_slice_sign_cache.plist"))
         do {
             try ZSignBridge.signContainerMachOFiles(
                 directory.path,
@@ -1032,10 +1049,13 @@ public final class ModulePluginLoader: ObservableObject {
                 provisionPath: cred.provisionPath,
                 bundleId: hostBundleId
             )
+            // 严格校验所有 Mach-O（含 HotSpot21 嵌套 dylib）：页哈希、CMS 签名槽与 CDHashes2 必须完整一致。
+            // 任一文件签名失败/半签名时拒绝写入缓存戳，避免旧坏签名被永久复用。
+            try ZSignBridge.verifyContainerMachOFiles(directory.path)
             if let manifest, let binaryURL {
                 writeSignatureStamp(directory: directory, manifest: manifest, binaryURL: binaryURL)
             }
-            log("已使用[\(cred.label)]完成插件递归重签：\(directory.lastPathComponent)", level: .info)
+            log("已使用[\(cred.label)]完成插件递归重签并通过签名校验：\(directory.lastPathComponent)", level: .info)
             return true
         } catch {
             log("使用[\(cred.label)]重签失败：\(error.localizedDescription)", level: .error)

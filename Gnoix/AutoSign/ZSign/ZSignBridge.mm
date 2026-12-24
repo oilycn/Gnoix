@@ -6,6 +6,8 @@
 #import "../../Container/LCMachOHelper.h"
 #include <string>
 #include <vector>
+#include <set>
+#include <algorithm>
 #include <openssl/pkcs12.h>
 #include <openssl/evp.h>
 #include <openssl/x509.h>
@@ -266,6 +268,284 @@ static BOOL GnoixMachOIsObjectFile(NSString *path) {
     return result;
 }
 
+
+#pragma mark - 签名结构校验（防止半签名/旧版 CDHashes2 被缓存复用）
+
+static uint32_t GnoixReadLE32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static uint32_t GnoixReadBE32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+static uint64_t GnoixReadBE64(const uint8_t *p) {
+    return ((uint64_t)GnoixReadBE32(p) << 32) | (uint64_t)GnoixReadBE32(p + 4);
+}
+static NSString *GnoixHexString(const uint8_t *bytes, size_t len) {
+    static const char hex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(len * 2);
+    for (size_t i = 0; i < len; i++) {
+        out.push_back(hex[bytes[i] >> 4]);
+        out.push_back(hex[bytes[i] & 0x0F]);
+    }
+    return [NSString stringWithUTF8String:out.c_str()];
+}
+
+/// 校验单个 thin Mach-O 切片：LC_CODE_SIGNATURE -> SuperBlob -> CodeDirectory 页哈希 -> CMS CDHashes2 与所有 CD 哈希一一匹配
+static BOOL GnoixVerifyThinMachOSignature(const uint8_t *base, size_t sliceLen, NSString **outReason) {
+    if (!base || sliceLen < 32 || GnoixReadLE32(base) != 0xfeedfacf) {
+        if (outReason) *outReason = @"非 arm64 MH_MAGIC_64 Mach-O";
+        return NO;
+    }
+    uint32_t ncmds = GnoixReadLE32(base + 16);
+    uint32_t sizeofcmds = GnoixReadLE32(base + 20);
+    if (ncmds == 0 || ncmds > 4096 || (uint64_t)32 + sizeofcmds > sliceLen) {
+        if (outReason) *outReason = @"Mach-O 头/加载命令越界";
+        return NO;
+    }
+    uint64_t codesigOff = 0, codesigSize = 0;
+    size_t lcOff = 32;
+    for (uint32_t i = 0; i < ncmds; i++) {
+        if (lcOff + 8 > sliceLen) break;
+        uint32_t cmd = GnoixReadLE32(base + lcOff);
+        uint32_t cmdsize = GnoixReadLE32(base + lcOff + 4);
+        if (cmdsize < 8 || lcOff + cmdsize > sliceLen) break;
+        if (cmd == 0x1d /* LC_CODE_SIGNATURE */ && cmdsize >= 16) {
+            codesigOff = GnoixReadLE32(base + lcOff + 8);
+            codesigSize = GnoixReadLE32(base + lcOff + 12);
+            break;
+        }
+        lcOff += cmdsize;
+    }
+    if (codesigOff == 0 || codesigSize < 12 || codesigOff + codesigSize > sliceLen) {
+        if (outReason) *outReason = @"缺少有效 LC_CODE_SIGNATURE";
+        return NO;
+    }
+    const uint8_t *sb = base + codesigOff;
+    if (GnoixReadBE32(sb) != 0xfade0cc0) {
+        if (outReason) *outReason = @"SuperBlob magic 异常";
+        return NO;
+    }
+    uint32_t sbLen = GnoixReadBE32(sb + 4);
+    uint32_t sbCount = GnoixReadBE32(sb + 8);
+    if (sbLen < 12 || sbLen > codesigSize || sbCount == 0 || sbCount > 32 || sbLen < 12 + sbCount * 8) {
+        if (outReason) *outReason = @"SuperBlob 长度/槽位数量异常";
+        return NO;
+    }
+    std::set<std::string> expectedCDHashes;
+    const uint8_t *cmsDER = NULL;
+    uint32_t cmsDERLen = 0;
+    NSUInteger cdCount = 0;
+    for (uint32_t i = 0; i < sbCount; i++) {
+        uint32_t typ = GnoixReadBE32(sb + 12 + i * 8);
+        uint32_t off = GnoixReadBE32(sb + 12 + i * 8 + 4);
+        if (off < 12 + sbCount * 8 || off + 8 > sbLen) {
+            if (outReason) *outReason = @"签名槽位移越界";
+            return NO;
+        }
+        const uint8_t *blob = sb + off;
+        uint32_t blobMagic = GnoixReadBE32(blob);
+        uint32_t blobLen = GnoixReadBE32(blob + 4);
+        if (blobLen < 8 || off + blobLen > sbLen) {
+            if (outReason) *outReason = @"签名槽长度越界";
+            return NO;
+        }
+        if (typ == 0x0 || typ == 0x1000) { // CodeDirectory / alternate CodeDirectory
+            if (blobMagic != 0xfade0c02 || blobLen < 44) {
+                if (outReason) *outReason = @"CodeDirectory magic/长度异常";
+                return NO;
+            }
+            uint32_t hashOffset = GnoixReadBE32(blob + 16);
+            uint32_t nSpecialSlots = GnoixReadBE32(blob + 24);
+            uint32_t nCodeSlots = GnoixReadBE32(blob + 28);
+            uint32_t codeLimit = GnoixReadBE32(blob + 32);
+            uint8_t hashSize = blob[36];
+            uint8_t hashType = blob[37];
+            uint8_t pageSizePower = blob[39];
+            uint32_t pageSize = (pageSizePower <= 20) ? (1u << pageSizePower) : 0;
+            if (pageSize == 0 || pageSize < 4096 || hashType == 0 || hashType > 2 ||
+                hashSize != (hashType == 1 ? 20 : 32) ||
+                codeLimit == 0 || codeLimit > codesigOff ||
+                (uint64_t)hashOffset + (uint64_t)nCodeSlots * hashSize > blobLen ||
+                (uint64_t)nSpecialSlots * hashSize > hashOffset) {
+                if (outReason) *outReason = @"CodeDirectory 字段异常";
+                return NO;
+            }
+            uint32_t pages = (codeLimit + pageSize - 1) / pageSize;
+            if (pages != nCodeSlots) {
+                if (outReason) *outReason = @"CodeDirectory 页数不匹配";
+                return NO;
+            }
+            uint8_t digest[32];
+            unsigned int digestLen = 0;
+            for (uint32_t p = 0; p < nCodeSlots; p++) {
+                size_t start = (size_t)p * pageSize;
+                size_t remain = (size_t)codeLimit - start;
+                size_t chunkLen = remain < pageSize ? remain : pageSize;
+                if (hashType == 1) {
+                    CC_SHA1(base + start, (CC_LONG)chunkLen, digest);
+                    digestLen = 20;
+                } else {
+                    CC_SHA256(base + start, (CC_LONG)chunkLen, digest);
+                    digestLen = 32;
+                }
+                const uint8_t *stored = blob + hashOffset + (size_t)p * hashSize;
+                if (memcmp(digest, stored, digestLen) != 0) {
+                    if (outReason) *outReason = [NSString stringWithFormat:@"CodeDirectory 第 %u 页哈希不匹配", p];
+                    return NO;
+                }
+            }
+            if (hashType == 1) {
+                CC_SHA1(blob, (CC_LONG)blobLen, digest);
+                digestLen = 20;
+            } else {
+                CC_SHA256(blob, (CC_LONG)blobLen, digest);
+                digestLen = 32;
+            }
+            NSString *cdHash = GnoixHexString(digest, digestLen);
+            expectedCDHashes.insert(std::string(cdHash.UTF8String));
+            cdCount++;
+        } else if (typ == 0x10000) { // CMS signature slot
+            if (blobMagic != 0xfade0b01 || blobLen <= 8) {
+                if (outReason) *outReason = @"CMS 签名槽异常";
+                return NO;
+            }
+            cmsDER = blob + 8;
+            cmsDERLen = blobLen - 8;
+        }
+    }
+    if (cdCount == 0 || cmsDER == NULL || cmsDERLen == 0) {
+        if (outReason) *outReason = @"缺少 CodeDirectory 或 CMS 签名";
+        return NO;
+    }
+    jvalue jvInfo;
+    if (!ZSignAsset::GetCMSInfo((uint8_t *)cmsDER, cmsDERLen, jvInfo) ||
+        !jvInfo["attrs"].has("CDHashes2") || jvInfo["attrs"]["CDHashes2"]["data"].size() == 0) {
+        if (outReason) *outReason = @"CMS CDHashes2 属性缺失或无法解析";
+        return NO;
+    }
+    std::set<std::string> actualCDHashes;
+    size_t nHashes = jvInfo["attrs"]["CDHashes2"]["data"].size();
+    for (size_t i = 0; i < nHashes; i++) {
+        std::string h = jvInfo["attrs"]["CDHashes2"]["data"][(int)i].as_cstr();
+        std::transform(h.begin(), h.end(), h.begin(), ::tolower);
+        actualCDHashes.insert(h);
+    }
+    if (actualCDHashes.size() != expectedCDHashes.size()) {
+        if (outReason) *outReason = [NSString stringWithFormat:@"CMS CDHashes2 数量不匹配 (%zu != %zu)", actualCDHashes.size(), expectedCDHashes.size()];
+        return NO;
+    }
+    for (std::set<std::string>::const_iterator it = expectedCDHashes.begin(); it != expectedCDHashes.end(); ++it) {
+        if (actualCDHashes.find(*it) == actualCDHashes.end()) {
+            if (outReason) *outReason = @"CMS CDHashes2 缺少主/备选 CodeDirectory 哈希项";
+            return NO;
+        }
+    }
+    return YES;
+}
+
+static BOOL GnoixVerifyMachOSignature(NSString *path, NSString **outReason) {
+    NSData *data = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:nil];
+    if (!data || data.length < 32) {
+        if (outReason) *outReason = @"无法读取或文件过短";
+        return FALSE;
+    }
+    const uint8_t *bytes = (const uint8_t *)data.bytes;
+    size_t len = data.length;
+    uint32_t magicBE = GnoixReadBE32(bytes);
+    if (magicBE == 0xcafebabe || magicBE == 0xcafebabf) {
+        bool is64 = (magicBE == 0xcafebabf);
+        uint32_t nfat = GnoixReadBE32(bytes + 4);
+        if (nfat == 0 || nfat > 64) {
+            if (outReason) *outReason = @"fat 头异常";
+            return NO;
+        }
+        size_t entrySize = is64 ? 32 : 20;
+        if (8 + (size_t)nfat * entrySize > len) {
+            if (outReason) *outReason = @"fat 头越界";
+            return NO;
+        }
+        for (uint32_t i = 0; i < nfat; i++) {
+            const uint8_t *entry = bytes + 8 + (size_t)i * entrySize;
+            uint64_t off = is64 ? GnoixReadBE64(entry + 8) : GnoixReadBE32(entry + 8);
+            uint64_t sz = is64 ? GnoixReadBE64(entry + 16) : GnoixReadBE32(entry + 12);
+            if (off + sz > len) {
+                if (outReason) *outReason = @"fat 切片越界";
+                return NO;
+            }
+            NSString *sliceReason = nil;
+            if (!GnoixVerifyThinMachOSignature(bytes + off, (size_t)sz, &sliceReason)) {
+                if (outReason) *outReason = sliceReason ?: @"fat 切片签名校验失败";
+                return NO;
+            }
+        }
+        return YES;
+    }
+    return GnoixVerifyThinMachOSignature(bytes, len, outReason);
+}
+
+static NSArray<NSString *> *GnoixCollectMachOFilesForVerify(NSString *appFolderPath) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSURL *bundleURL = [NSURL fileURLWithPath:appFolderPath];
+    NSDirectoryEnumerator *enumerator = [fm enumeratorAtURL:bundleURL
+                                 includingPropertiesForKeys:@[NSURLIsRegularFileKey]
+                                                    options:NSDirectoryEnumerationSkipsHiddenFiles
+                                               errorHandler:nil];
+    NSMutableArray<NSString *> *paths = [NSMutableArray array];
+    for (NSURL *fileURL in enumerator) {
+        NSNumber *isRegularFile = nil;
+        if (![fileURL getResourceValue:&isRegularFile forKey:NSURLIsRegularFileKey error:nil] || ![isRegularFile boolValue]) {
+            continue;
+        }
+        NSString *path = fileURL.path;
+        NSString *lastComp = path.lastPathComponent;
+        if ([lastComp hasSuffix:@".bak"] || [lastComp hasSuffix:@".orig"] || [lastComp containsString:@"troll-fools"] ||
+            [path containsString:@"_CodeSignature"] || [lastComp hasSuffix:@".dSYM"]) {
+            continue;
+        }
+        if ([LCMachOHelper isMachOFile:path] && !GnoixMachOIsObjectFile(path)) {
+            [paths addObject:path];
+        }
+    }
+    return paths;
+}
+
++ (BOOL)verifyContainerMachOFiles:(NSString *)appFolderPath error:(NSError * _Nullable * _Nullable)error
+{
+    NSArray<NSString *> *paths = GnoixCollectMachOFilesForVerify(appFolderPath);
+    if (paths.count == 0) {
+        if (error) {
+            *error = [NSError errorWithDomain:@"ZSignError" code:7 userInfo:@{NSLocalizedDescriptionKey: @"插件/容器中未找到可校验的 Mach-O 文件"}];
+        }
+        return NO;
+    }
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *rootStd = [appFolderPath stringByResolvingSymlinksInPath];
+    NSMutableArray<NSString *> *failures = [NSMutableArray array];
+    for (NSString *path in paths) {
+        NSString *reason = nil;
+        if (!GnoixVerifyMachOSignature(path, &reason)) {
+            NSString *stdPath = [path stringByResolvingSymlinksInPath];
+            NSString *rel = [stdPath hasPrefix:rootStd] ? [stdPath substringFromIndex:rootStd.length] : path.lastPathComponent;
+            if (rel.length == 0) rel = path.lastPathComponent;
+            [failures addObject:[NSString stringWithFormat:@"%@ (%@)", rel, reason ?: @"未知错误"]];
+        }
+    }
+    if (failures.count > 0) {
+        NSString *summary = [[failures subarrayWithRange:NSMakeRange(0, MIN(failures.count, (NSUInteger)4))] componentsJoinedByString:@"; "];
+        NSString *msg = [NSString stringWithFormat:@"签名校验失败（%lu 个文件）：%@%@",
+                         (unsigned long)failures.count, summary,
+                         failures.count > 4 ? @" ..." : @""];
+        NSLog(@"[ZSignBridge] ❌ %@", msg);
+        if (error) {
+            *error = [NSError errorWithDomain:@"ZSignError" code:6 userInfo:@{NSLocalizedDescriptionKey: msg}];
+        }
+        return NO;
+    }
+    NSLog(@"[ZSignBridge] ✅ 已完成 %lu 个 Mach-O 的 CodeDirectory / CMS 签名结构校验", (unsigned long)paths.count);
+    return YES;
+}
+
 + (BOOL)signContainerMachOFiles:(NSString *)appFolderPath
                         p12Data:(nullable NSData *)p12Data
                        password:(nullable NSString *)password
@@ -397,7 +677,8 @@ static BOOL GnoixMachOIsObjectFile(NSString *path) {
     BOOL mainExecFailed = NO;
     NSMutableArray<NSString *> *failedRelPaths = [NSMutableArray array];
 
-    // 文件级增量切片签名缓存 v2：使用 P12 与描述文件真实 SHA-256 + 宿主可执行文件 mtime/size + effectiveBundleId，
+    // 文件级增量切片签名缓存 v3：使用 P12 与描述文件真实 SHA-256 + 宿主可执行文件 mtime/size + effectiveBundleId，
+    // v3 同时强制废弃旧版 ZSign（CDHashes2 缺少主 CodeDirectory 哈希项）产出的签名缓存；
     // 任何换证、重装宿主或切片改动均自动失效；且规范化路径比对主程序，主可执行文件始终强制重签。
     NSString *cachePath = [appFolderPath stringByAppendingPathComponent:@".gnoix_slice_sign_cache.plist"];
     NSData *provDataForHash = (provisionPath.length > 0) ? [NSData dataWithContentsOfFile:provisionPath] : nil;
@@ -424,7 +705,7 @@ static BOOL GnoixMachOIsObjectFile(NSString *path) {
     for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
         [shaHex appendFormat:@"%02x", digest[i]];
     }
-    NSString *certSigKey = [NSString stringWithFormat:@"v2|%@|%@", effectiveBundleId, shaHex];
+    NSString *certSigKey = [NSString stringWithFormat:@"v3|%@|%@", effectiveBundleId, shaHex];
     NSDictionary *diskCache = [NSDictionary dictionaryWithContentsOfFile:cachePath];
     NSDictionary<NSString *, NSString *> *cachedEntries = ([diskCache isKindOfClass:[NSDictionary class]] &&
                                                            [diskCache[@"key"] isEqualToString:certSigKey] &&

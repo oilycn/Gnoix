@@ -1,6 +1,7 @@
 import Foundation
 import SwiftUI
 import Kingfisher
+import Darwin
 
 // MARK: - 存储分类定义
 public enum StorageCategory: String, CaseIterable, Identifiable {
@@ -13,6 +14,7 @@ public enum StorageCategory: String, CaseIterable, Identifiable {
     case temp = "temp"
     case other = "other"
     case system = "system"
+    case appGroup = "appGroup"
     
     public var id: String { rawValue }
     
@@ -27,6 +29,7 @@ public enum StorageCategory: String, CaseIterable, Identifiable {
         case .temp: return "临时构建与残留"
         case .other: return "配置与数据库"
         case .system: return "系统与应用数据"
+        case .appGroup: return "App Group 共享容器"
         }
     }
     
@@ -41,6 +44,7 @@ public enum StorageCategory: String, CaseIterable, Identifiable {
         case .temp: return "arrow.triangle.2.circlepath"
         case .other: return "folder.fill"
         case .system: return "gearshape.2.fill"
+        case .appGroup: return "link.circle.fill"
         }
     }
     
@@ -55,6 +59,7 @@ public enum StorageCategory: String, CaseIterable, Identifiable {
         case .temp: return Color.yellow
         case .other: return Color.teal
         case .system: return Color.gray
+        case .appGroup: return Color.cyan
         }
     }
     
@@ -146,7 +151,14 @@ public struct CategorySummary: Identifiable {
 
 // MARK: - 存储总览概况
 public struct StorageOverview {
+    /// 含 Library/Caches 与 tmp 的沙盒全部占用（供应用内分类、清理参考）
     public var totalAppUsageBytes: Int64 = 0
+    /// 对齐系统设置的占用口径：扣除系统不计入/可自动回收的 Library/Caches 与 tmp
+    public var settingsAlignedBytes: Int64 = 0
+    /// 被系统设置口径排除的可回收缓存/临时数据大小
+    public var purgeableExcludedBytes: Int64 = 0
+    /// App Group 共享容器占用（系统设置不计入当前 App 的“文稿与数据”）
+    public var sharedGroupBytes: Int64 = 0
     public var deviceTotalBytes: Int64 = 0
     public var deviceFreeBytes: Int64 = 0
     public var safeCleanableBytes: Int64 = 0
@@ -154,6 +166,18 @@ public struct StorageOverview {
     
     public var formattedAppUsage: String {
         ByteCountFormatter.string(fromByteCount: totalAppUsageBytes, countStyle: .file)
+    }
+
+    public var formattedSettingsAligned: String {
+        ByteCountFormatter.string(fromByteCount: settingsAlignedBytes, countStyle: .file)
+    }
+
+    public var formattedPurgeableExcluded: String {
+        ByteCountFormatter.string(fromByteCount: purgeableExcludedBytes, countStyle: .file)
+    }
+
+    public var formattedSharedGroup: String {
+        ByteCountFormatter.string(fromByteCount: sharedGroupBytes, countStyle: .file)
     }
     
     public var formattedDeviceTotal: String {
@@ -182,6 +206,7 @@ public final class StorageManager: ObservableObject {
     // 各分类下的文件明细
     @Published public var appItems: [StorageItem] = []
     @Published public var systemItems: [StorageItem] = []
+    @Published public var appGroupItems: [StorageItem] = []
     @Published public var ipaItems: [StorageItem] = []
     @Published public var containerItems: [StorageItem] = []
     @Published public var bookItems: [StorageItem] = []
@@ -219,10 +244,34 @@ public final class StorageManager: ObservableObject {
             let logs = Self.scanLogFiles()
             let temps = Self.scanTempFiles()
             let (mediaSize, mediaCount) = Self.calculateMediaCaches()
-            let others = Self.scanOtherDocuments(ipaItems: ipas, matchedDataDirNames: matchedDataDirs)
+            var others = Self.scanOtherDocuments(ipaItems: ipas, matchedDataDirNames: matchedDataDirs)
             let apps = Self.scanAppBundle()
-            let systems = Self.scanSystemData(mediaSize: mediaSize)
+            let (systems, groupItems) = Self.scanSystemData(mediaSize: mediaSize)
             let containerCacheSize = Self.calculateContainerCachesSize()
+
+            // 补齐 Documents 中尚未被任何分类覆盖的剩余字节（例如 Downloads/Export 中非 IPA 文件、
+            // 嵌套目录、隐藏文件以及扫描期间新产生的文件），确保总占用与系统“文稿与数据”口径一致。
+            if let docsURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
+                let docsTotal = Self.calculateDirectorySize(docsURL)
+                let accountedDocs = ipas.reduce(Int64(0)) { $0 + $1.size }
+                    + containers.reduce(Int64(0)) { $0 + $1.size }
+                    + books.reduce(Int64(0)) { $0 + $1.size }
+                    + logs.reduce(Int64(0)) { $0 + $1.size }
+                    + others.reduce(Int64(0)) { $0 + $1.size }
+                let residual = max(0, docsTotal - accountedDocs)
+                if residual > 0 {
+                    others.append(StorageItem(
+                        id: docsURL.path + "/__residual__",
+                        name: "其它文档与残留数据",
+                        url: docsURL,
+                        size: residual,
+                        isDirectory: true,
+                        category: .other,
+                        modificationDate: nil,
+                        isSystemProtected: true
+                    ))
+                }
+            }
 
             // 3. 计算各类别体积
             let ipaSize = ipas.reduce(0) { $0 + $1.size }
@@ -233,8 +282,9 @@ public final class StorageManager: ObservableObject {
             let otherSize = others.reduce(0) { $0 + $1.size }
             let appSize = apps.reduce(0) { $0 + $1.size }
             let systemSize = systems.reduce(0) { $0 + $1.size }
+            let groupSize = groupItems.reduce(0) { $0 + $1.size }
 
-            let totalAppUsage = appSize + ipaSize + containerSize + bookSize + mediaSize + logSize + tempSize + otherSize + systemSize
+            let totalAppUsage = appSize + ipaSize + containerSize + bookSize + mediaSize + logSize + tempSize + otherSize + systemSize + groupSize
             let safeCleanable = mediaSize + tempSize + logSize
             
             // 计算分类百分比
@@ -248,7 +298,8 @@ public final class StorageManager: ObservableObject {
                 (.temp, tempSize, temps.count),
                 (.logs, logSize, logs.count),
                 (.other, otherSize, others.count),
-                (.system, systemSize, systems.count)
+                (.system, systemSize, systems.count),
+                (.appGroup, groupSize, groupItems.count)
             ]
             
             let safeTotal = max(totalAppUsage, 1)
@@ -259,8 +310,23 @@ public final class StorageManager: ObservableObject {
                 }
             }
             
+            // 系统“设置 → 储存空间”不会把可自动回收的 Library/Caches 与 tmp 计入 App 占用。
+            // 单独统计这两部分，给出与系统设置对齐的数值，避免总占用虚高。
+            let cachesSize: Int64 = {
+                guard let cachesDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return 0 }
+                return Self.calculateDirectorySize(cachesDir)
+            }()
+            let tmpDirSize = Self.calculateDirectorySize(FileManager.default.temporaryDirectory)
+            let purgeableExcluded = min(totalAppUsage, cachesSize + tmpDirSize)
+            // App Group 共享容器虽然计入磁盘已用，但系统设置“文稿与数据”不会归到当前 App 名下；
+            // 为保证页面总占用与设置对齐，系统设置口径同时扣除共享容器，仅在分类明细中单独展示。
+            let settingsAligned = max(0, totalAppUsage - purgeableExcluded - groupSize)
+
             let newOverview = StorageOverview(
                 totalAppUsageBytes: totalAppUsage,
+                settingsAlignedBytes: settingsAligned,
+                purgeableExcludedBytes: purgeableExcluded,
+                sharedGroupBytes: groupSize,
                 deviceTotalBytes: deviceTotal,
                 deviceFreeBytes: deviceFree,
                 safeCleanableBytes: safeCleanable,
@@ -272,6 +338,7 @@ public final class StorageManager: ObservableObject {
                 self.containerCacheBytes = containerCacheSize
                 self.appItems = apps
                 self.systemItems = systems
+                self.appGroupItems = groupItems
                 self.ipaItems = ipas
                 self.containerItems = containers
                 self.bookItems = books
@@ -861,13 +928,68 @@ public final class StorageManager: ObservableObject {
         )]
     }
 
-    private nonisolated static func scanSystemData(mediaSize: Int64) -> [StorageItem] {
+    /// 获取当前进程真实已授权的 App Group 列表（描述文件 Entitlements + SecTask 运行时授权）。
+    /// 绝不对未授权组调用 containerURL，避免部分 iOS 17 系统阻塞主线程。
+    private nonisolated static func entitledAppGroupIdentifiers() -> [String] {
+        var ids: [String] = []
+        func add(_ id: String) {
+            let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty,
+                  !ids.contains(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame }) else { return }
+            ids.append(trimmed)
+        }
+
+        // 1. 解析当前 App 内嵌描述文件的 App Group Entitlements
+        let bundleURL = Bundle.main.bundleURL
+        let profileURLs: [URL] = [
+            Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision"),
+            bundleURL.appendingPathComponent("embedded.mobileprovision"),
+            bundleURL.deletingLastPathComponent().appendingPathComponent("embedded.mobileprovision")
+        ].compactMap { $0 }
+        for url in profileURLs {
+            guard let data = try? Data(contentsOf: url), !data.isEmpty,
+                  let start = data.range(of: Data("<?xml".utf8)),
+                  let end = data.range(of: Data("</plist>".utf8), options: .backwards, in: start.lowerBound..<data.count) else { continue }
+            let plistData = data.subdata(in: start.lowerBound..<end.upperBound)
+            if let plist = try? PropertyListSerialization.propertyList(from: plistData, options: [], format: nil) as? [String: Any],
+               let entitlements = plist["Entitlements"] as? [String: Any],
+               let groups = entitlements["com.apple.security.application-groups"] as? [String],
+               !groups.isEmpty {
+                groups.forEach(add)
+                break
+            }
+        }
+
+        // 2. 运行时 SecTask 真实生效 Entitlements
+        typealias SecTaskCreateFn = @convention(c) (CFAllocator?) -> Unmanaged<CFTypeRef>?
+        typealias SecTaskCopyFn = @convention(c) (CFTypeRef?, CFString, UnsafeMutablePointer<CFError?>?) -> Unmanaged<CFTypeRef>?
+        let handle = UnsafeMutableRawPointer(bitPattern: -2)
+        if let createSym = dlsym(handle, "SecTaskCreateFromSelf"),
+           let copySym = dlsym(handle, "SecTaskCopyValueForEntitlement") {
+            let createFn = unsafeBitCast(createSym, to: SecTaskCreateFn.self)
+            let copyFn = unsafeBitCast(copySym, to: SecTaskCopyFn.self)
+            if let task = createFn(nil)?.takeRetainedValue() {
+                defer { _ = task }
+                if let value = copyFn(task, "com.apple.security.application-groups" as CFString, nil)?.takeRetainedValue(),
+                   CFGetTypeID(value) == CFArrayGetTypeID() {
+                    for case let group as String in (value as? [Any]) ?? [] {
+                        add(group)
+                    }
+                }
+            }
+        }
+        return ids
+    }
+
+    private nonisolated static func scanSystemData(mediaSize: Int64) -> (systemItems: [StorageItem], groupItems: [StorageItem]) {
         #if targetEnvironment(macCatalyst)
         // Mac 未沙盒时 ~/Library 是用户级目录，扫描既慢又涉及隐私；App 自身占用由应用本体统计承担。
-        return []
+        return ([], [])
         #else
         var results: [StorageItem] = []
+        var groupItems: [StorageItem] = []
         let fm = FileManager.default
+        let homePath = URL(fileURLWithPath: NSHomeDirectory()).standardizedFileURL.resolvingSymlinksInPath().path
 
         // Library：Application Support / Caches / HTTPStorages / WebKit / Cookies / Snapshot 等，
         // 扣除已计入「媒体与网络缓存」的部分，避免重复统计
@@ -888,29 +1010,30 @@ public final class StorageManager: ObservableObject {
             }
         }
 
-        // App Group 共享容器（没有 entitlement 时返回 nil，自动跳过）
-        let groupIDs = [
-            "group.cn.oily.gnoix.lcdata",
-            "group.com.kdt.livecontainer.shared"
-        ]
-        for groupID in groupIDs {
-            guard let url = fm.containerURL(forSecurityApplicationGroupIdentifier: groupID),
-                  fm.fileExists(atPath: url.path) else { continue }
-            let size = calculateDirectorySize(url)
+        // 当前宿主真实已授权的全部 App Group 共享容器（可能包含迁移备份、共享插件数据、Guest 共享数据等）
+        var seenGroupPaths = Set<String>()
+        for groupID in entitledAppGroupIdentifiers() {
+            guard let url = fm.containerURL(forSecurityApplicationGroupIdentifier: groupID) else { continue }
+            let resolved = url.standardizedFileURL.resolvingSymlinksInPath()
+            // 若系统 Hook 将某共享组映射到了宿主自身沙盒内（已由 Documents/Library 统计），则不重复计入
+            if resolved.path == homePath || resolved.path.hasPrefix(homePath + "/") { continue }
+            guard seenGroupPaths.insert(resolved.path).inserted,
+                  fm.fileExists(atPath: resolved.path) else { continue }
+            let size = calculateDirectorySize(resolved)
             guard size > 0 else { continue }
-            results.append(StorageItem(
-                id: url.path,
+            groupItems.append(StorageItem(
+                id: resolved.path,
                 name: "共享容器 \(groupID)",
-                url: url,
+                url: resolved,
                 size: size,
                 isDirectory: true,
-                category: .system,
+                category: .appGroup,
                 modificationDate: nil,
                 isSystemProtected: true
             ))
         }
 
-        return results
+        return (results, groupItems)
         #endif
     }
 

@@ -120,13 +120,18 @@ struct StorageManagementView: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Gnoix 总占用（含应用本体）")
+                    Text("Gnoix 总占用（系统设置口径）")
                         .font(.system(size: 13, weight: .medium))
                         .foregroundColor(.secondary)
                     
-                    Text(storageManager.overview.formattedAppUsage)
+                    Text(storageManager.overview.formattedSettingsAligned)
                         .font(.system(size: 32, weight: .bold, design: .rounded))
                         .foregroundColor(.primary)
+
+                    Text("沙盒全部文件共 \(storageManager.overview.formattedAppUsage)（可回收缓存/临时 \(storageManager.overview.formattedPurgeableExcluded)，App Group 共享容器 \(storageManager.overview.formattedSharedGroup)，系统设置均不计入）")
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 
                 Spacer()
@@ -181,6 +186,12 @@ struct StorageManagementView: View {
                 }
             }
             .padding(.top, 4)
+
+            Text("统计口径：顶部总占用与系统设置“App 大小 + 文稿与数据”对齐（应用本体 + 沙盒文稿 / Library，不含可回收缓存、tmp 与 App Group 共享容器）；共享容器在下方单独列出，仍会占用设备总空间。")
+                .font(.system(size: 11))
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.top, 2)
         }
         .padding(16)
         .gnoixCard(radius: GnoixDS.cardRadius, tintWash: .purple)
@@ -424,7 +435,9 @@ struct StorageManagementView: View {
         case .app:
             return "主程序、框架与内置资源（只读）"
         case .system:
-            return "Library、共享容器等系统数据（只读）"
+            return "Library 系统数据（只读）"
+        case .appGroup:
+            return "App Group 共享容器（系统不计入本 App，只读）"
         case .ipas:
             return "\(storageManager.ipaItems.count) 个安装包文件"
         case .container:
@@ -478,6 +491,7 @@ struct CategoryDetailSheetView: View {
         case .other: return storageManager.otherItems
         case .media: return []
         case .system: return storageManager.systemItems
+        case .appGroup: return storageManager.appGroupItems
         }
     }
     

@@ -473,19 +473,63 @@ public final class OnDevicePairingService: NSObject, ObservableObject, NetServic
         do {
             let data = try Data(contentsOf: URL(fileURLWithPath: filePath))
             let pairing = try PairingFile.parse(from: data, fileName: (filePath as NSString).lastPathComponent, customUDID: udidStr)
-            
+
+            // 仅输出字段是否存在与长度，绝不打印密钥内容
+            NSLog("[OnDevicePairing] 📄 配对文件解析完成: bytes=%ld raw=%ld udid=%@ isRemote=%@ pubKey=%ld privKey=%ld altIRK=%ld authorizer=%ld valid=%@",
+                  data.count,
+                  pairing.rawData?.count ?? -1,
+                  pairing.udid,
+                  pairing.isRemotePairing ? "true" : "false",
+                  pairing.ed25519PublicKeyData?.count ?? -1,
+                  pairing.ed25519PrivateKeyData?.count ?? -1,
+                  pairing.altIRKData?.count ?? -1,
+                  pairing.hostCertificateData?.count ?? -1,
+                  pairing.hasValidCredentials ? "true" : "false")
+
+            guard pairing.hasValidCredentials else {
+                let msg = "配对文件缺少有效密钥字段（未解析到 RemotePairing 公钥/私钥或 Lockdown 证书），已停止保存"
+                NSLog("[OnDevicePairing] ❌ %@", msg)
+                self.errorMessage = msg
+                self.currentStep = .failure(msg)
+                self.statusMessage = msg
+                UINotificationFeedbackGenerator().notificationOccurred(.error)
+                return
+            }
+
             // 自动保存配对凭证并持久化
-            AutoSignManager.shared.savePairingFile(pairing)
-            
-            let finalUDID = pairing.udid
+            let persisted = AutoSignManager.shared.savePairingFile(pairing)
+            guard let activePairing = AutoSignManager.shared.pairingFile,
+                  activePairing.hasValidCredentials else {
+                let detail = AutoSignManager.shared.pairingPersistenceError
+                    ?? PairingCloudBackupManager.shared.lastError
+                    ?? SecureStore.lastErrorDescription
+                    ?? "未知错误"
+                let msg = "配对握手已完成，但凭证保存失败: \(detail)"
+                NSLog("[OnDevicePairing] ❌ %@", msg)
+                self.errorMessage = msg
+                self.currentStep = .failure(msg)
+                self.statusMessage = msg
+                UINotificationFeedbackGenerator().notificationOccurred(.error)
+                return
+            }
+
+            let finalUDID = activePairing.udid
             self.currentStep = .success(udid: finalUDID)
-            self.statusMessage = "配对成功！已自动绑定设备 UDID"
+            if persisted {
+                self.statusMessage = "配对成功！已自动绑定设备 UDID"
+            } else {
+                let detail = AutoSignManager.shared.pairingPersistenceError ?? "Keychain 写入失败"
+                self.statusMessage = "配对成功，但凭证持久化失败（本会话可用，回到前台自动重试）: \(detail)"
+                NSLog("[OnDevicePairing] ⚠️ 配对凭证仅保留本会话内存态，等待前台重试持久化: %@", detail)
+            }
             UINotificationFeedbackGenerator().notificationOccurred(.success)
-            
+
             // 发送系统横幅通知提示用户配对成功
             let content = UNMutableNotificationContent()
             content.title = "🎉 免电脑配对成功！"
-            content.body = "已成功获取并自动绑定设备配对凭证，免电脑自动化签名功能现已完全就绪。"
+            content.body = persisted
+                ? "已成功获取并自动绑定设备配对凭证，免电脑自动化签名功能现已完全就绪。"
+                : "已获取配对凭证并在本会话生效；凭证持久化待回到 Gnoix 后自动重试。"
             content.sound = .default
             let request = UNNotificationRequest(
                 identifier: "GnoixPairingSuccessBanner",

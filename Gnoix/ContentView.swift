@@ -465,7 +465,6 @@ struct ContentView: View {
         let items = buildFolderMenuItems()
         guard !items.isEmpty else { return }
 
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
         switch ShellTabLayout.PluginFolderPresentationStyle.current {
         case .nativeMenu:
             DispatchQueue.main.async {
@@ -602,7 +601,7 @@ struct ContentView: View {
             let accent = UIColor(themeManager.getAccentColor())
             let themeKey = themeManager.isDarkMode() ? "dark" : "light"
             Label {
-                Text("Gnoix")
+                Text(LocalizedStringKey(tabDisplayTitle(for: page)))
             } icon: {
                 if let iconImage = GnoixCircularAppIconCache.tabBarIcon(isSelected: isSelected, accentColor: accent, themeKey: themeKey) {
                     Image(uiImage: iconImage)
@@ -626,6 +625,10 @@ struct ContentView: View {
 
     private func tabDisplayTitle(for page: AppLaunchPage) -> String {
         if ShellTabLayout.isFolderPage(page) {
+            let active = activeFolderPage ?? overflowTabs.first
+            if let active, !ShellTabLayout.isFolderPage(active) {
+                return tabDisplayTitle(for: active)
+            }
             return "Gnoix"
         }
         switch page {

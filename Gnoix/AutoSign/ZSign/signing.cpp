@@ -693,11 +693,11 @@ bool ZSign::SlotBuildCMSSignature(ZSignAsset* pSignAsset,
 	//   "best" hash. For dual-hash builds (SHA1+SHA256) the primary CD uses SHA1
 	//   directly (20 bytes) and the alternate uses SHA256 truncated to 20.
 	//   For SHA256-only builds the single entry uses SHA256 truncated to 20.
-	// - CDHashes2 attribute: full hash (32 bytes for SHA256) of each CD wrapped
-	//   in `SEQUENCE { OID sha256, OCTET STRING hash }`. The current
-	//   GenerateCMS() implementation consumes a single `strAltnateCodeDirectorySlot256`
-	//   string for this attribute -- when there is no alternate CD we pass the
-	//   SHA256 of the primary CD instead of SHA256(empty).
+	// - CDHashes2 attribute: one `SEQUENCE { OID hashAlg, OCTET STRING hash }`
+	//   per existing CodeDirectory. Dual-hash builds must carry BOTH the SHA1
+	//   hash of the primary CD and the SHA256 hash of the alternate CD; omitting
+	//   the SHA1 entry makes modern AMFI / Security reject the signature as
+	//   "code signature invalid". SHA256-only builds carry only the SHA256 entry.
 	const bool bHasAlternate = !strAltnateCodeDirectorySlot.empty();
 
 	jvalue jvHashes;
@@ -722,13 +722,11 @@ bool ZSign::SlotBuildCMSSignature(ZSignAsset* pSignAsset,
 	}
 	jvHashes.style_write_plist(strCDHashesPlist);
 
-	// Full SHA256 hash to embed in the CDHashes2 signed attribute. In SHA256-only
-	// mode this must be the SHA256 of the primary CD, not SHA256 of an empty
-	// alternate -- the latter is rejected by Apple's verifier.
-	const string& strCDHashes2 = bHasAlternate ? strAltnateCD_SHA256 : strPrimaryCD_SHA256;
+	// CDHashes2 的 SHA256 项：双哈希模式用备选 CD 的 SHA256，SHA256-only 模式用主 CD 的 SHA256
+	const string& strCDHashSHA256 = bHasAlternate ? strAltnateCD_SHA256 : strPrimaryCD_SHA256;
 
 	string strCMSData;
-	if (!pSignAsset->GenerateCMS(strCodeDirectorySlot, strCDHashesPlist, strCodeDirectorySlotSHA1, strCDHashes2, strCMSData)) {
+	if (!pSignAsset->GenerateCMS(strCodeDirectorySlot, strCDHashesPlist, strCodeDirectorySlotSHA1, strCDHashSHA256, bHasAlternate, strCMSData)) {
 		return false;
 	}
 

@@ -1353,7 +1353,104 @@ public final class AppleAuthService {
     }
     
     // MARK: - 使用持久化 Token 与 GrandSlam 会话向苹果真实申请 7 天描述文件
-    
+
+    /// 尝试直接复用当前宿主 App 内嵌的有效描述文件，跳过 Apple 开发者接口的 Team/AppID/AppGroup/Profile 往返。
+    /// 仅在 Bundle ID、Team、签名证书、真机 UDID、有效期（>48 小时）及关键权限全部严格匹配时复用；
+    /// 任一条件不满足返回 nil，调用方继续走原有云端完整签发流程。
+    public func tryReuseHostEmbeddedProfile(
+        expectedBundleID: String,
+        expectedTeamID: String?,
+        targetCertificateSHA1: String?,
+        targetDeviceUDID: String?,
+        enableAppGroups: Bool,
+        requestedAppGroups: [String],
+        originalEntitlements: [String: Any]?
+    ) -> (profileData: Data, actualBundleID: String)? {
+        let fm = FileManager.default
+        let candidates: [URL] = [
+            Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision"),
+            Bundle.main.bundleURL.appendingPathComponent("embedded.mobileprovision")
+        ].compactMap { $0 }
+        guard let profileURL = candidates.first(where: { fm.fileExists(atPath: $0.path) }),
+              let profileData = try? Data(contentsOf: profileURL), !profileData.isEmpty,
+              let profile = ALTProvisioningProfile(data: profileData) else {
+            return nil
+        }
+
+        func boolTrue(_ value: Any?) -> Bool {
+            if let b = value as? Bool { return b }
+            if let n = value as? NSNumber { return n.boolValue }
+            return false
+        }
+
+        // 1. 有效期必须仍有充足余量，避免把临近过期的旧描述文件继续签进新包
+        guard profile.expirationDate.timeIntervalSinceNow > 48 * 3600 else { return nil }
+
+        // 2. Bundle ID 必须与本次签名目标完全一致（不能是通配符）
+        let expectedID = expectedBundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !expectedID.isEmpty,
+              !profile.bundleIdentifier.contains("*"),
+              profile.bundleIdentifier == expectedID else {
+            return nil
+        }
+
+        // 3. Team ID 必须与当前 Apple ID 生效 Team 一致
+        if let expectedTeamID = expectedTeamID?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !expectedTeamID.isEmpty,
+           profile.teamIdentifier.caseInsensitiveCompare(expectedTeamID) != .orderedSame {
+            return nil
+        }
+
+        // 4. 描述文件必须包含本次即将使用的签名证书
+        guard let targetSHA1 = targetCertificateSHA1?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !targetSHA1.isEmpty else {
+            return nil
+        }
+        let profileCertSHA1s = Set(profile.certificates.compactMap { cert -> String? in
+            guard let certData = cert.data else { return nil }
+            return Insecure.SHA1.hash(data: certData).map { String(format: "%02x", $0) }.joined().lowercased()
+        })
+        guard profileCertSHA1s.contains(targetSHA1) else { return nil }
+
+        // 5. 必须已授权当前真机 UDID
+        if let udid = targetDeviceUDID?.trimmingCharacters(in: .whitespacesAndNewlines), !udid.isEmpty {
+            guard profile.deviceIDs.contains(where: { $0.caseInsensitiveCompare(udid) == .orderedSame }) else {
+                return nil
+            }
+        }
+
+        // 6. 必须为开发描述文件（get-task-allow），与 Apple ID 7 天签名通道一致
+        guard boolTrue(profile.entitlements[.getTaskAllow]) else { return nil }
+
+        // 7. App Group 权限必须覆盖本次应用声明的全部组
+        if enableAppGroups {
+            var expectedGroups: [String] = requestedAppGroups
+            if let originalGroups = originalEntitlements?["com.apple.security.application-groups"] as? [String] {
+                expectedGroups.append(contentsOf: originalGroups)
+            }
+            let profileGroupSet = Set(((profile.entitlements[.appGroups] as? [String]) ?? []).map { $0.lowercased() })
+            for group in expectedGroups where !group.isEmpty {
+                if !profileGroupSet.contains(group.lowercased()) {
+                    return nil
+                }
+            }
+        }
+
+        // 8. 应用声明的核心扩展权限必须已包含在描述文件中
+        if let originalEntitlements = originalEntitlements {
+            if boolTrue(originalEntitlements["com.apple.developer.kernel.increased-memory-limit"]),
+               !boolTrue(profile.entitlements[.increasedMemoryLimit]) {
+                return nil
+            }
+            if boolTrue(originalEntitlements["com.apple.developer.kernel.extended-virtual-addressing"]),
+               !boolTrue(profile.entitlements[.extendedVirtualAddressing]) {
+                return nil
+            }
+        }
+
+        return (profileData, profile.bundleIdentifier)
+    }
+
     public func fetchLatestProfileWithStoredToken(
         bundleID: String,
         appName: String? = nil,

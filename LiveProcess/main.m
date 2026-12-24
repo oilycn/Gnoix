@@ -1011,12 +1011,8 @@ static BOOL GnoixStageMachOFile(NSString *srcPath, NSString *dstPath) {
     if (stat(srcPath.fileSystemRepresentation, &srcStat) != 0) {
         return NO;
     }
-    struct stat dstStat;
-    if (stat(dstPath.fileSystemRepresentation, &dstStat) == 0 &&
-        dstStat.st_size == srcStat.st_size &&
-        dstStat.st_mtimespec.tv_sec == srcStat.st_mtimespec.tv_sec) {
-        return YES;
-    }
+    // 不再按 size/mtime 复用 LP 容器内旧暂存文件：宿主重签后文件大小不变且 copyItem 可能保留秒级 mtime，
+    // 旧缓存会导致 Worker 仍加载旧签名/半签名 dylib。dylib 数量少，直接重新 APFS clonefile 成本极低。
     NSString *parent = [dstPath stringByDeletingLastPathComponent];
     if (parent.length > 0 && ![fm fileExistsAtPath:parent]) {
         [fm createDirectoryAtPath:parent withIntermediateDirectories:YES attributes:nil error:nil];
@@ -1218,7 +1214,7 @@ int LiveProcessMain(int argc, char *argv[]) {
         if ([appInfo[@"GnoixWaitForJIT"] boolValue] && !GnoixGuestIsJITEnabled()) {
             GnoixWorkerAppendStatus(workerStatusPath, @"waiting_jit");
             GnoixGuestBootLog(@"⚡️ [WorkerJIT] 等待宿主挂载 debug_proxy / TXM 调试器 (pid=%d, hasTXM=%d)...", getpid(), hasTXM);
-            NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:12.0];
+            NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:60.0];
             BOOL aborted = NO;
             while (!GnoixGuestIsJITEnabled() && [deadline timeIntervalSinceNow] > 0) {
                 if (abortPath && abortPath.length > 0 && access(abortPath.fileSystemRepresentation, F_OK) == 0) {
@@ -1235,7 +1231,7 @@ int LiveProcessMain(int argc, char *argv[]) {
                 GnoixGuestBootLog(@"⚠️ [WorkerJIT] 收到宿主挂载失败信号，以 jitEnabled=0 通知 Worker");
             } else {
                 GnoixWorkerAppendStatus(workerStatusPath, @"jit_wait_timeout");
-                GnoixGuestBootLog(@"⚠️ [WorkerJIT] 等待宿主 JIT 挂载超时 (12s)，以 jitEnabled=0 通知 Worker");
+                GnoixGuestBootLog(@"⚠️ [WorkerJIT] 等待宿主 JIT 挂载超时 (60s)，以 jitEnabled=0 通知 Worker");
             }
         }
 
@@ -1380,7 +1376,8 @@ int LiveProcessMain(int argc, char *argv[]) {
                          stringByAppendingPathComponent:@".gnoix_jit_abort"];
         }
         GnoixGuestBootLog(@"⚡️ [多任务JIT] 等待宿主挂载 debug_proxy / TXM 调试器 (pid=%d)...", getpid());
-        NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:12.0];
+        // 首次运行可能触发宿主自动下载并挂载 DDI（约 20MB），放宽到 60s；失败时宿主会写 abort 标记立即中止
+        NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:60.0];
         BOOL aborted = NO;
         while (!GnoixGuestIsJITEnabled() && [deadline timeIntervalSinceNow] > 0) {
             if (abortPath && access(abortPath.fileSystemRepresentation, F_OK) == 0) {
@@ -1394,7 +1391,7 @@ int LiveProcessMain(int argc, char *argv[]) {
         } else if (aborted) {
             GnoixGuestBootLog(@"⚠️ [多任务JIT] 收到宿主挂载失败中止信号 (.gnoix_jit_abort)，继续按降级路径启动");
         } else {
-            GnoixGuestBootLog(@"⚠️ [多任务JIT] 等待宿主 JIT 挂载超时 (12s)，继续启动客态应用");
+            GnoixGuestBootLog(@"⚠️ [多任务JIT] 等待宿主 JIT 挂载超时 (60s)，继续启动客态应用");
         }
     }
 

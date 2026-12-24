@@ -663,9 +663,10 @@ public final class GnoixContainerManager: ObservableObject {
         if Self.isHostJITEnabled() {
             return (true, "宿主 JIT 已经处于激活状态！")
         }
-        if AutoSignManager.shared.pairingFile != nil {
+        if let pairing = AutoSignManager.shared.pairingFile {
             do {
-                try await SideRemoteInstallerService.shared.enableJIT(pid: getpid())
+                try await GnoixDeveloperDiskImageManager.shared.ensureMounted(pairing: pairing)
+                try await SideRemoteInstallerService.shared.enableJIT(pid: getpid(), pairing: pairing)
                 return (true, "已通过端内调试通道成功激活宿主原生 JIT！")
             } catch {
                 NSLog("[GnoixContainer] ⚠️ 端内激活宿主 JIT 失败 (%@)，回退外部 JIT 激活器...", error.localizedDescription)
@@ -3410,17 +3411,11 @@ public final class GnoixContainerManager: ObservableObject {
                 try fm.moveItem(at: appFolder, to: appDestination)
                 destinationAppURL = appDestination
 
-                // #26：容器安装前修改的应用名称写入客态 Info.plist（不改 Bundle ID）
+                // #26：容器安装前修改的应用名称必须同时写入客态 Info.plist 与本地化
+                // InfoPlist.strings（后者优先级更高），否则列表仍会显示 IPA 的原名。
+                // 只覆盖名称，不改 Bundle ID 与可执行文件名。
                 if !cleanedOverrideName.isEmpty {
-                    let destInfoURL = appDestination.appendingPathComponent("Info.plist")
-                    if let d = try? Data(contentsOf: destInfoURL),
-                       var p = (try? PropertyListSerialization.propertyList(from: d, options: .mutableContainersAndLeaves, format: nil)) as? [String: Any] {
-                        p["CFBundleDisplayName"] = cleanedOverrideName
-                        p["CFBundleName"] = cleanedOverrideName
-                        if let out = try? PropertyListSerialization.data(fromPropertyList: p, format: .xml, options: 0) {
-                            try? out.write(to: destInfoURL)
-                        }
-                    }
+                    AppBundleDisplayName.applyOverride(cleanedOverrideName, toAppBundle: appDestination, fileManager: fm)
                 }
 
                 let destExecutableURL = appDestination.appendingPathComponent(executableName)
@@ -5925,10 +5920,32 @@ public final class GnoixMultitaskJITBridge: NSObject {
         let isTXM = ProcessInfo.processInfo.gnoixHasTXM
         Task {
             do {
-                if isTXM && pid != getpid() {
-                    try await SideRemoteInstallerService.shared.startTXMDebuggerSession(pid: pid)
-                } else {
-                    try await SideRemoteInstallerService.shared.enableJIT(pid: pid)
+                let pairing = await MainActor.run { AutoSignManager.shared.pairingFile }
+                if let pairing {
+                    try await GnoixDeveloperDiskImageManager.shared.ensureMounted(pairing: pairing)
+                }
+                do {
+                    if isTXM && pid != getpid() {
+                        try await SideRemoteInstallerService.shared.startTXMDebuggerSession(pid: pid)
+                    } else {
+                        try await SideRemoteInstallerService.shared.enableJIT(pid: pid)
+                    }
+                } catch {
+                    // 若 DDI 缓存状态已过期或 debug_proxy 服务暂未出现，强制刷新一次 DDI 后重试
+                    let ffi = error as? SideRemoteInstallerService.FFIError
+                    let lowered = (ffi?.message ?? error.localizedDescription).lowercased()
+                    let shouldRetry = ffi?.isInvalidService == true
+                        || lowered.contains("debug_proxy")
+                        || lowered.contains("servicenotfound")
+                        || lowered.contains("service not found")
+                    guard shouldRetry, let pairing else { throw error }
+                    NSLog("[MultitaskJIT] ⚠️ debug_proxy 首次连接失败 (%@)，强制刷新 DDI 后重试一次", error.localizedDescription)
+                    try await GnoixDeveloperDiskImageManager.shared.ensureMounted(pairing: pairing, force: true)
+                    if isTXM && pid != getpid() {
+                        try await SideRemoteInstallerService.shared.startTXMDebuggerSession(pid: pid)
+                    } else {
+                        try await SideRemoteInstallerService.shared.enableJIT(pid: pid)
+                    }
                 }
                 await MainActor.run {
                     completion(true, nil)

@@ -380,6 +380,7 @@ fileprivate func autoSignCapsuleBadge(_ text: String, color: Color) -> some View
 /// 签名与证书设置面板（Apple 原生 insetGrouped 列表风格，高频/低频清晰分层）
 struct AutoSignSettingsSheetView: View {
     @ObservedObject var manager = AutoSignManager.shared
+    @ObservedObject private var ddiManager = GnoixDeveloperDiskImageManager.shared
     @Binding var activeSheet: AutoSignActiveSheet?
     @Binding var activeModal: CustomModalType?
     @Environment(\.presentationMode) var presentationMode
@@ -669,8 +670,8 @@ struct AutoSignSettingsSheetView: View {
                             )
                             Spacer()
                             autoSignCapsuleBadge(
-                                manager.pairingFile != nil ? "已配对" : "待导入",
-                                color: manager.pairingFile != nil ? .teal : .orange
+                                manager.pairingFile == nil ? "待导入" : (manager.pairingCredentialRejected ? "已失效" : "已配对"),
+                                color: manager.pairingFile == nil ? .orange : (manager.pairingCredentialRejected ? .red : .teal)
                             )
                         }
                         .padding(.horizontal, 14)
@@ -719,6 +720,45 @@ struct AutoSignSettingsSheetView: View {
                             Image(systemName: "chevron.right")
                                 .font(.system(size: 12, weight: .semibold))
                                 .foregroundColor(Color(UIColor.tertiaryLabel))
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 12)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(GnoixPressButtonStyle())
+
+                    GnoixRowDivider(leadingInset: 56)
+
+                    Button {
+                        guard !ddiManager.isBusy else { return }
+                        Task {
+                            if ddiManager.isMounted {
+                                _ = await ddiManager.refreshStatus()
+                            } else {
+                                do {
+                                    try await ddiManager.ensureMounted(force: true)
+                                } catch {
+                                    // 失败原因已写入 ddiManager.state
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack {
+                            autoSignListRowLabel(
+                                icon: "memorychip.fill",
+                                iconColor: .purple,
+                                title: "JIT 开发者镜像 (DDI)",
+                                subtitle: "多任务 / 影核真 JIT 必需 · 宿主自动挂载"
+                            )
+                            Spacer()
+                            if ddiManager.isBusy {
+                                ProgressView().scaleEffect(0.8)
+                            } else {
+                                autoSignCapsuleBadge(
+                                    ddiManager.isMounted ? "已挂载" : (ddiManager.isFailed ? "需处理" : "未挂载"),
+                                    color: ddiManager.isMounted ? .green : (ddiManager.isFailed ? .red : .orange)
+                                )
+                            }
                         }
                         .padding(.horizontal, 14)
                         .padding(.vertical, 12)

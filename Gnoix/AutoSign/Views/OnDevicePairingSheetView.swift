@@ -4,6 +4,7 @@ import SwiftUI
 public struct OnDevicePairingSheetView: View {
     @Environment(\.presentationMode) var presentationMode
     @ObservedObject var pairingService = OnDevicePairingService.shared
+    @ObservedObject private var autoSignManager = AutoSignManager.shared
     
     @State private var copiedPIN = false
     var onComplete: ((String) -> Void)? = nil
@@ -373,10 +374,17 @@ public struct OnDevicePairingSheetView: View {
             .background(Color.green.opacity(0.08))
             .cornerRadius(12)
             
-            Text("配对凭证已保存到本机。")
-                .font(.system(size: 12.5))
-                .foregroundColor(.secondary)
-                .multilineTextAlignment(.center)
+            if let persistError = autoSignManager.pairingPersistenceError {
+                Text("配对凭证已在本会话生效，但尚未完成持久化：\(persistError)")
+                    .font(.system(size: 12.5))
+                    .foregroundColor(.orange)
+                    .multilineTextAlignment(.center)
+            } else {
+                Text("配对凭证已保存到本机。")
+                    .font(.system(size: 12.5))
+                    .foregroundColor(.secondary)
+                    .multilineTextAlignment(.center)
+            }
             
             Button {
                 onComplete?(udid)

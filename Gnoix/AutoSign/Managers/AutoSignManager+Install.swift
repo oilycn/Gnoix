@@ -185,9 +185,9 @@ extension AutoSignManager {
         signingLogs = [">>> [Gnoix Signer] 正在初始化签名引擎..."]
         progress = 0.08
 
-        // 核心前置门禁：Apple ID 7 天签名通道必须已具备设备配对文件与回环通道；独立 P12 证书走本地 OTA 无需回环
+        // 核心前置门禁：Apple ID 7 天签名通道必须已具备设备配对文件与可用通道；独立 P12 证书走本地 OTA 无需回环
         if resolvedRoute == .appleID {
-            if pairingFile == nil || !pairingFile!.hasValidCredentials {
+            guard let pairing = pairingFile, pairing.hasValidCredentials else {
                 isProcessing = false
                 progress = 0.0
                 let msg = "未导入设备配对文件，请前往「容器 → 设置 → 设备配对凭证」导入后再使用 Apple ID 7 天签名安装。"
@@ -195,13 +195,13 @@ extension AutoSignManager {
                 logSigning(">>> ❌ \(msg)")
                 return (false, nil, msg)
             }
-            if !LoopbackVPNManager.shared.is10_7_LoopbackActive {
+            let channel = LoopbackVPNManager.shared.assessInstallChannel(for: pairing)
+            if !channel.ready {
                 isProcessing = false
                 progress = 0.0
-                let msg = "本机通道未就绪：连接 Wi-Fi 或开个人热点可免 VPN 直连，纯蜂窝请开启 10.7.0.1 回环 VPN。"
-                statusMessage = msg
-                logSigning(">>> ❌ \(msg)")
-                return (false, nil, msg)
+                statusMessage = channel.message
+                logSigning(">>> ❌ \(channel.message)")
+                return (false, nil, channel.message)
             }
         }
 
@@ -490,7 +490,8 @@ extension AutoSignManager {
                                     pairingFile: pairingFile,
                                     appName: effectiveAppName,
                                     keepExtensions: resolvedKeepExtensions,
-                                    allowedExtensionNames: resolvedAllowedExtensionNames
+                                    allowedExtensionNames: resolvedAllowedExtensionNames,
+                                    displayNameOverride: displayNameOverride
                                 )
                             } else {
                                 throw error
@@ -504,7 +505,8 @@ extension AutoSignManager {
                             pairingFile: pairingFile,
                             appName: effectiveAppName,
                             keepExtensions: resolvedKeepExtensions,
-                            allowedExtensionNames: resolvedAllowedExtensionNames
+                            allowedExtensionNames: resolvedAllowedExtensionNames,
+                            displayNameOverride: displayNameOverride
                         )
                     } catch {
                         let errStr = error.localizedDescription
@@ -849,11 +851,16 @@ extension AutoSignManager {
                         } catch {
                             let rsdErr = (error as? SideRemoteInstallerService.FFIError)?.description ?? error.localizedDescription
                             lastInstallErrorDesc = rsdErr
+                            if rsdErr.lowercased().contains("invalidhostid"),
+                               self.pairingFile?.hasRemotePairingCredentials != true {
+                                self.markPairingCredentialRejected()
+                            }
                             NSLog("[AutoSignManager] IDevice 桌面安装失败: %@", rsdErr)
                         }
                     }
 
                     if installedSuccessfully {
+                        notePairingAccepted()
                         signingCompletedSuccessfully = true
                         installSuccessMessage = "《\(effectiveAppName)》已安装到桌面，请返回主屏幕查看。"
                         cleanupSignedOutputAfterInstall(
@@ -1124,11 +1131,16 @@ extension AutoSignManager {
             } catch {
                 let rsdErr = (error as? SideRemoteInstallerService.FFIError)?.description ?? error.localizedDescription
                 installErrorMessage = rsdErr
+                if rsdErr.lowercased().contains("invalidhostid"),
+                   pairingFile?.hasRemotePairingCredentials != true {
+                    markPairingCredentialRejected()
+                }
                 NSLog("[AutoSignManager] IDevice 写入桌面失败: %@", rsdErr)
             }
         }
 
         if installSuccess {
+            notePairingAccepted()
             progress = 1.0
             // 到期时间只在安装真正成功后落盘，避免出现“装失败却显示已续签”的假状态
             if didResignWithFreshProfile, let idx = sideloadedApps.firstIndex(where: { $0.appName == app.appName || $0.bundleID == app.bundleID }) {
@@ -1169,7 +1181,12 @@ extension AutoSignManager {
             }
         } else {
             progress = 0.0
-            let failMsg = "写入桌面失败：\(installErrorMessage)\n\n排查建议：\n1. 确认已开启 10.7.0.1 回环 VPN（LocalDevVPN / WireGuard），且未同时开启会抢占 VPN 位的代理软件；\n2. 确认设备配对文件有效（系统大版本升级或抹除后需重新生成）；\n3. 若桌面已有同 Bundle ID 的旧版应用，请先卸载后重试。"
+            let failMsg: String
+            if installErrorMessage.lowercased().contains("invalidhostid") {
+                failMsg = installErrorMessage
+            } else {
+                failMsg = "写入桌面失败：\(installErrorMessage)\n\n排查建议：\n1. 确认通道：Wi‑Fi/热点下 Lockdown 凭证可免 VPN 直连；仅 RemotePairing 凭证或纯蜂窝请开启 10.7.0.1 回环 VPN（LocalDevVPN / WireGuard / 内置回环），且避免第三方代理抢占 VPN 位；\n2. 双协议兜底：若当前仅有 iOS 27 端内配对的 RemotePairing 凭证，可再导入 GnoixPair 导出的 Lockdown 配对文件（同一设备会自动合并，提供免 VPN 直连）；\n3. 确认设备配对文件有效（系统大版本升级、抹除或解除信任后需重新生成）；\n4. 若桌面已有同 Bundle ID 的旧版应用，请先卸载后重试。"
+            }
             statusMessage = failMsg
             if showAlertOnFailure {
                 alertMessage = failMsg
@@ -1223,8 +1240,9 @@ extension AutoSignManager {
 
         // 2. Apple ID 7 天签名通道应用：若配置了本地配对凭证，走局域网/RemotePairing 原生隧道连接系统 installation_proxy
         if let pairing = pairingFile, pairing.hasValidCredentials {
-            if !LoopbackVPNManager.shared.is10_7_LoopbackActive {
-                let tipMsg = "本机通道未就绪：连接 Wi-Fi 或开个人热点可免 VPN 直连，纯蜂窝请开启 10.7.0.1 回环 VPN。"
+            let channel = LoopbackVPNManager.shared.assessInstallChannel(for: pairing)
+            if !channel.ready {
+                let tipMsg = channel.message
                 await MainActor.run {
                     self.alertMessage = tipMsg
                     self.showingAlert = true

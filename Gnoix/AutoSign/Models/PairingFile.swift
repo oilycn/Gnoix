@@ -179,6 +179,20 @@ public struct PairingFile: Codable, Equatable {
         return false
     }
     
+    /// 面向 UI 的通道能力说明：明确当前文件支持哪些安装通道与兜底要求。
+    public var channelSupportSummary: String {
+        switch (hasLockdownCredentials, hasRemotePairingCredentials) {
+        case (true, true):
+            return "Lockdown + RemotePairing · 双协议互补"
+        case (true, false):
+            return "Lockdown 62078 · 支持 Wi‑Fi 免 VPN 直连"
+        case (false, true):
+            return "RemotePairing · 需要本地回环 VPN"
+        default:
+            return "无有效配对凭证"
+        }
+    }
+
     /// 是否包含 iOS 17+ RemotePairing (CDTunnel / RSD) 无线配对凭证。
     /// 注意：不能仅凭 isRemotePairing 布尔值判定有效，必须有真实密钥字段或 rawData 内含密钥，
     /// 否则从 PairingFileIndex 误解码出的空壳也会被误判为有效。
@@ -467,6 +481,109 @@ public struct PairingFile: Codable, Equatable {
         return false
     }
     
+    /// 将同一设备的互补配对凭证合并为双协议文件：
+    /// - 新文件仅有 RemotePairing（如 iOS 27 端内免电脑配对）时保留已有 Lockdown 证书/主机记录（免 VPN 直连 62078）；
+    /// - 新文件仅有 Lockdown（如 GnoixPair 导出）时保留已有 RemotePairing 密钥（回环 RSD 兜底）。
+    /// UDID 不一致或占位 UDID 时绝不混合，避免串设备。
+    public func mergingComplementaryCredentials(from existing: PairingFile?) -> PairingFile {
+        guard let existing,
+              existing.hasValidCredentials,
+              self.hasValidCredentials else { return self }
+        let newHasLockdown = self.hasLockdownCredentials
+        let newHasRemote = self.hasRemotePairingCredentials
+        let oldHasLockdown = existing.hasLockdownCredentials
+        let oldHasRemote = existing.hasRemotePairingCredentials
+        let mergeLockdown = !newHasLockdown && oldHasLockdown
+        let mergeRemote = !newHasRemote && oldHasRemote
+        guard mergeLockdown || mergeRemote else { return self }
+
+        let newUDID = self.udid.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let oldUDID = existing.udid.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let placeholderUDID = "未绑定设备UDID"
+        guard !newUDID.isEmpty, !oldUDID.isEmpty,
+              newUDID != placeholderUDID, oldUDID != placeholderUDID,
+              newUDID == oldUDID else {
+            NSLog("[PairingFile] ⚠️ 配对凭证 UDID 不一致，跳过跨设备合并 (当前=%@, 已有=%@)", self.udid, existing.udid)
+            return self
+        }
+
+        func plistDict(_ raw: Data?) -> [String: Any] {
+            guard let raw,
+                  let parsed = try? PropertyListSerialization.propertyList(from: raw, options: [], format: nil) as? [String: Any] else {
+                return [:]
+            }
+            return parsed
+        }
+        let oldDict = plistDict(existing.rawData)
+        let newDict = plistDict(self.rawData)
+        var mergedDict = oldDict
+        for (key, value) in newDict {
+            mergedDict[key] = value
+        }
+        mergedDict["UDID"] = self.udid
+
+        func copyExisting(_ key: String, fallback: Any?) {
+            let value: Any? = oldDict[key] ?? fallback
+            if let value { mergedDict[key] = value }
+        }
+
+        if mergeLockdown {
+            copyExisting("HostCertificate", fallback: existing.hostCertificateData)
+            copyExisting("HostPrivateKey", fallback: existing.hostPrivateKeyData)
+            copyExisting("DeviceCertificate", fallback: existing.deviceCertificateData)
+            copyExisting("RootCertificate", fallback: existing.rootCertificateData)
+            copyExisting("RootPrivateKey", fallback: existing.rootPrivateKeyData)
+            copyExisting("EscrowBag", fallback: existing.escrowBagData)
+            copyExisting("WiFiMACAddress", fallback: existing.wifiMACAddress)
+            copyExisting("SystemBUID", fallback: existing.systemBUID)
+            copyExisting("HostID", fallback: existing.hostID)
+        }
+        if mergeRemote {
+            copyExisting("public_key", fallback: existing.ed25519PublicKeyData)
+            copyExisting("private_key", fallback: existing.ed25519PrivateKeyData)
+            copyExisting("identifier", fallback: existing.remoteIdentifier)
+            copyExisting("alt_irk", fallback: existing.altIRKData)
+        }
+
+        guard let mergedData = try? PropertyListSerialization.data(fromPropertyList: mergedDict, format: .xml, options: 0) else {
+            NSLog("[PairingFile] ⚠️ 互补配对凭证合并序列化失败，保留导入文件")
+            return self
+        }
+
+        let finalHasLockdown = newHasLockdown || mergeLockdown
+        let finalHasRemote = newHasRemote || mergeRemote
+        let summary: String? = (finalHasLockdown && finalHasRemote)
+            ? "双协议配对就绪 (Lockdown 62078 免 VPN 直连 + RemotePairing RSD 回环)"
+            : self.deviceCertSummary
+
+        let merged = PairingFile(
+            udid: self.udid,
+            systemBUID: newHasLockdown ? self.systemBUID : existing.systemBUID,
+            hostID: newHasLockdown ? self.hostID : existing.hostID,
+            hostCertificateData: newHasLockdown ? self.hostCertificateData : existing.hostCertificateData,
+            hostPrivateKeyData: newHasLockdown ? self.hostPrivateKeyData : existing.hostPrivateKeyData,
+            deviceCertificateData: newHasLockdown ? self.deviceCertificateData : existing.deviceCertificateData,
+            rootCertificateData: newHasLockdown ? self.rootCertificateData : existing.rootCertificateData,
+            rawData: mergedData,
+            escrowBagData: newHasLockdown ? self.escrowBagData : existing.escrowBagData,
+            wifiMACAddress: newHasLockdown ? self.wifiMACAddress : existing.wifiMACAddress,
+            rootPrivateKeyData: newHasLockdown ? self.rootPrivateKeyData : existing.rootPrivateKeyData,
+            altIRKData: newHasRemote ? self.altIRKData : existing.altIRKData,
+            remoteIdentifier: newHasRemote ? self.remoteIdentifier : existing.remoteIdentifier,
+            ed25519PublicKeyData: newHasRemote ? self.ed25519PublicKeyData : existing.ed25519PublicKeyData,
+            ed25519PrivateKeyData: newHasRemote ? self.ed25519PrivateKeyData : existing.ed25519PrivateKeyData,
+            isRemotePairing: finalHasRemote,
+            deviceCertSummary: summary,
+            importedDate: self.importedDate,
+            localFilePath: self.localFilePath
+        )
+        NSLog("[PairingFile] ♻️ 已合并同一设备互补配对凭证: Lockdown=%@ RemotePairing=%@ (UDID: %@)",
+              finalHasLockdown ? "有" : "无",
+              finalHasRemote ? "有" : "无",
+              merged.udid)
+        return merged
+    }
+
     /// 更新当前配对文件所绑定的设备 UDID 并返回新副本
     public func updatingUDID(_ newUDID: String) -> PairingFile {
         var merged = (try? PropertyListSerialization.propertyList(from: rawData ?? Data(), options: [], format: nil) as? [String: Any]) ?? [:]

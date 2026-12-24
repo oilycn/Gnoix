@@ -20,15 +20,23 @@ public final class PairingCloudBackupManager {
 
     private init() {}
 
+    /// 最近一次保存失败的可读原因（不含密钥内容），用于端内配对结果提示与日志定位。
+    public private(set) var lastError: String?
+
     /// 将当前配对文件同步备份至 Keychain（唯一恢复轨）。
     @discardableResult
     public func backupPairingFile(_ file: PairingFile) -> Bool {
+        lastError = nil
         // 拒绝用无实际密钥材料的空壳配对覆盖已有恢复轨（如 PairingFileIndex 误解码）
         guard file.hasValidCredentials else {
+            lastError = "配对凭证缺少有效密钥材料（公钥/私钥或证书字段不完整）"
             NSLog("[PairingBackup] ⛔ 配对凭证缺少有效密钥材料，拒绝写入并保留现有 Keychain 备份")
             return false
         }
-        guard let data = try? JSONEncoder().encode(file) else { return false }
+        guard let data = try? JSONEncoder().encode(file) else {
+            lastError = "配对凭证编码失败"
+            return false
+        }
         // 覆盖前保留上一份有效备份，供意外覆盖时回退恢复
         if let oldB64 = SecureStore.value(for: backupKey),
            let oldData = Data(base64Encoded: oldB64),
@@ -39,13 +47,23 @@ public final class PairingCloudBackupManager {
         }
         let b64 = data.base64EncodedString()
         let saved = SecureStore.setVerified(b64, for: backupKey)
-        guard saved,
-              let readBack = SecureStore.value(for: backupKey),
+        guard saved else {
+            let detail = SecureStore.lastErrorDescription ?? "Keychain 写入失败"
+            lastError = detail
+            NSLog("[PairingBackup] ⚠️ 配对凭证写入 Keychain 失败: %@", detail)
+            return false
+        }
+        guard let readBack = SecureStore.value(for: backupKey),
               let rbData = Data(base64Encoded: readBack),
-              let rbPairing = try? JSONDecoder().decode(PairingFile.self, from: rbData),
-              rbData == data,
-              rbPairing.hasValidCredentials else {
+              rbData == data else {
+            lastError = "Keychain 回读内容与写入不一致"
             NSLog("[PairingBackup] ⚠️ 配对凭证写入 Keychain 回读校验失败")
+            return false
+        }
+        guard let rbPairing = try? JSONDecoder().decode(PairingFile.self, from: rbData),
+              rbPairing.hasValidCredentials else {
+            lastError = "Keychain 回读凭证解码校验失败"
+            NSLog("[PairingBackup] ⚠️ 配对凭证回读解码失败")
             return false
         }
         deleteLegacyKeychainItem()

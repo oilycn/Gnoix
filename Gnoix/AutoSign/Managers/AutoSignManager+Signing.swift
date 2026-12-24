@@ -126,13 +126,14 @@ extension AutoSignManager {
             }
         }
         
-        // 核心前置门禁：仅当存在需要 Apple ID 7 天签名的应用时，要求配对文件与活跃回环（纯 P12 应用不阻断）
+        // 核心前置门禁：仅当存在需要 Apple ID 7 天签名的应用时，要求配对文件与可用通道（纯 P12 应用不阻断）
         if phase != .preFetchOnly && hasAnyAppleIDRoutedApp {
-            if pairingFile == nil || !pairingFile!.hasValidCredentials {
+            guard let pairing = pairingFile, pairing.hasValidCredentials else {
                 return (false, isManual ? "未导入设备配对文件，请前往「容器 → 设置 → 设备配对凭证」导入。" : "后台续签未执行：未导入设备配对文件", 0)
             }
-            if !LoopbackVPNManager.shared.is10_7_LoopbackActive {
-                return (false, isManual ? "本机通道未就绪：连接 Wi-Fi 或开个人热点可免 VPN 直连，纯蜂窝请开启 10.7.0.1 回环 VPN。" : "后台续签未执行：本机通道未就绪（无直连且无 10.7.0.1 回环 VPN）", 0)
+            let channel = LoopbackVPNManager.shared.assessInstallChannel(for: pairing)
+            if !channel.ready {
+                return (false, isManual ? channel.message : "后台续签未执行：\(channel.message)", 0)
             }
         }
         
@@ -501,17 +502,17 @@ extension AutoSignManager {
         let appRoute = signingRoute(for: app)
         // 核心前置门禁：仅 Apple ID 7 天签名通道应用需要配对文件与活跃回环 VPN；P12 通道不强制
         if phase != .preFetchOnly && appRoute == .appleID {
-            if pairingFile == nil || !pairingFile!.hasValidCredentials {
+            guard let pairing = pairingFile, pairing.hasValidCredentials else {
                 let err = "未导入设备配对文件，请前往「容器 → 设置 → 设备配对凭证」导入后再续签。"
                 self.statusMessage = err
                 self.progress = 0.0
                 return (false, err)
             }
-            if !LoopbackVPNManager.shared.is10_7_LoopbackActive {
-                let err = "本机通道未就绪：连接 Wi-Fi 或开个人热点可免 VPN 直连，纯蜂窝请开启 10.7.0.1 回环 VPN。"
-                self.statusMessage = err
+            let channel = LoopbackVPNManager.shared.assessInstallChannel(for: pairing)
+            if !channel.ready {
+                self.statusMessage = channel.message
                 self.progress = 0.0
-                return (false, err)
+                return (false, channel.message)
             }
         }
         // 0. 宿主应用 (Gnoix) 本身续签：仅当宿主走独立 P12 证书通道时才用 Vault 中独立描述文件直接热更新
@@ -862,6 +863,45 @@ extension AutoSignManager {
         if isGnoixHost, Self.extensionSharesHostProfile(bundleID: extBundleID) {
             NSLog("[AutoSignManager] ✅ %@ (%@) 与宿主共享主描述文件，跳过独立扩展描述文件拉取与配额占用", extDisplayName, extBundleID)
             return
+        }
+
+        if !isGnoixHost {
+            if !app.isExternal {
+                NSLog("[AutoSignManager] ✅ %@ (%@) 由 Gnoix 安装，已复用主描述文件，跳过独立扩展续签与 App ID 配额占用", extDisplayName, extBundleID)
+                return
+            }
+
+            // 外部工具（如 SideStore / AltStore）安装的 LiveContainer：
+            // 仅在设备或开发者中心已明确存在独立 .liveprocess 描述文件 / App ID 时才续签，绝不凭空注册新 App ID。
+            var shouldRenewExternalExt = false
+            if phase != .preFetchOnly, let pairing {
+                if let installedProfiles = try? await SideRemoteInstallerService.shared.fetchInstalledProfiles(pairing: pairing) {
+                    shouldRenewExternalExt = installedProfiles.contains { data in
+                        guard let meta = SigningEngine.parseProvisionMetadata(from: data) else { return false }
+                        return !meta.isWildcard && meta.bundleIDPattern.caseInsensitiveCompare(extBundleID) == .orderedSame
+                    }
+                    if !shouldRenewExternalExt {
+                        NSLog("[AutoSignManager] ✅ 外部应用 %@ 未检测到独立 %@ 描述文件，跳过续签以避免额外占用 App ID 配额", app.appName, extBundleID)
+                        return
+                    }
+                } else {
+                    shouldRenewExternalExt = self.registeredAppIDs.contains {
+                        $0.bundleIdentifier.caseInsensitiveCompare(extBundleID) == .orderedSame
+                    }
+                    if !shouldRenewExternalExt {
+                        NSLog("[AutoSignManager] ✅ 无法读取设备描述文件且账号下无 %@ App ID，跳过续签以避免额外占用配额", extBundleID)
+                        return
+                    }
+                }
+            } else {
+                shouldRenewExternalExt = self.registeredAppIDs.contains {
+                    $0.bundleIdentifier.caseInsensitiveCompare(extBundleID) == .orderedSame
+                }
+                if !shouldRenewExternalExt {
+                    NSLog("[AutoSignManager] ✅ 账号下未存在独立 %@ App ID，跳过续签以避免额外占用配额", extBundleID)
+                    return
+                }
+            }
         }
         let cacheURL = Self.extensionPreFetchProfileURL(bundleID: extBundleID)
 
@@ -2036,7 +2076,7 @@ extension AutoSignManager {
                 if fm.fileExists(atPath: outputIPAURL.path) {
                     try? fm.removeItem(at: outputIPAURL)
                 }
-                try fm.zipItem(at: workDir, to: outputIPAURL, shouldKeepParent: false)
+                try fm.zipItem(at: workDir, to: outputIPAURL, shouldKeepParent: false, compressionMethod: .deflate)
                 return (outputIPAURL, extLogs, removedExts)
             }.value
 
@@ -2202,6 +2242,20 @@ extension AutoSignManager {
         }
         var (profileData, actualBundleID): (Data, String)
         let profileFetchStart = Date()
+        if isHostApp,
+           let reused = AppleAuthService.shared.tryReuseHostEmbeddedProfile(
+               expectedBundleID: effectiveBundleIDToFetch,
+               expectedTeamID: currentEffectiveTeamID,
+               targetCertificateSHA1: targetCertSHA1,
+               targetDeviceUDID: pairingFile?.udid,
+               enableAppGroups: enableAppGroups,
+               requestedAppGroups: extractedAppGroups,
+               originalEntitlements: extractedOriginalEntitlements
+           ) {
+            profileData = reused.profileData
+            actualBundleID = reused.actualBundleID
+            self.logSigning(">>> [官方通道] ♻️ 当前宿主内嵌描述文件仍有效且同源/设备/权限完全匹配，直接复用（跳过 Apple 云端签发等待）")
+        } else {
         do {
             (profileData, actualBundleID) = try await AppleAuthService.shared.fetchLatestProfileWithStoredToken(
                 bundleID: effectiveBundleIDToFetch,
@@ -2249,6 +2303,7 @@ extension AutoSignManager {
             } else {
                 throw error
             }
+        }
         }
         
         // 双重保险：校验拉取的描述文件中是否已注入本次签名的开发证书与真机设备
@@ -2383,27 +2438,7 @@ extension AutoSignManager {
         
         // #26：如用户在安装前修改了应用名称，在签名前同步修改主 Info.plist 与本地化 InfoPlist.strings
         if let rawName = displayNameOverride?.trimmingCharacters(in: .whitespacesAndNewlines), !rawName.isEmpty {
-            let infoPlistURL = appURL.appendingPathComponent("Info.plist")
-            if let data = try? Data(contentsOf: infoPlistURL),
-               var info = (try? PropertyListSerialization.propertyList(from: data, options: .mutableContainersAndLeaves, format: nil)) as? [String: Any] {
-                info["CFBundleDisplayName"] = rawName
-                info["CFBundleName"] = rawName
-                if let out = try? PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0) {
-                    try? out.write(to: infoPlistURL)
-                }
-            }
-            if let items = try? FileManager.default.contentsOfDirectory(at: appURL, includingPropertiesForKeys: nil, options: .skipsHiddenFiles) {
-                for lproj in items where lproj.pathExtension.lowercased() == "lproj" {
-                    let stringsURL = lproj.appendingPathComponent("InfoPlist.strings")
-                    guard let raw = try? Data(contentsOf: stringsURL),
-                          var dict = (try? PropertyListSerialization.propertyList(from: raw, options: [], format: nil)) as? [String: String] else { continue }
-                    if dict["CFBundleDisplayName"] != nil { dict["CFBundleDisplayName"] = rawName }
-                    if dict["CFBundleName"] != nil { dict["CFBundleName"] = rawName }
-                    if let out = try? PropertyListSerialization.data(fromPropertyList: dict, format: .xml, options: 0) {
-                        try? out.write(to: stringsURL)
-                    }
-                }
-            }
+            AppBundleDisplayName.applyOverride(rawName, toAppBundle: appURL)
             self.logSigning(">>> ✏️ 已将应用显示名称修改为《\(rawName)》")
         }
 
@@ -2631,12 +2666,12 @@ extension AutoSignManager {
             try await Self.runOffMainActor {
                 let fm = FileManager.default
                 do {
-                    try fm.zipItem(at: tempDir, to: outputIPAURL, shouldKeepParent: false)
+                    try fm.zipItem(at: tempDir, to: outputIPAURL, shouldKeepParent: false, compressionMethod: .deflate)
                 } catch {
                     NSLog("[OfficialSign] 首选打包方式受阻: %@，正在清理后二次重试...", error.localizedDescription)
                     try? fm.removeItem(at: outputIPAURL)
                     unlink(outputIPAURL.path)
-                    try fm.zipItem(at: tempDir, to: outputIPAURL, shouldKeepParent: false)
+                    try fm.zipItem(at: tempDir, to: outputIPAURL, shouldKeepParent: false, compressionMethod: .deflate)
                 }
             }
         } catch {

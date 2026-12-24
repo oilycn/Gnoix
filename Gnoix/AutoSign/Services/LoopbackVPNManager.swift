@@ -21,6 +21,21 @@ public final class LoopbackVPNManager: ObservableObject {
     /// 最近一次用户主动「回环 VPN」体检的实测握手结果（nil 表示尚未实测或网络接口刚变化需回退被动判断）
     @Published public private(set) var lastVerifiedReachable: Bool? = nil
 
+    /// 当前导入配对文件的能力模式，盾牌状态与体检页必须按该模式判定，而不是只看 62078 是否可达。
+    public enum PairingChannelMode: String {
+        case none
+        case lockdownOnly
+        case remoteOnly
+        case dual
+    }
+
+    @Published public private(set) var pairingMode: PairingChannelMode = .none
+    /// 当前配对文件对应通道是否真正可用（RemotePairing 模式在无本地回环 VPN 时不会因免 VPN 62078 可达而亮绿）
+    @Published public private(set) var pairingShieldReady: Bool = false
+    @Published public private(set) var pairingShieldLabel: String = "未导入配对文件"
+    /// RemotePairing-only 模式需要 10.7.0.1 本地回环 VPN；Lockdown/双协议模式可走 Wi‑Fi 免 VPN 直连
+    @Published public private(set) var pairingRequiresLoopback: Bool = false
+
     /// 供 UI 判断当前回环通道是否已打通：
     /// 优先采信实测握手结果（兼容软路由 10.7.0.1 与“接口在但未握手”），未实测前按 utun 网卡状态判断
     public var isLoopbackChannelReady: Bool {
@@ -32,6 +47,7 @@ public final class LoopbackVPNManager: ObservableObject {
     private var pathDebounceWorkItem: DispatchWorkItem?
     private var retryProbeWorkItem: DispatchWorkItem?
     private var lastNetworkFingerprint: String = ""
+    private var lastPairingFingerprint: String = ""
     private var lastSoftRouterReachable: Bool = false
     private var lastSoftRouterProbeTime: Date = .distantPast
 
@@ -75,6 +91,134 @@ public final class LoopbackVPNManager: ObservableObject {
 
     @objc private func vpnStatusDidChange() {
         refreshStatus(forceProbe: true)
+    }
+
+    // MARK: - 配对模式感知的盾牌状态
+
+    public static func pairingChannelMode(_ pairing: PairingFile?) -> PairingChannelMode {
+        guard let pairing, pairing.hasValidCredentials else { return .none }
+        let hasLockdown = pairing.hasLockdownCredentials
+        let hasRemote = pairing.hasRemotePairingCredentials
+        switch (hasLockdown, hasRemote) {
+        case (true, true): return .dual
+        case (true, false): return .lockdownOnly
+        case (false, true): return .remoteOnly
+        default: return .none
+        }
+    }
+
+    private struct PairingShieldResult {
+        let ready: Bool
+        let label: String
+        let requiresLoopback: Bool
+        let mode: PairingChannelMode
+    }
+
+    private static func evaluatePairingShield(
+        pairing: PairingFile?,
+        rejected: Bool,
+        directLockdownName: String?,
+        loopbackLockdown: Bool,
+        loopbackRSD: Bool
+    ) -> PairingShieldResult {
+        let mode = pairingChannelMode(pairing)
+        guard mode != .none, let pairing else {
+            return PairingShieldResult(
+                ready: false,
+                label: pairing == nil ? "未导入配对文件" : "配对文件无效",
+                requiresLoopback: false,
+                mode: .none
+            )
+        }
+        let hasLockdown = pairing.hasLockdownCredentials
+        let hasRemote = pairing.hasRemotePairingCredentials
+        let requiresLoopback = !hasLockdown && hasRemote
+
+        if rejected {
+            return PairingShieldResult(
+                ready: false,
+                label: "配对凭证已失效，请重新导入",
+                requiresLoopback: requiresLoopback,
+                mode: mode
+            )
+        }
+        if hasLockdown, let name = directLockdownName {
+            return PairingShieldResult(
+                ready: true,
+                label: "免 VPN 直连（Lockdown · \(name)）",
+                requiresLoopback: false,
+                mode: mode
+            )
+        }
+        if hasLockdown && loopbackLockdown {
+            return PairingShieldResult(
+                ready: true,
+                label: "10.7.0.1 回环（Lockdown 62078）",
+                requiresLoopback: false,
+                mode: mode
+            )
+        }
+        if hasRemote && loopbackRSD {
+            return PairingShieldResult(
+                ready: true,
+                label: "10.7.0.1 回环（RemotePairing RSD）",
+                requiresLoopback: false,
+                mode: mode
+            )
+        }
+        if hasRemote && !hasLockdown {
+            return PairingShieldResult(
+                ready: false,
+                label: "需本地回环 VPN（RemotePairing）",
+                requiresLoopback: true,
+                mode: mode
+            )
+        }
+        return PairingShieldResult(
+            ready: false,
+            label: "本机通道未就绪",
+            requiresLoopback: requiresLoopback,
+            mode: mode
+        )
+    }
+
+    /// 体检页主动探测后同步盾牌状态（避免 RemotePairing 模式被免 VPN 直连探测误判为已就绪）。
+    public func applyPairingShield(
+        assessment: InstallChannelAssessment,
+        pairing: PairingFile?,
+        rejected: Bool
+    ) {
+        let mode = Self.pairingChannelMode(pairing)
+        let requiresLoopback = mode == .remoteOnly
+        let ready: Bool
+        let label: String
+        if mode == .none {
+            ready = false
+            label = pairing == nil ? "未导入配对文件" : "配对文件无效"
+        } else if rejected {
+            ready = false
+            label = "配对凭证已失效，请重新导入"
+        } else if assessment.ready {
+            ready = true
+            label = assessment.label
+        } else if mode == .remoteOnly {
+            ready = false
+            label = "需本地回环 VPN（RemotePairing）"
+        } else {
+            ready = false
+            label = "本机通道未就绪"
+        }
+        let update = {
+            if self.pairingShieldReady != ready { self.pairingShieldReady = ready }
+            if self.pairingShieldLabel != label { self.pairingShieldLabel = label }
+            if self.pairingRequiresLoopback != requiresLoopback { self.pairingRequiresLoopback = requiresLoopback }
+            if self.pairingMode != mode { self.pairingMode = mode }
+        }
+        if Thread.isMainThread {
+            update()
+        } else {
+            DispatchQueue.main.async(execute: update)
+        }
     }
 
     // MARK: - 状态刷新与全方位检测
@@ -123,6 +267,10 @@ public final class LoopbackVPNManager: ObservableObject {
             guard let self = self else { return }
             let isBusySigningOrGlitch = AutoSignManager.shared.isProcessing
                 || AutoSignManager.shared.cellularGlitchStep != .idle
+            let pairingSnapshot = AutoSignManager.shared.pairingFile
+            let pairingRejected = AutoSignManager.shared.pairingCredentialRejected
+            let pairingMode = Self.pairingChannelMode(pairingSnapshot)
+            let pairingKey = "\(pairingSnapshot?.udid ?? "none")|\(pairingMode.rawValue)|\(pairingRejected)|\(pairingSnapshot?.hasLockdownCredentials ?? false)|\(pairingSnapshot?.hasRemotePairingCredentials ?? false)"
 
             self.vpnQueue.async { [weak self] in
                 guard let self = self else { return }
@@ -133,7 +281,9 @@ public final class LoopbackVPNManager: ObservableObject {
                 let directKey = directList.map { "\($0.name)=\($0.address)" }.joined(separator: ",")
                 let fingerprint = "\(utunInfo.active)|\(utunInfo.ipAddress ?? "")|\(isWiFi)|\(lanIP)|\(directKey)"
                 let networkChanged = !self.lastNetworkFingerprint.isEmpty && self.lastNetworkFingerprint != fingerprint
+                let pairingChanged = !self.lastPairingFingerprint.isEmpty && self.lastPairingFingerprint != pairingKey
                 self.lastNetworkFingerprint = fingerprint
+                self.lastPairingFingerprint = pairingKey
 
                 if networkChanged {
                     SideRemoteInstallerService.shared.invalidateIfStaleAfterNetworkChange()
@@ -150,6 +300,13 @@ public final class LoopbackVPNManager: ObservableObject {
                     self.retryProbeWorkItem = nil
                     self.lastSoftRouterReachable = false
                     self.lastSoftRouterProbeTime = Date()
+                    let shield = Self.evaluatePairingShield(
+                        pairing: pairingSnapshot,
+                        rejected: pairingRejected,
+                        directLockdownName: nil,
+                        loopbackLockdown: false,
+                        loopbackRSD: false
+                    )
                     DispatchQueue.main.async {
                         if self.isConnected || self.isConnecting || self.activeVPNName != "未就绪" {
                             self.isConnected = false
@@ -159,80 +316,88 @@ public final class LoopbackVPNManager: ObservableObject {
                         if self.lastVerifiedReachable != nil {
                             self.lastVerifiedReachable = nil
                         }
+                        if self.pairingShieldReady != shield.ready { self.pairingShieldReady = shield.ready }
+                        if self.pairingShieldLabel != shield.label { self.pairingShieldLabel = shield.label }
+                        if self.pairingRequiresLoopback != shield.requiresLoopback { self.pairingRequiresLoopback = shield.requiresLoopback }
+                        if self.pairingMode != shield.mode { self.pairingMode = shield.mode }
                     }
                     return
                 }
 
-                // 冷却窗口仅用于合并 willEnterForeground / didBecomeActive 的双触发
+                // 冷却窗口仅用于合并 willEnterForeground / didBecomeActive 的双触发；配对变化必须立即重算
                 let cooldownWindow: TimeInterval = forceProbe ? 0.4 : 2.0
-                let withinCooldown = !networkChanged
+                let withinCooldown = !networkChanged && !pairingChanged
                     && Date().timeIntervalSince(self.lastSoftRouterProbeTime) < cooldownWindow
                 if withinCooldown {
                     return
                 }
 
                 // 1) 实测免 VPN 本机直连（::ffff:<en0/bridge100>:62078）
-                if let cand = self.directLockdownCandidate(timeoutSeconds: 0.25) {
-                    self.retryProbeWorkItem?.cancel()
-                    self.retryProbeWorkItem = nil
-                    self.lastSoftRouterReachable = true
-                    self.lastSoftRouterProbeTime = Date()
-                    let newName = "免 VPN 直连 (\(cand.interfaceName))"
-                    DispatchQueue.main.async {
-                        if !self.isConnected || self.isConnecting || self.activeVPNName != newName {
-                            self.isConnected = true
-                            self.isConnecting = false
-                            self.activeVPNName = newName
-                        }
-                        if self.lastVerifiedReachable != nil {
-                            self.lastVerifiedReachable = nil
-                        }
-                    }
-                    return
-                }
+                let directCand = self.directLockdownCandidate(timeoutSeconds: 0.25)
 
-                // 2) 实测 10.7.0.1 回环端口（62078 / 49152）
-                let loopbackReachable = LoopbackVPNManager.isHostPortReachable(
+                // 2) 实测 10.7.0.1 回环端口：分别区分 Lockdown 62078 与 RemotePairing RSD 49152/动态端口
+                let loopbackLockdownReachable = Self.isHostPortReachable(
                     host: "10.7.0.1",
-                    ports: [62078, 49152],
+                    ports: [62078],
                     timeoutSeconds: 0.25
                 )
-                self.lastSoftRouterReachable = loopbackReachable
-                self.lastSoftRouterProbeTime = Date()
+                var rsdPorts: [Int] = [49152]
+                for p in RemotePairingPortDiscoverer.shared.allDiscoveredPorts where p > 0 && !rsdPorts.contains(Int(p)) {
+                    rsdPorts.append(Int(p))
+                }
+                let loopbackRSDReachable = Self.isHostPortReachable(
+                    host: "10.7.0.1",
+                    ports: rsdPorts,
+                    timeoutSeconds: 0.25
+                )
+                let loopbackReachable = loopbackLockdownReachable || loopbackRSDReachable
 
-                if loopbackReachable {
-                    self.retryProbeWorkItem?.cancel()
-                    self.retryProbeWorkItem = nil
+                let rawReady: Bool
+                let rawName: String
+                if let cand = directCand {
+                    rawReady = true
+                    rawName = "免 VPN 直连 (\(cand.interfaceName))"
+                } else if loopbackReachable {
+                    rawReady = true
                     let isDedicatedLoopback = utunInfo.active && (utunInfo.ipAddress?.hasPrefix("10.7.") == true)
-                    let newName = isDedicatedLoopback ? "回环 VPN 已就绪 (10.7.0.1)" : "软路由/代理回环 (10.7.0.1)"
-                    DispatchQueue.main.async {
-                        if !self.isConnected || self.isConnecting || self.activeVPNName != newName {
-                            self.isConnected = true
-                            self.isConnecting = false
-                            self.activeVPNName = newName
-                        }
-                        if self.lastVerifiedReachable != nil {
-                            self.lastVerifiedReachable = nil
-                        }
-                    }
-                    return
+                    rawName = isDedicatedLoopback ? "回环 VPN 已就绪 (10.7.0.1)" : "软路由/代理回环 (10.7.0.1)"
+                } else {
+                    rawReady = false
+                    rawName = utunInfo.active ? "VPN 接口未打通回环" : "未就绪"
                 }
 
-                // 3) 均未真实握手成功：严格置 OFF（绝不因存在未响应的 utun 误亮绿灯）
-                let newName = utunInfo.active ? "VPN 接口未打通回环" : "未就绪"
+                let shield = Self.evaluatePairingShield(
+                    pairing: pairingSnapshot,
+                    rejected: pairingRejected,
+                    directLockdownName: directCand?.interfaceName,
+                    loopbackLockdown: loopbackLockdownReachable,
+                    loopbackRSD: loopbackRSDReachable
+                )
+
+                self.lastSoftRouterReachable = rawReady
+                self.lastSoftRouterProbeTime = Date()
+                if rawReady {
+                    self.retryProbeWorkItem?.cancel()
+                    self.retryProbeWorkItem = nil
+                }
+
                 DispatchQueue.main.async {
-                    if self.isConnected || self.isConnecting || self.activeVPNName != newName {
-                        self.isConnected = false
+                    if self.isConnected != rawReady || self.isConnecting || self.activeVPNName != rawName {
+                        self.isConnected = rawReady
                         self.isConnecting = false
-                        self.activeVPNName = newName
+                        self.activeVPNName = rawName
                     }
                     if self.lastVerifiedReachable != nil {
                         self.lastVerifiedReachable = nil
                     }
+                    if self.pairingShieldReady != shield.ready { self.pairingShieldReady = shield.ready }
+                    if self.pairingShieldLabel != shield.label { self.pairingShieldLabel = shield.label }
+                    if self.pairingRequiresLoopback != shield.requiresLoopback { self.pairingRequiresLoopback = shield.requiresLoopback }
+                    if self.pairingMode != shield.mode { self.pairingMode = shield.mode }
                 }
 
-                // 4) 刚关闭飞行模式 / 刚连 Wi-Fi 时，en0 拿到 IP 但 lockdownd 可能滞后响应：安排一次 1.2s 后无冷却复探
-                if (!directList.isEmpty || utunInfo.active) && (networkChanged || forceProbe) {
+                // 4) 刚关闭飞行模式 / 刚连 Wi-Fi / 刚切换配对模式时，设备服务可能滞后响应：安排一次 1.2s 后无冷却复探
+                if (!rawReady || !shield.ready) && (!directList.isEmpty || utunInfo.active) && (networkChanged || pairingChanged || forceProbe) {
                     self.retryProbeWorkItem?.cancel()
                     let retry = DispatchWorkItem { [weak self] in
                         guard let self = self else { return }
@@ -325,6 +490,77 @@ public final class LoopbackVPNManager: ObservableObject {
     /// 当前是否存在已实测可达的本机通道（与左上角标志完全同源，避免任何假阳性）
     public var is10_7_LoopbackActive: Bool {
         directLockdownCandidate(timeoutSeconds: 0.2) != nil || has10_7LoopbackOnly
+    }
+
+    /// 安装通道评估结果：区分免 VPN 直连 / 10.7.0.1 回环，并按当前配对文件具备的协议判断是否真的可用。
+    public struct InstallChannelAssessment {
+        public let ready: Bool
+        /// 命中的具体通道（用于状态展示）
+        public let label: String
+        /// 未就绪时给用户的明确兜底指引
+        public let message: String
+    }
+
+    /// 按配对凭证能力评估安装通道，避免「仅 RemotePairing 凭证却在 Wi‑Fi 直连 62078 上显示就绪」这类假阳性：
+    /// - Lockdown 凭证：可走免 VPN 直连 62078（Wi‑Fi/热点）或 10.7.0.1 回环 62078；
+    /// - RemotePairing 凭证：可走 10.7.0.1 回环 RSD（49152/动态端口）或局域网已发现的 RSD 端口；
+    /// - 双协议凭证：任一协议通道可用即视为就绪，互相兜底。
+    public func assessInstallChannel(for pairing: PairingFile?) -> InstallChannelAssessment {
+        let hasLockdown = pairing?.hasLockdownCredentials ?? false
+        let hasRemote = pairing?.hasRemotePairingCredentials ?? false
+        let genericMode = pairing == nil
+
+        let directEntry = directLockdownCandidate(timeoutSeconds: 0.18)
+        let directLockdownReady = directEntry != nil
+        let loopbackLockdownReady = Self.isHostPortReachable(host: "10.7.0.1", ports: [62078], timeoutSeconds: 0.2)
+
+        var rsdPorts: [Int] = [49152]
+        for port in RemotePairingPortDiscoverer.shared.allDiscoveredPorts where port > 0 && !rsdPorts.contains(Int(port)) {
+            rsdPorts.append(Int(port))
+        }
+        let loopbackRSDReady = Self.isHostPortReachable(host: "10.7.0.1", ports: rsdPorts, timeoutSeconds: 0.2)
+
+        let lockdownReady = directLockdownReady || loopbackLockdownReady
+        // RemotePairing RSD 必须经 10.7.0.1 回环才可用；Wi‑Fi 62078 直连不能替代回环
+        let remoteReady = loopbackRSDReady
+
+        let ready: Bool
+        let label: String
+        if genericMode {
+            ready = lockdownReady || remoteReady
+            if directLockdownReady {
+                label = "免 VPN 直连（Lockdown 62078）"
+            } else if loopbackLockdownReady || loopbackRSDReady {
+                label = "10.7.0.1 回环 VPN"
+            } else {
+                label = "未就绪"
+            }
+        } else if hasLockdown && lockdownReady {
+            ready = true
+            label = directLockdownReady ? "免 VPN 直连（Lockdown 62078）" : "10.7.0.1 回环（Lockdown 62078）"
+        } else if hasRemote && remoteReady {
+            ready = true
+            label = "10.7.0.1 回环（RemotePairing RSD）"
+        } else {
+            ready = false
+            label = "未就绪"
+        }
+
+        if ready {
+            return InstallChannelAssessment(ready: true, label: label, message: "本机通道已就绪：\(label)")
+        }
+
+        let message: String
+        if hasRemote && !hasLockdown {
+            message = "RemotePairing 模式必须开启本地回环 VPN（LocalDevVPN / WireGuard / 软路由 / 内置回环）；也可以在 Wi‑Fi 下导入 GnoixPair Lockdown 配对文件，自动合并后走免 VPN 直连。"
+        } else if hasLockdown && hasRemote {
+            message = "连接 Wi‑Fi/个人热点可免 VPN 直连；纯蜂窝请开启 10.7.0.1 回环 VPN（LocalDevVPN / WireGuard / 软路由 / 内置回环）。"
+        } else if hasLockdown {
+            message = "连接 Wi‑Fi/个人热点可免 VPN 直连；纯蜂窝请开启 10.7.0.1 回环 VPN（LocalDevVPN / WireGuard / 软路由 / 内置回环）。"
+        } else {
+            message = "连接 Wi‑Fi/个人热点可免 VPN 直连；纯蜂窝请开启 10.7.0.1 回环 VPN（LocalDevVPN / WireGuard / 软路由 / 内置回环）。"
+        }
+        return InstallChannelAssessment(ready: false, label: label, message: message)
     }
 
     // MARK: - 通道探测：说出"到底命中了哪条路"

@@ -24,8 +24,9 @@ public:
 
 	bool GenerateCMS(const string& strCDHashData, 
 						const string& strCDHashesPlist, 
-						const string& strCodeDirectorySlotSHA1, 
-						const string& strAltnateCodeDirectorySlot256, 
+						const string& strPrimaryCD_SHA1, 
+						const string& strPrimaryOrAltCD_SHA256, 
+						bool bHasAlternateCD,
 						string& strCMSOutput);
 
 private:
@@ -33,8 +34,9 @@ private:
 						void* pspkey, 
 						const string& strCDHashData, 
 						const string& strCDHashesPlist, 
-						const string& strCodeDirectorySlotSHA1, 
-						const string& strAltnateCodeDirectorySlot256, 
+						const string& strPrimaryCD_SHA1, 
+						const string& strPrimaryOrAltCD_SHA256, 
+						bool bHasAlternateCD,
 						string& strCMSOutput);
 
 	bool GetCertSubjectCN(void* cert, string& strSubjectCN);

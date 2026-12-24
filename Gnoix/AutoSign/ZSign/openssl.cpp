@@ -5,6 +5,7 @@
 #include <openssl/err.h>
 #include <openssl/provider.h>
 #include <openssl/pkcs12.h>
+#include <openssl/x509.h>
 #include <openssl/conf.h>
 
 const char* ZSignAsset::s_szAppleDevCACert = ""
@@ -358,7 +359,56 @@ static bool StackContainsIssuerOf(STACK_OF(X509)* certs, X509* cert)
 	return false;
 }
 
-bool ZSignAsset::GenerateCMS(void* pscert, void* pspkey, const string& strCDHashData, const string& strCDHashesPlist, const string& strCodeDirectorySlotSHA1, const string& strAltnateCodeDirectorySlot256, string& strCMSOutput)
+static string GnoixDERLength(size_t len)
+{
+	string out;
+	if (len < 128) {
+		out.push_back((char)len);
+	} else {
+		int n = 0;
+		size_t t = len;
+		while (t) { n++; t >>= 8; }
+		out.push_back((char)(0x80 | n));
+		for (int i = n - 1; i >= 0; i--) {
+			out.push_back((char)((len >> (8 * i)) & 0xff));
+		}
+	}
+	return out;
+}
+
+static string GnoixDERTLV(unsigned char tag, const string& value)
+{
+	string out;
+	out.push_back((char)tag);
+	out += GnoixDERLength(value.size());
+	out += value;
+	return out;
+}
+
+static string GnoixDEROID(const char* oid)
+{
+	ASN1_OBJECT* obj = OBJ_txt2obj(oid, 1);
+	if (!obj) return "";
+	int len = i2d_ASN1_OBJECT(obj, NULL);
+	if (len <= 0) {
+		ASN1_OBJECT_free(obj);
+		return "";
+	}
+	string out;
+	out.resize((size_t)len);
+	unsigned char* p = (unsigned char*)out.data();
+	i2d_ASN1_OBJECT(obj, &p);
+	ASN1_OBJECT_free(obj);
+	return out;
+}
+
+static string GnoixDERCDHashSequence(const char* oid, const string& hash)
+{
+	string body = GnoixDEROID(oid) + GnoixDERTLV(0x04, hash);
+	return GnoixDERTLV(0x30, body);
+}
+
+bool ZSignAsset::GenerateCMS(void* pscert, void* pspkey, const string& strCDHashData, const string& strCDHashesPlist, const string& strPrimaryCD_SHA1, const string& strPrimaryOrAltCD_SHA256, bool bHasAlternateCD, string& strCMSOutput)
 {
 	if (!pscert || !pspkey) {
 		return CMSError();
@@ -457,38 +507,37 @@ bool ZSignAsset::GenerateCMS(void* pscert, void* pspkey, const string& strCDHash
 
 	int addHashPlist = CMS_signed_add1_attr_by_OBJ(si, obj, 0x4, strCDHashesPlist.c_str(), (int)strCDHashesPlist.size());
 
+	ASN1_OBJECT_free(obj);
 	if (!addHashPlist) {
 		return CMSError();
 	}
 
-	// add CDHashes
-	static const char hex_upper[] = "0123456789ABCDEF";
-	string sha256;
-	sha256.reserve(strAltnateCodeDirectorySlot256.size() * 2);
-	for (size_t i = 0; i < strAltnateCodeDirectorySlot256.size(); i++) {
-		uint8_t c = (uint8_t)strAltnateCodeDirectorySlot256[i];
-		sha256 += hex_upper[c >> 4];
-		sha256 += hex_upper[c & 0x0F];
+	// add CDHashes2 (1.2.840.113635.100.9.2)：
+	// 双哈希（SHA1 主 CodeDirectory + SHA256 备选 CodeDirectory）时，Apple 要求 SET 中同时包含
+	// { sha1 OID, SHA1(主 CD) } 与 { sha256 OID, SHA256(备选 CD) } 两项；仅写入 SHA256 一项
+	// 会被 AMFI / Security 判定为 code signature invalid（errSecCSSignatureFailed / errno=1）。
+	// SHA256-only 模式（无备选 CD）只写入 { sha256 OID, SHA256(主 CD) } 一项。
+	string cdHashes2Set;
+	if (bHasAlternateCD && strPrimaryCD_SHA1.size() == 20) {
+		cdHashes2Set += GnoixDERCDHashSequence("1.3.14.3.2.26", strPrimaryCD_SHA1);
 	}
-
-	ASN1_OBJECT* obj2 = OBJ_txt2obj("1.2.840.113635.100.9.2", 1);
-	if (!obj2) {
+	if (strPrimaryOrAltCD_SHA256.size() == 32) {
+		cdHashes2Set += GnoixDERCDHashSequence("2.16.840.1.101.3.4.2.1", strPrimaryOrAltCD_SHA256);
+	}
+	if (cdHashes2Set.empty()) {
+		ZLog::Error(">>> Invalid CodeDirectory hash data for CDHashes2 attribute!\n");
+		return false;
+	}
+	string cdHashes2AttrDER = GnoixDERTLV(0x30, GnoixDEROID("1.2.840.113635.100.9.2") + GnoixDERTLV(0x31, cdHashes2Set));
+	const unsigned char* attrPtr = (const unsigned char*)cdHashes2AttrDER.data();
+	const unsigned char* attrEnd = attrPtr + cdHashes2AttrDER.size();
+	X509_ATTRIBUTE* attr = d2i_X509_ATTRIBUTE(NULL, &attrPtr, (long)cdHashes2AttrDER.size());
+	if (!attr || attrPtr != attrEnd) {
+		if (attr) X509_ATTRIBUTE_free(attr);
 		return CMSError();
 	}
-
-	X509_ATTRIBUTE* attr = X509_ATTRIBUTE_new();
-	if (!attr) {
-		return CMSError();
-	}
-	X509_ATTRIBUTE_set1_object(attr, obj2);
-
-	ASN1_TYPE* type_256 = (ASN1_TYPE*)GenerateASN1Type(sha256);
-	if (!type_256) {
-		return CMSError();
-	}
-	X509_ATTRIBUTE_set1_data(attr, V_ASN1_SEQUENCE,
-		ASN1_STRING_get0_data(type_256->value.asn1_string), ASN1_STRING_length(type_256->value.asn1_string));
 	int addHashSHA = CMS_signed_add1_attr(si, attr);
+	X509_ATTRIBUTE_free(attr);
 	if (!addHashSHA) {
 		return CMSError();
 	}
@@ -515,7 +564,6 @@ bool ZSignAsset::GenerateCMS(void* pscert, void* pspkey, const string& strCDHash
 
 	strCMSOutput.clear();
 	strCMSOutput.append(bptr->data, bptr->length);
-	ASN1_TYPE_free(type_256);
 	sk_X509_pop_free(otherCerts, X509_free); // CMS_sign holds its own references
 	return (!strCMSOutput.empty());
 }
@@ -1063,9 +1111,9 @@ bool ZSignAsset::Init(
 	return true;
 }
 
-bool ZSignAsset::GenerateCMS(const string& strCDHashData, const string& strCDHashesPlist, const string& strCodeDirectorySlotSHA1, const string& strAltnateCodeDirectorySlot256, string& strCMSOutput)
+bool ZSignAsset::GenerateCMS(const string& strCDHashData, const string& strCDHashesPlist, const string& strPrimaryCD_SHA1, const string& strPrimaryOrAltCD_SHA256, bool bHasAlternateCD, string& strCMSOutput)
 {
-	return GenerateCMS((X509*)m_x509Cert, (EVP_PKEY*)m_evpPKey, strCDHashData, strCDHashesPlist, strCodeDirectorySlotSHA1, strAltnateCodeDirectorySlot256, strCMSOutput);
+	return GenerateCMS((X509*)m_x509Cert, (EVP_PKEY*)m_evpPKey, strCDHashData, strCDHashesPlist, strPrimaryCD_SHA1, strPrimaryOrAltCD_SHA256, bHasAlternateCD, strCMSOutput);
 }
 
 bool ZSignAsset::InitSimple(const void* strSignerPKeyData, int strSignerPKeyDataSize, const void* strProvisionData, int strProvisionDataSize, const string &strPassword)

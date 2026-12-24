@@ -193,18 +193,21 @@ private struct AutoSignStoreToolbarButton: View {
 /// 轻量级工具栏 VPN / 回环状态按钮：独立订阅状态管理器，避免高频重绘整页 AutoSignView；
 /// - P12 宿主模式：显示内置 VPN 开关状态，点击进入代理/回环总控面板
 /// - ID 签名宿主模式：显示 10.7.0.1 回环通道是否打通，点击进入「回环 VPN」检测面板
-/// - 图标正下方使用高对比 ON / OFF 标签替代不明显的小圆点角标
 private struct AutoSignVPNToolbarButton: View {
     private enum VisualState: Equatable {
         case standby
         case transitioning
+        case directConnected
         case loopbackConnected
         case proxyConnected
+        /// RemotePairing-only 配对文件需要本地回环 VPN，Wi‑Fi 62078 直连不算可用
+        case needsLoopback
     }
 
     @ObservedObject private var proxyVPN = ProxyVPNManager.shared
     @ObservedObject private var proxyEligibility = ProxyVPNEligibility.shared
     @ObservedObject private var loopbackVPN = LoopbackVPNManager.shared
+    @ObservedObject private var autoSign = AutoSignManager.shared
     @Environment(\.colorScheme) private var scheme
     let onOpenVPN: () -> Void
     let onOpenLoopbackCheck: () -> Void
@@ -221,9 +224,27 @@ private struct AutoSignVPNToolbarButton: View {
         SigningEngine.shared.isHostDistributionSigned || proxyEligibility.isAvailable
     }
 
+    private var hasValidPairing: Bool {
+        autoSign.pairingFile?.hasValidCredentials == true
+    }
+
+    private var isRemoteOnlyPairing: Bool {
+        guard let pairing = autoSign.pairingFile, pairing.hasValidCredentials else { return false }
+        return pairing.hasRemotePairingCredentials && !pairing.hasLockdownCredentials
+    }
+
     private var visualState: VisualState {
         if !isP12VPNHostMode {
-            return loopbackVPN.isLoopbackChannelReady ? .loopbackConnected : .standby
+            guard hasValidPairing, !autoSign.pairingCredentialRejected else {
+                return .standby
+            }
+            if loopbackVPN.pairingShieldReady {
+                return loopbackVPN.pairingShieldLabel.hasPrefix("免 VPN") ? .directConnected : .loopbackConnected
+            }
+            if isRemoteOnlyPairing {
+                return .needsLoopback
+            }
+            return .standby
         }
         if proxyVPN.isBusy {
             return .transitioning
@@ -244,7 +265,7 @@ private struct AutoSignVPNToolbarButton: View {
     }
 
     private var isActive: Bool {
-        visualState == .loopbackConnected || visualState == .proxyConnected
+        visualState == .directConnected || visualState == .loopbackConnected || visualState == .proxyConnected || visualState == .needsLoopback
     }
 
     private var activeColors: [Color] {
@@ -262,45 +283,16 @@ private struct AutoSignVPNToolbarButton: View {
             return scheme == .dark
                 ? [Color(red: 0.24, green: 0.78, blue: 1.0), Color(red: 0.20, green: 0.52, blue: 0.96)]
                 : [Color(red: 0.06, green: 0.62, blue: 0.92), Color(red: 0.12, green: 0.42, blue: 0.88)]
+        case .directConnected:
+            return scheme == .dark
+                ? [Color(red: 0.32, green: 0.86, blue: 1.0), Color(red: 0.10, green: 0.58, blue: 0.92)]
+                : [Color(red: 0.08, green: 0.62, blue: 0.94), Color(red: 0.12, green: 0.42, blue: 0.86)]
         case .transitioning:
             return [Color.orange, Color(red: 0.95, green: 0.48, blue: 0.12)]
+        case .needsLoopback:
+            return [Color.orange, Color(red: 0.95, green: 0.55, blue: 0.15)]
         case .standby:
             return [Color.primary.opacity(0.78), Color.primary.opacity(0.58)]
-        }
-    }
-
-    private var badgeText: String {
-        switch visualState {
-        case .proxyConnected, .loopbackConnected:
-            return "ON"
-        case .transitioning:
-            return "..."
-        case .standby:
-            return "OFF"
-        }
-    }
-
-    private var badgeFillColor: Color {
-        switch visualState {
-        case .proxyConnected:
-            return Color(red: 0.10, green: 0.76, blue: 0.48)
-        case .loopbackConnected:
-            return isP12VPNHostMode
-                ? Color(red: 0.08, green: 0.62, blue: 0.94)
-                : Color(red: 0.10, green: 0.76, blue: 0.48)
-        case .transitioning:
-            return .orange
-        case .standby:
-            return scheme == .dark ? Color.white.opacity(0.14) : Color.black.opacity(0.08)
-        }
-    }
-
-    private var badgeTextColor: Color {
-        switch visualState {
-        case .proxyConnected, .loopbackConnected, .transitioning:
-            return .white
-        case .standby:
-            return Color.secondary
         }
     }
 
@@ -308,13 +300,24 @@ private struct AutoSignVPNToolbarButton: View {
         if isP12VPNHostMode {
             return "内置 VPN，\(proxyVPN.statusDisplayText)"
         }
-        return loopbackVPN.isLoopbackChannelReady
-            ? "本机通道已就绪，\(loopbackVPN.activeVPNName)"
-            : "本机通道未就绪，点击检测"
+        guard hasValidPairing else {
+            return "未导入有效配对文件，点击查看通道检测"
+        }
+        if autoSign.pairingCredentialRejected {
+            return "配对凭证已失效，点击查看详情"
+        }
+        if loopbackVPN.pairingShieldReady {
+            return "本机通道已就绪，\(loopbackVPN.pairingShieldLabel)"
+        }
+        if isRemoteOnlyPairing {
+            return "RemotePairing 配对模式需要开启本地回环 VPN（LocalDevVPN / WireGuard / 内置回环），当前未就绪，点击检测"
+        }
+        return "本机通道未就绪（\(loopbackVPN.pairingShieldLabel)），点击检测"
     }
 
     var body: some View {
-        let shieldSize: CGFloat = showsSoftPill ? 13.0 : 14.2
+        let boxSize: CGFloat = showsSoftPill ? 34 : 32
+        let shieldSize: CGFloat = showsSoftPill ? 14.5 : 16.0
         let centerGlyphName: String = isP12VPNHostMode ? "bolt.fill" : "infinity"
 
         Button {
@@ -328,7 +331,7 @@ private struct AutoSignVPNToolbarButton: View {
             VStack(spacing: 1.5) {
                 ZStack {
                     switch visualState {
-                    case .proxyConnected, .loopbackConnected:
+                    case .proxyConnected, .loopbackConnected, .directConnected:
                         Image(systemName: "shield.fill")
                             .font(.system(size: shieldSize, weight: .semibold))
                             .foregroundStyle(
@@ -368,6 +371,21 @@ private struct AutoSignVPNToolbarButton: View {
                             .font(.system(size: showsSoftPill ? 5.6 : 6.2, weight: .black))
                             .foregroundColor(.orange)
 
+                    case .needsLoopback:
+                        Image(systemName: "shield.fill")
+                            .font(.system(size: shieldSize, weight: .semibold))
+                            .foregroundStyle(
+                                LinearGradient(
+                                    colors: activeColors,
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                )
+                            )
+                        Image(systemName: "exclamationmark")
+                            .font(.system(size: showsSoftPill ? 5.8 : 6.4, weight: .black))
+                            .foregroundColor(.white)
+                            .offset(y: -0.2)
+
                     case .standby:
                         Image(systemName: "shield.fill")
                             .font(.system(size: shieldSize, weight: .regular))
@@ -381,23 +399,11 @@ private struct AutoSignVPNToolbarButton: View {
                             .offset(y: -0.2)
                     }
                 }
-
-                Text(badgeText)
-                    .font(.system(size: 7.5, weight: .heavy, design: .rounded))
-                    .tracking(0.3)
-                    .foregroundColor(badgeTextColor)
-                    .lineLimit(1)
-                    .fixedSize()
-                    .padding(.horizontal, 4.5)
-                    .padding(.vertical, 0.8)
-                    .background(badgeFillColor, in: Capsule())
             }
-            .padding(.horizontal, showsSoftPill ? 5 : 2)
-            .padding(.vertical, showsSoftPill ? 2.5 : 1)
-            .frame(minWidth: showsSoftPill ? 36 : 32, minHeight: 32)
+            .frame(width: boxSize, height: boxSize)
             .background {
                 if showsSoftPill {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    Circle()
                         .fill(
                             isActive
                                 ? LinearGradient(
@@ -418,7 +424,7 @@ private struct AutoSignVPNToolbarButton: View {
                                 )
                         )
                         .overlay(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            Circle()
                                 .strokeBorder(
                                     isActive
                                         ? activeColors[0].opacity(scheme == .dark ? 0.36 : 0.24)
@@ -426,6 +432,7 @@ private struct AutoSignVPNToolbarButton: View {
                                     lineWidth: 0.65
                                 )
                         )
+                        .frame(width: 28, height: 28)
                 }
             }
             .animation(GnoixDS.select, value: visualState)
@@ -436,7 +443,17 @@ private struct AutoSignVPNToolbarButton: View {
         .accessibilityLabel(accessibilityText)
         .onAppear {
             if !isP12VPNHostMode {
-                loopbackVPN.refreshStatus()
+                loopbackVPN.refreshStatus(forceProbe: true)
+            }
+        }
+        .onChange(of: autoSign.pairingFile) { _ in
+            if !isP12VPNHostMode {
+                loopbackVPN.refreshStatus(forceProbe: true)
+            }
+        }
+        .onChange(of: autoSign.pairingCredentialRejected) { _ in
+            if !isP12VPNHostMode {
+                loopbackVPN.refreshStatus(forceProbe: true)
             }
         }
     }

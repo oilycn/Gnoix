@@ -422,7 +422,7 @@ struct SettingsView: View {
         }()
         let storageSummary: String = {
             if storageManager.overview.totalAppUsageBytes > 0 {
-                return "缓存 \(formattedCacheSize) · 共 \(storageManager.overview.formattedAppUsage)"
+                return "缓存 \(formattedCacheSize) · 共 \(storageManager.overview.formattedSettingsAligned)"
             }
             return "缓存 \(formattedCacheSize)"
         }()

@@ -24,8 +24,21 @@ public final class AutoSignManager: ObservableObject {
     @Published public var config: AutoSignConfig = .default
     @Published public var certInfo: AppleCertInfo = AppleCertInfo()
     @Published public var pairingFile: PairingFile? = nil
+    /// 配对凭证未能写入 Keychain 时的原因（仅诊断文本）；本会话内存态仍可用，前台自动重试落盘。
+    @Published public private(set) var pairingPersistenceError: String? = nil
+    /// 设备明确返回 InvalidHostID 后置位；重新导入有效配对文件或验证成功后自动清除。
+    @Published public private(set) var pairingCredentialRejected: Bool = false
     /// 配对状态变更代次：用于丢弃启动期异步 Keychain 恢复结果，避免覆盖用户新保存/移除的配对
     private var pairingStateGeneration: Int = 0
+    private let pairingRejectedKey = "gnoix_pairing_rejected_v1"
+    private let pairingLastValidatedKey = "gnoix_pairing_last_validated_at_v1"
+    private let pairingLastKeepaliveAttemptKey = "gnoix_pairing_last_keepalive_attempt_v1"
+    private var pairingKeepaliveInFlight = false
+    private var lastPairingKeepaliveAttempt: Date?
+    /// iOS 11+ 会让超过 30 天未使用的 Lockdown 配对记录过期。前台每 7 天做一次
+    /// 轻量 StartSession 以刷新“最近使用时间”，避免长期只用同一份文件却被系统回收。
+    private static let pairingKeepaliveInterval: TimeInterval = 7 * 24 * 60 * 60
+    private static let pairingKeepaliveRetryInterval: TimeInterval = 6 * 60 * 60
     
     /// 上次从设备同步真实已安装应用的时间戳 (用于防抖节流)
     var lastSyncInstalledAppsTime: Date?
@@ -641,6 +654,7 @@ public final class AutoSignManager: ObservableObject {
                 }
                 NSLog("[AutoSignManager] ✅ 旧版 UD 明文配对凭证已迁移至 Keychain 唯一恢复轨")
             } else {
+                self.pairingPersistenceError = PairingCloudBackupManager.shared.lastError ?? SecureStore.lastErrorDescription ?? "Keychain 写入失败"
                 NSLog("[AutoSignManager] ⚠️ 配对凭证迁移 Keychain 失败，暂保留旧 UD 数据等待下次重试")
             }
             self.pairingFile = legacyPairing
@@ -655,6 +669,7 @@ public final class AutoSignManager: ObservableObject {
             if let restored = PairingCloudBackupManager.shared.restorePairingFile(),
                restored.hasValidCredentials {
                 self.pairingFile = restored
+                self.pairingPersistenceError = nil
                 if let idxData = try? JSONEncoder().encode(PairingFileIndex(pairing: restored)) {
                     UserDefaults.standard.set(idxData, forKey: pairingKeyName)
                 }
@@ -665,6 +680,7 @@ public final class AutoSignManager: ObservableObject {
                 NSLog("[AutoSignManager] ⚠️ Keychain 中未找到有效配对凭证（UD 仅含索引）；请重新导入配对文件或重新配对")
             }
         }
+        self.pairingCredentialRejected = UserDefaults.standard.bool(forKey: pairingRejectedKey)
         
         // 读取已安装应用列表 (优先新键，兼容迁移旧键)
         reloadSideloadedAppsFromStorage()
@@ -690,6 +706,9 @@ public final class AutoSignManager: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
             self?.cleanupOrphanedAutoSignIPAs()
         }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) { [weak self] in
+            self?.schedulePairingRefreshIfNeeded()
+        }
         
         // 监听前台切回通知：解决快捷指令后台续签后切回主界面天数不实时刷新的问题
         NotificationCenter.default.addObserver(
@@ -701,6 +720,8 @@ public final class AutoSignManager: ObservableObject {
             self.refreshCertInfo()
             self.reloadSideloadedAppsFromStorage()
             self.cleanAndDeduplicateApps()
+            self.retryPersistPairingFileIfNeeded()
+            self.schedulePairingRefreshIfNeeded()
         }
     }
     
@@ -1132,19 +1153,139 @@ public final class AutoSignManager: ObservableObject {
         }
     }
     
-    public func savePairingFile(_ file: PairingFile) {
+    /// 保存配对凭证；返回是否已持久化到 Keychain。
+    /// Keychain 持久化失败时仍保留本会话内存态（避免“配对成功但界面仍显示未导入”），
+    /// 记录 pairingPersistenceError 并在回到前台时自动重试落盘。
+    @discardableResult
+    public func savePairingFile(_ file: PairingFile) -> Bool {
         // 任何主动变更都推进代次，使启动期在途异步恢复结果失效
         pairingStateGeneration &+= 1
-        // 第 2 批 hotd0g 防御：完整凭证明文不再写 UD，UD 只保留非秘密索引；Keychain 唯一恢复轨
-        let backupOK = PairingCloudBackupManager.shared.backupPairingFile(file)
-        guard backupOK, let indexData = try? JSONEncoder().encode(PairingFileIndex(pairing: file)) else {
-            NSLog("[AutoSignManager] ⚠️ 配对凭证写入 Keychain 失败，保留原内存/UD 配对状态")
-            return
+        guard file.hasValidCredentials else {
+            let detail = "配对凭证缺少有效密钥材料（RemotePairing 公钥/私钥或 Lockdown 证书字段不完整）"
+            pairingPersistenceError = detail
+            NSLog("[AutoSignManager] ⛔ 拒绝保存无效配对凭证: %@", detail)
+            return false
         }
-        self.pairingFile = file
+        // 同一设备的新旧配对文件若分别只含 RemotePairing / Lockdown，则合并为双协议文件，
+        // 保证「免 VPN 直连 62078」与「回环 RSD / Lockdown」互为兜底。
+        let mergedFile = file.mergingComplementaryCredentials(from: self.pairingFile)
+        // 第 2 批 hotd0g 防御：完整凭证明文不再写 UD，UD 只保留非秘密索引；Keychain 唯一恢复轨
+        let backupOK = PairingCloudBackupManager.shared.backupPairingFile(mergedFile)
+        let indexData = try? JSONEncoder().encode(PairingFileIndex(pairing: mergedFile))
+        guard backupOK, let indexData else {
+            let detail = PairingCloudBackupManager.shared.lastError ?? SecureStore.lastErrorDescription ?? "Keychain 写入失败"
+            self.pairingFile = mergedFile
+            self.pairingCredentialRejected = false
+            UserDefaults.standard.removeObject(forKey: pairingRejectedKey)
+            self.pairingPersistenceError = detail
+            NSLog("[AutoSignManager] ⚠️ 配对凭证持久化失败，仅保留本会话内存态并将在前台自动重试: %@", detail)
+            self.notifyLoopbackPairingChanged()
+            return false
+        }
+        self.pairingFile = mergedFile
+        self.pairingCredentialRejected = false
+        self.pairingPersistenceError = nil
+        UserDefaults.standard.removeObject(forKey: pairingRejectedKey)
+        UserDefaults.standard.set(Date(), forKey: pairingLastValidatedKey)
+        UserDefaults.standard.removeObject(forKey: pairingLastKeepaliveAttemptKey)
+        lastPairingKeepaliveAttempt = nil
         UserDefaults.standard.set(indexData, forKey: pairingKey)
         UserDefaults.standard.removeObject(forKey: legacyPairingKey)
         UserDefaults.standard.removeObject(forKey: "wftv_pairing_file")
+        self.notifyLoopbackPairingChanged()
+        return true
+    }
+
+    /// 配对文件类型（Lockdown / RemotePairing / 双协议）变化后，立即重算盾牌与安装通道状态。
+    private func notifyLoopbackPairingChanged() {
+        DispatchQueue.main.async {
+            LoopbackVPNManager.shared.refreshStatus(forceProbe: true)
+        }
+    }
+
+    /// 回到前台时重试尚未落盘的会话配对凭证。
+    public func retryPersistPairingFileIfNeeded() {
+        guard pairingPersistenceError != nil,
+              let file = pairingFile,
+              file.hasValidCredentials else { return }
+        guard PairingCloudBackupManager.shared.backupPairingFile(file),
+              let indexData = try? JSONEncoder().encode(PairingFileIndex(pairing: file)) else {
+            let detail = PairingCloudBackupManager.shared.lastError ?? SecureStore.lastErrorDescription ?? "Keychain 写入失败"
+            pairingPersistenceError = detail
+            NSLog("[AutoSignManager] ⚠️ 配对凭证重试持久化仍失败: %@", detail)
+            return
+        }
+        pairingPersistenceError = nil
+        UserDefaults.standard.set(indexData, forKey: pairingKey)
+        UserDefaults.standard.removeObject(forKey: legacyPairingKey)
+        UserDefaults.standard.removeObject(forKey: "wftv_pairing_file")
+        NSLog("[AutoSignManager] ✅ 配对凭证已补写入 Keychain（UDID: %@）", file.udid)
+    }
+
+    /// 设备以 InvalidHostID 明确拒绝当前凭证时调用。与普通网络超时不同，
+    /// 这种情况只能由设备重新建立信任（重新生成并导入配对文件）恢复。
+    public func markPairingCredentialRejected() {
+        pairingCredentialRejected = true
+        UserDefaults.standard.set(true, forKey: pairingRejectedKey)
+        NSLog("[AutoSignManager] ⛔ 设备已拒绝当前配对凭证 (InvalidHostID)，标记为已失效并停止自动重试")
+        notifyLoopbackPairingChanged()
+    }
+
+    /// 记录一次成功认证 / 使用，供移除失效标记并刷新配对记录保活时间。
+    public func notePairingAccepted(at date: Date = Date()) {
+        pairingCredentialRejected = false
+        UserDefaults.standard.removeObject(forKey: pairingRejectedKey)
+        UserDefaults.standard.removeObject(forKey: pairingLastKeepaliveAttemptKey)
+        lastPairingKeepaliveAttempt = nil
+        UserDefaults.standard.set(date, forKey: pairingLastValidatedKey)
+        notifyLoopbackPairingChanged()
+    }
+
+    /// 前台低频保活：仅对 Classic Lockdown 配对生效；纯 RemotePairing 凭证无需处理。
+    /// 失败不会清除可用凭证，只有设备明确返回 InvalidHostID 才会标记失效。
+    private func schedulePairingRefreshIfNeeded() {
+        guard !isProcessing,
+              !pairingCredentialRejected,
+              let pairing = pairingFile,
+              pairing.hasLockdownCredentials,
+              !pairingKeepaliveInFlight else { return }
+
+        let now = Date()
+        let lastValidated = (UserDefaults.standard.object(forKey: pairingLastValidatedKey) as? Date) ?? pairing.importedDate
+        guard now.timeIntervalSince(lastValidated) >= Self.pairingKeepaliveInterval else { return }
+        let lastAttempt = lastPairingKeepaliveAttempt
+            ?? (UserDefaults.standard.object(forKey: pairingLastKeepaliveAttemptKey) as? Date)
+        if let lastAttempt,
+           now.timeIntervalSince(lastAttempt) < Self.pairingKeepaliveRetryInterval {
+            return
+        }
+
+        pairingKeepaliveInFlight = true
+        lastPairingKeepaliveAttempt = now
+        UserDefaults.standard.set(now, forKey: pairingLastKeepaliveAttemptKey)
+        let generation = pairingStateGeneration
+        let udid = pairing.udid
+        Task { @MainActor [weak self] in
+            let result = await LockdownInstallationClient.shared.validatePairingSession(pairingFile: pairing)
+            guard let self else { return }
+            self.pairingKeepaliveInFlight = false
+            guard self.pairingStateGeneration == generation, self.pairingFile?.udid == udid else { return }
+            switch result {
+            case .valid:
+                self.notePairingAccepted()
+                NSLog("[AutoSignManager] ✅ 配对记录保活验证通过 (UDID: %@)", udid)
+            case .invalidHostID:
+                if pairing.hasRemotePairingCredentials {
+                    NSLog("[AutoSignManager] ⚠️ 配对文件中的 Classic Lockdown 记录已失效，但仍保留可用的 RemotePairing 凭证")
+                } else {
+                    self.markPairingCredentialRejected()
+                }
+            case .unreachable(let reason):
+                NSLog("[AutoSignManager] ℹ️ 配对保活暂不可达（不代表凭证失效）: %@", reason)
+            case .failed(let reason):
+                NSLog("[AutoSignManager] ⚠️ 配对保活验证未完成（保留现有凭证）: %@", reason)
+            }
+        }
     }
 
     // MARK: - SibootRescue（第 0 批 hotd0g 防御：默认停同步，仅显式导出）
@@ -1297,12 +1438,19 @@ public final class AutoSignManager: ObservableObject {
     public func removePairingFile() {
         pairingStateGeneration &+= 1
         self.pairingFile = nil
+        self.pairingPersistenceError = nil
+        self.pairingCredentialRejected = false
+        UserDefaults.standard.removeObject(forKey: pairingRejectedKey)
+        UserDefaults.standard.removeObject(forKey: pairingLastValidatedKey)
+        UserDefaults.standard.removeObject(forKey: pairingLastKeepaliveAttemptKey)
+        lastPairingKeepaliveAttempt = nil
         UserDefaults.standard.removeObject(forKey: pairingKey)
         UserDefaults.standard.removeObject(forKey: legacyPairingKey)
         UserDefaults.standard.removeObject(forKey: "wftv_pairing_file")
         // 第 0 批 hotd0g：补全清理 Keychain、PairingFiles/、tmp 残留与 SibootRescue
         PairingCloudBackupManager.shared.removeAllBackups()
         Self.cleanupLegacySibootRescueDirectory()
+        notifyLoopbackPairingChanged()
         let fm = FileManager.default
         if let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
             try? fm.removeItem(at: appSupport.appendingPathComponent("PairingFiles", isDirectory: true))
