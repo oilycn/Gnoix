@@ -536,8 +536,8 @@ public final class AppleAuthService {
         case networkError(String)
         case noActiveTeams
         case apiError(String)
-        /// 云端预检拦截：选定 Team 下已有活跃开发证书，但本地没有任何一份 P12 副本能与之匹配（私钥不在本机）。
-        /// 此时静默新申请只会烧掉证书额度（免费账号撞 7460），故停下来让用户决策（导入备份或吊销旧证），绝不自动 addCertificate。
+        /// Apple 返回 7460：云端开发证书名额已满，且本机没有可复用的证书私钥。
+        /// 参考 BariStore：绝不自动批量吊销，让用户选择撤销一张指定证书，或导入同账号另一台设备的证书备份。
         case cloudCertificatesExistNoLocalKey(count: Int, nearestExpiration: String?)
         
         public var errorDescription: String? {
@@ -561,11 +561,11 @@ public final class AppleAuthService {
             case .apiError(let reason):
                 return "Apple Developer API 错误: \(reason)"
             case .cloudCertificatesExistNoLocalKey(let count, let nearestExpiration):
-                var message = "当前签名 Team 下已有 \(count) 张活跃开发证书，但本机没有与之匹配的证书私钥（本地证书副本均已丢失或属于其它证书），系统已停止自动申请新证书以免浪费证书额度。"
+                var message = "云端开发证书名额已满 (7460)：当前 Apple ID 已有 \(count) 张活跃证书，但本机没有可匹配的私钥（可能来自其它设备或签名工具）。"
                 if let nearestExpiration = nearestExpiration {
-                    message += "云端最近一张证书到期日：\(nearestExpiration)。"
+                    message += "最近到期日：\(nearestExpiration)。"
                 }
-                message += "请导入该证书的备份 P12，或在证书管理中吊销旧证书后重试。"
+                message += "请选择一张不再使用的证书撤销，或导入同账号导出的证书备份 .p12 后重试；不会自动批量撤销其它证书。"
                 return message
             }
         }
@@ -873,7 +873,8 @@ public final class AppleAuthService {
         appleID: String,
         password: String,
         anisetteServerURL: String,
-        isSilentAutoRetry: Bool = false
+        isSilentAutoRetry: Bool = false,
+        onStatusUpdate: (@Sendable (String, Double?) -> Void)? = nil
     ) async throws {
         let cleanAppleID = appleID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanAppleID.isEmpty else { throw AuthError.missingCredentials }
@@ -893,57 +894,123 @@ public final class AppleAuthService {
         // 密码即为真实账户密码，绝不擅自截断末尾字符
         let actualPassword = password
         
-        // 1. 尝试首次认证
-        let primaryData: ALTAnisetteData
-        do {
-            primaryData = try await fetchResolvedAnisetteData(serverURLString: anisetteServerURL)
-        } catch {
-            throw AuthError.anisetteError(error.localizedDescription)
-        }
-        
-        do {
-            try await executeGrandSlamAuth(
-                cleanAppleID: cleanAppleID,
-                actualPassword: actualPassword,
-                anisetteData: primaryData
-            )
-            // 记录本次成功的远程节点，保持会话亲和
-            let savedServer = anisetteServerURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                ? currentConfig.anisetteServerURL.trimmingCharacters(in: .whitespacesAndNewlines)
-                : anisetteServerURL.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !savedServer.isEmpty {
-                UserDefaults.standard.set(savedServer, forKey: "last_successful_auth_server")
-                AnisetteServerListManager.recordLastGoodServer(savedServer)
+        // 1. 尝试认证（适配 2026-12-25 Apple 对新 Anisette 身份的高拒率 -29004：发生在账号校验之前，不计入锁号）
+        let maxMismatchRetries = isSilentAutoRetry ? 5 : 35
+        let maxTransientProvisionRetries = 3
+        var mismatchRetry = 0
+        var transientProvisionRetries = 0
+
+        while true {
+            if mismatchRetry == 0 && transientProvisionRetries == 0 {
+                onStatusUpdate?("正在准备设备验证身份…", 0.18)
             }
-            Self.clearRiskCircuitBreaker()
-            NSLog("[AppleAuthService] 🎉 成功完成 Apple ID 认证与会话绑定！")
-        } catch let primaryError {
-            // 如果是 2FA 正常验证码挑战，绝不拦截，直接向上抛给 UI 弹窗
-            if case .requiresTwoFactor = primaryError as? AuthError ?? .apiError("") {
-                let activeRemote = anisetteServerURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let primaryData: ALTAnisetteData
+            do {
+                primaryData = try await fetchResolvedAnisetteData(serverURLString: anisetteServerURL)
+                // 单轮激活成功即清零连续瞬断计数，避免 35 轮 -29004 重试期间累计 4 次瞬断直接中断
+                transientProvisionRetries = 0
+            } catch {
+                let errDesc = error.localizedDescription.lowercased()
+                let isTransientTransport = errDesc.contains("code=4")
+                    || errDesc.contains("http transport callback failed")
+                    || errDesc.contains("网络连接已中断")
+                    || errDesc.contains("timed out")
+                    || errDesc.contains("超时")
+                    || errDesc.contains("network connection")
+                if isTransientTransport && transientProvisionRetries < maxTransientProvisionRetries && !Task.isCancelled {
+                    transientProvisionRetries += 1
+                    onStatusUpdate?("网络连接波动，正在自动重连 (\(transientProvisionRetries)/\(maxTransientProvisionRetries))…", nil)
+                    NSLog("[AppleAuthService] ⚠️ Anisette 激活瞬断，0.8 秒后继续重试 (%d/%d): %@",
+                          transientProvisionRetries, maxTransientProvisionRetries, error.localizedDescription)
+                    try? await Task.sleep(nanoseconds: 800_000_000)
+                    Self.clearSessionCache()
+                    continue
+                }
+                throw AuthError.anisetteError(error.localizedDescription)
+            }
+            
+            if mismatchRetry == 0 {
+                onStatusUpdate?("正在验证 Apple ID…", 0.45)
+            } else {
+                let pct = min(0.88, 0.25 + Double(mismatchRetry) / Double(maxMismatchRetries) * 0.60)
+                onStatusUpdate?("正在匹配可用设备身份 (\(mismatchRetry)/\(maxMismatchRetries))…", pct)
+            }
+            
+            do {
+                try await executeGrandSlamAuth(
+                    cleanAppleID: cleanAppleID,
+                    actualPassword: actualPassword,
+                    anisetteData: primaryData
+                )
+                onStatusUpdate?("验证通过，正在保存开发者会话…", 0.95)
+                // 记录本次成功的远程节点，保持会话亲和
+                let savedServer = anisetteServerURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     ? currentConfig.anisetteServerURL.trimmingCharacters(in: .whitespacesAndNewlines)
                     : anisetteServerURL.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !activeRemote.isEmpty {
-                    AnisetteServerListManager.recordLastGoodServer(activeRemote)
+                if !savedServer.isEmpty {
+                    UserDefaults.standard.set(savedServer, forKey: "last_successful_auth_server")
+                    AnisetteServerListManager.recordLastGoodServer(savedServer)
                 }
+                Self.clearRiskCircuitBreaker()
+                NSLog("[AppleAuthService] 🎉 成功完成 Apple ID 认证与会话绑定！")
+                return
+            } catch let primaryError {
+                // 如果是 2FA 正常验证码挑战，绝不拦截，直接向上抛给 UI 弹窗
+                if case .requiresTwoFactor = primaryError as? AuthError ?? .apiError("") {
+                    let activeRemote = anisetteServerURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        ? currentConfig.anisetteServerURL.trimmingCharacters(in: .whitespacesAndNewlines)
+                        : anisetteServerURL.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !activeRemote.isEmpty {
+                        AnisetteServerListManager.recordLastGoodServer(activeRemote)
+                    }
+                    throw primaryError
+                }
+                
+                let desc = primaryError.localizedDescription.lowercased()
+                if desc.contains("-29004") {
+                    if mismatchRetry < maxMismatchRetries && !Task.isCancelled {
+                        mismatchRetry += 1
+                        let pct = min(0.85, 0.22 + Double(mismatchRetry) / Double(maxMismatchRetries) * 0.60)
+                        onStatusUpdate?("正在重新生成设备身份 (\(mismatchRetry)/\(maxMismatchRetries))…", pct)
+                        NSLog("[AppleAuthService] ⚠️ Apple 返回 -29004（新身份被拒），正在重置并重签 Anisette 身份 (%d/%d)...", mismatchRetry, maxMismatchRetries)
+                        AnisetteCredentialStore.shared.reset()
+                        await OnDeviceAnisetteProvider.shared.resetIdentity()
+                        Self.clearSessionCache()
+                        try? await Task.sleep(nanoseconds: 50_000_000)
+                        continue
+                    }
+                    throw AuthError.apiError("Apple 连续拒绝了新生成的设备身份 (-29004)，请稍等片刻重试，或在自签设置中切换远程 Anisette 节点（如 https://ani.oily.cn:7443）。")
+                }
+
+                let isTransientAuthTransport = desc.contains("网络连接已中断")
+                    || desc.contains("network connection was lost")
+                    || desc.contains("-1005")
+                    || desc.contains("timed out")
+                    || desc.contains("请求超时")
+                if isTransientAuthTransport && transientProvisionRetries < maxTransientProvisionRetries && !Task.isCancelled {
+                    transientProvisionRetries += 1
+                    onStatusUpdate?("网络连接波动，正在自动重连 (\(transientProvisionRetries)/\(maxTransientProvisionRetries))…", nil)
+                    NSLog("[AppleAuthService] ⚠️ GrandSlam 认证网络瞬断，0.6 秒后重试 (%d/%d): %@",
+                          transientProvisionRetries, maxTransientProvisionRetries, primaryError.localizedDescription)
+                    try? await Task.sleep(nanoseconds: 600_000_000)
+                    continue
+                }
+                
+                NSLog("[AppleAuthService] ⚠️ 认证未通过，已禁止多节点自动轮询重试以保护账号安全: %@", primaryError.localizedDescription)
+                
+                // 严格防风控策略：遇到明确风控/锁号错误立即熔断 60 秒并提示用户手动排查。
+                // -29004 发生在账号/密码校验之前，不会锁号，不触发熔断冷却。
+                let isAccountLocked = desc.contains("-20209") || desc.contains("iforgot") || desc.contains("locked")
+                let isRiskControl = desc.contains("-20970") || desc.contains("-22406") || desc.contains("-22410") || desc.contains("-22421") || desc.contains("-80045") || desc.contains("-80046") || desc.contains("-45061") || desc.contains("-23782") || desc.contains("this action could not be completed")
+                if isAccountLocked || isRiskControl {
+                    Self.tripRiskCircuitBreaker(for: cleanAppleID, seconds: isAccountLocked ? 120 : 60)
+                }
+                if desc.contains("-22410") || desc.contains("this action could not be completed") {
+                    throw AuthError.apiError("苹果认证服务器临时拒绝了本次登录 (-22410)，通常因当前 Anisette 节点或网络触发风控。\n💡 建议：1. 稍等 1 分钟再试（已开启防风控冷却保护）；2. 切换网络或手动更换独享/稳定 Anisette 节点。")
+                }
+                
                 throw primaryError
             }
-            
-            NSLog("[AppleAuthService] ⚠️ 认证未通过，已禁止多节点自动轮询重试以保护账号安全: %@", primaryError.localizedDescription)
-            
-            // 严格防风控策略：绝不再自动重置 adi.pb 并循环撞击多个公共节点（短时间多指纹连打极易触发 -20209 锁号）。
-            // 遇到明确风控/锁号错误立即熔断 60 秒并提示用户手动排查。
-            let desc = primaryError.localizedDescription.lowercased()
-            let isAccountLocked = desc.contains("-20209") || desc.contains("iforgot") || desc.contains("locked")
-            let isRiskControl = desc.contains("-22406") || desc.contains("-22410") || desc.contains("-22421") || desc.contains("-29004") || desc.contains("-80045") || desc.contains("-80046") || desc.contains("-45061") || desc.contains("-23782") || desc.contains("this action could not be completed")
-            if isAccountLocked || isRiskControl {
-                Self.tripRiskCircuitBreaker(for: cleanAppleID, seconds: isAccountLocked ? 120 : 60)
-            }
-            if desc.contains("-22410") || desc.contains("this action could not be completed") {
-                throw AuthError.apiError("苹果认证服务器临时拒绝了本次登录 (-22410)，通常因当前 Anisette 节点或网络触发风控。\n💡 建议：1. 稍等 1 分钟再试（已开启防风控冷却保护）；2. 切换网络或手动更换独享/稳定 Anisette 节点。")
-            }
-            
-            throw primaryError
         }
     }
     
@@ -1461,7 +1528,8 @@ public final class AppleAuthService {
         enableAppGroups: Bool = true,
         requestedAppGroups: [String] = [],
         originalEntitlements: [String: Any]? = nil,
-        retryOnExpired: Bool = true
+        retryOnExpired: Bool = true,
+        forceCanonicalHostID: Bool = false
     ) async throws -> (profileData: Data, actualBundleID: String) {
         let (token, validDSID, appleID) = try await ensureValidSessionAndCredentials(anisetteServerURL: anisetteServerURL)
         let accountID = SecureStore.value(for: accountIDKey) ?? UserDefaults.standard.string(forKey: accountIDKey) ?? ""
@@ -1555,6 +1623,19 @@ public final class AppleAuthService {
 
         let hostFixedBundleID = canonicalHostBundleID
         let resolvedHostIDForExt: String = {
+            // 强制规范化迁移时，绝不沿用非规范的 currentHostBundleID 作为前缀
+            if forceCanonicalHostID {
+                if let existingHost = appIDs.first(where: { item in
+                    hostCandidateBundleIDs.contains { $0.caseInsensitiveCompare(item.bundleIdentifier) == .orderedSame }
+                }) {
+                    return existingHost.bundleIdentifier
+                }
+                if hostCandidateBundleIDs.contains(where: { $0.caseInsensitiveCompare(currentHostBundleID) == .orderedSame }),
+                   let exactCurrent = appIDs.first(where: { $0.bundleIdentifier == currentHostBundleID }) {
+                    return exactCurrent.bundleIdentifier
+                }
+                return hostFixedBundleID
+            }
             // 优先精确匹配当前正在运行的宿主 Bundle ID（iOS installd 严格区分大小写，如 cn.oily.Gnoix.<TEAM> vs cn.oily.gnoix.<TEAM>）
             if let exactCurrent = appIDs.first(where: { $0.bundleIdentifier == currentHostBundleID }) {
                 return exactCurrent.bundleIdentifier
@@ -1659,9 +1740,10 @@ public final class AppleAuthService {
         
         // 辅助匹配闭包：按多种可能形态全维度智能命中已有 App ID
         func findMatchingAppID(in list: [ALTAppID]) -> ALTAppID? {
-            // 0. 🌟 绝对优先：当前运行宿主大小写完全一致的已注册 App ID（确保 iOS installd 100% 就地覆盖更新，不丢数据）
+            // 0. 🌟 绝对优先：普通续签/覆盖安装优先匹配当前运行宿主；
+            //    强制规范化迁移（forceCanonicalHostID）时绝不命中非规范的旧宿主 ID（如 com.zhosix.sidekite.<TEAM>）。
             if isHostApp {
-                if let exactMatch = list.first(where: { $0.bundleIdentifier == hostRealBundleID }) {
+                if !forceCanonicalHostID, let exactMatch = list.first(where: { $0.bundleIdentifier == hostRealBundleID }) {
                     NSLog("[AppleAuthService] 🛡️ 宿主精确命中当前运行 Bundle ID (就地覆盖): %@", exactMatch.bundleIdentifier)
                     return exactMatch
                 }
@@ -1671,7 +1753,7 @@ public final class AppleAuthService {
                     NSLog("[AppleAuthService] 🛡️ 宿主锁定固定/备用 App ID: %@", match.bundleIdentifier)
                     return match
                 }
-                if let match = list.first(where: {
+                if !forceCanonicalHostID, let match = list.first(where: {
                     $0.bundleIdentifier.caseInsensitiveCompare(hostRealBundleID) == .orderedSame
                 }) {
                     NSLog("[AppleAuthService] 🛡️ 宿主回落锁定当前 Bundle ID: %@", match.bundleIdentifier)
@@ -1684,9 +1766,14 @@ public final class AppleAuthService {
                         && !b.contains("liveprocess")
                         && !b.hasSuffix(".share")
                         && !b.contains("shareextension")
+                        && !b.hasSuffix(".widget")
                 }) {
                     NSLog("[AppleAuthService] 🛡️ 宿主强制复用云端已有 App ID: %@", match.bundleIdentifier)
                     return match
+                }
+                if forceCanonicalHostID {
+                    NSLog("[AppleAuthService] 🧭 规范化迁移：云端暂无 cn.oily.gnoix 宿主 App ID，跳过旧宿主 %@ 并准备新建 %@", hostRealBundleID, canonicalHostBundleID)
+                    return nil
                 }
             } else if isLiveProcessExtension {
                 // 🌟 多任务插件优先复用规则（用户明确指定）：
@@ -1747,7 +1834,12 @@ public final class AppleAuthService {
                 
                 // 🛡️ 核心防覆盖保护：严格按宿主与第三方区分匹配
                 if isHostApp {
-                    if raw.caseInsensitiveCompare(hostRealBundleID) == .orderedSame ||
+                    if forceCanonicalHostID {
+                        if hostCandidateBundleIDs.contains(where: { $0.caseInsensitiveCompare(raw) == .orderedSame }) ||
+                           rawLower == canonicalHostBundleID.lowercased() {
+                            return true
+                        }
+                    } else if raw.caseInsensitiveCompare(hostRealBundleID) == .orderedSame ||
                        rawLower == "\(cleanHostBaseID).\(teamSuffixLower)" ||
                        rawLower == cleanHostBaseID {
                         return true
@@ -1774,7 +1866,12 @@ public final class AppleAuthService {
                 if rawLower.hasPrefix(prefixWithDot) {
                     let strippedPrefix = String(rawLower.dropFirst(prefixWithDot.count))
                     if isHostApp {
-                        if strippedPrefix == hostRealBundleID.lowercased() ||
+                        if forceCanonicalHostID {
+                            if hostCandidateBundleIDs.contains(where: { $0.caseInsensitiveCompare(strippedPrefix) == .orderedSame }) ||
+                               strippedPrefix == canonicalHostBundleID.lowercased() {
+                                return true
+                            }
+                        } else if strippedPrefix == hostRealBundleID.lowercased() ||
                            strippedPrefix == "\(cleanHostBaseID).\(teamSuffixLower)" ||
                            strippedPrefix == cleanHostBaseID {
                             return true
@@ -1829,8 +1926,8 @@ public final class AppleAuthService {
             }
             
             // 3. 通配符 App ID 兜底复用 (例如 * 或 836WW7U6VX.*)
-            // 🚨 注意：多任务扩展需要特定的 App Group 且必须前缀对齐，绝不能使用通用通配符
-            if !isLiveProcessExtension, let wildcard = list.first(where: { $0.bundleIdentifier == "*" || $0.bundleIdentifier.hasSuffix(".*") }) {
+            // 🚨 注意：多任务扩展需要特定的 App Group 且必须前缀对齐，强制规范化迁移也禁止误命中通配符导致回落旧 ID
+            if !isLiveProcessExtension && !forceCanonicalHostID, let wildcard = list.first(where: { $0.bundleIdentifier == "*" || $0.bundleIdentifier.hasSuffix(".*") }) {
                 NSLog("[AppleAuthService] 💡 发现通配符 App ID: %@，可直接复用签发描述文件", wildcard.bundleIdentifier)
                 return wildcard
             }
@@ -2460,7 +2557,8 @@ public final class AppleAuthService {
                     enableAppGroups: enableAppGroups,
                     requestedAppGroups: requestedAppGroups,
                     originalEntitlements: originalEntitlements,
-                    retryOnExpired: false
+                    retryOnExpired: false,
+                    forceCanonicalHostID: forceCanonicalHostID
                 )
             }
             throw error
@@ -2677,12 +2775,16 @@ public final class AppleAuthService {
             throw AuthError.apiError("未在云端找到序列号为 \(serialNumber) 的证书")
         }
 
+        guard !target.serialNumber.isEmpty else {
+            throw AuthError.apiError("云端证书缺少门户序列号，无法安全撤销")
+        }
+
         return try await withCheckedThrowingContinuation { continuation in
-            ALTAppleAPI.shared.revoke(target, for: team, session: session) { success, err in
+            ALTAppleAPI.shared.revokeCertificate(serialNumber: target.serialNumber, for: team, session: session) { success, err in
                 if success {
                     continuation.resume(returning: true)
                 } else {
-                    continuation.resume(throwing: AuthError.apiError(err?.localizedDescription ?? "撤销证书失败"))
+                    continuation.resume(throwing: AuthError.apiError("撤销证书失败: \(err?.localizedDescription ?? "未知错误")"))
                 }
             }
         }
@@ -2815,7 +2917,8 @@ public final class AppleAuthService {
         return list
     }
     
-    /// 最近一次云端预检拦截的旁路记录（证书专题第 2 步）：precheck 抛 cloudCertificatesExistNoLocalKey 时同步记下。
+    /// 最近一次云端证书名额已满 (7460) 的旁路记录：申请新证书收到 7460 时同步记下，
+    /// 供前台交互入口弹出“选择一张证书撤销或导入备份”的 BariStore 式决策页。
     /// 预检错误在签名链路的多层 catch 中会被转成失败文案、类型信息丢失，前台交互入口无法从文案可靠识别；
     /// 故入口在操作结束后按 recordedAt 时间窗查此记录，判定「本次失败源于预检拦截」并转入决策弹窗。
     public private(set) var lastCloudCertReuseBlock: (count: Int, nearestExpiration: String?, recordedAt: Date)?
@@ -2890,9 +2993,8 @@ public final class AppleAuthService {
     ///   并返回与缓存命中相同形态的结果，调用方直接返回，全程不新申请。
     ///   注：主存储副本若刚被判与预期 Team 不符，它属于另一个 Team，不可能命中「选定 Team 的云端列表」
     ///   （SHA1 是按 Team 分别查的），逻辑天然自洽，无需特判。
-    /// - 未命中且云端列表非空（该 Team 已有活跃证书、本地却无一把钥匙能对上）：抛
-    ///   AuthError.cloudCertificatesExistNoLocalKey 停下来让用户决策，绝不静默 addCertificate 烧额度。
-    /// - 未命中且云端列表为空：返回 nil，调用方照原流程首次申请。
+    /// - 未命中（不论云端是否已有其它证书）：返回 nil，继续向 Apple 申请新证书；若名额已满（7460）
+    ///   再由申请入口抛出 cloudCertificatesExistNoLocalKey，参考 BariStore 让用户选择撤销一张证书。
     /// - 拉取云端列表失败：记 warn 日志并返回 nil 跳过预检，不制造新的失败模式。
     private func precheckCloudCertificateReuse(defaultPassword: String, anisetteServerURL: String) async throws -> (p12Data: Data, password: String, p12URL: URL)? {
         // 1. 收集本地候选 P12 副本并算 SHA1（密码口径与 GnoixContainerManager 同步流一致）
@@ -2966,22 +3068,11 @@ public final class AppleAuthService {
             return (p12Data: matched.p12Data, password: matched.password, p12URL: p12URL)
         }
         
-        // 4. 未命中但云端已有活跃证书：本地无钥匙，停下来让用户决策，绝不静默新申请
+        // 4. 未命中：参考 BariStore，不当成错误直接阻断；继续向 Apple 申请新证书。
+        //    若云端仍有名额，Apple 会正常签发新证书；只有返回 7460 时才让用户选择撤销一张指定证书。
         if !activeCerts.isEmpty {
-            let nearestExpiration = activeCerts.compactMap { $0.expirationDate }.filter { $0 > Date() }.min() ?? activeCerts.compactMap { $0.expirationDate }.max()
-            let nearestText = nearestExpiration.map { exp -> String in
-                let f = DateFormatter()
-                f.locale = Locale(identifier: "zh_CN")
-                f.dateFormat = "yyyy-MM-dd"
-                return f.string(from: exp)
-            }
-            NSLog("[AppleAuthService] ⛔ 云端预检拦截：选定 Team 下已有 %d 张活跃证书，本地 %d 份 P12 副本均无法匹配，已停止自动申请", activeCerts.count, candidates.count)
-            // 旁路记录（证书专题第 2 步）：供前台交互入口按时间窗识别本次拦截并弹出决策页
-            lastCloudCertReuseBlock = (count: activeCerts.count, nearestExpiration: nearestText, recordedAt: Date())
-            throw AuthError.cloudCertificatesExistNoLocalKey(count: activeCerts.count, nearestExpiration: nearestText)
+            NSLog("[AppleAuthService] ℹ️ 云端已有 %d 张活跃证书但本机无匹配私钥，继续向 Apple 申请新证书（命中 7460 时再让用户选择撤销一张）", activeCerts.count)
         }
-        
-        // 5. 云端无任何活跃证书：首次申请的正常路径
         return nil
     }
     
@@ -3090,10 +3181,33 @@ public final class AppleAuthService {
             } catch {
                 let nsErr = error as NSError
                 let desc = error.localizedDescription.lowercased()
+                let descWithoutSpace = desc.replacingOccurrences(of: " ", with: "")
                 NSLog("[AppleAuthService] 证书生成初次调用返回错误: code=%d, domain=%@, desc=%@", nsErr.code, nsErr.domain, error.localizedDescription)
-                if nsErr.code == 3250 || nsErr.code == 7460 || desc.contains("3250") || desc.contains("7460") || desc.contains("maximum") || desc.contains("certificate") || desc.contains("current") || desc.contains("pending") {
-                    NSLog("[AppleAuthService] ⚠️ 触发证书配额限制 (%@)，严禁静默撤销正在使用的云端证书", error.localizedDescription)
-                    throw AuthError.apiError("Apple ID 云端开发证书已达上限 (7460)。为避免影响已装应用，Gnoix 不会自动吊销证书，请前往「容器 → 设置 → 云端证书」手动撤销旧证书后重试。")
+                // 仅把真正的开发证书配额错误（7460/3250/Maximum number of certificates）视为名额已满；
+                // 不再因错误文案里普通出现 "certificate" 就误判为 7460。
+                let isQuotaFull = nsErr.code == 7460 || nsErr.code == 3250
+                    || desc.contains("7460") || desc.contains("3250")
+                    || desc.contains("maximum number of certificates")
+                    || descWithoutSpace.contains("maximumcertificates")
+                if isQuotaFull {
+                    NSLog("[AppleAuthService] ⚠️ 证书名额已满 (%@)，参考 BariStore 不自动撤销，转交用户选择单张证书", error.localizedDescription)
+                    var activeCount = 0
+                    var nearestText: String? = nil
+                    if let cloudCerts = try? await fetchCloudCertificates(anisetteServerURL: anisetteServerURL) {
+                        let now = Date()
+                        let active = cloudCerts.filter { !$0.isRevoked && ($0.expirationDate ?? .distantFuture) > now }
+                        activeCount = active.count
+                        let nearest = active.compactMap { $0.expirationDate }.filter { $0 > now }.min() ?? active.compactMap { $0.expirationDate }.max()
+                        nearestText = nearest.map { exp -> String in
+                            let f = DateFormatter()
+                            f.locale = Locale(identifier: "zh_CN")
+                            f.dateFormat = "yyyy-MM-dd"
+                            return f.string(from: exp)
+                        }
+                    }
+                    let count = max(activeCount, 1)
+                    lastCloudCertReuseBlock = (count: count, nearestExpiration: nearestText, recordedAt: Date())
+                    throw AuthError.cloudCertificatesExistNoLocalKey(count: count, nearestExpiration: nearestText)
                 } else {
                     throw error
                 }

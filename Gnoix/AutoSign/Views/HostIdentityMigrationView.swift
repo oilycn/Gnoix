@@ -266,7 +266,7 @@ public struct HostIdentityMigrationView: View {
             Text("迁移三步")
                 .font(.footnote.weight(.semibold))
             stepRow(index: 1, text: "导出旧实例数据备份（下方按钮，存到「文件」App 或隔空投送）")
-            stepRow(index: 2, text: "到「自动签名」页执行宿主重签 → 用规范 ID 安装新实例")
+            stepRow(index: 2, text: "点击下方「开始迁移」按钮 → 用规范 ID 重签并安装新实例")
             stepRow(index: 3, text: "打开新实例，导入刚才的备份，核对沙盒应用与证书后删除旧实例")
         }
         .padding(14)
@@ -361,15 +361,7 @@ public struct HostIdentityMigrationView: View {
         isInstalling = true
         installMessage = "正在准备…"
         Task { @MainActor in
-            let hostApp = SideloadedApp(
-                bundleID: Bundle.main.bundleIdentifier ?? currentID,
-                appName: "Gnoix",
-                version: (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0.0",
-                isHostApp: true,
-                installedDate: Date(),
-                expirationDate: Date().addingTimeInterval(7 * 86400)
-            )
-            let result = await AutoSignManager.shared.resignAndInstallApp(hostApp)
+            let result = await AutoSignManager.shared.clonePersonalSignedHostApp()
             isInstalling = false
             installMessage = result.message
         }

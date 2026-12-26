@@ -373,22 +373,6 @@ public struct ContainerAppCompatSettingsView: View {
                     Text("进阶选项")
                 }
 
-                // 5. 运行诊断
-                if let activeSession = GnoixMultitaskManager.shared.activeSession(for: app), activeSession.sceneVC.pid > 0 {
-                    Section {
-                        Button {
-                            let pid = activeSession.sceneVC.pid
-                            if let url = URL(string: "stikdebug://enable-jit?pid=\(pid)") {
-                                UIApplication.shared.open(url)
-                            }
-                        } label: {
-                            Label("通过 StikDebug 快捷挂载 JIT (PID: \(activeSession.sceneVC.pid))", systemImage: "bolt.circle.fill")
-                        }
-                    } header: {
-                        Text("运行中进程快捷调试")
-                    }
-                }
-
                 Section {
                     if tweakLoadReport.isEmpty {
                         Text("暂无最近启动的插件加载记录（或未启用插件）")

@@ -137,7 +137,8 @@ extension AutoSignManager {
         url: URL,
         targetBundleIDOverride: String? = nil,
         keepExtensionsOverride: Bool? = nil,
-        signingRouteOverride: SigningRoute? = nil
+        signingRouteOverride: SigningRoute? = nil,
+        certReuseContextOverride: CertReuseRetryContext? = nil
     ) async -> (success: Bool, signedURL: URL?, message: String) {
         guard !isProcessing else {
             return (false, nil, "当前有任务正在执行，请稍候...")
@@ -361,6 +362,8 @@ extension AutoSignManager {
                 : sideloadedApps).filter { !$0.isInactive && signingRoute(for: $0) == .appleID }.count
             // 宿主若为非规范 Bundle ID，重签/更新后将作为独立新应用安装至主屏幕，占用新槽位
             let isHostNonStandardNewInstall = isTargetHostApp && GnoixHostIdentity.isNonStandardIDForNewInstall
+            let resolvedHostBundleIDOverride: String? = effectiveBundleIDOverride
+                ?? (isHostNonStandardNewInstall && resolvedRoute == .appleID ? GnoixHostIdentity.canonicalBundleID : nil)
             let willConsumeNewSlot = (!isTargetHostApp && existingIdx == nil && !isCloneWithOverride) || isHostNonStandardNewInstall
             if resolvedRoute == .appleID && willConsumeNewSlot && activeNonBootstrapCount >= 3 {
                 isProcessing = false
@@ -435,7 +438,7 @@ extension AutoSignManager {
                 var signedIPAURL: URL!
 
                 let hasStoredToken = AppleAuthService.shared.getStoredSessionToken() != nil
-                let preferOfficialChannel = isCloneWithOverride || hasStoredToken || isLoggedInApple
+                let preferOfficialChannel = isCloneWithOverride || isHostNonStandardNewInstall || (resolvedHostBundleIDOverride != nil) || hasStoredToken || isLoggedInApple
 
                 if preferOfficialChannel {
                     do {
@@ -443,8 +446,8 @@ extension AutoSignManager {
                         (signedAppURL, signedIPAURL) = try await self.signIPAWithOfficialChannel(
                             ipaURL: url,
                             appName: effectiveAppName,
-                            originalBundleID: effectiveBundleIDOverride ?? (isTargetHostApp ? hostBundleID : metadata.bundleID),
-                            targetBundleIDOverride: effectiveBundleIDOverride,
+                            originalBundleID: resolvedHostBundleIDOverride ?? (isTargetHostApp ? hostBundleID : metadata.bundleID),
+                            targetBundleIDOverride: resolvedHostBundleIDOverride,
                             keepExtensions: resolvedKeepExtensions,
                             allowedExtensionNames: resolvedAllowedExtensionNames,
                             displayNameOverride: displayNameOverride
@@ -469,8 +472,8 @@ extension AutoSignManager {
                             if let res = try? await self.signIPAWithOfficialChannel(
                                 ipaURL: url,
                                 appName: effectiveAppName,
-                                originalBundleID: effectiveBundleIDOverride ?? (isTargetHostApp ? hostBundleID : metadata.bundleID),
-                                targetBundleIDOverride: effectiveBundleIDOverride,
+                                originalBundleID: resolvedHostBundleIDOverride ?? (isTargetHostApp ? hostBundleID : metadata.bundleID),
+                                targetBundleIDOverride: resolvedHostBundleIDOverride,
                                 keepExtensions: resolvedKeepExtensions,
                                 allowedExtensionNames: resolvedAllowedExtensionNames,
                                 displayNameOverride: displayNameOverride
@@ -482,7 +485,7 @@ extension AutoSignManager {
 
                         if !fallbackSuccess {
                             let isSessionOrRateLimit = errStr.contains("1100") || errStr.contains("session has expired") || errStr.contains("503") || errStr.contains("Temporarily Unavailable")
-                            if !SigningBackendRegistry.shared.isUsingOfficialBackend && !isCloneWithOverride && !isSessionOrRateLimit && !self.config.anisetteServerURL.isEmpty {
+                            if !SigningBackendRegistry.shared.isUsingOfficialBackend && !isCloneWithOverride && !isHostNonStandardNewInstall && resolvedHostBundleIDOverride == nil && !isSessionOrRateLimit && !self.config.anisetteServerURL.isEmpty {
                                 self.logSigning(">>> ⚠️ Apple 官方通道签名未完成: \(errStr)")
                                 self.logSigning(">>> 🔄 正在尝试备用 SideSigner 通道...")
                                 (signedAppURL, signedIPAURL) = try await SigningBackendRegistry.shared.current.signIPA(
@@ -543,8 +546,8 @@ extension AutoSignManager {
                 // 从签名后的 Info.plist 提取真实的 Bundle ID
                 if let plistData = try? Data(contentsOf: signedAppURL.appendingPathComponent("Info.plist")),
                    let plist = (try? PropertyListSerialization.propertyList(from: plistData, options: [], format: nil)) as? [String: Any],
-                   let realID = plist["CFBundleIdentifier"] as? String {
-                    finalBundleID = isTargetHostApp ? hostBundleID : realID
+                   let realID = plist["CFBundleIdentifier"] as? String, !realID.isEmpty {
+                    finalBundleID = realID
                     logSigning(">>> [ID签] 签名完成，分配 Bundle ID: \(finalBundleID)")
                 }
 
@@ -693,7 +696,8 @@ extension AutoSignManager {
                 return sha.isEmpty ? nil : sha
             }()
 
-            let recordedOriginalBundleID: String? = (isCloneWithOverride || finalBundleID.caseInsensitiveCompare(metadata.bundleID) != .orderedSame)
+            let isNewHostInstance = isTargetHostApp && finalBundleID.caseInsensitiveCompare(hostBundleID) != .orderedSame
+            let recordedOriginalBundleID: String? = (isCloneWithOverride || isNewHostInstance || finalBundleID.caseInsensitiveCompare(metadata.bundleID) != .orderedSame)
                 ? metadata.bundleID
                 : nil
 
@@ -702,7 +706,7 @@ extension AutoSignManager {
                 originalBundleID: recordedOriginalBundleID,
                 appName: effectiveAppName,
                 version: metadata.version,
-                isHostApp: isTargetHostApp,
+                isHostApp: isTargetHostApp && !isNewHostInstance,
                 isExternal: false,
                 iconBase64: iconBase64,
                 installedDate: Date(),
@@ -713,7 +717,7 @@ extension AutoSignManager {
             )
 
             if let idx = sideloadedApps.firstIndex(where: {
-                $0.bundleID.caseInsensitiveCompare(finalBundleID) == .orderedSame || (!isCloneWithOverride && $0.appName == effectiveAppName)
+                $0.bundleID.caseInsensitiveCompare(finalBundleID) == .orderedSame || (!isCloneWithOverride && !isNewHostInstance && $0.appName == effectiveAppName)
             }) {
                 let oldBundleID = sideloadedApps[idx].bundleID
                 if oldBundleID.caseInsensitiveCompare(finalBundleID) != .orderedSame {
@@ -913,20 +917,22 @@ extension AutoSignManager {
             // 不显示普通失败文案；决策完成（导入/吊销）后以原参数自动重试一次。
             // 注：拦截判定走 AppleAuthService 旁路记录的时间窗——官方通道的错误在内层 catch 里可能被
             // SideSigner 兜底错误覆盖，靠错误类型/文案识别并不可靠，故不依赖本次 catch 到的 error 本身。
+            let retryContext = certReuseContextOverride ?? .installExternalIPA(
+                url: url,
+                stagedCopyURL: nil,
+                targetBundleIDOverride: effectiveBundleIDOverride,
+                keepExtensionsOverride: keepExtensionsOverride,
+                signingRouteOverride: resolvedRoute,
+                displayNameOverride: capturedDisplayName
+            )
             if consumeCertReuseBlock(
                 since: operationStart,
-                context: .installExternalIPA(
-                    url: url,
-                    stagedCopyURL: nil,
-                    targetBundleIDOverride: effectiveBundleIDOverride,
-                    keepExtensionsOverride: keepExtensionsOverride,
-                    signingRouteOverride: resolvedRoute,
-                    displayNameOverride: capturedDisplayName
-                )
+                context: retryContext,
+                fallbackMessage: error.localizedDescription
             ) {
-                let pausedMsg = "⏸ 已暂停安装：云端已有开发证书但本机缺少对应私钥，请在弹窗中选择导入备份或吊销旧证书后自动重试。"
+                let pausedMsg = "⏸ 已暂停安装：云端开发证书名额已满 (7460)，请在弹窗中选择撤销一张证书或导入同账号备份后自动继续。"
                 statusMessage = pausedMsg
-                logSigning(">>> ⏸ 证书获取被云端预检拦截，已转入证书复用决策弹窗")
+                logSigning(">>> ⏸ 证书获取被 7460 拦截，已转入单张证书撤销决策弹窗")
                 return (false, nil, pausedMsg)
             }
             let failMsg = error.localizedDescription
@@ -1052,8 +1058,8 @@ extension AutoSignManager {
                     packageToInstall = signedIPAURL
                     if let plistData = try? Data(contentsOf: signedAppURL.appendingPathComponent("Info.plist")),
                        let plist = (try? PropertyListSerialization.propertyList(from: plistData, options: [], format: nil)) as? [String: Any],
-                       let realID = plist["CFBundleIdentifier"] as? String {
-                        finalBundleID = app.isHostApp ? (Bundle.main.bundleIdentifier ?? app.bundleID) : realID
+                       let realID = plist["CFBundleIdentifier"] as? String, !realID.isEmpty {
+                        finalBundleID = realID
                     }
                     didResignWithFreshProfile = true
                     if let idx = sideloadedApps.firstIndex(where: { $0.appName == app.appName || $0.bundleID == app.bundleID }) {
@@ -1065,10 +1071,9 @@ extension AutoSignManager {
                 } catch {
                     let nsErr = error as NSError
                     if nsErr.domain == "GnoixSigning" && nsErr.code == 7460 {
-                        // 证书配额上限：不能继续拿旧包安装，直接弹出云端证书列表由用户选择撤销或暂不撤销
+                        // 证书配额上限：不在此处抢弹旧列表，交回外层入口统一进入单张证书撤销决策并自动重试
                         let msg = nsErr.localizedDescription
-                        statusMessage = "云端开发证书已达上限 (7460)，请选择是否撤销旧证书"
-                        presentCloudCertificatesFor7460()
+                        statusMessage = "云端开发证书已达上限 (7460)，等待选择要撤销的证书..."
                         return (false, msg)
                     }
                     NSLog("[AutoSignManager] 重新签名失败: %@，尝试使用已有安装包继续安装...", error.localizedDescription)
@@ -1185,7 +1190,7 @@ extension AutoSignManager {
             if installErrorMessage.lowercased().contains("invalidhostid") {
                 failMsg = installErrorMessage
             } else {
-                failMsg = "写入桌面失败：\(installErrorMessage)\n\n排查建议：\n1. 确认通道：Wi‑Fi/热点下 Lockdown 凭证可免 VPN 直连；仅 RemotePairing 凭证或纯蜂窝请开启 10.7.0.1 回环 VPN（LocalDevVPN / WireGuard / 内置回环），且避免第三方代理抢占 VPN 位；\n2. 双协议兜底：若当前仅有 iOS 27 端内配对的 RemotePairing 凭证，可再导入 GnoixPair 导出的 Lockdown 配对文件（同一设备会自动合并，提供免 VPN 直连）；\n3. 确认设备配对文件有效（系统大版本升级、抹除或解除信任后需重新生成）；\n4. 若桌面已有同 Bundle ID 的旧版应用，请先卸载后重试。"
+                failMsg = "写入桌面失败：\(installErrorMessage)\n\n排查建议：\n1. 确认通道：Wi‑Fi/热点下 Lockdown 凭证可免 VPN 直连；仅 RemotePairing 凭证或纯蜂窝请开启 10.7.0.1 回环 VPN（Clash Mi / WireGuard / 内置回环等），且避免第三方代理抢占 VPN 位；\n2. 双协议兜底：若当前仅有 iOS 27 端内配对的 RemotePairing 凭证，可再导入 GnoixPair 导出的 Lockdown 配对文件（同一设备会自动合并，提供免 VPN 直连）；\n3. 确认设备配对文件有效（系统大版本升级、抹除或解除信任后需重新生成）；\n4. 若桌面已有同 Bundle ID 的旧版应用，请先卸载后重试。"
             }
             statusMessage = failMsg
             if showAlertOnFailure {
@@ -1249,9 +1254,20 @@ extension AutoSignManager {
                 }
                 return (false, tipMsg)
             }
+            let operationStart = Date()
             isProcessing = true
-            defer { isProcessing = false }
             let res = await performInstallAppToSpringboard(app: app, pairing: pairing)
+            isProcessing = false
+            // 7460 时统一转入证书撤销决策，撤销成功后自动重试本次写入桌面
+            if !res.success, consumeCertReuseBlock(
+                since: operationStart,
+                context: .installExistingAppToSpringboard(app),
+                fallbackMessage: res.message
+            ) {
+                let pausedMsg = "⏸ 已暂停写入桌面：云端开发证书名额已满 (7460)，请选择要撤销的证书后自动继续。"
+                statusMessage = pausedMsg
+                return (false, pausedMsg)
+            }
             return res
         }
 
@@ -2179,10 +2195,10 @@ extension AutoSignManager {
             let ip = utunInfo.ipAddress ?? ""
             if !ip.hasPrefix("10.7.") {
                 // 检测到非 10.7 专用回环的第三方代理 VPN (如小火箭、Clash、Surge、Loon 等)
-                warning = "检测到第三方 VPN 正在运行（\(utunInfo.interfaceName ?? "utun") / \(ip)），可能会抢占 10.7.0.1 回环通道；若安装失败，请切换为 LocalDevVPN / WireGuard。"
+                warning = "检测到第三方 VPN 正在运行（\(utunInfo.interfaceName ?? "utun") / \(ip)），可能会抢占 10.7.0.1 回环通道；若安装失败，请先关闭代理或切换为回环 VPN（Clash Mi / WireGuard）。"
             }
         } else if CellularNetworkChecker.shared.isNoWiFi && !LoopbackVPNManager.shared.is10_7_LoopbackActive {
-            warning = "当前处于蜂窝网络且未开启 10.7.0.1 回环 VPN，若隧道连接失败，请开启 LocalDevVPN / WireGuard 或连接 Wi-Fi 后重试。"
+            warning = "当前处于蜂窝网络且未开启 10.7.0.1 回环 VPN，若隧道连接失败，请开启回环 VPN（Clash Mi / WireGuard）或连接 Wi-Fi / 热点后重试。"
         }
 
         return InstallPreflightCheckResult(

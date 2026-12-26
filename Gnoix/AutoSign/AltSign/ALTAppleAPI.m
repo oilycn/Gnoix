@@ -310,32 +310,36 @@ NS_ASSUME_NONNULL_END
 
 - (void)revokeCertificate:(ALTCertificate *)certificate forTeam:(ALTTeam *)team session:(ALTAppleAPISession *)session completionHandler:(void (^)(BOOL, NSError * _Nullable))completionHandler
 {
-    NSURL *URL = [NSURL URLWithString:[NSString stringWithFormat:@"certificates/%@", certificate.identifier] relativeToURL:self.servicesBaseURL];
-    
-    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:URL];
-    request.HTTPMethod = @"DELETE";
-    
-    [self sendServicesRequest:request additionalParameters:nil session:session team:team completionHandler:^(NSDictionary *responseDictionary, NSError *requestError) {
-        if (responseDictionary == nil)
-        {
+    [self revokeCertificateWithSerialNumber:certificate.serialNumber forTeam:team session:session completionHandler:completionHandler];
+}
+
+- (void)revokeCertificateWithSerialNumber:(NSString *)serialNumber forTeam:(ALTTeam *)team session:(ALTAppleAPISession *)session completionHandler:(void (^)(BOOL, NSError * _Nullable))completionHandler
+{
+    if (serialNumber.length == 0) {
+        NSError *missingErr = [NSError errorWithDomain:ALTAppleAPIErrorDomain code:ALTAppleAPIErrorCertificateDoesNotExist userInfo:@{NSLocalizedDescriptionKey: @"待撤销证书缺少门户序列号"}];
+        completionHandler(NO, missingErr);
+        return;
+    }
+    // 对齐 BariStore：与传统门户保持同一协议（plist + resultCode），避免 services/v1 DELETE 空响应被误判为成功
+    NSURL *URL = [NSURL URLWithString:@"ios/revokeDevelopmentCert.action" relativeToURL:self.baseURL];
+    [self sendRequestWithURL:URL additionalParameters:@{@"serialNumber": serialNumber}
+                     session:session team:team completionHandler:^(NSDictionary *responseDictionary, NSError *requestError) {
+        if (responseDictionary == nil) {
             completionHandler(NO, requestError);
             return;
         }
-        
-        NSError *error = nil;
-        id result = [self processResponse:responseDictionary parseHandler:^id _Nullable{
-            return responseDictionary;
-        } resultCodeHandler:^NSError * _Nullable(NSInteger resultCode) {
-            switch (resultCode)
-            {
-                case 7252: return nil;
-                    return [NSError errorWithDomain:ALTAppleAPIErrorDomain code:ALTAppleAPIErrorCertificateDoesNotExist userInfo:nil];
-                    
-                default: return nil;
-            }
-        } error:&error];
-        
-        completionHandler(result != nil, error);
+        id codeObj = responseDictionary[@"resultCode"];
+        NSInteger resultCode = [codeObj respondsToSelector:@selector(integerValue)] ? [codeObj integerValue] : 0;
+        if (resultCode == 0) {
+            completionHandler(YES, nil);
+            return;
+        }
+        NSString *message = responseDictionary[@"userString"] ?: responseDictionary[@"resultString"];
+        if (![message isKindOfClass:[NSString class]] || message.length == 0) {
+            message = [NSString stringWithFormat:@"撤销证书失败 (%ld)", (long)resultCode];
+        }
+        NSError *error = [NSError errorWithDomain:ALTAppleAPIErrorDomain code:resultCode userInfo:@{NSLocalizedDescriptionKey: message}];
+        completionHandler(NO, error);
     }];
 }
 
@@ -1129,6 +1133,9 @@ NS_ASSUME_NONNULL_END
                     break;
                 case -21669:
                     friendlyHint = @"双重认证 6 位验证码错误或已过期 (-21669)，请重新获取并输入最新验证码。";
+                    break;
+                case -20970:
+                    friendlyHint = @"Apple 拒绝了此次登录 (-20970)：请先核对 Apple ID 邮箱是否拼写正确，或稍后重试。";
                     break;
                 case -22406:
                 case -22421:

@@ -120,11 +120,18 @@ case "${1:-ipa}" in
         
         # 强制修正主 App Info.plist 的 CFBundleIdentifier 为纯净的 cn.oily.Gnoix，版本号与 Build 号动态读取同步
         if [[ -f "$OUTPUT_DIR/Payload/${FULL_PRODUCT_NAME}/Info.plist" ]]; then
-            TARGET_APP_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "Gnoix/Info.plist" 2>/dev/null || echo "1.1.5")
-            TARGET_APP_BUILD=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "Gnoix/Info.plist" 2>/dev/null || echo "1")
-            /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $TARGET_BUNDLE_ID" "$OUTPUT_DIR/Payload/${FULL_PRODUCT_NAME}/Info.plist" 2>/dev/null || true
-            /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $TARGET_APP_VER" "$OUTPUT_DIR/Payload/${FULL_PRODUCT_NAME}/Info.plist" 2>/dev/null || true
-            /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $TARGET_APP_BUILD" "$OUTPUT_DIR/Payload/${FULL_PRODUCT_NAME}/Info.plist" 2>/dev/null || true
+            BUILT_PLIST="$OUTPUT_DIR/Payload/${FULL_PRODUCT_NAME}/Info.plist"
+            TARGET_APP_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "Gnoix/Info.plist" 2>/dev/null || echo "")
+            TARGET_APP_BUILD=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "Gnoix/Info.plist" 2>/dev/null || echo "")
+            if [[ -z "$TARGET_APP_VER" || "$TARGET_APP_VER" == *'$('* ]]; then
+                TARGET_APP_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$BUILT_PLIST" 2>/dev/null || echo "1.1.5")
+            fi
+            if [[ -z "$TARGET_APP_BUILD" || "$TARGET_APP_BUILD" == *'$('* ]]; then
+                TARGET_APP_BUILD=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$BUILT_PLIST" 2>/dev/null || echo "1")
+            fi
+            /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $TARGET_BUNDLE_ID" "$BUILT_PLIST" 2>/dev/null || true
+            /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $TARGET_APP_VER" "$BUILT_PLIST" 2>/dev/null || true
+            /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $TARGET_APP_BUILD" "$BUILT_PLIST" 2>/dev/null || true
 
             # 保持全屏现代启动屏 LaunchScreenHost，严格保留 LSRequiresIPhoneOS 保障客态 iPhone 应用兼容性
             /usr/libexec/PlistBuddy -c "Set :UILaunchStoryboardName LaunchScreenHost" "$OUTPUT_DIR/Payload/${FULL_PRODUCT_NAME}/Info.plist" 2>/dev/null || \

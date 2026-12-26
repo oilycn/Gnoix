@@ -44,9 +44,11 @@ public final class GnoixWidgetSnapshotPublisher: ObservableObject {
     private var lastConsumedRenewCommandID: String?
     /// 已写入 App Group 的封面对应曲目键，切歌才重写缩略图。
     private var lastArtworkTrackKey: String?
-    /// 歌词/切歌轻量轮询（1 秒）：只比签名，变化才 publish+reload，
-    /// 让歌词行与封面在宿主存活播放时近实时同步（timeline 预生成为辅）。
+    /// 歌词/切歌轻量轮询：仅前台运行；有曲目时 1 秒，空闲时 5 秒，切后台立即停止。
     private var musicPollTimer: Timer?
+    private var currentMusicPollInterval: TimeInterval = 0
+    private var isAppInBackground = false
+    private var trackChangeCancellable: AnyCancellable?
     private var lastMusicPollSignature: String?
     /// provider 给的封面 URL（MPNowPlaying artwork 未下载完时的兜底下载源）。
     private var lastProviderArtworkURL: String?
@@ -102,9 +104,13 @@ public final class GnoixWidgetSnapshotPublisher: ObservableObject {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.consumeSharedWidgetCommandIfNeeded()
+                guard let self else { return }
+                self.isAppInBackground = false
+                self.subscribeNowPlayingIfNeeded()
+                self.startTimersIfForeground()
+                self.consumeSharedWidgetCommandIfNeeded()
                 GnoixShareBridge.publishCurrent()
-                self?.publish(forceReload: false)
+                self.publish(forceReload: false)
             }
         }
         NotificationCenter.default.addObserver(
@@ -113,34 +119,92 @@ public final class GnoixWidgetSnapshotPublisher: ObservableObject {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isAppInBackground = true
+                self.stopTimers()
                 GnoixShareBridge.publishCurrent()
-                self?.publish(forceReload: false)
+                self.publish(forceReload: false)
             }
         }
 
-        // 音乐播放进度每 0.5s 更新一次，Widget 不需要高频刷新；每 20 秒同步一次进度快照即可。
-        refreshTimer?.invalidate()
-        refreshTimer = Timer.scheduledTimer(withTimeInterval: 20.0, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.publish(forceReload: false)
-            }
-        }
-
-        musicPollTimer?.invalidate()
-        musicPollTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.pollMusicChangeIfNeeded()
-            }
-        }
+        isAppInBackground = (UIApplication.shared.applicationState == .background)
+        subscribeNowPlayingIfNeeded()
+        startTimersIfForeground()
 
         publish(forceReload: true)
         // 插件可能稍晚加载完成（动态 framework 异步加载），延迟再生成一次音乐快照。
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
             Task { @MainActor [weak self] in
-                self?.consumeSharedWidgetCommandIfNeeded()
-                self?.publish(forceReload: true)
+                guard let self else { return }
+                self.subscribeNowPlayingIfNeeded()
+                self.startTimersIfForeground()
+                self.consumeSharedWidgetCommandIfNeeded()
+                self.publish(forceReload: true)
             }
         }
+    }
+
+    private func subscribeNowPlayingIfNeeded() {
+        guard trackChangeCancellable == nil,
+              let provider = ModuleRegistry.shared.nowPlaying else {
+            return
+        }
+        trackChangeCancellable = provider.trackChangedPublisher
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] hasTrack in
+                guard let self else { return }
+                if !self.isAppInBackground {
+                    self.scheduleMusicPollTimer(interval: hasTrack ? 1.0 : 5.0)
+                }
+                self.publish(forceReload: false)
+            }
+    }
+
+    private func hasActiveMusicTrack() -> Bool {
+        if let provider = ModuleRegistry.shared.nowPlaying as? GnoixMusicWidgetProviding,
+           let state = provider.widgetMusicState, state.hasTrack {
+            return true
+        }
+        if let info = MPNowPlayingInfoCenter.default().nowPlayingInfo,
+           let title = info[MPMediaItemPropertyTitle] as? String,
+           !title.isEmpty {
+            return true
+        }
+        return false
+    }
+
+    private func startTimersIfForeground() {
+        guard !isAppInBackground else { return }
+        if refreshTimer == nil {
+            refreshTimer = Timer.scheduledTimer(withTimeInterval: 30.0, repeats: true) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.publish(forceReload: false)
+                }
+            }
+        }
+        scheduleMusicPollTimer(interval: hasActiveMusicTrack() ? 1.0 : 5.0)
+    }
+
+    private func scheduleMusicPollTimer(interval: TimeInterval) {
+        guard !isAppInBackground else { return }
+        if musicPollTimer != nil, abs(currentMusicPollInterval - interval) < 0.01 {
+            return
+        }
+        musicPollTimer?.invalidate()
+        currentMusicPollInterval = interval
+        musicPollTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.pollMusicChangeIfNeeded()
+            }
+        }
+    }
+
+    private func stopTimers() {
+        refreshTimer?.invalidate()
+        refreshTimer = nil
+        musicPollTimer?.invalidate()
+        musicPollTimer = nil
+        currentMusicPollInterval = 0
     }
 
     private func registerWidgetCommandObserver() {
@@ -518,6 +582,10 @@ public final class GnoixWidgetSnapshotPublisher: ObservableObject {
             signature = "\(title)|\(rate > 0.01)|\(info[MPMediaItemPropertyArtwork] != nil)"
         } else {
             signature = nil
+        }
+        let desiredInterval: TimeInterval = (signature != nil) ? 1.0 : 5.0
+        if !isAppInBackground, abs(currentMusicPollInterval - desiredInterval) >= 0.01 {
+            scheduleMusicPollTimer(interval: desiredInterval)
         }
         guard signature != lastMusicPollSignature else { return }
         let first = lastMusicPollSignature == nil && signature != nil

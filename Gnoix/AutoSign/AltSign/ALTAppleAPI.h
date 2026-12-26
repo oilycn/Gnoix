@@ -57,6 +57,11 @@ NS_SWIFT_NAME(addCertificate(machineName:to:session:completionHandler:));
         completionHandler:(void (^)(BOOL success, NSError *_Nullable error))completionHandler
 NS_SWIFT_NAME(revoke(_:for:session:completionHandler:));
 
+/// 参考 BariStore：走开发者门户传统接口 ios/revokeDevelopmentCert.action，按 Apple 门户序列号精确撤销单张开发证书
+- (void)revokeCertificateWithSerialNumber:(NSString *)serialNumber forTeam:(ALTTeam *)team session:(ALTAppleAPISession *)session
+        completionHandler:(void (^)(BOOL success, NSError *_Nullable error))completionHandler
+NS_SWIFT_NAME(revokeCertificate(serialNumber:for:session:completionHandler:));
+
 /* App IDs */
 - (void)fetchAppIDsForTeam:(ALTTeam *)team session:(ALTAppleAPISession *)session
          completionHandler:(void (^)(NSArray<ALTAppID *> *_Nullable appIDs, NSError *_Nullable error))completionHandler;

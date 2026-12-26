@@ -26,6 +26,9 @@
 #import <corecrypto/ccpad.h>
 
 static const char ALTHexCharacters[] = "0123456789abcdef";
+// GrandSlam 客户端自报标识（init / complete / 2FA / apptokens 共用，避免缺少客户端命名触发 -20970）
+static NSString * const kGnoixGSAClientAppName = @"Gnoix";
+static NSString * const kGnoixGSAClientBundleID = @"cn.oily.gnoix";
 
 static void ALTWipeBuffer(void *buf, size_t len)
 {
@@ -279,6 +282,8 @@ static NSString * const kNativeUserAgent = @"AuthKit/1 (Macintosh; Mac OS X 15.3
     
     NSMutableDictionary *clientDictionary = [@{
         @"bootstrap": @YES,
+        @"capp": kGnoixGSAClientAppName,
+        @"cbid": kGnoixGSAClientBundleID,
         @"icscrec": @YES,
         @"loc": @"en_US",
         @"pbe": @NO,
@@ -656,6 +661,8 @@ static NSString * const kNativeUserAgent = @"AuthKit/1 (Macintosh; Mac OS X 15.3
 
     NSDictionary *clientDictionary = @{
         @"bootstrap": @YES,
+        @"capp": kGnoixGSAClientAppName,
+        @"cbid": kGnoixGSAClientBundleID,
         @"icscrec": @YES,
         @"loc": @"en_US",
         @"pbe": @NO,
@@ -799,6 +806,8 @@ static NSString * const kNativeUserAgent = @"AuthKit/1 (Macintosh; Mac OS X 15.3
         @"Connection": @"close",
         @"Accept-Language": @"en-us",
         @"X-Apple-App-Info": @"com.apple.gs.xcode.auth",
+        @"X-Apple-Client-App-Name": kGnoixGSAClientAppName,
+        @"X-Apple-I-Client-Bundle-Id": kGnoixGSAClientBundleID,
         @"X-Apple-Identity-Token": encodedIdentityToken,
         @"X-Apple-I-MD-M": (anisetteData.machineID ?: @""),
         @"X-Apple-I-MD": (anisetteData.oneTimePassword ?: @""),
@@ -1334,6 +1343,8 @@ static void ALTClearActive2FAContext(void)
         @"Accept": @"text/x-xml-plist",
         @"X-Xcode-Version": @"27.0 (27A5218g)",
         @"X-Apple-App-Info": @"com.apple.gs.xcode.auth",
+        @"X-Apple-Client-App-Name": kGnoixGSAClientAppName,
+        @"X-Apple-I-Client-Bundle-Id": kGnoixGSAClientBundleID,
         @"Connection": @"close",
         @"User-Agent": ua,
         @"X-MMe-Client-Info": clientDesc,
@@ -1458,6 +1469,11 @@ static void ALTClearActive2FAContext(void)
                     error = [NSError errorWithDomain:ALTAppleAPIErrorDomain code:ALTAppleAPIErrorUnknown userInfo:@{NSLocalizedDescriptionKey: msg}];
                     break;
                 }
+                case -20970: {
+                    NSString *msg = @"Apple 拒绝了此次登录 (-20970)：请先核对 Apple ID 邮箱是否拼写正确，或稍后重试。";
+                    error = [NSError errorWithDomain:ALTAppleAPIErrorDomain code:ALTAppleAPIErrorUnknown userInfo:@{NSLocalizedDescriptionKey: msg}];
+                    break;
+                }
                 case -22406: {
                     NSString *rawEm = [status[@"em"] isKindOfClass:[NSString class]] ? status[@"em"] : @"";
                     NSString *msg = rawEm.length > 0
@@ -1468,7 +1484,7 @@ static void ALTClearActive2FAContext(void)
                 }
                     
                 case -29004: {
-                    NSString *msg = @"Apple 触发 -29004 硬件环境未授权：当前账号需要由真实授权设备签名。\n建议切换为「智能双轨」或「专有服务器」模式，使用您已验证通过的 Mac/Win 节点。";
+                    NSString *msg = @"Apple 暂时拒绝了当前设备身份 (-29004)，请稍后重试或切换 Anisette 节点。";
                     error = [NSError errorWithDomain:ALTAppleAPIErrorDomain code:ALTAppleAPIErrorUnknown userInfo:@{NSLocalizedDescriptionKey: msg}];
                     break;
                 }

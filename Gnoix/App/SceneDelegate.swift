@@ -857,6 +857,10 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         GnoixWriteContainerBootLog("Scene installHostInterface: 宿主窗口已显示")
         // 宿主 UI 就绪后立即准备侧边栏插件，避免首个多任务会话才加载时与场景握手抢时序
         GnoixSwitcherPluginManager.shared.loadHostSwitcherPluginIfNeeded()
+        // 首帧上屏后再在后台线程加载延迟插件（如影核），兼顾 ~180ms 冷启动与切影幕零卡顿
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            ModulePluginLoader.shared.preloadDeferredPluginsInBackground()
+        }
         
         // 关键性能优化：将桌面快捷菜单更新和重量级沙盒扫描移至异步后台执行，绝不阻塞主线程首帧渲染！
         if !Self.hasScheduledQuickActionsUpdate {

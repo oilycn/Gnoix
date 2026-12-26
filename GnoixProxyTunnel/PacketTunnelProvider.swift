@@ -73,6 +73,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             ProxySharedConstants.resolveAccessibleAppGroup(candidates: [gid])
         }
         self.usingAppGroup = (resolvedGroup != nil)
+        if let groupURL = resolvedGroup?.containerURL {
+            DispatchQueue.global(qos: .background).async {
+                Self.reportOwnContainerStorage(toGroupURL: groupURL)
+            }
+        }
 
         let workDir = ProxySharedConstants.localPrivateWorkingDirectory(appGroupID: resolvedGroup?.groupID)
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("GnoixProxyTmp", isDirectory: true)
@@ -761,6 +766,52 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             index = afterChunk
         }
         return out
+    }
+
+    private static func reportOwnContainerStorage(toGroupURL groupURL: URL) {
+        let fm = FileManager.default
+        let homeURL = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+        let keys: [URLResourceKey] = [.isRegularFileKey, .isSymbolicLinkKey, .totalFileAllocatedSizeKey, .fileSizeKey]
+
+        func dirBytes(_ dir: URL) -> Int64 {
+            guard let enumerator = fm.enumerator(at: dir, includingPropertiesForKeys: keys, options: []) else { return 0 }
+            var total: Int64 = 0
+            var seen = Set<String>()
+            for case let fileURL as URL in enumerator {
+                autoreleasepool {
+                    guard let vals = try? fileURL.resourceValues(forKeys: Set(keys)),
+                          vals.isSymbolicLink != true,
+                          vals.isRegularFile == true else { return }
+                    var st = stat()
+                    guard lstat(fileURL.path, &st) == 0 else { return }
+                    let key = "\(st.st_dev):\(st.st_ino)"
+                    guard seen.insert(key).inserted else { return }
+                    if let alloc = vals.totalFileAllocatedSize {
+                        total += Int64(alloc)
+                    } else if st.st_blocks > 0 {
+                        total += Int64(st.st_blocks) * 512
+                    } else {
+                        total += Int64(vals.fileSize ?? 0)
+                    }
+                }
+            }
+            return total
+        }
+
+        let totalBytes = dirBytes(homeURL)
+        let cacheBytes = dirBytes(homeURL.appendingPathComponent("Library/Caches", isDirectory: true))
+            + dirBytes(fm.temporaryDirectory)
+        let payload: [String: Any] = [
+            "id": "proxytunnel",
+            "name": "Gnoix VPN 扩展",
+            "bytes": totalBytes,
+            "cacheBytes": cacheBytes,
+            "updatedAt": Int64(Date().timeIntervalSince1970)
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload, options: []) else { return }
+        let reportDir = groupURL.appendingPathComponent(".gnoix_ext_storage", isDirectory: true)
+        try? fm.createDirectory(at: reportDir, withIntermediateDirectories: true)
+        try? data.write(to: reportDir.appendingPathComponent("proxytunnel.json"), options: [.atomic])
     }
 
     private func reply(_ response: ProxyIPCResponse, to completionHandler: ((Data?) -> Void)?) {

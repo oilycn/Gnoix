@@ -1042,6 +1042,97 @@ static BOOL GnoixEnsureSymlink(NSString *targetPath, NSString *linkPath) {
     return symlink(targetPath.fileSystemRepresentation, linkPath.fileSystemRepresentation) == 0;
 }
 
+static int64_t GnoixCalculateDirBytesDedup(NSString *dirPath, NSMutableSet<NSString *> *seenInodes) {
+    if (dirPath.length == 0) return 0;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSURL *dirURL = [NSURL fileURLWithPath:dirPath isDirectory:YES];
+    NSArray<NSURLResourceKey> *keys = @[NSURLIsRegularFileKey, NSURLIsSymbolicLinkKey, NSURLTotalFileAllocatedSizeKey, NSURLFileSizeKey];
+    NSDirectoryEnumerator<NSURL *> *enumerator = [fm enumeratorAtURL:dirURL
+                                          includingPropertiesForKeys:keys
+                                                             options:0
+                                                        errorHandler:nil];
+    int64_t total = 0;
+    for (NSURL *fileURL in enumerator) {
+        @autoreleasepool {
+            NSDictionary<NSURLResourceKey, id> *vals = [fileURL resourceValuesForKeys:keys error:nil];
+            if ([vals[NSURLIsSymbolicLinkKey] boolValue] || ![vals[NSURLIsRegularFileKey] boolValue]) {
+                continue;
+            }
+            struct stat st;
+            if (lstat(fileURL.fileSystemRepresentation, &st) != 0) continue;
+            NSString *inodeKey = [NSString stringWithFormat:@"%d:%llu", st.st_dev, (unsigned long long)st.st_ino];
+            if ([seenInodes containsObject:inodeKey]) continue;
+            [seenInodes addObject:inodeKey];
+            NSNumber *allocNum = vals[NSURLTotalFileAllocatedSizeKey];
+            if (allocNum) {
+                total += allocNum.longLongValue;
+            } else if (st.st_blocks > 0) {
+                total += (int64_t)st.st_blocks * 512;
+            } else {
+                total += [vals[NSURLFileSizeKey] longLongValue];
+            }
+        }
+    }
+    return total;
+}
+
+static void GnoixReportLPContainerStorageAsync(NSString *lcHomePath, BOOL isHeadlessWorker) {
+    const char *lpHomeC = getenv("LP_HOME_PATH");
+    if (!lpHomeC || lpHomeC[0] == '\0') return;
+    NSString *lpHome = [NSString stringWithUTF8String:lpHomeC];
+    NSString *hostHome = [lcHomePath isKindOfClass:[NSString class]] ? [lcHomePath copy] : nil;
+
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_BACKGROUND, 0), ^{
+        @autoreleasepool {
+            NSFileManager *fm = [NSFileManager defaultManager];
+            NSMutableArray<NSString *> *reportDirs = [NSMutableArray array];
+            if (hostHome.length > 0) {
+                [reportDirs addObject:[hostHome stringByAppendingPathComponent:@"Documents/.gnoix_ext_storage"]];
+            }
+
+            // 按宿主清理标记清空 LiveProcess 扩展缓存
+            if (hostHome.length > 0) {
+                NSString *flagPath = [[hostHome stringByAppendingPathComponent:@"Documents/.gnoix_ext_storage"]
+                                      stringByAppendingPathComponent:@"clean_liveprocess.flag"];
+                if ([fm fileExistsAtPath:flagPath]) {
+                    NSArray<NSString *> *cacheRelPaths = isHeadlessWorker
+                        ? @[@"Library/Caches", @"tmp"]
+                        : @[@"Library/Caches", @"tmp", @"Documents/GnoixWorkerStage"];
+                    for (NSString *rel in cacheRelPaths) {
+                        NSString *dir = [lpHome stringByAppendingPathComponent:rel];
+                        NSArray<NSString *> *entries = [fm contentsOfDirectoryAtPath:dir error:nil];
+                        for (NSString *name in entries) {
+                            [fm removeItemAtPath:[dir stringByAppendingPathComponent:name] error:nil];
+                        }
+                    }
+                    [fm removeItemAtPath:flagPath error:nil];
+                }
+            }
+
+            NSMutableSet<NSString *> *seen = [NSMutableSet set];
+            int64_t totalBytes = GnoixCalculateDirBytesDedup(lpHome, seen);
+            NSMutableSet<NSString *> *cacheSeen = [NSMutableSet set];
+            int64_t cacheBytes = GnoixCalculateDirBytesDedup([lpHome stringByAppendingPathComponent:@"Library/Caches"], cacheSeen)
+                + GnoixCalculateDirBytesDedup([lpHome stringByAppendingPathComponent:@"tmp"], cacheSeen);
+
+            NSDictionary *payload = @{
+                @"id": @"liveprocess",
+                @"name": @"LiveProcess 多任务扩展",
+                @"bytes": @(totalBytes),
+                @"cacheBytes": @(cacheBytes),
+                @"updatedAt": @((long long)([[NSDate date] timeIntervalSince1970]))
+            };
+            NSData *jsonData = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+            if (!jsonData) return;
+
+            for (NSString *dir in reportDirs) {
+                [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+                [jsonData writeToFile:[dir stringByAppendingPathComponent:@"liveprocess.json"] atomically:YES];
+            }
+        }
+    });
+}
+
 /// iOS Seatbelt 只允许 App Extension 对自身容器 (LP_HOME_PATH/Documents) 内的 Mach-O 执行 mmap(PROT_EXEC)。
 /// 将需要 dlopen 的 dylib（以及 HotSpot21 目录下的所有 .dylib）APFS clonefile 零拷贝暂存到 LP 容器内，
 /// 对非可执行大文件（如 94MB lib/modules）建立符号链接以避免双倍磁盘占用。
@@ -1163,6 +1254,90 @@ int LiveProcessMain(int argc, char *argv[]) {
         setenv("LC_HOME_PATH", lcHomePath.fileSystemRepresentation, 1);
     }
 
+    // 1.9 单开内置 TXM / JIT 辅助调试器模式（零额外扩展 Target，复用 LiveProcess.appex 附加回宿主 PID）
+    if ([appInfo[@"GnoixTXMHelperMode"] boolValue]) {
+        if ([lcHomePath isKindOfClass:[NSString class]] && lcHomePath.length > 0) {
+            NSString *txmCrashPath = [[lcHomePath stringByAppendingPathComponent:@"Documents"]
+                                      stringByAppendingPathComponent:@"GnoixTXMHelperCrash.txt"];
+            lp_install_crash_handler(txmCrashPath);
+        }
+
+        NSString *txmStatusPath = [appInfo[@"txmStatusPath"] isKindOfClass:[NSString class]]
+            ? appInfo[@"txmStatusPath"]
+            : nil;
+        pid_t targetPID = (pid_t)[appInfo[@"txmTargetPID"] intValue];
+        BOOL requiresResident = [appInfo[@"txmRequiresResident"] boolValue];
+        NSData *pairingData = [appInfo[@"txmPairingJSONData"] isKindOfClass:[NSData class]]
+            ? appInfo[@"txmPairingJSONData"]
+            : nil;
+
+        static NSMutableArray<NSURL *> *sTXMRetainedURLs = nil;
+        sTXMRetainedURLs = [NSMutableArray array];
+        NSArray *workerBookmarks = appInfo[@"workerBookmarks"];
+        NSUInteger totalBookmarks = 0;
+        NSUInteger okBookmarks = 0;
+        if ([workerBookmarks isKindOfClass:[NSArray class]]) {
+            for (NSData *bm in workerBookmarks) {
+                if (![bm isKindOfClass:[NSData class]]) continue;
+                totalBookmarks++;
+                BOOL isStale = NO;
+                NSError *bmErr = nil;
+                NSURL *url = [NSURL URLByResolvingBookmarkData:bm
+                                                       options:0
+                                                 relativeToURL:nil
+                                           bookmarkDataIsStale:&isStale
+                                                         error:&bmErr];
+                if (url) {
+                    if ([url startAccessingSecurityScopedResource]) {
+                        okBookmarks++;
+                    }
+                    [sTXMRetainedURLs addObject:url];
+                } else {
+                    NSLog(@"[GnoixGuest] ⚠️ [TXMHelper] 解析书签失败: %@", bmErr.localizedDescription ?: @"unknown");
+                }
+            }
+        }
+
+        GnoixWorkerAppendStatus(txmStatusPath, [NSString stringWithFormat:@"helper_entered:pid=%d,target=%d,resident=%d,bookmarks=%lu/%lu",
+                                                getpid(), (int)targetPID, requiresResident ? 1 : 0,
+                                                (unsigned long)okBookmarks, (unsigned long)totalBookmarks]);
+
+        if (targetPID <= 0 || targetPID == getpid() || pairingData.length == 0) {
+            GnoixWorkerAppendStatus(txmStatusPath, @"txm_failed:invalid_args");
+            usleep(100000);
+            _exit(2);
+        }
+
+        NSURL *hostAppURL = [[[NSBundle mainBundle].bundleURL URLByDeletingLastPathComponent] URLByDeletingLastPathComponent];
+        NSString *hostUIPath = [hostAppURL.path stringByAppendingPathComponent:@"Frameworks/GnoixHostUI.framework/GnoixHostUI"];
+        void *hostUIHandle = dlopen(hostUIPath.fileSystemRepresentation, RTLD_NOW | RTLD_GLOBAL);
+        if (!hostUIHandle) {
+            hostUIHandle = dlopen("@rpath/GnoixHostUI.framework/GnoixHostUI", RTLD_NOW | RTLD_GLOBAL);
+        }
+        if (!hostUIHandle) {
+            const char *dlErr = dlerror();
+            GnoixWorkerAppendStatus(txmStatusPath, [NSString stringWithFormat:@"txm_failed:dlopen_hostui:%s", dlErr ?: "unknown"]);
+            usleep(100000);
+            _exit(3);
+        }
+
+        Class entryCls = NSClassFromString(@"GnoixTXMHelperEntry");
+        SEL startSel = NSSelectorFromString(@"startWithTargetPID:requiresResident:pairingJSONData:statusPath:");
+        if (!entryCls || ![entryCls respondsToSelector:startSel]) {
+            GnoixWorkerAppendStatus(txmStatusPath, @"txm_failed:missing_entry_class");
+            usleep(100000);
+            _exit(4);
+        }
+
+        GnoixWorkerAppendStatus(txmStatusPath, @"hostui_loaded");
+        void (*startFn)(id, SEL, pid_t, BOOL, NSData *, NSString *) =
+            (void (*)(id, SEL, pid_t, BOOL, NSData *, NSString *))objc_msgSend;
+        startFn(entryCls, startSel, targetPID, requiresResident, pairingData, txmStatusPath);
+
+        CFRunLoopRun();
+        return 0;
+    }
+
     // 2.0 通用无界面后台插件子进程模式（不加载客态 App UI，支持可选端内真 JIT + TXM）
     if ([appInfo[@"GnoixHeadlessWorkerMode"] boolValue]) {
         if ([lcHomePath isKindOfClass:[NSString class]] && lcHomePath.length > 0) {
@@ -1205,6 +1380,7 @@ int LiveProcessMain(int argc, char *argv[]) {
 
         GnoixWorkerAppendStatus(workerStatusPath, [NSString stringWithFormat:@"liveprocess_entered:pid=%d", getpid()]);
         GnoixWorkerAppendStatus(workerStatusPath, [NSString stringWithFormat:@"bookmarks_ok:%lu/%lu", (unsigned long)okBookmarks, (unsigned long)totalBookmarks]);
+        GnoixReportLPContainerStorageAsync(lcHomePath, YES);
 
         BOOL hasTXM = [appInfo[@"GnoixHasTXM"] boolValue];
         g_lpHasTXM = hasTXM;
@@ -1352,6 +1528,7 @@ int LiveProcessMain(int argc, char *argv[]) {
             }
         }
     }
+    GnoixReportLPContainerStorageAsync(lcHomePath, NO);
 
     // 4.5 安装多任务客态转屏请求桥接（必须在 LiveContainerMain 启动客态 UI 前完成）
     gnoix_guest_install_orientation_hooks(appInfo, lcHomePath);

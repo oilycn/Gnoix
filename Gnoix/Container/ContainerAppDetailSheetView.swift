@@ -154,28 +154,6 @@ public struct ContainerAppDetailSheetView: View {
             } message: {
                 Text(localAlertMessage ?? "")
             }
-            // JIT 启动对话框
-            .alert("选择启动模式", isPresented: $containerManager.showingJITPrompt, presenting: containerManager.jitPromptApp) { targetApp in
-                Button("内置 JIT 启动") {
-                    presentationMode.wrappedValue.dismiss()
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                        Task {
-                            await GnoixContainerService.shared.launchAppWithInternalJIT(targetApp)
-                        }
-                    }
-                }
-                Button("外部 JIT 启动") {
-                    presentationMode.wrappedValue.dismiss()
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                        Task {
-                            await GnoixContainerService.shared.launchAppWithExternalJIT(targetApp, type: "stikjit")
-                        }
-                    }
-                }
-                Button("取消", role: .cancel) {}
-            } message: { targetApp in
-                Text("应用《\(targetApp.name)》需要 JIT 极速权限。")
-            }
             .overlay {
                 if isResigning || isCloning {
                     ZStack {
@@ -891,7 +869,7 @@ public struct ContainerAppDetailSheetView: View {
         presentationMode.wrappedValue.dismiss()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
             Task {
-                await GnoixContainerService.shared.launchAppWithExternalJIT(target, type: "stikjit")
+                await GnoixContainerService.shared.launchAppWithInternalJIT(target)
             }
         }
     }

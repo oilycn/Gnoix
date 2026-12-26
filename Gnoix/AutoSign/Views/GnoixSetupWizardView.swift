@@ -279,7 +279,7 @@ public struct GnoixSetupWizardView: View {
                 Text("本机通道")
                     .font(.system(size: 28, weight: .bold, design: .rounded))
 
-                Text("免 VPN 直连 / LocalDevVPN / WireGuard / 内置回环，任一就绪即可")
+                Text("Wi-Fi / 热点免 VPN 直连，或回环 VPN（Clash Mi / WireGuard / 内置回环）任一就绪即可")
                     .font(.system(size: 15.5))
                     .foregroundColor(.secondary)
                     .multilineTextAlignment(.center)
@@ -459,6 +459,17 @@ public struct GnoixSetupWizardView: View {
                         Text("iOS 27+ 免电脑自建配对")
                             .font(.system(size: 13.5, weight: .medium))
                             .foregroundColor(.teal)
+                    }
+
+                    Button {
+                        UIApplication.shared.open(GnoixGitHubLinks.gnoixPairAndroidAPKURL)
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "square.and.arrow.down")
+                            Text("安卓 GnoixPair（OTG 连接 iPhone 生成 Lockdown 文件）")
+                        }
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(.blue)
                     }
                 }
             }

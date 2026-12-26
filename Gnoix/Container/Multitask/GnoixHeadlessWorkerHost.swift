@@ -243,3 +243,159 @@ public final class GnoixHeadlessWorkerHost: NSObject {
         NSLog("[HeadlessWorker] 🧹 已终止 Worker 子进程 (pid=%d)", pid)
     }
 }
+
+// MARK: - 单开内置 TXM / JIT 辅助调试器入口（运行于 LiveProcess.appex 扩展进程内）
+
+@objc(GnoixTXMHelperEntry)
+public final class GnoixTXMHelperEntry: NSObject {
+    private static let statusLock = NSLock()
+    private static var isStarted = false
+    private static let bootLogDateFormatter: DateFormatter = {
+        let fmt = DateFormatter()
+        fmt.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
+        return fmt
+    }()
+
+    private static func appendStatus(_ statusPath: String?, _ message: String) {
+        NSLog("[TXMHelper] %@", message)
+        let ts = String(format: "%.3f", Date().timeIntervalSince1970)
+        let line = "[\(ts)] \(message)\n"
+        guard let data = line.data(using: .utf8) else { return }
+
+        let fm = FileManager.default
+        statusLock.lock()
+        defer { statusLock.unlock() }
+
+        if let statusPath, !statusPath.isEmpty {
+            let dir = (statusPath as NSString).deletingLastPathComponent
+            if !dir.isEmpty && !fm.fileExists(atPath: dir) {
+                try? fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
+            }
+            if !fm.fileExists(atPath: statusPath) {
+                fm.createFile(atPath: statusPath, contents: data)
+            } else if let handle = FileHandle(forWritingAtPath: statusPath) {
+                defer { try? handle.close() }
+                do {
+                    try handle.seekToEnd()
+                    try handle.write(contentsOf: data)
+                } catch {}
+            }
+        }
+
+        if let homeC = getenv("LC_HOME_PATH"), homeC[0] != 0 {
+            let home = String(cString: homeC)
+            let bootLog = (home as NSString).appendingPathComponent("Documents/container_boot.log")
+            let bootLine = "[\(bootLogDateFormatter.string(from: Date()))] [TXMHelper] \(message)\n"
+            if let bootData = bootLine.data(using: .utf8) {
+                let fd = Darwin.open(bootLog, O_WRONLY | O_CREAT | O_APPEND, 0o644)
+                if fd >= 0 {
+                    _ = bootData.withUnsafeBytes { ptr in
+                        Darwin.write(fd, ptr.baseAddress, ptr.count)
+                    }
+                    Darwin.close(fd)
+                }
+            }
+        }
+    }
+
+    @objc(startWithTargetPID:requiresResident:pairingJSONData:statusPath:)
+    public static func start(
+        targetPID: pid_t,
+        requiresResident: Bool,
+        pairingJSONData: Data,
+        statusPath: String?
+    ) {
+        statusLock.lock()
+        if isStarted {
+            statusLock.unlock()
+            return
+        }
+        isStarted = true
+        statusLock.unlock()
+
+        appendStatus(statusPath, "entry_invoked:target=\(targetPID),resident=\(requiresResident ? 1 : 0),bytes=\(pairingJSONData.count)")
+
+        guard targetPID > 0, targetPID != getpid() else {
+            appendStatus(statusPath, "txm_failed:目标 PID 无效 (\(targetPID))")
+            usleep(100_000)
+            _exit(2)
+        }
+
+        let pairing: PairingFile
+        do {
+            pairing = try JSONDecoder().decode(PairingFile.self, from: pairingJSONData)
+        } catch {
+            appendStatus(statusPath, "txm_failed:配对凭证解码失败: \(error.localizedDescription)")
+            usleep(100_000)
+            _exit(1)
+        }
+
+        guard pairing.hasValidCredentials else {
+            appendStatus(statusPath, "txm_failed:配对凭证解析失败或密钥不完整")
+            usleep(100_000)
+            _exit(1)
+        }
+        appendStatus(statusPath, "pairing_parsed:udid=\(pairing.udid),lockdown=\(pairing.hasLockdownCredentials ? 1 : 0),remote=\(pairing.hasRemotePairingCredentials ? 1 : 0)")
+
+        SideRemoteInstallerService.shared.diagnosticLogSink = { msg in
+            Self.appendStatus(statusPath, "sri:\(msg)")
+        }
+
+        Task.detached(priority: .userInitiated) {
+            func runAttach() async throws {
+                if requiresResident {
+                    try await SideRemoteInstallerService.shared.startTXMDebuggerSession(pid: targetPID, pairing: pairing)
+                } else {
+                    try await SideRemoteInstallerService.shared.enableJIT(pid: targetPID, pairing: pairing)
+                }
+            }
+
+            do {
+                do {
+                    try await runAttach()
+                } catch {
+                    let ffi = error as? SideRemoteInstallerService.FFIError
+                    let lowered = (ffi?.message ?? error.localizedDescription).lowercased()
+                    let shouldRetry = ffi?.isInvalidService == true
+                        || lowered.contains("debug_proxy")
+                        || lowered.contains("servicenotfound")
+                        || lowered.contains("service not found")
+                    guard shouldRetry else { throw error }
+                    appendStatus(statusPath, "ddi_remount_begin:\(error.localizedDescription)")
+                    try await GnoixDeveloperDiskImageManager.shared.ensureMounted(pairing: pairing, force: true)
+                    appendStatus(statusPath, "ddi_remount_ok")
+                    try await runAttach()
+                }
+
+                if requiresResident {
+                    appendStatus(statusPath, "txm_attached:pid=\(targetPID)")
+                    // 守护循环：每 1 秒检测宿主进程及调试会话存活状态，宿主退出或会话结束后自动收尾退出
+                    while true {
+                        try? await Task.sleep(nanoseconds: 1_000_000_000)
+                        let rc = Darwin.kill(targetPID, 0)
+                        let alive = (rc == 0) || (errno == EPERM)
+                        if !alive && errno == ESRCH {
+                            appendStatus(statusPath, "target_exited:pid=\(targetPID)")
+                            SideRemoteInstallerService.shared.stopTXMDebuggerSession(pid: targetPID)
+                            usleep(100_000)
+                            _exit(0)
+                        }
+                        if !SideRemoteInstallerService.shared.isTXMDebuggerSessionActive(pid: targetPID) {
+                            appendStatus(statusPath, "txm_session_ended:pid=\(targetPID)")
+                            usleep(100_000)
+                            _exit(0)
+                        }
+                    }
+                } else {
+                    appendStatus(statusPath, "jit_detached_ok:pid=\(targetPID)")
+                    usleep(100_000)
+                    _exit(0)
+                }
+            } catch {
+                appendStatus(statusPath, "txm_failed:\(error.localizedDescription)")
+                usleep(100_000)
+                _exit(1)
+            }
+        }
+    }
+}

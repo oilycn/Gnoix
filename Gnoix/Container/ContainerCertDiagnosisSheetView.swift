@@ -15,6 +15,7 @@ public struct ContainerCertDiagnosisSheetView: View {
     
     @State private var showingCopiedToast: Bool = false
     @State private var isResigningHost: Bool = false
+    @State private var isLightSyncingProfile: Bool = false
     @State private var showingCustomCertImport: Bool = false
     @State private var showingHostResignedAlert: Bool = false
     @State private var localAlertTitle: String = "操作提示"
@@ -124,6 +125,27 @@ public struct ContainerCertDiagnosisSheetView: View {
                     .zIndex(1000)
                     .transition(.opacity.combined(with: .scale(scale: 0.95)))
                 }
+            }
+        }
+    }
+
+    private func executeLightweightProfileSync() {
+        guard !isLightSyncingProfile, !autoSignManager.isProcessing else { return }
+        isLightSyncingProfile = true
+        LoopbackVPNManager.shared.refreshStatus()
+        _Concurrency.Task {
+            let res = await autoSignManager.lightweightSyncHostProfileForCertMatch()
+            await MainActor.run {
+                isLightSyncingProfile = false
+                if res.success {
+                    GnoixContainerManager.invalidateDiagnosisCache()
+                    localAlertTitle = "轻同步完成"
+                    localAlertMessage = res.message
+                } else {
+                    localAlertTitle = "轻同步未完成"
+                    localAlertMessage = res.message
+                }
+                showingLocalAlert = true
             }
         }
     }
@@ -438,7 +460,39 @@ public struct ContainerCertDiagnosisSheetView: View {
                 )
             }
             
-            // 解决方案 A：一键重签宿主 (推荐，对齐 SideStore)
+            let canLightSync = diag.isTeamIdMatched && !diag.isCertMatched && autoSignManager.isLoggedInApple
+
+            // 解决方案 0：同账号免重签轻同步（首选，仅刷新宿主描述文件）
+            if canLightSync {
+                Button {
+                    executeLightweightProfileSync()
+                } label: {
+                    HStack {
+                        if isLightSyncingProfile {
+                            ProgressView().scaleEffect(0.8).tint(.white)
+                        } else {
+                            Image(systemName: "bolt.shield.fill")
+                                .font(.system(size: 16, weight: .bold))
+                        }
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(isLightSyncingProfile ? "正在轻同步描述文件..." : "轻同步宿主描述文件（免重签）")
+                                .font(.system(size: 14.5, weight: .bold))
+                            Text("同账号双证书共存，仅刷新描述文件，无需重装宿主")
+                                .font(.system(size: 11))
+                                .opacity(0.88)
+                        }
+                        Spacer()
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                    .background(Color.green)
+                    .foregroundColor(.white)
+                    .cornerRadius(12)
+                }
+                .disabled(isLightSyncingProfile || isResigningHost || autoSignManager.isProcessing)
+            }
+
+            // 解决方案 A：一键重签宿主 (对齐 SideStore)
             Button {
                 guard !autoSignManager.isProcessing else { return }
                 if GnoixHostIdentity.isNonStandardIDForNewInstall {
@@ -451,7 +505,7 @@ public struct ContainerCertDiagnosisSheetView: View {
             } label: {
                 HStack {
                     if isResigningHost || autoSignManager.isProcessing {
-                        ProgressView().scaleEffect(0.8).tint(.white)
+                        ProgressView().scaleEffect(0.8).tint(canLightSync ? .purple : .white)
                     } else {
                         Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
                             .font(.system(size: 16, weight: .bold))
@@ -467,11 +521,11 @@ public struct ContainerCertDiagnosisSheetView: View {
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
-                .background(Color.purple)
-                .foregroundColor(.white)
+                .background(canLightSync ? Color.purple.opacity(0.12) : Color.purple)
+                .foregroundColor(canLightSync ? .purple : .white)
                 .cornerRadius(12)
             }
-            .disabled(isResigningHost || autoSignManager.isProcessing)
+            .disabled(isLightSyncingProfile || isResigningHost || autoSignManager.isProcessing)
             
             // 解决方案 B：导入外部签名证书 (.p12)
             Button {
@@ -485,7 +539,7 @@ public struct ContainerCertDiagnosisSheetView: View {
                         Text("导入外部证书 (.p12)")
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundColor(.primary)
-                        Text("导入安装宿主所用的证书文件以完成对齐")
+                        Text("若使用 iloader / 电脑端签名，导入同源 .p12 可免去申请新证书")
                             .font(.system(size: 11))
                             .foregroundColor(.secondary)
                     }

@@ -917,6 +917,9 @@ struct EditUDIDSheetView: View {
                     
                     // MARK: - 3. 推荐方式：手机免电脑自建配对 (Hero Card)
                     recommendedHeroCard
+
+                    // MARK: - 3.5 安卓设备 OTG 免电脑生成 Lockdown 配对文件
+                    androidPairingCard
                     
                     // MARK: - 4. 备用方式：从电脑/外部文件导入
                     externalImportSection
@@ -1158,6 +1161,75 @@ struct EditUDIDSheetView: View {
         }
     }
     
+    /// 安卓设备配对：安卓手机 / 电视 / 投影仪通过 OTG 连接 iPhone，生成 Classic Lockdown 配对文件
+    private var androidPairingCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("安卓设备配对")
+                    .font(.system(size: 12.5, weight: .bold))
+                    .foregroundColor(.secondary)
+                Spacer()
+                Text("无需电脑 · 生成 Lockdown 文件")
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+            }
+            .padding(.horizontal, 4)
+
+            Button {
+                UIApplication.shared.open(GnoixGitHubLinks.gnoixPairAndroidAPKURL)
+            } label: {
+                HStack(spacing: 12) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(Color.green.opacity(0.12))
+                            .frame(width: 42, height: 42)
+                        Image(systemName: "square.and.arrow.down.fill")
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundColor(.green)
+                    }
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("下载安卓版 GnoixPair APK")
+                            .font(.system(size: 14.5, weight: .semibold))
+                            .foregroundColor(.primary)
+                        Text("安卓手机 / 电视 / 投影仪 OTG 连接 iPhone，生成 Lockdown 配对文件后返回本页导入")
+                            .font(.system(size: 11.5))
+                            .foregroundColor(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    Spacer(minLength: 4)
+
+                    Image(systemName: "arrow.down.circle.fill")
+                        .font(.system(size: 19, weight: .semibold))
+                        .foregroundColor(.green)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 13)
+                .background(Color(UIColor.secondarySystemGroupedBackground))
+                .cornerRadius(14)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14)
+                        .stroke(Color.green.opacity(0.16), lineWidth: 0.8)
+                )
+            }
+
+            HStack(spacing: 4) {
+                Text("电脑配对可使用 macOS / Windows 桌面版")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(.secondary)
+                Button {
+                    UIApplication.shared.open(GnoixGitHubLinks.gnoixPairReleasesURL)
+                } label: {
+                    Text("GitHub Releases")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundColor(.accentColor)
+                }
+            }
+            .padding(.horizontal, 4)
+        }
+    }
+
     /// 外部配对文件导入 (纯净系统文件 App 调用)
     private var externalImportSection: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -1229,9 +1301,7 @@ struct EditUDIDSheetView: View {
                     .font(.system(size: 11.5))
                     .foregroundColor(.secondary)
                 Button {
-                    if let url = URL(string: "https://github.com/oilycn/GnoixPair/releases/tag/v1.0.2") {
-                        UIApplication.shared.open(url)
-                    }
+                    UIApplication.shared.open(GnoixGitHubLinks.gnoixPairReleasesURL)
                 } label: {
                     Text("GnoixPair 1.0.2+")
                         .font(.system(size: 11.5, weight: .semibold))

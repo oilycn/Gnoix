@@ -170,6 +170,14 @@ public final class PairingCloudBackupManager {
         let fm = FileManager.default
         let tmp = fm.temporaryDirectory
         try? fm.removeItem(at: tmp.appendingPathComponent("SideRemoteInstaller"))
+        if let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+            let isolatedDir = appSupport.appendingPathComponent("SideRemoteInstaller", isDirectory: true)
+            if let items = try? fm.contentsOfDirectory(at: isolatedDir, includingPropertiesForKeys: nil) {
+                for item in items where item.lastPathComponent.hasPrefix("pf_") {
+                    try? fm.removeItem(at: item)
+                }
+            }
+        }
         for name in ["signing_pairing.plist"] {
             try? fm.removeItem(at: tmp.appendingPathComponent(name))
         }

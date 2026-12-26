@@ -305,10 +305,6 @@ public final class GnoixContainerManager: ObservableObject {
     /// 静默防双击锁：不触发 SwiftUI 图标转圈遮罩，仅防止 0.2s 内重复点击同一应用
     private var inFlightLaunchAppId: String? = nil
 
-    // JIT 启动相关状态
-    @Published public var jitPromptApp: ContainerAppItem? = nil
-    @Published public var showingJITPrompt: Bool = false
-
     /// 检测当前宿主进程是否已具备真 JIT 权限 (RWX 内存可执行权限)
     nonisolated public static func isHostJITEnabled() -> Bool {
         return LCMachOHelper.isJITEnabled()
@@ -467,93 +463,6 @@ public final class GnoixContainerManager: ObservableObject {
         "ZW5kX2NvbW1hbmQoYFAwPSR7bnVtYmVyVG9MaXR0bGVFbmRpYW5IZXhTdHJpbmcoaml0UGFnZUFkZHJlc3MpfTt0aHJlYWQ6JHt0" +
         "aWR9O2ApOwogICAgbG9nKGBwdXRYMFJlc3BvbnNlID0gJHtwdXRYMFJlc3BvbnNlfWApOwp9CiovCg=="
 
-    /// 单开模式外部 JIT (StikDebug) 启动脚本来源配置（仅 iOS 26+ TXM 生效）
-    public enum SingleTaskJITScriptMode: String, CaseIterable, Identifiable {
-        case builtIn = "builtIn"
-        case scriptName = "scriptName"
-        case customContent = "customContent"
-
-        public var id: String { rawValue }
-
-        public var title: String {
-            switch self {
-            case .builtIn: return "内置优化脚本"
-            case .scriptName: return "StikDebug 本地脚本名"
-            case .customContent: return "自定义 JS 脚本"
-            }
-        }
-
-        public var shortBadge: String {
-            switch self {
-            case .builtIn: return "内置默认"
-            case .scriptName: return "本地脚本名"
-            case .customContent: return "自定义脚本"
-            }
-        }
-    }
-
-    private static let singleTaskJITScriptModeKey = "GnoixSingleTaskJITScriptMode"
-    private static let singleTaskJITScriptNameKey = "GnoixSingleTaskJITScriptName"
-    private static let singleTaskJITCustomScriptFileName = "GnoixSingleTaskJITScript.js"
-
-    private static var singleTaskJITCustomScriptURL: URL {
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        return docs.appendingPathComponent(singleTaskJITCustomScriptFileName)
-    }
-
-    public static var singleTaskJITScriptMode: SingleTaskJITScriptMode {
-        get {
-            guard let raw = UserDefaults.standard.string(forKey: singleTaskJITScriptModeKey),
-                  let mode = SingleTaskJITScriptMode(rawValue: raw) else {
-                return .builtIn
-            }
-            return mode
-        }
-        set {
-            UserDefaults.standard.set(newValue.rawValue, forKey: singleTaskJITScriptModeKey)
-        }
-    }
-
-    public static var singleTaskJITScriptName: String {
-        get {
-            let saved = UserDefaults.standard.string(forKey: singleTaskJITScriptNameKey)?
-                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            return saved.isEmpty ? "universal.js" : saved
-        }
-        set {
-            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            UserDefaults.standard.set(trimmed.isEmpty ? "universal.js" : trimmed, forKey: singleTaskJITScriptNameKey)
-        }
-    }
-
-    public static var singleTaskJITCustomScriptText: String {
-        get {
-            (try? String(contentsOf: singleTaskJITCustomScriptURL, encoding: .utf8)) ?? ""
-        }
-        set {
-            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty {
-                try? FileManager.default.removeItem(at: singleTaskJITCustomScriptURL)
-            } else {
-                try? newValue.write(to: singleTaskJITCustomScriptURL, atomically: true, encoding: .utf8)
-            }
-        }
-    }
-
-    public static var builtInUniversalJITScriptText: String {
-        guard let data = Data(base64Encoded: universalJITScriptBase64),
-              let text = String(data: data, encoding: .utf8) else {
-            return ""
-        }
-        return text
-    }
-
-    public static func resetSingleTaskJITScriptToDefault() {
-        UserDefaults.standard.removeObject(forKey: singleTaskJITScriptModeKey)
-        UserDefaults.standard.removeObject(forKey: singleTaskJITScriptNameKey)
-        try? FileManager.default.removeItem(at: singleTaskJITCustomScriptURL)
-    }
-
     private static func buildJITEnablerURL(scheme: String, bundleId: String, queryName: String?, queryValue: String?) -> String? {
         var components = URLComponents()
         components.scheme = scheme
@@ -566,47 +475,24 @@ public final class GnoixContainerManager: ObservableObject {
         return components.string
     }
 
-    /// 唤起外部 JIT 激活器 (StikDebug)
+    /// 唤起外部 JIT 激活器 (StikDebug，仅在缺少配对文件或扩展时作为回退路径)
     public static func openJITEnabler(type: String = "stikjit", completion: ((Bool) -> Void)? = nil) {
         let hostBundleId = Bundle.main.bundleIdentifier ?? "cn.oily.Gnoix"
         let isTXM = ProcessInfo.processInfo.gnoixHasTXM
-        let fallbackScriptName = singleTaskJITScriptName
         var candidates: [String] = []
 
         if isTXM {
-            switch singleTaskJITScriptMode {
-            case .builtIn:
-                if let u1 = buildJITEnablerURL(scheme: "stikdebug", bundleId: hostBundleId, queryName: "script-data", queryValue: universalJITScriptBase64) {
-                    candidates.append(u1)
-                }
-                if let u2 = buildJITEnablerURL(scheme: "stikjit", bundleId: hostBundleId, queryName: "script-data", queryValue: universalJITScriptBase64) {
-                    candidates.append(u2)
-                }
-                NSLog("[JIT] 移交形态: script-data (内置优化 universal.js, %d bytes)", universalJITScriptByteCount)
-            case .scriptName:
-                if let u1 = buildJITEnablerURL(scheme: "stikdebug", bundleId: hostBundleId, queryName: "script-name", queryValue: fallbackScriptName) {
-                    candidates.append(u1)
-                }
-                if let u2 = buildJITEnablerURL(scheme: "stikjit", bundleId: hostBundleId, queryName: "script-name", queryValue: fallbackScriptName) {
-                    candidates.append(u2)
-                }
-                NSLog("[JIT] 移交形态: script-name (用户指定 StikDebug 本地脚本: %@)", fallbackScriptName)
-            case .customContent:
-                let customText = singleTaskJITCustomScriptText
-                let customBytes = customText.data(using: .utf8)
-                let customBase64 = (customBytes?.isEmpty == false) ? customBytes!.base64EncodedString() : universalJITScriptBase64
-                if let u1 = buildJITEnablerURL(scheme: "stikdebug", bundleId: hostBundleId, queryName: "script-data", queryValue: customBase64) {
-                    candidates.append(u1)
-                }
-                if let u2 = buildJITEnablerURL(scheme: "stikjit", bundleId: hostBundleId, queryName: "script-data", queryValue: customBase64) {
-                    candidates.append(u2)
-                }
-                NSLog("[JIT] 移交形态: script-data (用户自定义 JS 脚本, %d bytes)", customBytes?.count ?? universalJITScriptByteCount)
+            if let u1 = buildJITEnablerURL(scheme: "stikdebug", bundleId: hostBundleId, queryName: "script-data", queryValue: universalJITScriptBase64) {
+                candidates.append(u1)
             }
-            if let f1 = buildJITEnablerURL(scheme: "stikdebug", bundleId: hostBundleId, queryName: "script-name", queryValue: fallbackScriptName) {
+            if let u2 = buildJITEnablerURL(scheme: "stikjit", bundleId: hostBundleId, queryName: "script-data", queryValue: universalJITScriptBase64) {
+                candidates.append(u2)
+            }
+            NSLog("[JIT] 外部回退移交: script-data (内置优化 universal.js, %d bytes)", universalJITScriptByteCount)
+            if let f1 = buildJITEnablerURL(scheme: "stikdebug", bundleId: hostBundleId, queryName: "script-name", queryValue: "universal.js") {
                 candidates.append(f1)
             }
-            if let f2 = buildJITEnablerURL(scheme: "stikjit", bundleId: hostBundleId, queryName: "script-name", queryValue: fallbackScriptName) {
+            if let f2 = buildJITEnablerURL(scheme: "stikjit", bundleId: hostBundleId, queryName: "script-name", queryValue: "universal.js") {
                 candidates.append(f2)
             }
         }
@@ -1765,6 +1651,16 @@ public final class GnoixContainerManager: ObservableObject {
                     })
                     let normalizedUD = udSHA1.uppercased().replacingOccurrences(of: ":", with: "")
                     if !hostSHA1s.isEmpty && !hostSHA1s.contains(normalizedUD) {
+                        // 刚在 7460 决策页显式导入的同账号共享备份证书：保留该证书供本次签名使用，不立刻按旧宿主描述文件回滚
+                        let importedAt = UserDefaults.standard.double(forKey: "gnoix_cloud_backup_cert_imported_at")
+                        let isRecentSharedBackupImport = importedAt > 0 && (Date().timeIntervalSince1970 - importedAt) < 900
+                        if isRecentSharedBackupImport {
+                            if validKeychainMirrorCertificate()?.sha1 != udSHA1.lowercased() {
+                                updateJITLessCertificateKeychainMirror(p12Data: udData)
+                            }
+                            NSLog("[GnoixContainer] ℹ️ 检测到刚导入的同账号共享备份证书，保留主存储 (SHA1: %@) 供本次签名使用", normalizedUD)
+                            return
+                        }
                         // ID 签名宿主下若 UD 被独立 P12 误覆盖，尝试从 .prev 备份槽或 Keychain 镜像无感恢复匹配宿主的 Apple ID 证书
                         if !SigningEngine.shared.isHostDistributionSigned,
                            let restored = findMatchingHostCertificate(inHostSHA1s: hostSHA1s, fallbackPasswords: candidatePasswords) {
@@ -1892,7 +1788,7 @@ public final class GnoixContainerManager: ObservableObject {
         self.objectWillChange.send()
     }
 
-    public func importP12Certificate(url: URL, password: String) -> (success: Bool, message: String) {
+    public func importP12Certificate(url: URL, password: String, asSharedCloudBackup: Bool = false) -> (success: Bool, message: String) {
         guard let p12Data = try? Data(contentsOf: url), p12Data.count >= 500 && p12Data.first == 0x30 else {
             return (false, "无效的 P12 证书文件，请确保文件格式正确且未损坏")
         }
@@ -1900,6 +1796,11 @@ public final class GnoixContainerManager: ObservableObject {
             return (false, "❌ 证书密码错误或私钥无法解密！请检查您输入的证书密码后重试。")
         }
         saveJITLessCertificate(p12Data: p12Data, password: password)
+        if asSharedCloudBackup {
+            // 参考 BariStore：同账号多设备共享证书期间，暂不按旧宿主描述文件回滚刚导入的备份证书
+            UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: "gnoix_cloud_backup_cert_imported_at")
+            UserDefaults.standard.synchronize()
+        }
         invalidateAllContainerSignatures()
         return (true, "🎉 成功导入免 JIT P12 证书！已重置所有容器应用的旧签名。")
     }
@@ -4254,10 +4155,13 @@ public final class GnoixContainerManager: ObservableObject {
                 preferMultitaskForApp = false
             }
         }
-        // 多任务模式下，TXM 硬件设备 (iOS 26+) 使用 Gnoix 内置 TXM 调试器（主进程常驻响应子进程 brk #0xf00d / #0x69，完全免 StikDebug）；
-        // 单启动模式由于单进程无法自己调试自己，TXM 设备仍需路由至 StikDebug 分配可执行内存区。
+        // 多任务与单启动模式下，TXM 硬件设备 (iOS 26+) 均优先使用 Gnoix 内置 TXM 调试器：
+        // - 多任务：宿主主进程常驻响应子进程 brk #0xf00d / #0x68 / #0x69；
+        // - 单启动：冷启动前通过 LiveProcess.appex（GnoixTXMHelperMode）附加回宿主 PID 常驻守护，免 StikDebug；
+        // 仅当缺少配对文件或缺少 LiveProcess 扩展时回退至外部 StikDebug。
         let requiresTXMDebugger = ProcessInfo.processInfo.gnoixHasTXM
         let useMultitask = preferMultitaskForApp && GnoixMultitaskManager.shared.isMultitaskSupported
+        let canUseBuiltInSingleOpenTXM = (AutoSignManager.shared.pairingFile != nil) && GnoixHeadlessWorkerHost.isSupported()
 
         // 多任务极速直通：若目标应用会话已在运行，点击瞬间直接切回前台，0 转圈 0 延迟
         if useMultitask, GnoixMultitaskManager.shared.activeSession(for: app) != nil {
@@ -4270,7 +4174,7 @@ public final class GnoixContainerManager: ObservableObject {
         inFlightLaunchAppId = app.id
 
         if targetJIT && !Self.isHostJITEnabled() && !useMultitask {
-            if AutoSignManager.shared.pairingFile == nil || requiresTXMDebugger {
+            if AutoSignManager.shared.pairingFile == nil || (requiresTXMDebugger && !canUseBuiltInSingleOpenTXM) {
                 Task { @MainActor in
                     await self.launchAppWithExternalJIT(app, type: "stikjit")
                     self.inFlightLaunchAppId = nil
@@ -4305,9 +4209,15 @@ public final class GnoixContainerManager: ObservableObject {
         }
     }
 
-    /// 核心：使用 JIT 极速直达启动沙盒应用 (预设目标应用 + 挂载唤醒直达，开门即真 JIT，0 黑屏 0 卡顿)
+    /// 核心：使用内置 JIT 极速直达启动沙盒应用（TXM 设备复用 LiveProcess.appex 守护，免 StikDebug）
     public func launchAppWithInternalJIT(_ app: ContainerAppItem) async {
-        await launchAppWithExternalJIT(app, type: "stikjit")
+        let hasPairing = AutoSignManager.shared.pairingFile != nil
+        let canUseBuiltIn = hasPairing && (!ProcessInfo.processInfo.gnoixHasTXM || GnoixHeadlessWorkerHost.isSupported())
+        if canUseBuiltIn {
+            await launchAppInternal(app, withJIT: true, multitask: false)
+        } else {
+            await launchAppWithExternalJIT(app, type: "stikjit")
+        }
     }
 
     /// 核心：预设目标应用环境并唤起外部 JIT 激活器 (StikDebug/SideStore)
@@ -4890,6 +4800,17 @@ public final class GnoixContainerManager: ObservableObject {
 
         let requestID = UUID().uuidString
         let needInternalJIT = withJIT && (AutoSignManager.shared.pairingFile != nil)
+        // 单开内置 JIT 启动前先在宿主 UI 侧校验并挂载 DDI，避免扩展子进程首次下载约 20MB 镜像导致超时
+        if needInternalJIT, !Self.isHostJITEnabled(), let pairing = AutoSignManager.shared.pairingFile {
+            self.isProcessing = true
+            self.progressText = "正在校验开发者镜像 (DDI)..."
+            do {
+                try await GnoixDeveloperDiskImageManager.shared.ensureMounted(pairing: pairing)
+            } catch {
+                GnoixWriteContainerBootLog("⚠️ 单开内置 JIT 预挂载 DDI 失败（继续交由辅助进程重试）: \(error.localizedDescription)")
+                NSLog("[GnoixContainer] ⚠️ 单开内置 JIT 预挂载 DDI 失败: %@", error.localizedDescription)
+            }
+        }
         let launchTime = Date().timeIntervalSince1970
         // 多域写入 + 真实宿主 Documents：客态进程内切换时也能被冷启动的宿主读到（对齐 LCSwitcher 侧边栏）
         LCMachOHelper.writeLaunchHandoff(toHost: app.folderName,

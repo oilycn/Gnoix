@@ -90,6 +90,10 @@ struct ContentView: View {
     /// 只有注册表里存在的 id 才会真正收到回调。
     private func dispatchModuleLifecycle(for tab: AppLaunchPage) {
         let newID = tab.rawValue
+        if newID == GnoixBuiltinModuleID.yingmu,
+           ModulePluginLoader.shared.isDeferredPluginPending(id: "tvbox-runtime") {
+            Task { _ = await ModulePluginLoader.shared.ensureDeferredPluginLoadedAsync(id: "tvbox-runtime") }
+        }
         if !lastActivatedModuleID.isEmpty, lastActivatedModuleID != newID {
             ModuleRegistry.shared.notifyDeactivated(id: lastActivatedModuleID)
         }
@@ -113,8 +117,15 @@ struct ContentView: View {
         Group {
             if let module = ModuleRegistry.shared.instance(for: moduleID) {
                 if loadedModuleIDs.contains(moduleID) || selectedTab == page || activeFolderPage == page {
-                    module.makeRootView(context: ShellModuleContextStore.shared.context(for: moduleID))
-                        .environmentObject(themeManager)
+                    if moduleID == GnoixBuiltinModuleID.yingmu {
+                        YingMuDeferredGateView {
+                            module.makeRootView(context: ShellModuleContextStore.shared.context(for: moduleID))
+                                .environmentObject(themeManager)
+                        }
+                    } else {
+                        module.makeRootView(context: ShellModuleContextStore.shared.context(for: moduleID))
+                            .environmentObject(themeManager)
+                    }
                 } else {
                     Color.clear
                 }
@@ -724,6 +735,10 @@ struct ContentView: View {
         case .customWeb where hasCustomPages:
             hasLoadedCustomPage = true
         default:
+            if tab.rawValue == GnoixBuiltinModuleID.yingmu,
+               ModulePluginLoader.shared.isDeferredPluginPending(id: "tvbox-runtime") {
+                Task { _ = await ModulePluginLoader.shared.ensureDeferredPluginLoadedAsync(id: "tvbox-runtime") }
+            }
             // 任何由注册表提供内容的页面（video / novel / music / 任意插件模块）
             // 都要标记为已加载，否则 moduleRootView 会渲染成空白。
             // 这里无需判断模块是否存在——moduleRootView 会用 instance(for:) 自行兜底。
@@ -950,6 +965,36 @@ struct PluginFolderNativePopoverView: View {
     ContentView()
         .environmentObject(ThemeManager())
         .environmentObject(UserPreferencesManager())
+}
+
+
+// MARK: - 影幕延迟运行时加载门控（独立观察 loader，不污染根 ContentView 重绘）
+
+private struct YingMuDeferredGateView<Content: View>: View {
+    @ObservedObject private var loader = ModulePluginLoader.shared
+    let content: () -> Content
+
+    init(@ViewBuilder content: @escaping () -> Content) {
+        self.content = content
+    }
+
+    var body: some View {
+        if loader.isDeferredPluginPending(id: "tvbox-runtime") {
+            VStack(spacing: 12) {
+                ProgressView()
+                Text("正在准备影核运行时…")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundColor(.secondary)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color(uiColor: .systemBackground))
+            .task {
+                _ = await loader.ensureDeferredPluginLoadedAsync(id: "tvbox-runtime")
+            }
+        } else {
+            content()
+        }
+    }
 }
 
 

@@ -584,6 +584,80 @@ public struct PairingFile: Codable, Equatable {
         return merged
     }
 
+    /// 剥离失效的 Lockdown 半边凭证，仅保留可用的 RemotePairing 凭证；若不含有效 RemotePairing 则返回 nil。
+    public func strippingLockdownCredentials() -> PairingFile? {
+        guard hasRemotePairingCredentials else { return nil }
+        var dict = (try? PropertyListSerialization.propertyList(from: rawData ?? Data(), options: [], format: nil) as? [String: Any]) ?? [:]
+        for key in ["HostCertificate", "HostPrivateKey", "DeviceCertificate", "RootCertificate", "RootPrivateKey", "EscrowBag", "WiFiMACAddress", "SystemBUID", "HostID"] {
+            dict.removeValue(forKey: key)
+        }
+        dict["UDID"] = self.udid
+        if let alt = altIRKData, dict["alt_irk"] == nil { dict["alt_irk"] = alt }
+        if let rem = remoteIdentifier, dict["identifier"] == nil && dict["remote_identifier"] == nil { dict["identifier"] = rem }
+        if let pub = ed25519PublicKeyData, dict["public_key"] == nil { dict["public_key"] = pub }
+        if let priv = ed25519PrivateKeyData, dict["private_key"] == nil { dict["private_key"] = priv }
+        let strippedData = try? PropertyListSerialization.data(fromPropertyList: dict, format: .xml, options: 0)
+        return PairingFile(
+            udid: self.udid,
+            systemBUID: nil,
+            hostID: nil,
+            hostCertificateData: nil,
+            hostPrivateKeyData: nil,
+            deviceCertificateData: nil,
+            rootCertificateData: nil,
+            rawData: strippedData,
+            escrowBagData: nil,
+            wifiMACAddress: nil,
+            rootPrivateKeyData: nil,
+            altIRKData: self.altIRKData,
+            remoteIdentifier: self.remoteIdentifier,
+            ed25519PublicKeyData: self.ed25519PublicKeyData,
+            ed25519PrivateKeyData: self.ed25519PrivateKeyData,
+            isRemotePairing: true,
+            deviceCertSummary: "RemotePairing（需 10.7.0.1 回环 VPN）",
+            importedDate: self.importedDate,
+            localFilePath: self.localFilePath
+        )
+    }
+
+    /// 剥离失效的 RemotePairing 半边凭证，仅保留可用的 Lockdown 凭证；若不含有效 Lockdown 则返回 nil。
+    public func strippingRemotePairingCredentials() -> PairingFile? {
+        guard hasLockdownCredentials else { return nil }
+        var dict = (try? PropertyListSerialization.propertyList(from: rawData ?? Data(), options: [], format: nil) as? [String: Any]) ?? [:]
+        for key in ["public_key", "private_key", "identifier", "remote_identifier", "alt_irk"] {
+            dict.removeValue(forKey: key)
+        }
+        dict["UDID"] = self.udid
+        if let b = systemBUID, dict["SystemBUID"] == nil { dict["SystemBUID"] = b }
+        if let h = hostID, dict["HostID"] == nil { dict["HostID"] = h }
+        if let c = hostCertificateData, dict["HostCertificate"] == nil { dict["HostCertificate"] = c }
+        if let k = hostPrivateKeyData, dict["HostPrivateKey"] == nil { dict["HostPrivateKey"] = k }
+        if let d = deviceCertificateData, dict["DeviceCertificate"] == nil { dict["DeviceCertificate"] = d }
+        if let r = rootCertificateData, dict["RootCertificate"] == nil { dict["RootCertificate"] = r }
+        let strippedData = try? PropertyListSerialization.data(fromPropertyList: dict, format: .xml, options: 0)
+        return PairingFile(
+            udid: self.udid,
+            systemBUID: self.systemBUID,
+            hostID: self.hostID,
+            hostCertificateData: self.hostCertificateData,
+            hostPrivateKeyData: self.hostPrivateKeyData,
+            deviceCertificateData: self.deviceCertificateData,
+            rootCertificateData: self.rootCertificateData,
+            rawData: strippedData,
+            escrowBagData: self.escrowBagData,
+            wifiMACAddress: self.wifiMACAddress,
+            rootPrivateKeyData: self.rootPrivateKeyData,
+            altIRKData: nil,
+            remoteIdentifier: nil,
+            ed25519PublicKeyData: nil,
+            ed25519PrivateKeyData: nil,
+            isRemotePairing: false,
+            deviceCertSummary: "Lockdown（免 VPN 直连）",
+            importedDate: self.importedDate,
+            localFilePath: self.localFilePath
+        )
+    }
+
     /// 更新当前配对文件所绑定的设备 UDID 并返回新副本
     public func updatingUDID(_ newUDID: String) -> PairingFile {
         var merged = (try? PropertyListSerialization.propertyList(from: rawData ?? Data(), options: [], format: nil) as? [String: Any]) ?? [:]

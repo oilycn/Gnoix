@@ -13,11 +13,12 @@ import apple_auth
 public final class OnDeviceAnisetteProvider: @unchecked Sendable {
     public static let shared = OnDeviceAnisetteProvider()
 
-    /// 绕过 Apple GSA 自 2026-11-20 起对 `<macOS;...>` 返回 503 的实测 legacy client-info 形态
+    /// 绕过 Apple GSA 自 2026-11-20 起对 `<macOS;...>` 返回 503 的实测 legacy client-info 形态，
+    /// 并对齐当前验证通过的 OS X 26.6 + AuthKit/1 组合。
     public static let legacyClientInfo =
-        "<MacBookPro13,3> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+        "<MacBookPro18,3> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
     public static let legacyUserAgent =
-        "akd/1.0 CFNetwork/1496.0.7 Darwin/23.5.0"
+        "AuthKit/1 (Macintosh; OS X 26.6) (com.apple.akd/1.0)"
 
     public struct IdentityStatus: Sendable, Equatable {
         public let isProvisioned: Bool
@@ -417,6 +418,8 @@ private let gnoixAppleAuthTransportCallback: aauth_transport_callback = { _, inp
     if let bodyPtr = input.pointee.body, input.pointee.body_size > 0 {
         request.httpBody = Data(bytes: bodyPtr, count: input.pointee.body_size)
     }
+    // 显式关闭连接复用，减少 gsa.apple.com 主动断开 keep-alive 导致的 URLError -1005
+    request.setValue("close", forHTTPHeaderField: "Connection")
 
     if let actualCI = request.value(forHTTPHeaderField: "X-MMe-Client-Info"),
        actualCI != OnDeviceAnisetteProvider.legacyClientInfo {
@@ -503,35 +506,90 @@ private enum RestrictedAppleTransport {
     }
 
     private static let setCookieSplitRegex = try? NSRegularExpression(pattern: #",(?=\s*[^;,=\s]+\s*=)"#)
+    private static let lookupCacheLock = NSLock()
+    private static var cachedLookupBag: (url: String, expiresAt: Date, response: Response)?
+    private static let lookupCacheTTL: TimeInterval = 300
+
+    private static func isCacheableLookup(_ request: URLRequest) -> Bool {
+        guard (request.httpMethod ?? "GET").uppercased() == "GET",
+              let url = request.url,
+              url.host?.lowercased() == "gsa.apple.com",
+              url.path == "/grandslam/GsService2/lookup" else {
+            return false
+        }
+        return true
+    }
 
     static func send(_ request: URLRequest) async throws -> Response {
-        let config = URLSessionConfiguration.ephemeral
-        config.urlCache = nil
-        config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        config.timeoutIntervalForRequest = 30
-        config.timeoutIntervalForResource = 45
-
-        let session = URLSession(configuration: config, delegate: RedirectRefuser(), delegateQueue: nil)
-        defer { session.invalidateAndCancel() }
-
-        let (data, urlResponse) = try await session.data(for: request)
-        guard let http = urlResponse as? HTTPURLResponse else {
-            throw OnDeviceAnisetteProvider.ProviderError.invalidResponse("非 HTTP 响应")
-        }
-
-        var headers: [(String, String)] = []
-        for (rawKey, rawValue) in http.allHeaderFields {
-            let name = String(describing: rawKey)
-            let value = String(describing: rawValue)
-            if name.lowercased() == "set-cookie" {
-                for cookie in splitSetCookie(value) {
-                    headers.append((name, cookie))
-                }
-            } else {
-                headers.append((name, value))
+        let cacheableLookup = isCacheableLookup(request)
+        if cacheableLookup, let key = request.url?.absoluteString {
+            lookupCacheLock.lock()
+            let hit = cachedLookupBag
+            lookupCacheLock.unlock()
+            if let hit, hit.url == key, hit.expiresAt > Date() {
+                return hit.response
             }
         }
-        return Response(status: http.statusCode, body: data, headers: headers)
+
+        let retryableCodes: Set<URLError.Code> = [
+            .networkConnectionLost,
+            .timedOut,
+            .cannotConnectToHost,
+            .dnsLookupFailed,
+            .secureConnectionFailed
+        ]
+        let retryDelaysNs: [UInt64] = [250_000_000, 600_000_000, 1_200_000_000]
+        var lastError: Error?
+
+        for attempt in 0...retryDelaysNs.count {
+            try Task.checkCancellation()
+            let config = URLSessionConfiguration.ephemeral
+            config.urlCache = nil
+            config.requestCachePolicy = .reloadIgnoringLocalCacheData
+            config.httpMaximumConnectionsPerHost = 1
+            config.httpShouldSetCookies = false
+            config.timeoutIntervalForRequest = 15
+            config.timeoutIntervalForResource = 25
+
+            let session = URLSession(configuration: config, delegate: RedirectRefuser(), delegateQueue: nil)
+            defer { session.invalidateAndCancel() }
+
+            do {
+                let (data, urlResponse) = try await session.data(for: request)
+                guard let http = urlResponse as? HTTPURLResponse else {
+                    throw OnDeviceAnisetteProvider.ProviderError.invalidResponse("非 HTTP 响应")
+                }
+
+                var headers: [(String, String)] = []
+                for (rawKey, rawValue) in http.allHeaderFields {
+                    let name = String(describing: rawKey)
+                    let value = String(describing: rawValue)
+                    if name.lowercased() == "set-cookie" {
+                        for cookie in splitSetCookie(value) {
+                            headers.append((name, cookie))
+                        }
+                    } else {
+                        headers.append((name, value))
+                    }
+                }
+                let response = Response(status: http.statusCode, body: data, headers: headers)
+                if cacheableLookup, http.statusCode == 200, !data.isEmpty, let key = request.url?.absoluteString {
+                    lookupCacheLock.lock()
+                    cachedLookupBag = (url: key, expiresAt: Date().addingTimeInterval(lookupCacheTTL), response: response)
+                    lookupCacheLock.unlock()
+                }
+                return response
+            } catch let urlErr as URLError where retryableCodes.contains(urlErr.code) && attempt < retryDelaysNs.count {
+                lastError = urlErr
+                NSLog("[OnDeviceAnisette] ⚠️ HTTPS 瞬断 (code=%ld, attempt=%d/%d)，退避重试...",
+                      urlErr.code.rawValue, attempt + 1, retryDelaysNs.count + 1)
+                try await Task.sleep(nanoseconds: retryDelaysNs[attempt])
+                continue
+            } catch {
+                throw error
+            }
+        }
+        throw lastError ?? OnDeviceAnisetteProvider.ProviderError.invalidResponse("HTTPS 请求重试耗尽")
     }
 
     private static func splitSetCookie(_ merged: String) -> [String] {

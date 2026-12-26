@@ -1,9 +1,8 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Apple ID 云端证书重置决策弹窗：
-/// 当云端已有活跃的 7 天开发证书、但本机没有任何匹配的 P12 私钥副本时弹出。
-/// 以通俗文案引导用户「重置云端旧证书并自动继续签名」，并将「导入同账号备份 P12」折叠为高级选项。
+/// Apple ID 云端证书名额已满 (7460) 决策弹窗（参考 BariStore）：
+/// 不批量撤销任何证书，只列出云端活跃证书供用户选择一张撤销；同账号多设备推荐导入备份 .p12 共用。
 struct CertReuseDecisionSheetView: View {
     @ObservedObject var manager = AutoSignManager.shared
     @ObservedObject var containerManager = GnoixContainerManager.shared
@@ -11,6 +10,8 @@ struct CertReuseDecisionSheetView: View {
     @State private var cloudCerts: [CloudCertItem] = []
     @State private var isLoadingCerts: Bool = true
     @State private var loadError: String? = nil
+    /// 参考 BariStore：只撤销用户明确选中的一张云端证书，绝不批量撤销
+    @State private var selectedSerial: String? = nil
 
     // 重置云端旧证书（二次确认弹窗）
     @State private var showingRevokeConfirm: Bool = false
@@ -30,7 +31,17 @@ struct CertReuseDecisionSheetView: View {
     }
 
     private var displayCount: Int {
-        manager.pendingCertReuseInfo?.count ?? activeCerts.count
+        if !activeCerts.isEmpty { return activeCerts.count }
+        return manager.pendingCertReuseInfo?.count ?? 0
+    }
+
+    private var selectedCert: CloudCertItem? {
+        activeCerts.first(where: { $0.serialNumber == selectedSerial })
+    }
+
+    private var selectedCertLooksLikeGnoix: Bool {
+        guard let cert = selectedCert else { return false }
+        return cert.name.lowercased().contains("gnoix")
     }
 
     var body: some View {
@@ -64,7 +75,7 @@ struct CertReuseDecisionSheetView: View {
                 .padding(.bottom, 28)
             }
             .background(Color(UIColor.systemGroupedBackground).ignoresSafeArea())
-            .navigationTitle("重置 Apple ID 签名证书")
+            .navigationTitle("选择要撤销的云端证书")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -75,16 +86,23 @@ struct CertReuseDecisionSheetView: View {
                 }
             }
             .confirmationDialog(
-                "确认重置云端旧证书？",
+                "确认撤销所选证书？",
                 isPresented: $showingRevokeConfirm,
                 titleVisibility: .visible
             ) {
-                Button("确认重置并继续签名", role: .destructive) {
-                    performRevokeAll()
+                if let cert = selectedCert {
+                    Button("撤销「\(cert.name)」并继续签名", role: .destructive) {
+                        performRevokeSelected()
+                    }
                 }
-                Button("暂不重置", role: .cancel) { }
+                Button("暂不撤销", role: .cancel) { }
             } message: {
-                Text("将撤销该 Apple ID 云端现有的 7 天开发证书并立即重新生成一张。此前用旧证书签名的应用之后重新续签一次即可，不影响已导入的独立 P12 证书与本地应用数据。")
+                if let cert = selectedCert {
+                    let tail = String(cert.serialNumber.suffix(6))
+                    Text(selectedCertLooksLikeGnoix
+                         ? "仅撤销「\(cert.name)」(…\(tail))。同名 Gnoix 证书可能属于另一台设备，撤销后那台设备的应用会失效；若为同账号多设备，建议改为导入备份证书。"
+                         : "仅撤销「\(cert.name)」(…\(tail))，不会影响其它设备或工具的证书。撤销后由该证书签名的应用需重新签名或安装。")
+                }
             }
             .onAppear {
                 loadCloudCerts()
@@ -97,14 +115,14 @@ struct CertReuseDecisionSheetView: View {
     private var headerCard: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
-                    .font(.system(size: 19))
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 17))
                     .foregroundColor(.orange)
-                Text("Apple ID 云端已有旧签名证书")
+                Text("云端开发证书名额已满 (7460)")
                     .font(.system(size: 15.5, weight: .bold))
             }
 
-            Text("这个 Apple ID 之前在其他设备或签名工具生成过 \(max(1, displayCount)) 张 7 天开发证书，当前手机里没有保存它，所以无法直接继续签名。重置后 Gnoix 会重新生成一份新证书并自动继续刚才的操作。")
+            Text("当前 Apple ID 已有 \(max(1, displayCount)) 张活跃证书，但本机没有可匹配的证书私钥（可能来自其它设备或签名工具）。请选择一张不再使用的证书撤销，Gnoix 不会自动批量撤销其它证书。")
                 .font(.system(size: 13))
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -114,13 +132,13 @@ struct CertReuseDecisionSheetView: View {
                     Image(systemName: "calendar")
                         .font(.system(size: 11.5))
                         .foregroundColor(.secondary)
-                    Text("现有证书到期时间：\(nearest)")
+                    Text("最近到期时间：\(nearest)")
                         .font(.system(size: 12.5, weight: .medium))
                         .foregroundColor(.primary)
                 }
             }
 
-            Text("仅重置该 Apple ID 的 7 天开发证书，不影响已导入的独立 P12 证书与已安装应用数据。")
+            Text("若某张证书还在另一台设备上使用，请不要撤销：在另一台设备导出备份 .p12，再在下方导入即可共用。")
                 .font(.system(size: 12))
                 .foregroundColor(.teal)
                 .fixedSize(horizontal: false, vertical: true)
@@ -139,30 +157,58 @@ struct CertReuseDecisionSheetView: View {
                 if index > 0 {
                     Divider().padding(.leading, 14)
                 }
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(cert.name)
-                            .font(.system(size: 13.5, weight: .medium))
-                            .lineLimit(1)
-                        if let exp = cert.expirationDate {
-                            Text("到期日：\(Self.dateText(exp))")
-                                .font(.system(size: 11.5))
-                                .foregroundColor(.secondary)
+                let isSelected = selectedSerial == cert.serialNumber
+                let isGnoixNamed = cert.name.lowercased().contains("gnoix")
+                Button {
+                    selectedSerial = isSelected ? nil : cert.serialNumber
+                    UISelectionFeedbackGenerator().selectionChanged()
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundColor(isSelected ? .accentColor : Color(UIColor.tertiaryLabel))
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(cert.name)
+                                    .font(.system(size: 13.5, weight: .medium))
+                                    .lineLimit(1)
+                                if isGnoixNamed {
+                                    Text("同名 Gnoix")
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundColor(.orange)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Color.orange.opacity(0.12), in: Capsule())
+                                }
+                            }
+                            if let exp = cert.expirationDate {
+                                Text("到期日：\(Self.dateText(exp)) · 序列号尾号 \(String(cert.serialNumber.suffix(6)))")
+                                    .font(.system(size: 11.5))
+                                    .foregroundColor(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        Spacer()
+                        if isSelected {
+                            Text("已选择")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundColor(.accentColor)
                         }
                     }
-                    Spacer()
-                    Text("云端有效")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(.orange)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(Color.orange.opacity(0.12), in: Capsule())
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 11)
+                    .contentShape(Rectangle())
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
+                .buttonStyle(.plain)
+                .disabled(isRevoking)
             }
         }
         .background(Color(UIColor.secondarySystemGroupedBackground))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14)
+                .stroke(selectedSerial == nil ? Color.clear : Color.accentColor.opacity(0.18), lineWidth: 1)
+        )
         .cornerRadius(14)
     }
 
@@ -177,6 +223,13 @@ struct CertReuseDecisionSheetView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
+            if selectedSerial == nil {
+                Text("请先在上方列表选择一张要撤销的证书")
+                    .font(.system(size: 12))
+                    .foregroundColor(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .center)
+            }
+
             Button {
                 UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                 showingRevokeConfirm = true
@@ -189,56 +242,45 @@ struct CertReuseDecisionSheetView: View {
                             .scaleEffect(0.85)
                             .padding(.trailing, 4)
                     } else {
-                        Image(systemName: "arrow.clockwise")
+                        Image(systemName: "minus.circle")
                             .font(.system(size: 13.5, weight: .semibold))
                     }
-                    Text(isRevoking ? "正在重置证书..." : "重置旧证书并继续签名")
+                    Text(isRevoking ? "正在撤销所选证书..." : "撤销所选证书并继续签名")
                         .font(.system(size: 15, weight: .semibold))
                     Spacer()
                 }
                 .foregroundColor(.white)
                 .padding(.vertical, 13)
-                .background(Color.accentColor)
+                .background(selectedSerial == nil ? Color.gray.opacity(0.45) : Color.accentColor)
                 .cornerRadius(12)
             }
-            .disabled(isRevoking)
+            .disabled(isRevoking || selectedSerial == nil)
         }
     }
 
-    private func performRevokeAll() {
+    private func performRevokeSelected() {
+        guard let cert = selectedCert else {
+            revokeError = "请先选择一张要撤销的证书"
+            return
+        }
         isRevoking = true
         revokeError = nil
         Task {
             do {
-                let latest = try await AppleAuthService.shared.fetchCloudCertificates(
+                _ = try await AppleAuthService.shared.revokeSingleDevelopmentCertificate(
+                    serialNumber: cert.serialNumber,
                     anisetteServerURL: manager.config.anisetteServerURL
                 )
-                let now = Date()
-                let targets = latest.filter { !$0.isRevoked && ($0.expirationDate ?? .distantFuture) > now }
-                var failures: [String] = []
-                for cert in targets {
-                    do {
-                        _ = try await AppleAuthService.shared.revokeSingleDevelopmentCertificate(
-                            serialNumber: cert.serialNumber,
-                            anisetteServerURL: manager.config.anisetteServerURL
-                        )
-                    } catch {
-                        failures.append("\(cert.name)：\(error.localizedDescription)")
-                    }
-                }
                 await MainActor.run {
                     self.isRevoking = false
-                    if failures.isEmpty {
-                        self.manager.retryAfterCertReuseResolution()
-                    } else {
-                        self.revokeError = "部分证书重置失败：\n" + failures.joined(separator: "\n")
-                        self.loadCloudCerts()
-                    }
+                    self.selectedSerial = nil
+                    self.manager.statusMessage = "已撤销所选证书，正在继续原任务..."
+                    self.manager.retryAfterCertReuseResolution()
                 }
             } catch {
                 await MainActor.run {
                     self.isRevoking = false
-                    self.revokeError = "获取云端证书失败：\(error.localizedDescription)"
+                    self.revokeError = "撤销失败：\(error.localizedDescription)"
                 }
             }
         }
@@ -254,7 +296,7 @@ struct CertReuseDecisionSheetView: View {
                 }
             } label: {
                 HStack {
-                    Text("我曾导出过该 Apple ID 证书的备份 (.p12)")
+                    Text("导入同一 Apple ID 在另一台设备导出的证书备份 (.p12)")
                         .font(.system(size: 13, weight: .medium))
                         .foregroundColor(.secondary)
                     Spacer()
@@ -268,7 +310,7 @@ struct CertReuseDecisionSheetView: View {
 
             if showBackupImport {
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("仅限同一 Apple ID 导出的 7 天开发证书备份，请勿在此导入独立的 P12 分发证书。")
+                    Text("参考 BariStore：多设备共用同一张证书无需撤销。请在另一台设备导出 .p12 备份后在此导入；仅限同一 Apple ID 的 7 天开发证书，请勿导入独立 P12 分发证书。")
                         .font(.system(size: 12))
                         .foregroundColor(.secondary)
 
@@ -344,7 +386,7 @@ struct CertReuseDecisionSheetView: View {
     private func performImport() {
         guard let url = selectedP12URL else { return }
         let trimmedPass = p12Password.trimmingCharacters(in: .whitespacesAndNewlines)
-        let res = containerManager.importP12Certificate(url: url, password: trimmedPass)
+        let res = containerManager.importP12Certificate(url: url, password: trimmedPass, asSharedCloudBackup: true)
         if res.success {
             manager.retryAfterCertReuseResolution()
         } else {
@@ -364,6 +406,10 @@ struct CertReuseDecisionSheetView: View {
                 )
                 await MainActor.run {
                     self.cloudCerts = items
+                    if let selected = self.selectedSerial,
+                       !items.contains(where: { !$0.isRevoked && $0.serialNumber == selected }) {
+                        self.selectedSerial = nil
+                    }
                     self.isLoadingCerts = false
                 }
             } catch {

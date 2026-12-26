@@ -310,7 +310,7 @@ private struct AutoSignVPNToolbarButton: View {
             return "本机通道已就绪，\(loopbackVPN.pairingShieldLabel)"
         }
         if isRemoteOnlyPairing {
-            return "RemotePairing 配对模式需要开启本地回环 VPN（LocalDevVPN / WireGuard / 内置回环），当前未就绪，点击检测"
+            return "RemotePairing 配对模式需要开启本地回环 VPN（Clash Mi / WireGuard / 内置回环等），当前未就绪，点击检测"
         }
         return "本机通道未就绪（\(loopbackVPN.pairingShieldLabel)），点击检测"
     }
@@ -890,17 +890,25 @@ struct AutoSignView: View {
         .onChange(of: manager.showingCertReuseDecision) { show in
             handleShowingCertReuseDecisionChange(show)
         }
+        .onChange(of: manager.certReuseRetryPresentationToken) { _ in
+            // 撤销证书后自动继续原安装流程：恢复签名控制台，避免界面只剩进度条像流程中断
+            let name = manager.certReuseRetryConsoleAppName
+            withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
+                activeModal = .signingConsole(appName: name.isEmpty ? (manager.currentSigningAppName.isEmpty ? "重新签名" : manager.currentSigningAppName) : name)
+            }
+        }
         .onChange(of: manager.showingAlert) { show in
             if show {
                 let msg = manager.alertMessage
                 manager.showingAlert = false
-                // 任何路径触发 7460（云端证书已达上限）一律不弹死胡同报错，直接打开云端证书列表由用户选择撤销或暂不撤销
-                if msg.contains("7460") || msg.contains("Maximum number of certificates") {
-                    manager.presentCloudCertificatesFor7460()
+                // 证书撤销决策待处理时吞掉普通失败提示：本次失败已转入决策弹窗，避免双弹窗抢占呈现
+                // （必须放在 7460 判断之前：重试再次遇到 7460 时也不能绕回旧云端列表而丢失重试链）
+                if manager.showingCertReuseDecision || manager.pendingCertReuseContext != nil {
                     return
                 }
-                // 证书复用决策待处理时吞掉普通失败提示：本次失败已转入决策弹窗，避免双弹窗抢占呈现（证书专题第 2 步）
-                if manager.showingCertReuseDecision || manager.pendingCertReuseContext != nil {
+                // 其它未携带上下文的 7460 提示也统一进入 BariStore 式单张撤销决策页，不再落到只查看不重试的旧列表
+                if msg.contains("7460") || msg.contains("Maximum number of certificates") {
+                    manager.presentCertReuseDecisionFallback(reason: msg)
                     return
                 }
                 // 若当前处于极客签名控制台窗口且任务仍在进行中，暂保留在控制台；一旦任务已结束，必须立即呈现结束弹窗，绝不造成卡死假象
@@ -1128,6 +1136,10 @@ struct AutoSignView: View {
                                     let res = await manager.installExternalIPA(url: targetURL)
                                     if !res.success {
                                         await MainActor.run {
+                                            // 已转入证书撤销决策时不要用失败弹窗盖住决策页/重试流程
+                                            if manager.showingCertReuseDecision || manager.pendingCertReuseContext != nil {
+                                                return
+                                            }
                                             withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
                                                 activeModal = .alert(title: "安装未完成", message: res.message, isSuccess: false)
                                             }
@@ -2480,10 +2492,10 @@ struct AutoSignView: View {
         if app.isJITEnabled {
             Button {
                 Task {
-                    await GnoixContainerService.shared.launchAppWithExternalJIT(app, type: "stikjit")
+                    await GnoixContainerService.shared.launchAppWithInternalJIT(app)
                 }
             } label: {
-                Label("JIT启动", systemImage: "bolt.fill")
+                Label("内置 JIT 单启动", systemImage: "bolt.fill")
             }
         }
         Button {

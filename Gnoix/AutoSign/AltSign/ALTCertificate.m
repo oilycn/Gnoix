@@ -130,6 +130,7 @@ static NSData *ExtractCertificateData(id obj)
     
     NSString *machineName = attributesDictionary[@"machineName"] ?: responseDictionary[@"machineName"];
     NSString *machineIdentifier = attributesDictionary[@"machineId"] ?: responseDictionary[@"machineId"];
+    NSString *portalSerialNumber = attributesDictionary[@"serialNumber"] ?: attributesDictionary[@"serialNum"] ?: responseDictionary[@"serialNumber"] ?: responseDictionary[@"serialNum"];
     
     if (data != nil && data.length > 0)
     {
@@ -138,13 +139,16 @@ static NSData *ExtractCertificateData(id obj)
     else
     {
         NSString *name = attributesDictionary[@"name"] ?: responseDictionary[@"name"];
-        NSString *serialNumber = attributesDictionary[@"serialNumber"] ?: attributesDictionary[@"serialNum"] ?: responseDictionary[@"serialNumber"] ?: responseDictionary[@"serialNum"];
-        
-        self = [self initWithName:name serialNumber:serialNumber data:nil];
+        self = [self initWithName:name serialNumber:portalSerialNumber data:nil];
     }
     
     if (self)
     {
+        // Apple 门户返回的 serialNumber 是撤销接口的权威值；存在时覆盖按 DER 解析出的序列号，避免前导零/格式差异导致找不到证书
+        if (portalSerialNumber.length > 0)
+        {
+            _serialNumber = [portalSerialNumber copy];
+        }
         _identifier = [identifier copy];
         _machineName = [machineName copy];
         _machineIdentifier = [machineIdentifier copy];

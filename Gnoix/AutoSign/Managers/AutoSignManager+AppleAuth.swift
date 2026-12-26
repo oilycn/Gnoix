@@ -117,8 +117,8 @@ extension AutoSignManager {
         resetTwoFactorRecoveryState()
         isLoggingInApple = true
         isProcessing = true
-        progress = 0.2
-        statusMessage = "正在连接苹果服务器并进行开发者签名认证..."
+        progress = 0.12
+        statusMessage = "正在连接 Apple 登录服务…"
         
         print("\n[AutoSignManager] 📱 用户触发 Apple ID 授权登录: \(targetAppleID)")
         Task {
@@ -126,7 +126,16 @@ extension AutoSignManager {
                 try await AppleAuthService.shared.startLogin(
                     appleID: targetAppleID,
                     password: pwd,
-                    anisetteServerURL: config.anisetteServerURL
+                    anisetteServerURL: config.anisetteServerURL,
+                    onStatusUpdate: { [weak self] message, stepProgress in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.isLoggingInApple else { return }
+                            self.statusMessage = message
+                            if let stepProgress {
+                                self.progress = max(self.progress, stepProgress)
+                            }
+                        }
+                    }
                 )
                 
                 try? await Task.sleep(nanoseconds: 350_000_000)
@@ -376,7 +385,7 @@ extension AutoSignManager {
         
         isProcessing = true
         progress = 0.5
-        statusMessage = "正在提交 6 位验证码..."
+        statusMessage = "正在校验 6 位验证码…"
         
         if SigningBackendRegistry.shared.current.isWaitingForTwoFactor {
             print("📱 [AutoSignManager] 正在向 SideSignerService (Rust) 提供 2FA 验证码...")
@@ -504,6 +513,7 @@ extension AutoSignManager {
     public func silentSyncAppleCertificateToContainer() async {
         // 仅当宿主本身为分发证书直签模式时跳过 Apple ID 容器同步；ID 签名宿主即使导入了独立 P12 也要保留沙盒免 JIT 证书同步
         guard !isAdHocDirectSignMode else { return }
+        let operationStart = Date()
         do {
             let randomP12Pass = GnoixContainerManager.getOrCreateRandomJITLessPassword()
             let (p12Data, p12Password, _) = try await AppleAuthService.shared.fetchOrCreateDevelopmentCertificateP12(
@@ -511,23 +521,51 @@ extension AutoSignManager {
                 anisetteServerURL: config.anisetteServerURL
             )
             if p12Data.count >= 500 {
+                let (p12TeamID, _, p12SHA1) = GnoixContainerManager.getP12CertificateInfo(p12Data: p12Data, password: p12Password)
+                let (hostTeamID, hostCertItems, _) = GnoixContainerManager.getHostProvisioningProfileDetails()
+                let hostSHA1Set = Set(hostCertItems.map { $0.sha1.lowercased() })
+                let p12SHA1Lower = p12SHA1?.lowercased() ?? ""
+
                 GnoixContainerManager.shared.saveJITLessCertificate(p12Data: p12Data, password: p12Password)
-                GnoixContainerManager.shared.invalidateAllContainerSignatures()
-                NSLog("[AutoSignManager] ✅ 已在后台自动静默同步 Apple ID 开发证书至内置沙盒容器 (免 JIT 已就绪)")
+                if !p12SHA1Lower.isEmpty && hostSHA1Set.contains(p12SHA1Lower) {
+                    GnoixContainerManager.shared.invalidateAllContainerSignatures()
+                    NSLog("[AutoSignManager] ✅ 已在后台自动静默同步 Apple ID 开发证书至内置沙盒容器 (免 JIT 已就绪)")
+                } else {
+                    // 宿主描述文件暂未包含该新证书时，先不盲目清空已有容器签名；
+                    // 若同 Team 且已具备配对文件，直接尝试 50ms 轻同步描述文件（免整包重签宿主）。
+                    let isSameTeam = (hostTeamID?.isEmpty == false && p12TeamID?.isEmpty == false)
+                        ? (hostTeamID!.caseInsensitiveCompare(p12TeamID!) == .orderedSame)
+                        : false
+                    if isSameTeam, let pairing = pairingFile, pairing.hasValidCredentials {
+                        let syncRes = await lightweightSyncHostProfileForCertMatch(targetCertSHA1: p12SHA1Lower)
+                        if syncRes.success {
+                            NSLog("[AutoSignManager] 🎉 登录后已通过轻同步对齐宿主描述文件（免重签宿主）")
+                        } else {
+                            NSLog("[AutoSignManager] ℹ️ 登录后自动轻同步未完成 (%@)，保留现有容器签名待用户处理", syncRes.message)
+                        }
+                    } else {
+                        NSLog("[AutoSignManager] ℹ️ 新证书已保存至沙盒，待导入配对文件轻同步或重签宿主后生效")
+                    }
+                }
             }
         } catch {
             let errStr = error.localizedDescription
             NSLog("[AutoSignManager] ⚠️ 后台静默同步容器证书暂未完成 (将在首次签名时自动补齐): %@", errStr)
             let is7460 = errStr.contains("7460")
                 || errStr.contains("3250")
-                || errStr.contains("Maximum number of certificates")
-                || errStr.contains("云端已存在活跃的开发证书")
+                || errStr.lowercased().contains("maximum number of certificates")
             if is7460 {
-                await MainActor.run {
-                    self.presentCloudCertificatesFor7460(
-                        reason: "登录成功，但检测到云端开发证书已达上限 (7460)。请在下方查看现有云端证书，自行选择撤销哪一张以生成本机新证书，或点击右上角「暂不撤销」。"
-                    )
+                // 统一走 BariStore 式单张撤销决策，撤销后自动重试证书同步
+                if consumeCertReuseBlock(
+                    since: operationStart,
+                    context: .syncAppleCertificateToContainer,
+                    fallbackMessage: errStr
+                ) {
+                    statusMessage = "⏸ 证书同步遇到 7460，请选择要撤销的证书后自动继续。"
+                    return
                 }
+                alertMessage = "同步 Apple ID 证书未完成：\(errStr)"
+                showingAlert = true
             }
         }
     }

@@ -28,6 +28,19 @@ public struct CloudCertificatesSheetView: View {
     private var revokedCount: Int {
         certificates.filter { $0.isRevoked }.count
     }
+
+    /// 当前本机正在使用的证书 SHA1（用于区分本机证书与其它设备/工具的证书）
+    private var localCertificateSHA1: String? {
+        guard let data = UserDefaults.standard.data(forKey: "LCCertificateData"), data.count >= 500 else { return nil }
+        let kcPass = GnoixContainerManager.loadJITLessCertificatePassword()
+        let pass = kcPass.isEmpty ? (UserDefaults.standard.string(forKey: "LCCertificatePassword") ?? "") : kcPass
+        return GnoixContainerManager.getP12CertificateInfo(p12Data: data, password: pass).certSHA1?.lowercased()
+    }
+
+    private func isCurrentLocalCertificate(_ cert: CloudCertItem) -> Bool {
+        guard let local = localCertificateSHA1, let sha1 = cert.sha1?.lowercased() else { return false }
+        return local == sha1
+    }
     
     public var body: some View {
         NavigationStack {
@@ -165,7 +178,10 @@ public struct CloudCertificatesSheetView: View {
                 pendingRevokeCert = nil
             }
         } message: { cert in
-            Text("将仅撤销「\(cert.name)」(\(cert.serialNumber))，不会影响其他工具的证书。撤销后由该证书签名的应用需重新签名。")
+            let nameTail = String(cert.serialNumber.suffix(6))
+            Text(cert.name.lowercased().contains("gnoix")
+                 ? "仅撤销「\(cert.name)」(…\(nameTail))。同名 Gnoix 证书可能属于另一台设备，撤销会让那台设备的应用失效；若为同账号多设备，建议改导入备份 .p12 共用。"
+                 : "仅撤销「\(cert.name)」(…\(nameTail))，不会批量撤销或影响其他设备的证书。撤销后由该证书签名的应用需重新签名。")
         }
         .alert("提示", isPresented: Binding(
             get: { revokeToast != nil },
@@ -231,12 +247,20 @@ public struct CloudCertificatesSheetView: View {
                         Text(cert.name)
                             .font(.system(size: 14, weight: .bold))
                             .foregroundColor(.primary)
-                        if !cert.isRevoked && isRecommendedToRevoke(cert) {
-                            Text("推荐撤销")
+                        if !cert.isRevoked && isCurrentLocalCertificate(cert) {
+                            Text("本机当前")
                                 .font(.system(size: 10, weight: .semibold))
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
-                                .background(Color.orange.opacity(0.16))
+                                .background(Color.green.opacity(0.14))
+                                .foregroundColor(.green)
+                                .clipShape(Capsule())
+                        } else if !cert.isRevoked && cert.name.lowercased().contains("gnoix") {
+                            Text("同名 Gnoix · 可能其它设备")
+                                .font(.system(size: 10, weight: .semibold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.orange.opacity(0.14))
                                 .foregroundColor(.orange)
                                 .clipShape(Capsule())
                         }
@@ -357,10 +381,10 @@ public struct CloudCertificatesSheetView: View {
             }
             
             Text("""
-            1. 苹果免费个人开发者账号最多只能同时存在 1~2 张活跃的开发证书；
-            2. 如果您之前使用 SideStore、Sideloadly 或 Xcode 创建了证书，而在 Gnoix（或其他工具）中再次申请新证书时，苹果服务器会返回 7460 错误（配额超限）；
-            3. 为保证当前设备成功签名，系统会自动向苹果请求注销（Revoke）云端的旧证书并签发新证书；
-            4. 被撤销的证书在苹果服务器上会被标记为 Revoked 并最终清理，其签名的旧应用在设备校验时会闪退或提示无法验证。
+            1. 苹果个人开发者账号同时可存在的活跃开发证书数量有限；Cloud 证书页仅用于查看与手动管理。
+            2. Gnoix 会优先复用本机已有私钥对应的证书；云端存在其它设备或工具证书但仍有名额时，会直接申请新证书，不会重置任何旧证书。
+            3. 只有 Apple 返回 7460（证书名额已满）时，才会进入「选择要撤销的证书」步骤：每次只撤销你明确选择的一张，绝不自动批量撤销。
+            4. 同一 Apple ID 在多台设备使用时，优先在另一台设备导出证书备份 .p12 后导入共用，无需撤销；撤销证书会让使用它的设备应用失效，需要重新签名安装。
             """)
             .font(.system(size: 11.5))
             .foregroundColor(.secondary)
@@ -372,11 +396,6 @@ public struct CloudCertificatesSheetView: View {
     }
     
     // MARK: - 数据加载
-    
-    private func isRecommendedToRevoke(_ cert: CloudCertItem) -> Bool {
-        let lower = cert.name.lowercased()
-        return lower.contains("gnoix") || lower.contains("siboot")
-    }
 
     private func revokeSingleCert(_ cert: CloudCertItem) {
         revokingSerial = cert.serialNumber
@@ -390,11 +409,14 @@ public struct CloudCertificatesSheetView: View {
                 await MainActor.run {
                     revokingSerial = nil
                     hasRevokedAny = true
-                    revokeToast = "✅ 已撤销证书 \(cert.serialNumber)，7460 名额已释放，现在可以关闭并继续签名或续签。"
+                    if manager.pendingCertReuseContext != nil {
+                        // 从 7460 决策流程进入：收起列表并直接继续原签名/续签，而不是停在列表页
+                        presentationMode.wrappedValue.dismiss()
+                        manager.retryAfterCertReuseResolution()
+                        return
+                    }
+                    revokeToast = "✅ 已撤销证书 …\(String(cert.serialNumber.suffix(6)))。这不会影响其它证书；如需继续刚才的签名或续签，请返回并重新发起操作。"
                     loadCertificates()
-                }
-                if is7460DecisionMode {
-                    await manager.silentSyncAppleCertificateToContainer()
                 }
             } catch {
                 await MainActor.run {

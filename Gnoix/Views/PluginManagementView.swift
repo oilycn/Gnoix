@@ -1612,6 +1612,9 @@ private struct PluginDetailSheetView: View {
             }
             .navigationTitle(record?.name ?? "插件详情")
             .navigationBarTitleDisplayMode(.inline)
+            .task(id: pluginID) {
+                _ = await ModulePluginLoader.shared.ensureDeferredPluginLoadedAsync(id: pluginID)
+            }
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button("完成") {

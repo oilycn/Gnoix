@@ -11,6 +11,7 @@
 
 import Foundation
 import Combine
+import Darwin
 import GnoixPluginKit
 
 // MARK: - DDI 镜像类型
@@ -104,6 +105,18 @@ public final class GnoixDeveloperDiskImageManager: ObservableObject {
         config.httpMaximumConnectionsPerHost = 2
         return URLSession(configuration: config)
     }()
+
+    private static let bootMountedCacheKey = "gnoix_ddi_mounted_boot_cache_v1"
+
+    private static func currentBootSessionID() -> String {
+        var mib: [Int32] = [CTL_KERN, KERN_BOOTTIME]
+        var boottime = timeval()
+        var size = MemoryLayout<timeval>.stride
+        guard sysctl(&mib, 2, &boottime, &size, nil, 0) == 0, boottime.tv_sec > 0 else {
+            return "0"
+        }
+        return String(boottime.tv_sec)
+    }
 
     private var activeTask: Task<Void, Error>?
     private var mountedKey: String?
@@ -225,7 +238,9 @@ public final class GnoixDeveloperDiskImageManager: ObservableObject {
 
         let variant = GnoixDDIImageVariant.forCurrentDevice()
         let key = Self.cacheKey(for: resolved, variant: variant)
-        if !force, mountedKey == key {
+        let bootToken = "\(key)|\(Self.currentBootSessionID())"
+        if !force, (mountedKey == key || UserDefaults.standard.string(forKey: Self.bootMountedCacheKey) == bootToken) {
+            mountedKey = key
             state = .mounted(variant)
             progress = 1
             return
@@ -238,7 +253,7 @@ public final class GnoixDeveloperDiskImageManager: ObservableObject {
 
         let task = Task { [weak self] in
             guard let self else { return }
-            try await self.performEnsureMounted(pairing: resolved, variant: variant, key: key)
+            try await self.performEnsureMounted(pairing: resolved, variant: variant, key: key, force: force)
         }
         activeTask = task
         do {
@@ -255,8 +270,10 @@ public final class GnoixDeveloperDiskImageManager: ObservableObject {
     private func performEnsureMounted(
         pairing: PairingFile,
         variant: GnoixDDIImageVariant,
-        key: String
+        key: String,
+        force: Bool = false
     ) async throws {
+        let bootToken = "\(key)|\(Self.currentBootSessionID())"
         state = .checking
         progress = 0.02
         SystemLogManager.shared.log("[DDI] 开始检查开发者磁盘镜像 (\(variant.displayName))", level: .info, tag: "DDI")
@@ -269,6 +286,9 @@ public final class GnoixDeveloperDiskImageManager: ObservableObject {
         } catch {
             let msg = Self.readableError(error)
             mountedKey = nil
+            if force {
+                UserDefaults.standard.removeObject(forKey: Self.bootMountedCacheKey)
+            }
             state = .failed(msg)
             progress = 0
             SystemLogManager.shared.log("[DDI] 查询挂载状态失败：\(msg)", level: .warn, tag: "DDI")
@@ -277,6 +297,7 @@ public final class GnoixDeveloperDiskImageManager: ObservableObject {
 
         if mounted {
             mountedKey = key
+            UserDefaults.standard.set(bootToken, forKey: Self.bootMountedCacheKey)
             state = .mounted(variant)
             progress = 1
             SystemLogManager.shared.log("[DDI] ✅ 开发者磁盘镜像已挂载 (\(variant.displayName))", level: .info, tag: "DDI")
@@ -284,6 +305,7 @@ public final class GnoixDeveloperDiskImageManager: ObservableObject {
         }
 
         mountedKey = nil
+        UserDefaults.standard.removeObject(forKey: Self.bootMountedCacheKey)
         state = .notMounted(variant)
         progress = 0.05
 
@@ -323,6 +345,7 @@ public final class GnoixDeveloperDiskImageManager: ObservableObject {
         }
 
         mountedKey = key
+        UserDefaults.standard.set(bootToken, forKey: Self.bootMountedCacheKey)
         state = .mounted(variant)
         progress = 1
         SystemLogManager.shared.log("[DDI] ✅ 开发者磁盘镜像挂载成功 (\(variant.displayName))", level: .info, tag: "DDI")

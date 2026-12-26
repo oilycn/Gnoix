@@ -905,7 +905,7 @@ public final class GnoixMCPServer: ObservableObject {
                 let mode = arguments["mode"] as? String ?? "follow_config"
                 if mode == "jit" {
                     Task {
-                        await GnoixContainerService.shared.launchAppWithExternalJIT(app, type: "stikjit")
+                        await GnoixContainerService.shared.launchAppWithInternalJIT(app)
                     }
                     output = "已触发应用「\(app.name)」JIT 模式启动"
                 } else if mode == "multitask" {

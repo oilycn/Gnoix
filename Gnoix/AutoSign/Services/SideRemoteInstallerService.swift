@@ -21,7 +21,10 @@ enum GnoixInstallBackgroundHelper {
         monitorStall: Bool,
         progressProvider: @escaping () -> UInt64 = { 0 }
     ) {
-        let delay: TimeInterval = isHostApp ? 0.12 : 2.2
+        // 仅宿主自身覆盖更新才允许自动退后台/退出旧进程。
+        // 安装第三方应用时必须保持 Gnoix 前台运行，否则会被系统挂起、丢失安装回调，也会让用户误以为宿主被退出。
+        guard isHostApp else { return }
+        let delay: TimeInterval = 0.12
         DispatchQueue.main.async {
             autoBGGeneration &+= 1
             let generation = autoBGGeneration
@@ -135,6 +138,14 @@ enum GnoixInstallBackgroundHelper {
 /// 基于 iOS 17+ 原生 RemotePairing CDTunnel + RSD 协议栈的端内直装引擎
 public final class SideRemoteInstallerService {
     public static let shared = SideRemoteInstallerService()
+
+    /// 可选外部诊断日志回调（供 LiveProcess.appex TXMHelper 将连接各阶段写入 container_boot.log）
+    public var diagnosticLogSink: ((String) -> Void)?
+
+    private func emitDiag(_ msg: String) {
+        NSLog("[SideRemoteInstaller] %@", msg)
+        diagnosticLogSink?(msg)
+    }
     
     private var adapter: OpaquePointer?
     private var handshake: OpaquePointer?
@@ -148,6 +159,9 @@ public final class SideRemoteInstallerService {
     private var lastConnectFailError: Error?
     private var lastConnectedPairingUDID: String?
     private var connectedDeviceIP: String?
+    /// 会话级已拒凭证签名缓存（受 connectionLock 保护），避免同次操作重复撞 InvalidHostID
+    private var rejectedLockdownSignature: String?
+    private var rejectedRemoteSignature: String?
     /// 记录宿主进入后台的时间：从后台返回并超过 5 秒时主动丢弃可能僵死的 RSD 持久隧道，避免下次连接卡 8 秒超时。
     private var appBackgroundedAt: Date?
     /// 正在执行的安装操作数。安装期间网络切换 / 心跳退出只能标记失效，
@@ -441,19 +455,19 @@ public final class SideRemoteInstallerService {
         
         public var errorDescription: String? {
             if isInvalidHostID {
-                return "设备已不再信任当前配对凭证 (InvalidHostID)。这不是 VPN 或 Wi-Fi 故障。\n\n如果在 Windows 上重新插回数据线后出现，通常是旧版 GnoixPair 未把新配对记录写入本机 usbmuxd，电脑重新连接时又套用了旧记录并替换了新的 HostID。请改用 GnoixPair 1.0.2 或更高版本重新创建配对并导出 .mobiledevicepairing，再回到 Gnoix 的「容器 → 设置 → 设备配对凭证」重新导入。\n\n如果并未重新连接电脑，也可能是超过 30 天未使用、重置位置与隐私、解除信任或抹除设备导致。"
+                return "配对凭证已失效 (InvalidHostID)，请清除后用 GnoixPair 重新生成并导入。"
             }
             if isConnectionResetOrVPNInterference {
-                return "本地连接被重置 (Connection reset by peer)。\n\n排查建议：\n1. 确认已连接 Wi-Fi 或开启个人热点（免 VPN 直连），纯蜂窝时开启 10.7.0.1 回环 VPN（LocalDevVPN / WireGuard），且未同时开启会抢占 VPN 位的代理软件；\n2. 确认设备配对文件有效（系统大版本升级或抹除后需重新生成）。"
+                return "连接被重置 (Connection reset)。请连 Wi-Fi/热点（免 VPN），或开启 10.7.0.1 回环 VPN 后重试。"
             }
             if isPairVerifyExpiredOrMismatched {
-                return "设备配对凭证校验未通过 (early eof)。\n\n可能原因：系统大版本升级或抹除后旧配对失效，或导入的配对文件非当前设备生成。请前往「容器 → 设置 → 设备配对凭证」重新导入。"
+                return "配对校验失败 (early eof)，请重新导入当前设备的配对文件。"
             }
             if isConnectionRefused {
-                return "本地安装服务连接被拒绝 (Connection refused)。\n\n请保持屏幕解锁，确认已连接 Wi-Fi/热点（免 VPN 直连）或开启 10.7.0.1 回环 VPN 后重试。"
+                return "本地连接被拒绝，请解锁屏幕并确认 Wi-Fi/热点或回环 VPN 正常。"
             }
             if isTimeoutOrUnreachable {
-                return "连接本地安装服务超时或不可达。\n\n请确认已连接 Wi-Fi/热点（免 VPN 直连）或开启 10.7.0.1 回环 VPN，或检查当前 Wi-Fi 局域网未开启 AP 隔离。"
+                return "本地连接超时或不可达，请确认 Wi-Fi/热点或 10.7.0.1 回环 VPN。"
             }
             if isBundleIDConflictOrInvalid {
                 return "Bundle ID 冲突或无效。\n\n若桌面已存在同 Bundle ID 但不同签名的旧版应用，请先在桌面卸载该应用后重试。"
@@ -477,13 +491,20 @@ public final class SideRemoteInstallerService {
         if rawAddr < 0x100000000 || rawAddr == UInt(bitPattern: -1) || (rawAddr & 0xffffffff) == 0xffffffff {
             let intCode = Int32(truncatingIfNeeded: rawAddr)
             if intCode == 0 { return nil }
+            if diagnosticLogSink != nil {
+                diagnosticLogSink?("FFI失败[\(fallback)] scalarCode=\(intCode)")
+            }
             return FFIError(code: intCode, subCode: 0, message: "\(fallback) (状态码: \(intCode))")
         }
         let code = err.pointee.code
         let sub = err.pointee.sub_code
         let msg = err.pointee.message.flatMap { String(validatingUTF8: $0) } ?? fallback
         SideFFI.ideviceErrorFree?(err)
-        return FFIError(code: code, subCode: sub, message: msg.isEmpty ? fallback : msg)
+        let finalMsg = msg.isEmpty ? fallback : msg
+        if diagnosticLogSink != nil {
+            diagnosticLogSink?("FFI失败[\(fallback)] code=\(code) sub=\(sub) msg=\(finalMsg)")
+        }
+        return FFIError(code: code, subCode: sub, message: finalMsg)
     }
     
     private func check(_ err: UnsafeMutablePointer<IdeviceFfiError>?, _ fallback: String) throws {
@@ -499,7 +520,64 @@ public final class SideRemoteInstallerService {
         return error.localizedDescription.lowercased().contains("invalidhostid")
     }
 
+    private func lockdownSignature(for pairing: PairingFile) -> String {
+        "\(pairing.udid)|\(pairing.hostID ?? "")"
+    }
+
+    private func remoteSignature(for pairing: PairingFile) -> String {
+        "\(pairing.udid)|\(pairing.remoteIdentifier ?? "")"
+    }
+
+    public func resetRejectedCredentialCache() {
+        connectionLock.lock()
+        rejectedLockdownSignature = nil
+        rejectedRemoteSignature = nil
+        connectionLock.unlock()
+    }
+
+    public func isLockdownRejected(for pairing: PairingFile) -> Bool {
+        guard pairing.hasLockdownCredentials else { return false }
+        let sig = lockdownSignature(for: pairing)
+        connectionLock.lock()
+        let hit = (rejectedLockdownSignature == sig)
+        connectionLock.unlock()
+        return hit
+    }
+
+    private func isRemoteRejected(for pairing: PairingFile) -> Bool {
+        guard pairing.hasRemotePairingCredentials else { return false }
+        let sig = remoteSignature(for: pairing)
+        connectionLock.lock()
+        let hit = (rejectedRemoteSignature == sig)
+        connectionLock.unlock()
+        return hit
+    }
+
+    private func flagLockdownCredentialRejected(pairing: PairingFile) {
+        let sig = lockdownSignature(for: pairing)
+        connectionLock.lock()
+        rejectedLockdownSignature = sig
+        connectionLock.unlock()
+        guard !Bundle.main.bundlePath.hasSuffix(".appex") else { return }
+        Task { @MainActor in
+            AutoSignManager.shared.markLockdownCredentialRejected()
+        }
+    }
+
+    private func flagRemoteCredentialRejected(pairing: PairingFile) {
+        let sig = remoteSignature(for: pairing)
+        connectionLock.lock()
+        rejectedRemoteSignature = sig
+        connectionLock.unlock()
+        guard !Bundle.main.bundlePath.hasSuffix(".appex") else { return }
+        Task { @MainActor in
+            AutoSignManager.shared.markRemoteCredentialRejected()
+        }
+    }
+
     private func flagPairingCredentialRejected() {
+        // App Extension（如 LiveProcess.appex 的 TXM 辅助进程）不触碰宿主 AutoSignManager.shared
+        guard !Bundle.main.bundlePath.hasSuffix(".appex") else { return }
         Task { @MainActor in
             AutoSignManager.shared.markPairingCredentialRejected()
         }
@@ -720,6 +798,7 @@ public final class SideRemoteInstallerService {
             try check(SideFFI.idevicePairingFileRead(p, &pf), "无法读取 Lockdown 凭证: \(pairingFilePath)")
         }
         guard let pairingFile = pf else { throw fail("Lockdown 凭证句柄为空") }
+        emitDiag("idevice_pairing_file_read OK (\(deviceIP))")
         var pairingFileOwned = true
         defer { if pairingFileOwned { SideFFI.idevicePairingFileFree(pairingFile) } }
 
@@ -727,6 +806,7 @@ public final class SideRemoteInstallerService {
         if providerError == nil { pairingFileOwned = false }
         try check(providerError, "idevice_tcp_provider_new 失败")
         guard let provider else { throw fail("Lockdown provider 为空") }
+        emitDiag("idevice_tcp_provider_new OK (\(deviceIP))")
         defer { SideFFI.ideviceProviderFree(provider) }
         
         // iOS 只保留一个 pairing heartbeat：先停掉旧的，再用当前 provider 新建并回答 Marco/Polo。
@@ -738,6 +818,7 @@ public final class SideRemoteInstallerService {
         heartbeat?.stop()
         heartbeat = nil
         let newHeartbeat = supportsCoreDeviceProxy ? startHeartbeat(provider, deviceIP: deviceIP) : nil
+        emitDiag("heartbeat_connect \(newHeartbeat != nil ? "OK" : "nil/skipped") (\(deviceIP))")
 
         var newAdapter: OpaquePointer?
         var newHandshake: OpaquePointer?
@@ -746,7 +827,9 @@ public final class SideRemoteInstallerService {
             guard newAdapter != nil, newHandshake != nil else {
                 throw fail("CoreDeviceProxy 未返回有效句柄")
             }
+            emitDiag("tunnel_create_usb OK (\(deviceIP))")
         } catch {
+            emitDiag("tunnel_create_usb FAIL (\(deviceIP)): \(error.localizedDescription)")
             newHeartbeat?.stop()
             throw error
         }
@@ -987,6 +1070,10 @@ public final class SideRemoteInstallerService {
                     }
                     throw error
                 }
+                if let ffi = error as? FFIError, ffi.isConnectionResetOrVPNInterference, !LoopbackVPNManager.shared.is10_7_LoopbackActive {
+                    NSLog("[SideRemoteInstaller] 🛑 连接被重置且未开启回环 VPN，终止无效重试")
+                    throw ffi
+                }
                 if let ffi = error as? FFIError, ffi.isPairVerifyExpiredOrMismatched {
                     NSLog("[SideRemoteInstaller] 🛑 系统明确挂断 pair-verify (early eof)，配对凭证在系统端已失效，终止盲目重试")
                     throw ffi
@@ -1033,10 +1120,14 @@ public final class SideRemoteInstallerService {
             throw prevErr
         }
         
-        // 准备沙盒临时配对文件
-        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("SideRemoteInstaller")
+        // 准备隔离的临时配对文件（使用 Application Support + 进程/UUID 唯一文件名，避免与 tmp/ 清理或并发实例冲突）
+        let baseDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let tmpDir = baseDir.appendingPathComponent("SideRemoteInstaller", isDirectory: true)
         try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
-        let pairingPath = tmpDir.appendingPathComponent("pairing_record.plist").path
+        let uniqueName = "pf_\(getpid())_\(UUID().uuidString.prefix(8)).plist"
+        let pairingURL = tmpDir.appendingPathComponent(uniqueName)
+        let pairingPath = pairingURL.path
         
         // 提取或重组 XML Plist
         var plistDict: [String: Any] = [:]
@@ -1057,12 +1148,19 @@ public final class SideRemoteInstallerService {
         }
         
         let data = try PropertyListSerialization.data(fromPropertyList: plistDict, format: .xml, options: 0)
-        try data.write(to: URL(fileURLWithPath: pairingPath), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        try data.write(to: pairingURL, options: [.atomic])
         // 第 0 批 hotd0g：临时配对 plist 用后即删
-        defer { try? FileManager.default.removeItem(atPath: pairingPath) }
+        defer { try? FileManager.default.removeItem(at: pairingURL) }
+        let ensurePairingFilePresent: () -> Void = {
+            if !FileManager.default.fileExists(atPath: pairingPath) {
+                try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+                try? data.write(to: pairingURL, options: [.atomic])
+            }
+        }
         
         let hasRemote = plistDict["alt_irk"] != nil || plistDict["private_key"] != nil
         let hasLockdown = plistDict["HostCertificate"] != nil && plistDict["HostPrivateKey"] != nil
+        let pairingExists = FileManager.default.fileExists(atPath: pairingPath)
         let identStr = (plistDict["identifier"] as? String) ?? "无"
         let pubKeyB64 = (plistDict["public_key"] as? Data)?.base64EncodedString() ?? "无"
         NSLog("[SideRemoteInstaller] 🔑 当前配对文件详情: identifier=%@, public_key=%@", identStr, pubKeyB64)
@@ -1123,12 +1221,7 @@ public final class SideRemoteInstallerService {
             candidateIPs.append("127.0.0.1")
         }
         
-        // 收集候选 RemotePairing 端口列表：
-        // 智能自适应：仅在已连接 Wi-Fi 时才执行 Bonjour 阻塞等待；若未连接 Wi-Fi，跳过 Bonjour 等待直接使用缓存与自愈端口
-        if !isNoWiFi && hasRemote && RemotePairingPortDiscoverer.shared.allDiscoveredPorts.isEmpty {
-            RemotePairingPortDiscoverer.shared.waitForDiscoveryIfNeeded(timeout: 1.0)
-        }
-        
+        // 收集候选 RemotePairing 端口列表（Bonjour 阻塞等待下移至 Step 1 RemotePairing 分支，避免拖慢免 VPN 直连 Lockdown）
         var candidatePorts: [UInt16] = []
         
         // 🌟 关键：无论何种网络，Bonjour 动态发现的真实端口永远具备最高优先级！
@@ -1158,6 +1251,7 @@ public final class SideRemoteInstallerService {
             }
         }
         
+        emitDiag("ensureConnected pairingPath=\(pairingPath) exists=\(pairingExists) bytes=\(data.count) hasLockdown=\(hasLockdown) hasRemote=\(hasRemote) isNoWiFi=\(isNoWiFi) candidates=\(candidateIPs.joined(separator: ","))")
         NSLog("[SideRemoteInstaller] 正在连接设备，候选 IP 列表: %@, 候选端口: %@, 模式: %@, 凭证模式: (Remote: %@, Lockdown: %@)",
               candidateIPs.joined(separator: ", "),
               candidatePorts.map { String($0) }.joined(separator: ", "),
@@ -1166,32 +1260,36 @@ public final class SideRemoteInstallerService {
         
         var lastErr: Error? = nil
         let checkTimeout = isNoWiFi ? 0.15 : 0.35
-        var remoteInvalidHostID = false
-        var lockdownInvalidHostID = false
+        var remoteInvalidHostID = isRemoteRejected(for: pairing)
+        var lockdownInvalidHostID = isLockdownRejected(for: pairing)
 
         // 0. 最高优先级：免 VPN 本机直连（AF_INET6 ::ffff:<en0/bridge100>:62078 -> CoreDeviceProxy）
-        if hasLockdown {
+        if hasLockdown && !lockdownInvalidHostID {
             let directCandidates = NetworkInterface.directLockdownCandidates()
+            emitDiag("step0 directCandidates=\(directCandidates.map { "\($0.name)=\($0.address)" }.joined(separator: ","))")
             for entry in directCandidates {
                 let mappedIP = "::ffff:\(entry.address)"
-                guard LoopbackVPNManager.isHostPortReachable(host: mappedIP, ports: [Int(Self.lockdownPort)], timeoutSeconds: 0.25) else {
+                let reachable = LoopbackVPNManager.isHostPortReachable(host: mappedIP, ports: [Int(Self.lockdownPort)], timeoutSeconds: 0.25)
+                emitDiag("step0 probe \(entry.name) [\(mappedIP)]:62078 reachable=\(reachable)")
+                guard reachable else {
                     continue
                 }
                 do {
-                    NSLog("[SideRemoteInstaller] 尝试免 VPN 本机直连 CoreDeviceProxy: %@ [%@]:62078", entry.name, mappedIP)
+                    ensurePairingFilePresent()
+                    emitDiag("step0 connectCoreDeviceProxy \(entry.name) [\(mappedIP)]:62078")
                     try connectCoreDeviceProxy(deviceIP: mappedIP, pairingFilePath: pairingPath, hostname: "Gnoix")
                     self.lastConnectedPairingUDID = pairing.udid
                     self.lastConnectFailTime = nil
                     self.lastConnectFailError = nil
-                    NSLog("[SideRemoteInstaller] 🎉 免 VPN 本机直连通道已建立 (%@ [%@])", entry.name, mappedIP)
+                    emitDiag("step0 OK \(entry.name) [\(mappedIP)]")
                     return
                 } catch {
                     lastErr = error
-                    NSLog("[SideRemoteInstaller] 免 VPN 本机直连 %@ [%@] 未成功: %@", entry.name, mappedIP, error.localizedDescription)
+                    emitDiag("step0 FAIL \(entry.name) [\(mappedIP)] (existsAfter=\(FileManager.default.fileExists(atPath: pairingPath))): \(error.localizedDescription)")
                     if self.isInvalidHostIDError(error) {
                         lockdownInvalidHostID = true
+                        self.flagLockdownCredentialRejected(pairing: pairing)
                         if !hasRemote {
-                            self.flagPairingCredentialRejected()
                             throw error
                         }
                         NSLog("[SideRemoteInstaller] Classic 配对记录已被设备清除，继续尝试可用的 RemotePairing 凭证")
@@ -1205,7 +1303,16 @@ public final class SideRemoteInstallerService {
         }
 
         // 1. 优先尝试 iOS 17+ RemotePairing 隧道路由
-        if hasRemote {
+        if hasRemote && !remoteInvalidHostID {
+            if !isNoWiFi && RemotePairingPortDiscoverer.shared.allDiscoveredPorts.isEmpty {
+                RemotePairingPortDiscoverer.shared.waitForDiscoveryIfNeeded(timeout: 1.0)
+                for p in RemotePairingPortDiscoverer.shared.allDiscoveredPorts where p > 0 && !candidatePorts.contains(p) {
+                    candidatePorts.insert(p, at: 0)
+                }
+                if let disc = RemotePairingPortDiscoverer.shared.discoveredPort, disc > 0 && !candidatePorts.contains(disc) {
+                    candidatePorts.insert(disc, at: 0)
+                }
+            }
             var triedPorts = Set<UInt16>()
             var stopRemoteForLockdownFallback = false
             for ip in candidateIPs {
@@ -1218,7 +1325,8 @@ public final class SideRemoteInstallerService {
                         continue
                     }
                     do {
-                        NSLog("[SideRemoteInstaller] 尝试通过 RemotePairing 连接 IP: %@:%d (超时预检: %.2fs)", ip, port, checkTimeout)
+                        ensurePairingFilePresent()
+                        emitDiag("step1 connectRemotePairing \(ip):\(port)")
                         try connectRemotePairing(deviceIP: ip, pairingFilePath: pairingPath, hostname: "Gnoix", port: port, extraHosts: candidateIPs)
                         RemotePairingPortDiscoverer.shared.recordDiscoveredPort(port)
                         if isNoWiFi {
@@ -1227,21 +1335,26 @@ public final class SideRemoteInstallerService {
                         self.lastConnectedPairingUDID = pairing.udid
                         self.lastConnectFailTime = nil
                         self.lastConnectFailError = nil
+                        emitDiag("step1 OK \(ip):\(port)")
                         return
                     } catch {
                         lastErr = error
-                        NSLog("[SideRemoteInstaller] IP: %@:%d 的 RemotePairing 路由连接未成功: %@", ip, port, error.localizedDescription)
+                        emitDiag("step1 FAIL \(ip):\(port): \(error.localizedDescription)")
                         if self.isInvalidHostIDError(error) {
                             remoteInvalidHostID = true
-                            if hasLockdown {
-                                NSLog("[SideRemoteInstaller] ⚠️ RemotePairing 凭证被拒 (InvalidHostID)，保留同一文件中的 Classic Lockdown 凭证并回退 CoreDeviceProxy/Lockdown 路由")
+                            self.flagRemoteCredentialRejected(pairing: pairing)
+                            if hasLockdown && !lockdownInvalidHostID {
+                                NSLog("[SideRemoteInstaller] ⚠️ RemotePairing 凭证被拒 (InvalidHostID)，回退同一文件中的 Classic Lockdown 凭证")
                                 stopRemoteForLockdownFallback = true
                                 break
                             }
-                            self.flagPairingCredentialRejected()
                             throw error
                         }
                         if let ffi = error as? FFIError, (ffi.isPairVerifyExpiredOrMismatched || ffi.isConnectionResetOrVPNInterference) {
+                            // 若为双协议文件且 Lockdown 半边已报 InvalidHostID，直接给出精准双协议失效提示
+                            if lockdownInvalidHostID && !remoteInvalidHostID {
+                                throw fail("免 VPN 配对已失效 (InvalidHostID)。请用 GnoixPair 重新配对，或开启 10.7.0.1 回环 VPN 后重试。")
+                            }
                             // 端口可达但系统直接掐断握手，说明配对凭证在系统端失效或被 VPN 代理重置，立即中断其它无效端口探测
                             throw ffi
                         }
@@ -1271,12 +1384,12 @@ public final class SideRemoteInstallerService {
                             NSLog("[SideRemoteInstaller] IP: %@:%d 的动态端口 RemotePairing 连接未成功: %@", ip, port, error.localizedDescription)
                             if self.isInvalidHostIDError(error) {
                                 remoteInvalidHostID = true
-                                if hasLockdown {
+                                self.flagRemoteCredentialRejected(pairing: pairing)
+                                if hasLockdown && !lockdownInvalidHostID {
                                     NSLog("[SideRemoteInstaller] ⚠️ RemotePairing 动态端口亦被拒 (InvalidHostID)，回退同一文件中的 Lockdown 凭证")
                                     stopRemoteForLockdownFallback = true
                                     break
                                 }
-                                self.flagPairingCredentialRejected()
                                 throw error
                             }
                         }
@@ -1289,28 +1402,30 @@ public final class SideRemoteInstallerService {
         }
         
         // 2. 备用尝试 CoreDeviceProxy (Lockdown) 路由
-        if hasLockdown {
+        if hasLockdown && !lockdownInvalidHostID {
             for ip in candidateIPs {
                 // 若该 IP 连不上 62078 则秒级跳过，避免长时间阻塞
                 guard LoopbackVPNManager.isHostPortReachable(host: ip, ports: [62078], timeoutSeconds: 0.3) else {
                     continue
                 }
                 do {
-                    NSLog("[SideRemoteInstaller] 尝试通过 CoreDeviceProxy 连接 IP: %@", ip)
+                    ensurePairingFilePresent()
+                    emitDiag("step2 connectCoreDeviceProxy \(ip)")
                     try connectCoreDeviceProxy(deviceIP: ip, pairingFilePath: pairingPath, hostname: "Gnoix")
                     self.lastConnectedPairingUDID = pairing.udid
                     self.lastConnectFailTime = nil
                     self.lastConnectFailError = nil
+                    emitDiag("step2 OK \(ip)")
                     return
                 } catch {
                     if lastErr == nil {
                         lastErr = error
                     }
-                    NSLog("[SideRemoteInstaller] IP: %@ 的 CoreDeviceProxy 路由连接未成功: %@", ip, error.localizedDescription)
+                    emitDiag("step2 FAIL \(ip): \(error.localizedDescription)")
                     if self.isInvalidHostIDError(error) {
                         lockdownInvalidHostID = true
+                        self.flagLockdownCredentialRejected(pairing: pairing)
                         if !hasRemote {
-                            self.flagPairingCredentialRejected()
                             throw error
                         }
                         NSLog("[SideRemoteInstaller] ⚠️ Lockdown 凭证亦被拒 (InvalidHostID)，继续检查是否还有其它可用路由")
@@ -1324,10 +1439,14 @@ public final class SideRemoteInstallerService {
         }
         
         let finalError: Error
-        if hasRemote && !hasLockdown && !LoopbackVPNManager.shared.has10_7LoopbackOnly && LoopbackVPNManager.shared.hasDirectLockdownChannel {
-            finalError = fail("当前配对文件仅含 RemotePairing 凭证：Wi‑Fi 免 VPN 直连需同时导入 GnoixPair 导出的 Lockdown 配对文件（会自动合并为双协议），或开启 10.7.0.1 回环 VPN（LocalDevVPN / WireGuard / 内置回环）。")
+        if lockdownInvalidHostID && hasRemote && !remoteInvalidHostID {
+            finalError = fail("免 VPN 配对已失效 (InvalidHostID)。请用 GnoixPair 重新配对，或开启 10.7.0.1 回环 VPN 后重试。")
+        } else if remoteInvalidHostID && hasLockdown && !lockdownInvalidHostID {
+            finalError = fail("回环配对已失效 (InvalidHostID)。请连 Wi-Fi/热点走免 VPN 直连，或重新配对。")
+        } else if hasRemote && !hasLockdown && !LoopbackVPNManager.shared.has10_7LoopbackOnly && LoopbackVPNManager.shared.hasDirectLockdownChannel {
+            finalError = fail("仅含回环配对凭证：请开启 10.7.0.1 回环 VPN，或再导入 Lockdown 配对文件走免 VPN。")
         } else {
-            finalError = lastErr ?? fail("配对凭证缺少有效的 RemotePairing 或 Lockdown 密钥，或无法连接至设备")
+            finalError = lastErr ?? fail("配对凭证缺少有效密钥，或无法连接设备。")
         }
         let allProtocolsRejected = (remoteInvalidHostID || !hasRemote) && (lockdownInvalidHostID || !hasLockdown) && (remoteInvalidHostID || lockdownInvalidHostID)
         if allProtocolsRejected || (isInvalidHostIDError(finalError) && !hasRemote) {
@@ -1551,6 +1670,7 @@ public final class SideRemoteInstallerService {
         //    实测 ::ffff:<en0/bridge100>:62078 仅需毫秒级，彻底避免 20MB IPA 在 jktcp 用户态协议栈上超时卡死，
         //    也不与 TXMDebugger 的 CoreDeviceProxy RSD 隧道互相干扰。
         if pairingFile.hasLockdownCredentials,
+           !isLockdownRejected(for: pairingFile),
            let afcLockdownFn = SideFFI.afcClientConnect,
            SideFFI.installationProxyConnect != nil {
             onProgress("正在连接原生 Lockdown 62078 通道...", 0.14)
@@ -1577,12 +1697,12 @@ public final class SideRemoteInstallerService {
                     SideFFI.ideviceProviderFree(candidateProvider)
                 }
                 if isInvalidHostIDError(error) {
+                    flagLockdownCredentialRejected(pairing: pairingFile)
                     if !pairingFile.hasRemotePairingCredentials {
-                        flagPairingCredentialRejected()
                         throw error
                     }
-                    NSLog("[SideRemoteInstaller] ⚠️ 原生 Lockdown 62078 凭证被拒 (InvalidHostID)，同一文件含 RemotePairing 凭证，继续回退 RSD 隧道: %@", error.localizedDescription)
-                    AutoSignManager.log(">>> [桌面安装] Lockdown 凭证已被设备拒绝，回退同一文件的 RemotePairing RSD 通道...")
+                    NSLog("[SideRemoteInstaller] ⚠️ 原生 Lockdown 62078 凭证被拒 (InvalidHostID)，回退 RemotePairing RSD 隧道")
+                    AutoSignManager.log(">>> [桌面安装] 免 VPN 配对已失效，回退回环 RSD 通道...")
                 } else {
                     NSLog("[SideRemoteInstaller] 原生 Lockdown 62078 AFC 未就绪 (%@)，回退 RSD / OpenSSL 通道...", error.localizedDescription)
                     AutoSignManager.log(">>> [桌面安装] 原生 Lockdown 62078 未就绪，回退 RSD 隧道...")
@@ -1609,18 +1729,21 @@ public final class SideRemoteInstallerService {
             } catch let rsdError {
                 if isInvalidHostIDError(rsdError) {
                     if !pairingFile.hasRemotePairingCredentials {
-                        flagPairingCredentialRejected()
+                        flagLockdownCredentialRejected(pairing: pairingFile)
                         throw rsdError
                     }
                     if !pairingFile.hasLockdownCredentials {
-                        flagPairingCredentialRejected()
+                        flagRemoteCredentialRejected(pairing: pairingFile)
                         throw rsdError
                     }
                     rsdInvalidHostID = true
-                    NSLog("[SideRemoteInstaller] ⚠️ RemotePairing 凭证被拒 (InvalidHostID)，同一文件含 Lockdown 凭证，回退 OpenSSL Lockdown 62078 通道: %@", rsdError.localizedDescription)
-                    AutoSignManager.log(">>> [桌面安装] RemotePairing 凭证已被拒绝，回退同一文件的 Lockdown 62078 通道...")
+                    if !isLockdownRejected(for: pairingFile) {
+                        flagRemoteCredentialRejected(pairing: pairingFile)
+                    }
+                    NSLog("[SideRemoteInstaller] ⚠️ RemotePairing 凭证被拒 (InvalidHostID)，回退 OpenSSL Lockdown 62078 通道")
+                    AutoSignManager.log(">>> [桌面安装] 回环配对已失效，回退 Lockdown 通道...")
                 }
-                guard pairingFile.hasLockdownCredentials else {
+                guard pairingFile.hasLockdownCredentials, !isLockdownRejected(for: pairingFile) else {
                     throw rsdError
                 }
                 NSLog("[SideRemoteInstaller] ⚡️ 切换至 OpenSSL 原生 Lockdown 62078 安装通道 (%@)...", rsdError.localizedDescription)
@@ -2026,6 +2149,7 @@ public final class SideRemoteInstallerService {
 
         let hadExistingConnection = (self.adapter != nil && self.handshake != nil)
         try ensureConnected(pairing: pairing)
+        emitDiag("connectSubService(\(serviceName)) ensureConnected OK (reused=\(hadExistingConnection))")
         guard let adapter = self.adapter, let handshake = self.handshake else {
             throw fail("RemotePairing CDTunnel 隧道未建立")
         }
@@ -2040,6 +2164,7 @@ public final class SideRemoteInstallerService {
 
         var client: OpaquePointer?
         if let firstErr = ffiError(connector(adapter, handshake, &client), "无法通过 RSD 建立 \(serviceName) 会话") {
+            emitDiag("connectSubService(\(serviceName)) connector FAIL: \(firstErr.message)")
             if hadExistingConnection {
                 NSLog("[SideRemoteInstaller] 🔄 复用的持久隧道在连接 %@ 时已失效 (%@)，正在自动重连新通道...", serviceName, firstErr.description)
                 disconnect()
@@ -2049,6 +2174,7 @@ public final class SideRemoteInstallerService {
                     throw fail("RemotePairing CDTunnel 隧道未建立")
                 }
                 if let retryErr = ffiError(connector(newAdapter, newHandshake, &client), "无法通过 RSD 建立 \(serviceName) 会话") {
+                    emitDiag("connectSubService(\(serviceName)) retry FAIL: \(retryErr.message)")
                     throw wrapServiceError(retryErr)
                 }
             } else {
@@ -2058,6 +2184,7 @@ public final class SideRemoteInstallerService {
         guard let validClient = client else {
             throw fail("\(serviceName) 客户端句柄为空")
         }
+        emitDiag("connectSubService(\(serviceName)) OK")
         if serviceName == "debug_proxy" {
             ensureTXMRSDHeartbeatLocked()
         }
@@ -2083,7 +2210,9 @@ public final class SideRemoteInstallerService {
             NSLog("[SideRemoteInstaller] 初次建立 AFC 通道未通过: %@", error.localizedDescription)
             disconnect()
             if isInvalidHostIDError(error) {
-                flagPairingCredentialRejected()
+                if !pairing.hasRemotePairingCredentials {
+                    flagLockdownCredentialRejected(pairing: pairing)
+                }
                 throw error
             }
             if let ffi = error as? FFIError, ffi.isPairVerifyExpiredOrMismatched {
@@ -2181,7 +2310,9 @@ public final class SideRemoteInstallerService {
             lastError = error
             disconnect()
             if isInvalidHostIDError(error) {
-                flagPairingCredentialRejected()
+                if !pairing.hasRemotePairingCredentials {
+                    flagLockdownCredentialRejected(pairing: pairing)
+                }
                 throw error
             }
             throw lastError ?? error
@@ -3392,6 +3523,13 @@ public final class SideRemoteInstallerService {
         flag?.markStoppedAndInterrupt()
     }
 
+    public func isTXMDebuggerSessionActive(pid: pid_t) -> Bool {
+        txmSessionsLock.withLock {
+            guard let flag = activeTXMSessions[pid] else { return false }
+            return !flag.isStopped
+        }
+    }
+
     /// 启动面向 iOS 26+ TXM 多任务子进程的常驻内置调试器：
     /// 1) 连接 debug_proxy 并 attach 目标子进程 PID（支持 RSD 心跳保活与严格 Attach 校验）；
     /// 2) 响应 `brk #0xf00d` (Universal TXM 协议 x16=0/1/2)、`brk #0x68` (动态脚本)、`brk #0x69` (兼容旧版 RX 区域与探测断点)；
@@ -3474,11 +3612,14 @@ public final class SideRemoteInstallerService {
         }
 
         // 1. 标准 debug_proxy 握手（连续两次 ACK + QStartNoAckMode + 关闭本地 ACK）
+        let t0 = CFAbsoluteTimeGetCurrent()
         let isNoAckMode = Self.performStandardDebugHandshake(proxy: proxy, sendGDB: sendGDB)
+        let t1 = CFAbsoluteTimeGetCurrent()
 
         // 2. 附加目标子进程 PID（置位 CS_DEBUGGED=1 并严格确认响应为 OK / Txx / Sxx）
         let attachCmd = String(format: "vAttach;%x", pid)
         let attachResp = sendGDB(attachCmd)
+        let t2 = CFAbsoluteTimeGetCurrent()
         guard Self.isConfirmedDebugAttach(attachResp) else {
             sessionFlag.clearProxyAndFree(freeProxyFn)
             txmSessionsLock.withLock {
@@ -3494,8 +3635,16 @@ public final class SideRemoteInstallerService {
 
         // 尝试开启 QPassSignals：让 SIGPIPE/SIGALRM/SIGURG/SIGCHLD/SIGIO/SIGXCPU/SIGXFSZ/SIGVTALRM/SIGPROF/SIGWINCH/SIGINFO/SIGUSR1/SIGUSR2
         // 直接交由内核投递给客态，避免频繁停住全部线程经过调试器往返。
-        if let passResp = sendGDB("QPassSignals:0d;0e;10;14;17;18;19;1a;1b;1c;1d;1e;1f"), passResp.contains("OK") {
+        let passResp = sendGDB("QPassSignals:0d;0e;10;14;17;18;19;1a;1b;1c;1d;1e;1f")
+        let t3 = CFAbsoluteTimeGetCurrent()
+        if let passResp, passResp.contains("OK") {
             NSLog("[TXMDebugger] ⚡️ debugserver 已启用 QPassSignals 高频信号直通")
+        }
+        let hMs = Int((t1 - t0) * 1000)
+        let aMs = Int((t2 - t1) * 1000)
+        let pMs = Int((t3 - t2) * 1000)
+        if diagnosticLogSink != nil || (hMs + aMs + pMs) > 250 {
+            emitDiag("debug_proxy timings: handshake=\(hMs)ms attach=\(aMs)ms passSig=\(pMs)ms")
         }
 
         // 辅助：64位小端 16 进制编解码（LLDB AArch64 寄存器协议格式）
@@ -4413,7 +4562,7 @@ public final class RemotePairingPortDiscoverer: NSObject, NetServiceBrowserDeleg
 final class LockdownHeartbeat {
     private let client: OpaquePointer
     let deviceIP: String
-    private let lock = NSLock()
+    private let condition = NSCondition()
     private var stopped = false
     private var answered = false
     private var alive = true
@@ -4422,7 +4571,7 @@ final class LockdownHeartbeat {
 
     /// 当前心跳线程是否仍在正常运行
     var isAlive: Bool {
-        lock.lock(); defer { lock.unlock() }
+        condition.lock(); defer { condition.unlock() }
         return alive
     }
 
@@ -4442,29 +4591,25 @@ final class LockdownHeartbeat {
 
     func waitUntilAnswered(timeout: TimeInterval) -> Bool {
         let deadline = Date().addingTimeInterval(timeout)
-        while Date() < deadline {
-            lock.lock()
-            let ok = answered
-            let isStopped = stopped
-            lock.unlock()
-            if ok { return true }
-            if isStopped { return false }
-            Thread.sleep(forTimeInterval: 0.1)
+        condition.lock()
+        defer { condition.unlock() }
+        while !answered && !stopped && alive {
+            if !condition.wait(until: deadline) {
+                break
+            }
         }
-        lock.lock()
-        let ok = answered
-        lock.unlock()
-        return ok
+        return answered
     }
 
     func stop() {
-        lock.lock()
+        condition.lock()
         stopped = true
-        lock.unlock()
+        condition.broadcast()
+        condition.unlock()
     }
 
     private var isStopped: Bool {
-        lock.lock(); defer { lock.unlock() }
+        condition.lock(); defer { condition.unlock() }
         return stopped
     }
 
@@ -4472,10 +4617,11 @@ final class LockdownHeartbeat {
         var unexpectedExit = false
         defer {
             SideFFI.heartbeatClientFree?(client)
-            lock.lock()
+            condition.lock()
             alive = false
+            condition.broadcast()
             let callback = unexpectedExit ? onUnexpectedExit : nil
-            lock.unlock()
+            condition.unlock()
             if let callback {
                 DispatchQueue.global(qos: .utility).async(execute: callback)
             }
@@ -4505,10 +4651,13 @@ final class LockdownHeartbeat {
                 return
             }
             wait = interval + 5
-            lock.lock()
+            condition.lock()
             let firstAnswer = !answered
             answered = true
-            lock.unlock()
+            if firstAnswer {
+                condition.broadcast()
+            }
+            condition.unlock()
             if firstAnswer {
                 NSLog("[SideRemoteInstaller] lockdownd heartbeat 已应答 (%@，间隔 %llu 秒)", deviceIP, interval)
             }

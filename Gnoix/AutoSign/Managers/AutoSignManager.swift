@@ -28,9 +28,14 @@ public final class AutoSignManager: ObservableObject {
     @Published public private(set) var pairingPersistenceError: String? = nil
     /// 设备明确返回 InvalidHostID 后置位；重新导入有效配对文件或验证成功后自动清除。
     @Published public private(set) var pairingCredentialRejected: Bool = false
+    /// 双协议文件半边失效标记，防止合并旧失效半边凭证
+    private var lockdownCredentialRejected: Bool = false
+    private var remoteCredentialRejected: Bool = false
     /// 配对状态变更代次：用于丢弃启动期异步 Keychain 恢复结果，避免覆盖用户新保存/移除的配对
     private var pairingStateGeneration: Int = 0
     private let pairingRejectedKey = "gnoix_pairing_rejected_v1"
+    private let lockdownRejectedKey = "gnoix_pairing_lockdown_rejected"
+    private let remoteRejectedKey = "gnoix_pairing_remote_rejected"
     private let pairingLastValidatedKey = "gnoix_pairing_last_validated_at_v1"
     private let pairingLastKeepaliveAttemptKey = "gnoix_pairing_last_keepalive_attempt_v1"
     private var pairingKeepaliveInFlight = false
@@ -116,14 +121,20 @@ public final class AutoSignManager: ObservableObject {
     @Published public var pendingCertReuseInfo: (count: Int, nearestExpiration: String?)? = nil
     /// 决策完成后要重试的原操作（内部状态，不发布）
     var pendingCertReuseContext: CertReuseRetryContext? = nil
-    /// 重试轮次标志：决策后重试若再次被预检拦截，按普通失败文案收尾、不再弹窗（防死循环），由 consumeCertReuseBlock 消费
+    /// 重试轮次标志：决策后重试若再次被 7460 拦截，按普通失败文案收尾、不再弹窗（防死循环），由 consumeCertReuseBlock 消费
     var certReuseRetrySuppressed: Bool = false
+    /// 决策后重试开始时自增：AutoSignView 据此重新弹出签名控制台，避免撤销后控制台消失看起来像流程中断
+    @Published public var certReuseRetryPresentationToken: Int = 0
+    @Published public var certReuseRetryConsoleAppName: String = ""
 
     /// 决策后重试的原操作上下文：关联值即重调原入口所需的全部参数
     public enum CertReuseRetryContext {
         case manualRenewAll
         case performRenew(force: Bool)
         case renewSingleApp(SideloadedApp)
+        case syncAppleCertificateToContainer
+        case installExistingAppToSpringboard(SideloadedApp)
+        case resignAndInstallApp(SideloadedApp)
         case installExternalIPA(
             url: URL,
             stagedCopyURL: URL?,
@@ -190,9 +201,20 @@ public final class AutoSignManager: ObservableObject {
     /// 存好重试上下文并置位决策弹窗，返回 true 表示已转入决策流程、调用方不要再显示普通失败文案；
     /// 否则返回 false，调用方照常收尾。重试轮次（certReuseRetrySuppressed）命中时消费标志并返回 false。
     /// ⚠️ 仅限前台交互入口调用：后台续签与容器 try? 调用不接决策 UI，行为保持证书第 1 步现状。
-    func consumeCertReuseBlock(since operationStart: Date, context: CertReuseRetryContext) -> Bool {
-        guard let block = AppleAuthService.shared.lastCloudCertReuseBlock,
-              block.recordedAt >= operationStart else { return false }
+    func consumeCertReuseBlock(since operationStart: Date, context: CertReuseRetryContext, fallbackMessage: String? = nil) -> Bool {
+        let block: (count: Int, nearestExpiration: String?, recordedAt: Date)
+        if let fresh = AppleAuthService.shared.lastCloudCertReuseBlock, fresh.recordedAt >= operationStart {
+            block = fresh
+        } else {
+            // 兜底：部分签名后端/错误文案可能未写入旁路记录（如 Rust/SideSigner 透传的 7460），
+            // 只要本次操作错误明确指向证书配额已满，也按 BariStore 语义进入单张证书撤销决策。
+            let msg = (fallbackMessage ?? "").lowercased()
+            let isQuotaFull = msg.contains("7460") || msg.contains("3250")
+                || msg.contains("maximum number of certificates")
+                || fallbackMessage?.contains("云端开发证书已达上限") == true
+            guard isQuotaFull else { return false }
+            block = (count: 1, nearestExpiration: nil, recordedAt: Date())
+        }
         if certReuseRetrySuppressed {
             certReuseRetrySuppressed = false
             return false
@@ -219,32 +241,79 @@ public final class AutoSignManager: ObservableObject {
     }
 
     /// 决策页「导入成功」或「吊销成功」后调用：收起决策页并按 pending 上下文重新调用原入口一次。
-    /// 重调前置位 certReuseRetrySuppressed，保证重试再被拦截时按普通失败收尾、绝不二次弹窗。
+    /// 重调前置位 certReuseRetrySuppressed，保证重试再被 7460 拦截时按普通失败收尾、绝不二次弹窗。
     public func retryAfterCertReuseResolution() {
         let context = pendingCertReuseContext
         pendingCertReuseContext = nil
         pendingCertReuseInfo = nil
         showingCertReuseDecision = false
-        guard let context = context else { return }
+        guard let context = context else {
+            statusMessage = "已撤销所选证书。请重新点击签名或续签以继续。"
+            alertMessage = statusMessage
+            showingAlert = true
+            return
+        }
         certReuseRetrySuppressed = true
+        statusMessage = "已撤销所选证书，正在继续原任务..."
         switch context {
         case .manualRenewAll:
             runManualRenew()
         case .performRenew(let force):
             Task {
                 defer { self.certReuseRetrySuppressed = false }
-                _ = await performRenew(force: force)
+                let res = await performRenew(force: force)
+                if !res.success, !self.showingCertReuseDecision, self.pendingCertReuseContext == nil, !self.showingAlert {
+                    self.alertMessage = res.message
+                    self.showingAlert = true
+                }
             }
         case .renewSingleApp(let app):
             Task {
                 defer { self.certReuseRetrySuppressed = false }
-                _ = await renewSingleApp(app)
+                let res = await renewSingleApp(app)
+                if !res.success, !self.showingCertReuseDecision, self.pendingCertReuseContext == nil, !self.showingAlert {
+                    self.alertMessage = res.message
+                    self.showingAlert = true
+                }
+            }
+        case .syncAppleCertificateToContainer:
+            Task {
+                defer { self.certReuseRetrySuppressed = false }
+                await silentSyncAppleCertificateToContainer()
+                if !self.showingCertReuseDecision, self.pendingCertReuseContext == nil, !self.showingAlert {
+                    self.statusMessage = "已撤销所选证书并完成 Apple ID 证书同步。"
+                    self.alertMessage = self.statusMessage
+                    self.showingAlert = true
+                }
+            }
+        case .installExistingAppToSpringboard(let app):
+            Task {
+                defer { self.certReuseRetrySuppressed = false }
+                let res = await installExistingAppToSpringboard(app)
+                if !self.showingCertReuseDecision, self.pendingCertReuseContext == nil {
+                    self.alertMessage = res.message
+                    self.showingAlert = true
+                }
+            }
+        case .resignAndInstallApp(let app):
+            Task {
+                defer { self.certReuseRetrySuppressed = false }
+                let res = await resignAndInstallApp(app)
+                if !self.showingCertReuseDecision, self.pendingCertReuseContext == nil {
+                    self.alertMessage = res.message
+                    self.showingAlert = true
+                }
             }
         case .installExternalIPA(let url, let stagedCopyURL, let targetBundleIDOverride, let keepExtensionsOverride, let signingRouteOverride, let displayNameOverride):
             let retryURL = stagedCopyURL ?? url
             if let displayNameOverride, !displayNameOverride.isEmpty {
                 self.pendingInstallDisplayName = displayNameOverride
             }
+            // 恢复签名控制台，保证用户看到“撤销后继续安装”的完整进度与最终结果
+            self.certReuseRetryConsoleAppName = (displayNameOverride?.isEmpty == false)
+                ? displayNameOverride!
+                : retryURL.deletingPathExtension().lastPathComponent
+            self.certReuseRetryPresentationToken += 1
             Task {
                 defer {
                     self.certReuseRetrySuppressed = false
@@ -252,12 +321,16 @@ public final class AutoSignManager: ObservableObject {
                         try? FileManager.default.removeItem(at: stagedCopyURL)
                     }
                 }
-                _ = await installExternalIPA(
+                let res = await installExternalIPA(
                     url: retryURL,
                     targetBundleIDOverride: targetBundleIDOverride,
                     keepExtensionsOverride: keepExtensionsOverride,
                     signingRouteOverride: signingRouteOverride
                 )
+                if !res.success, !self.showingCertReuseDecision, self.pendingCertReuseContext == nil, !self.showingAlert {
+                    self.alertMessage = res.message
+                    self.showingAlert = true
+                }
             }
         }
     }
@@ -275,6 +348,21 @@ public final class AutoSignManager: ObservableObject {
     public func presentCloudCertificatesFor7460(reason: String? = nil) {
         self.cloudCert7460PromptMessage = reason ?? "检测到 Apple ID 云端开发证书已达上限 (7460)。为避免影响其他设备或已安装应用的 7 天签名，Gnoix 不会自动撤销；请在下方查看云端证书并自行选择是否撤销，或点击右上角「暂不撤销」。"
         self.showingCloudCertificatesFor7460 = true
+    }
+
+    /// 兜底处理未携带重试上下文的 7460 提示：统一进入 BariStore 式单张撤销决策页，而不是旧的云端证书列表
+    @MainActor
+    public func presentCertReuseDecisionFallback(reason: String? = nil) {
+        guard !showingCertReuseDecision else { return }
+        if let block = AppleAuthService.shared.lastCloudCertReuseBlock,
+           Date().timeIntervalSince(block.recordedAt) < 600 {
+            pendingCertReuseInfo = (count: block.count, nearestExpiration: block.nearestExpiration)
+        } else {
+            pendingCertReuseInfo = (count: 1, nearestExpiration: nil)
+        }
+        pendingCertReuseContext = nil
+        statusMessage = "检测到云端开发证书名额已满 (7460)，请选择一张证书撤销后重试。"
+        showingCertReuseDecision = true
     }
 
     /// 续签前检查：免费个人账号模式下，已登录但缺少新版长效续签票据
@@ -681,6 +769,8 @@ public final class AutoSignManager: ObservableObject {
             }
         }
         self.pairingCredentialRejected = UserDefaults.standard.bool(forKey: pairingRejectedKey)
+        self.lockdownCredentialRejected = UserDefaults.standard.bool(forKey: lockdownRejectedKey)
+        self.remoteCredentialRejected = UserDefaults.standard.bool(forKey: remoteRejectedKey)
         
         // 读取已安装应用列表 (优先新键，兼容迁移旧键)
         reloadSideloadedAppsFromStorage()
@@ -1166,9 +1256,19 @@ public final class AutoSignManager: ObservableObject {
             NSLog("[AutoSignManager] ⛔ 拒绝保存无效配对凭证: %@", detail)
             return false
         }
-        // 同一设备的新旧配对文件若分别只含 RemotePairing / Lockdown，则合并为双协议文件，
-        // 保证「免 VPN 直连 62078」与「回环 RSD / Lockdown」互为兜底。
-        let mergedFile = file.mergingComplementaryCredentials(from: self.pairingFile)
+        // 同一设备的新旧配对文件若分别只含 RemotePairing / Lockdown，则合并为双协议文件；
+        // 但已明确失效的旧半边凭证绝不再合并复活。
+        var mergeBase: PairingFile? = pairingCredentialRejected ? nil : self.pairingFile
+        if lockdownCredentialRejected {
+            mergeBase = mergeBase?.strippingLockdownCredentials()
+        }
+        if remoteCredentialRejected {
+            mergeBase = mergeBase?.strippingRemotePairingCredentials()
+        }
+        let mergedFile = file.mergingComplementaryCredentials(from: mergeBase)
+        let nextLockdownRejected = file.hasLockdownCredentials ? false : (mergedFile.hasLockdownCredentials ? lockdownCredentialRejected : false)
+        let nextRemoteRejected = file.hasRemotePairingCredentials ? false : (mergedFile.hasRemotePairingCredentials ? remoteCredentialRejected : false)
+        SideRemoteInstallerService.shared.resetRejectedCredentialCache()
         // 第 2 批 hotd0g 防御：完整凭证明文不再写 UD，UD 只保留非秘密索引；Keychain 唯一恢复轨
         let backupOK = PairingCloudBackupManager.shared.backupPairingFile(mergedFile)
         let indexData = try? JSONEncoder().encode(PairingFileIndex(pairing: mergedFile))
@@ -1176,7 +1276,19 @@ public final class AutoSignManager: ObservableObject {
             let detail = PairingCloudBackupManager.shared.lastError ?? SecureStore.lastErrorDescription ?? "Keychain 写入失败"
             self.pairingFile = mergedFile
             self.pairingCredentialRejected = false
+            self.lockdownCredentialRejected = nextLockdownRejected
+            self.remoteCredentialRejected = nextRemoteRejected
             UserDefaults.standard.removeObject(forKey: pairingRejectedKey)
+            if nextLockdownRejected {
+                UserDefaults.standard.set(true, forKey: lockdownRejectedKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: lockdownRejectedKey)
+            }
+            if nextRemoteRejected {
+                UserDefaults.standard.set(true, forKey: remoteRejectedKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: remoteRejectedKey)
+            }
             self.pairingPersistenceError = detail
             NSLog("[AutoSignManager] ⚠️ 配对凭证持久化失败，仅保留本会话内存态并将在前台自动重试: %@", detail)
             self.notifyLoopbackPairingChanged()
@@ -1184,8 +1296,20 @@ public final class AutoSignManager: ObservableObject {
         }
         self.pairingFile = mergedFile
         self.pairingCredentialRejected = false
+        self.lockdownCredentialRejected = nextLockdownRejected
+        self.remoteCredentialRejected = nextRemoteRejected
         self.pairingPersistenceError = nil
         UserDefaults.standard.removeObject(forKey: pairingRejectedKey)
+        if nextLockdownRejected {
+            UserDefaults.standard.set(true, forKey: lockdownRejectedKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: lockdownRejectedKey)
+        }
+        if nextRemoteRejected {
+            UserDefaults.standard.set(true, forKey: remoteRejectedKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: remoteRejectedKey)
+        }
         UserDefaults.standard.set(Date(), forKey: pairingLastValidatedKey)
         UserDefaults.standard.removeObject(forKey: pairingLastKeepaliveAttemptKey)
         lastPairingKeepaliveAttempt = nil
@@ -1226,18 +1350,67 @@ public final class AutoSignManager: ObservableObject {
     /// 这种情况只能由设备重新建立信任（重新生成并导入配对文件）恢复。
     public func markPairingCredentialRejected() {
         pairingCredentialRejected = true
+        lockdownCredentialRejected = true
+        remoteCredentialRejected = true
         UserDefaults.standard.set(true, forKey: pairingRejectedKey)
+        UserDefaults.standard.set(true, forKey: lockdownRejectedKey)
+        UserDefaults.standard.set(true, forKey: remoteRejectedKey)
         NSLog("[AutoSignManager] ⛔ 设备已拒绝当前配对凭证 (InvalidHostID)，标记为已失效并停止自动重试")
         notifyLoopbackPairingChanged()
+    }
+
+    /// 持久化剥离半边后的配对凭证（仅内部用于清除已失效的半边凭证）。
+    private func persistStrippedPairingFile(_ stripped: PairingFile) {
+        pairingStateGeneration &+= 1
+        self.pairingFile = stripped
+        self.pairingCredentialRejected = false
+        UserDefaults.standard.removeObject(forKey: pairingRejectedKey)
+        if PairingCloudBackupManager.shared.backupPairingFile(stripped),
+           let indexData = try? JSONEncoder().encode(PairingFileIndex(pairing: stripped)) {
+            self.pairingPersistenceError = nil
+            UserDefaults.standard.set(indexData, forKey: pairingKey)
+            UserDefaults.standard.removeObject(forKey: legacyPairingKey)
+            UserDefaults.standard.removeObject(forKey: "wftv_pairing_file")
+        }
+        notifyLoopbackPairingChanged()
+    }
+
+    /// Lockdown 半边被设备明确拒绝 (InvalidHostID)：双协议文件自动剥离坏半边并保留 RemotePairing。
+    public func markLockdownCredentialRejected() {
+        lockdownCredentialRejected = true
+        UserDefaults.standard.set(true, forKey: lockdownRejectedKey)
+        if let current = pairingFile, let stripped = current.strippingLockdownCredentials() {
+            NSLog("[AutoSignManager] ⚠️ 已剥离失效的 Lockdown 半边，保留 RemotePairing 凭证 (UDID: %@)", stripped.udid)
+            persistStrippedPairingFile(stripped)
+            return
+        }
+        markPairingCredentialRejected()
+    }
+
+    /// RemotePairing 半边被设备明确拒绝 (InvalidHostID)：双协议文件自动剥离坏半边并保留 Lockdown。
+    public func markRemoteCredentialRejected() {
+        remoteCredentialRejected = true
+        UserDefaults.standard.set(true, forKey: remoteRejectedKey)
+        if let current = pairingFile, let stripped = current.strippingRemotePairingCredentials() {
+            NSLog("[AutoSignManager] ⚠️ 已剥离失效的 RemotePairing 半边，保留 Lockdown 凭证 (UDID: %@)", stripped.udid)
+            persistStrippedPairingFile(stripped)
+            return
+        }
+        markPairingCredentialRejected()
     }
 
     /// 记录一次成功认证 / 使用，供移除失效标记并刷新配对记录保活时间。
     public func notePairingAccepted(at date: Date = Date()) {
         pairingCredentialRejected = false
+        lockdownCredentialRejected = false
+        remoteCredentialRejected = false
         UserDefaults.standard.removeObject(forKey: pairingRejectedKey)
+        UserDefaults.standard.removeObject(forKey: lockdownRejectedKey)
+        UserDefaults.standard.removeObject(forKey: remoteRejectedKey)
         UserDefaults.standard.removeObject(forKey: pairingLastKeepaliveAttemptKey)
         lastPairingKeepaliveAttempt = nil
         UserDefaults.standard.set(date, forKey: pairingLastValidatedKey)
+        SideRemoteInstallerService.shared.resetRejectedCredentialCache()
         notifyLoopbackPairingChanged()
     }
 
@@ -1275,11 +1448,7 @@ public final class AutoSignManager: ObservableObject {
                 self.notePairingAccepted()
                 NSLog("[AutoSignManager] ✅ 配对记录保活验证通过 (UDID: %@)", udid)
             case .invalidHostID:
-                if pairing.hasRemotePairingCredentials {
-                    NSLog("[AutoSignManager] ⚠️ 配对文件中的 Classic Lockdown 记录已失效，但仍保留可用的 RemotePairing 凭证")
-                } else {
-                    self.markPairingCredentialRejected()
-                }
+                self.markLockdownCredentialRejected()
             case .unreachable(let reason):
                 NSLog("[AutoSignManager] ℹ️ 配对保活暂不可达（不代表凭证失效）: %@", reason)
             case .failed(let reason):
@@ -1440,7 +1609,12 @@ public final class AutoSignManager: ObservableObject {
         self.pairingFile = nil
         self.pairingPersistenceError = nil
         self.pairingCredentialRejected = false
+        self.lockdownCredentialRejected = false
+        self.remoteCredentialRejected = false
         UserDefaults.standard.removeObject(forKey: pairingRejectedKey)
+        UserDefaults.standard.removeObject(forKey: lockdownRejectedKey)
+        UserDefaults.standard.removeObject(forKey: remoteRejectedKey)
+        SideRemoteInstallerService.shared.resetRejectedCredentialCache()
         UserDefaults.standard.removeObject(forKey: pairingLastValidatedKey)
         UserDefaults.standard.removeObject(forKey: pairingLastKeepaliveAttemptKey)
         lastPairingKeepaliveAttempt = nil

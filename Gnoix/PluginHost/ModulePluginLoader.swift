@@ -15,6 +15,8 @@
 import Foundation
 import Combine
 import CryptoKit
+import Darwin
+import MachO
 import Security
 import GnoixPluginKit
 import ZIPFoundation
@@ -113,6 +115,15 @@ public final class ModulePluginLoader: ObservableObject {
     /// 已加载的 handle，避免重复 dlopen / 过早被卸载
     private var loadedHandles: [String: UnsafeMutableRawPointer] = [:]
     private var loadedDependencyHandles: [String: UnsafeMutableRawPointer] = [:]
+    /// 按需懒加载插件（首屏不阻塞主线程，首次进入对应模块/详情页时再加载）
+    private static let lazyOnDemandPluginIDs: Set<String> = ["tvbox-runtime"]
+    private var deferredPlugins: [String: (manifest: GnoixPluginManifest, directory: URL, source: GnoixPluginRecord.Source)] = [:]
+    private var deferredLoadTasks: [String: Task<Bool, Never>] = [:]
+
+    /// 查询指定延迟插件是否仍待加载或正在后台加载中
+    public func isDeferredPluginPending(id: String) -> Bool {
+        loadedHandles[id] == nil && (deferredPlugins[id] != nil || deferredLoadTasks[id] != nil)
+    }
 
     /// 已禁用的插件 ID 集合
     public var disabledPluginIDs: Set<String> {
@@ -573,12 +584,16 @@ public final class ModulePluginLoader: ObservableObject {
 
         var outcomes: [GnoixPluginLoadOutcome] = []
         var newRecords: [GnoixPluginRecord] = []
+        deferredPlugins.removeAll()
 
         for item in discovered.sorted(by: { $0.manifest.id < $1.manifest.id }) {
             let enabled = isPluginEnabled(id: item.manifest.id)
             let outcome: GnoixPluginLoadOutcome
             if !enabled {
                 outcome = .skipped("已禁用")
+            } else if Self.lazyOnDemandPluginIDs.contains(item.manifest.id), loadedHandles[item.manifest.id] == nil {
+                deferredPlugins[item.manifest.id] = (item.manifest, item.directory, item.source)
+                outcome = .skipped("后台准备中")
             } else {
                 outcome = load(manifest: item.manifest, directory: item.directory)
             }
@@ -603,6 +618,298 @@ public final class ModulePluginLoader: ObservableObject {
 
         records = newRecords
         return outcomes
+    }
+
+    /// 在首帧渲染完成后于后台线程预热全部延迟插件，避免首次切换 Tab 时阻塞主线程
+    public func preloadDeferredPluginsInBackground() {
+        let pendingIDs = Array(deferredPlugins.keys)
+        for id in pendingIDs {
+            Task { [weak self] in
+                _ = await self?.ensureDeferredPluginLoadedAsync(id: id)
+            }
+        }
+    }
+
+    /// 兼容旧同步签名：绝不阻塞主线程，若尚未加载则触发后台异步加载并立即返回当前是否已就绪
+    @discardableResult
+    public func ensureDeferredPluginLoaded(id: String) -> Bool {
+        if loadedHandles[id] != nil {
+            return true
+        }
+        if deferredPlugins[id] != nil || deferredLoadTasks[id] != nil {
+            Task { [weak self] in
+                _ = await self?.ensureDeferredPluginLoadedAsync(id: id)
+            }
+        }
+        return false
+    }
+
+    private struct BackgroundLoadResult: Sendable {
+        let handleBits: UInt
+        let newDepHandles: [(String, UInt)]
+        let logs: [(String, SystemLogLevel)]
+        let failureOutcome: GnoixPluginLoadOutcome?
+    }
+
+    /// 异步加载指定延迟插件（单飞去重）：签名校验、按需重签、依赖预载与 dlopen 均在后台线程执行，仅 entry.register() 回到主线程
+    @discardableResult
+    public func ensureDeferredPluginLoadedAsync(id: String) async -> Bool {
+        if loadedHandles[id] != nil {
+            return true
+        }
+        if let existingTask = deferredLoadTasks[id] {
+            return await existingTask.value
+        }
+        guard let item = deferredPlugins.removeValue(forKey: id) else {
+            return false
+        }
+        guard isPluginEnabled(id: id) else {
+            return false
+        }
+
+        let manifest = item.manifest
+        let directory = item.directory
+
+        func finishWithOutcome(_ outcome: GnoixPluginLoadOutcome) -> Bool {
+            if let idx = records.firstIndex(where: { $0.id == id }) {
+                records[idx].outcome = outcome
+            }
+            log("[\(id)] 后台异步加载完成：\(outcome.description)", level: outcome.isLoaded ? .info : .warn)
+            return outcome.isLoaded
+        }
+
+        // 1. 契约版本闸门
+        guard manifest.apiVersion == Self.apiVersion else {
+            return finishWithOutcome(.skipped("契约版本不匹配（插件 v\(manifest.apiVersion)，宿主 v\(Self.apiVersion)）"))
+        }
+
+        // 1.5 最低系统版本闸门
+        if let rawMinIOS = manifest.minIOSVersion?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawMinIOS.isEmpty,
+           let required = Self.parseOperatingSystemVersion(rawMinIOS),
+           !ProcessInfo.processInfo.isOperatingSystemAtLeast(required) {
+            return finishWithOutcome(.skipped("需要 iOS \(rawMinIOS) 或更高版本"))
+        }
+
+        // 2. 定位动态库
+        var locateLogs: [(String, SystemLogLevel)] = []
+        guard let binaryURL = Self.locateBinary(manifest: manifest, directory: directory, logs: &locateLogs) else {
+            for (msg, lvl) in locateLogs { log(msg, level: lvl) }
+            let listing = (try? FileManager.default.contentsOfDirectory(atPath: directory.path))?
+                .sorted().joined(separator: ", ") ?? "<无法读取>"
+            return finishWithOutcome(.failed("找不到动态库文件（目录 \(directory.lastPathComponent) 内容：\(listing)）"))
+        }
+        for (msg, lvl) in locateLogs { log(msg, level: lvl) }
+        log("[\(manifest.id)] 动态库路径：\(binaryURL.path)", level: .info)
+
+        // 3. 在主线程采集不可变凭据快照（避免后台线程触碰 @MainActor 状态）
+        let isEmbedded = directory.standardizedFileURL.path.hasPrefix(Bundle.main.bundleURL.standardizedFileURL.path)
+        if !isEmbedded && requiresBundleEmbedToLoadPlugins {
+            log("[\(manifest.id)] 当前为分发证书宿主（无 get-task-allow），外部暂存插件需内嵌进 Gnoix.app/Frameworks 后加载", level: .info)
+            return finishWithOutcome(.skipped("待内嵌重签生效"))
+        }
+        let cred = isEmbedded ? nil : resolvePluginSigningCredentials()
+        let hmacKey = isEmbedded ? nil : stampHmacKey()
+        let hostBundleId = Bundle.main.bundleIdentifier ?? "cn.oily.gnoix"
+        let isDistributionSigned = SigningEngine.shared.isHostDistributionSigned
+        let existingDepKeys = Set(loadedDependencyHandles.keys)
+
+        if let idx = records.firstIndex(where: { $0.id == id }) {
+            records[idx].outcome = .skipped("后台加载中…")
+        }
+
+        let task = Task<Bool, Never> { [weak self] in
+            let bgResult = await Task.detached(priority: .userInitiated) { () -> BackgroundLoadResult in
+                var logs: [(String, SystemLogLevel)] = []
+                var skippedResignByCache = false
+
+                if !isEmbedded {
+                    if let cred, let hmacKey,
+                       Self.isSignatureCacheValid(
+                           directory: directory,
+                           manifest: manifest,
+                           binaryURL: binaryURL,
+                           cred: cred,
+                           hmacKey: hmacKey,
+                           hostBundleId: hostBundleId
+                       ) {
+                        skippedResignByCache = true
+                        logs.append(("[\(manifest.id)] 命中签名缓存，跳过重复重签", .info))
+                    } else if !Self.resignIfPossible(
+                        directory: directory,
+                        manifest: manifest,
+                        binaryURL: binaryURL,
+                        cred: cred,
+                        hmacKey: hmacKey,
+                        hostBundleId: hostBundleId,
+                        logs: &logs
+                    ) {
+                        logs.append(("[\(manifest.id)] 重签未执行/失败，已拒绝加载（未验证签名不予 dlopen）", .error))
+                        let reason = isDistributionSigned
+                            ? "重签失败（未找到与宿主同源的 P12 证书）：请在「容器 → 设置 → 独立证书」导入签名本 App 的同源 P12 证书后重试"
+                            : "重签失败，已拒绝加载：未验证签名的插件不会被加载，请确认签名证书可用后重试"
+                        return BackgroundLoadResult(handleBits: 0, newDepHandles: [], logs: logs, failureOutcome: .failed(reason))
+                    }
+                }
+
+                var loadedKeys = existingDepKeys
+                var newDepHandles: [(String, UInt)] = []
+
+                Self.preloadBundledDependencies(
+                    for: manifest.id,
+                    directory: directory,
+                    binaryURL: binaryURL,
+                    loadedKeys: &loadedKeys,
+                    newHandles: &newDepHandles,
+                    logs: &logs
+                )
+
+                var handle = dlopen(binaryURL.path, RTLD_LAZY | RTLD_GLOBAL)
+                if handle == nil {
+                    let loadedExtra = Self.preloadAllBundledDependenciesFallback(
+                        for: manifest.id,
+                        directory: directory,
+                        binaryURL: binaryURL,
+                        loadedKeys: &loadedKeys,
+                        newHandles: &newDepHandles,
+                        logs: &logs
+                    )
+                    if loadedExtra {
+                        handle = dlopen(binaryURL.path, RTLD_LAZY | RTLD_GLOBAL)
+                    }
+                }
+                if handle == nil, skippedResignByCache {
+                    logs.append(("[\(manifest.id)] 命中缓存后 dlopen 失败，兜底强制重签并重试...", .warn))
+                    if Self.resignIfPossible(
+                        directory: directory,
+                        manifest: manifest,
+                        binaryURL: binaryURL,
+                        cred: cred,
+                        hmacKey: hmacKey,
+                        hostBundleId: hostBundleId,
+                        logs: &logs
+                    ) {
+                        Self.preloadBundledDependencies(
+                            for: manifest.id,
+                            directory: directory,
+                            binaryURL: binaryURL,
+                            loadedKeys: &loadedKeys,
+                            newHandles: &newDepHandles,
+                            logs: &logs
+                        )
+                        handle = dlopen(binaryURL.path, RTLD_LAZY | RTLD_GLOBAL)
+                        if handle == nil {
+                            _ = Self.preloadAllBundledDependenciesFallback(
+                                for: manifest.id,
+                                directory: directory,
+                                binaryURL: binaryURL,
+                                loadedKeys: &loadedKeys,
+                                newHandles: &newDepHandles,
+                                logs: &logs
+                            )
+                            handle = dlopen(binaryURL.path, RTLD_LAZY | RTLD_GLOBAL)
+                        }
+                    }
+                }
+                guard let handle else {
+                    let detail = String(cString: dlerror())
+                    logs.append(("[\(manifest.id)] dlopen 原始错误：\(detail)", .error))
+                    if detail.contains("file system sandbox blocked mmap()") {
+                        return BackgroundLoadResult(
+                            handleBits: 0,
+                            newDepHandles: newDepHandles,
+                            logs: logs,
+                            failureOutcome: .failed("系统沙盒拦截了从 Documents 加载动态库（当前为分发证书，缺少 get-task-allow）：请在插件页使用「内嵌插件并重签安装」，或换用 1 年 Development 开发证书。")
+                        )
+                    }
+                    return BackgroundLoadResult(
+                        handleBits: 0,
+                        newDepHandles: newDepHandles,
+                        logs: logs,
+                        failureOutcome: .failed("dlopen 失败：\(detail)")
+                    )
+                }
+                logs.append(("[\(manifest.id)] dlopen 成功：\(binaryURL.lastPathComponent)", .info))
+                return BackgroundLoadResult(
+                    handleBits: UInt(bitPattern: handle),
+                    newDepHandles: newDepHandles,
+                    logs: logs,
+                    failureOutcome: nil
+                )
+            }.value
+
+            guard let self else { return false }
+
+            for (msg, lvl) in bgResult.logs {
+                self.log(msg, level: lvl)
+            }
+            for (depKey, bits) in bgResult.newDepHandles {
+                if self.loadedDependencyHandles[depKey] == nil, let ptr = UnsafeMutableRawPointer(bitPattern: bits) {
+                    self.loadedDependencyHandles[depKey] = ptr
+                }
+            }
+
+            if let failure = bgResult.failureOutcome {
+                self.deferredLoadTasks.removeValue(forKey: id)
+                if let idx = self.records.firstIndex(where: { $0.id == id }) {
+                    self.records[idx].outcome = failure
+                }
+                self.log("[\(id)] 后台异步加载完成：\(failure.description)", level: .warn)
+                return false
+            }
+
+            guard let handle = UnsafeMutableRawPointer(bitPattern: bgResult.handleBits) else {
+                let failure = GnoixPluginLoadOutcome.failed("dlopen 返回空句柄")
+                self.deferredLoadTasks.removeValue(forKey: id)
+                if let idx = self.records.firstIndex(where: { $0.id == id }) {
+                    self.records[idx].outcome = failure
+                }
+                return false
+            }
+
+            // 解析入口类并在主线程注册（TvboxRuntimePluginEntry.register() 内立即异步启动 Worker）
+            guard let cls = NSClassFromString(manifest.entryClass) else {
+                dlclose(handle)
+                let failure = GnoixPluginLoadOutcome.failed("未找到入口类 \(manifest.entryClass)")
+                self.deferredLoadTasks.removeValue(forKey: id)
+                if let idx = self.records.firstIndex(where: { $0.id == id }) {
+                    self.records[idx].outcome = failure
+                }
+                self.log("[\(id)] 后台异步加载完成：\(failure.description)", level: .warn)
+                return false
+            }
+            guard let entry = cls as? GnoixPluginEntryPoint.Type else {
+                dlclose(handle)
+                let failure = GnoixPluginLoadOutcome.failed("入口类 \(manifest.entryClass) 未实现 GnoixPluginEntryPoint")
+                self.deferredLoadTasks.removeValue(forKey: id)
+                if let idx = self.records.firstIndex(where: { $0.id == id }) {
+                    self.records[idx].outcome = failure
+                }
+                self.log("[\(id)] 后台异步加载完成：\(failure.description)", level: .warn)
+                return false
+            }
+
+            entry.register()
+            self.loadedHandles[manifest.id] = handle
+            self.deferredLoadTasks.removeValue(forKey: id)
+
+            let finalOutcome: GnoixPluginLoadOutcome
+            if ModuleRegistry.shared.sortedModules.contains(where: { $0.id == manifest.id })
+                || GnoixPluginCapabilityRegistry.shared.hasCapability(id: manifest.id) {
+                finalOutcome = .loaded(moduleID: manifest.id, name: manifest.name)
+            } else {
+                finalOutcome = .failed("入口类执行了但模块或能力 \(manifest.id) 未出现在注册表")
+            }
+
+            if let idx = self.records.firstIndex(where: { $0.id == id }) {
+                self.records[idx].outcome = finalOutcome
+            }
+            self.log("[\(id)] 后台异步加载完成：\(finalOutcome.description)", level: finalOutcome.isLoaded ? .info : .warn)
+            return finalOutcome.isLoaded
+        }
+
+        deferredLoadTasks[id] = task
+        return await task.value
     }
 
     /// 加载单个插件
@@ -656,16 +963,26 @@ public final class ModulePluginLoader: ObservableObject {
             }
         }
 
-        // 5. 预加载插件自带的私有依赖库（支持 <pluginDir>/Frameworks/ 与 <Plugin>.framework/Frameworks/）
+        // 5. 按 Mach-O 直接依赖拓扑预加载插件自带的私有依赖库（避免全量预载 70+ Python C 扩展拖慢启动）
         preloadBundledDependencies(for: manifest.id, directory: directory, binaryURL: binaryURL)
 
-        // 6. dlopen（若因跳过重签导致失败，兜底强制重签并重试一次）
+        // 6. dlopen（首次失败时先兜底全量预载依赖；若仍因跳过重签失败，则强制重签后重试一次）
         var handle = dlopen(binaryURL.path, RTLD_LAZY | RTLD_GLOBAL)
+        if handle == nil {
+            let loadedExtra = preloadAllBundledDependenciesFallback(for: manifest.id, directory: directory, binaryURL: binaryURL)
+            if loadedExtra {
+                handle = dlopen(binaryURL.path, RTLD_LAZY | RTLD_GLOBAL)
+            }
+        }
         if handle == nil, skippedResignByCache {
             log("[\(manifest.id)] 命中缓存后 dlopen 失败，兜底强制重签并重试...", level: .warn)
             if resignIfPossible(directory: directory, manifest: manifest, binaryURL: binaryURL) {
                 preloadBundledDependencies(for: manifest.id, directory: directory, binaryURL: binaryURL)
                 handle = dlopen(binaryURL.path, RTLD_LAZY | RTLD_GLOBAL)
+                if handle == nil {
+                    _ = preloadAllBundledDependenciesFallback(for: manifest.id, directory: directory, binaryURL: binaryURL)
+                    handle = dlopen(binaryURL.path, RTLD_LAZY | RTLD_GLOBAL)
+                }
             }
         }
         guard let handle else {
@@ -710,26 +1027,26 @@ public final class ModulePluginLoader: ObservableObject {
         return OperatingSystemVersion(majorVersion: major, minorVersion: minor, patchVersion: patch)
     }
 
-    /// 预加载插件附带的私有第三方动态框架（如 SnapKit / SwiftSoup 等），确保纯净宿主无需内置任何插件依赖
-    private func preloadBundledDependencies(for pluginID: String, directory: URL, binaryURL: URL) {
+    /// 收集插件私有 Frameworks 目录下的全部候选动态库映射 `[basename: URL]`
+    nonisolated private static func collectBundledDependencyMap(directory: URL, binaryURL: URL) -> [String: URL] {
         let fm = FileManager.default
         var candidateDirs: [URL] = [
             directory.appendingPathComponent("Frameworks", isDirectory: true),
             binaryURL.deletingLastPathComponent().appendingPathComponent("Frameworks", isDirectory: true)
         ]
-        // 去重
-        var visited = Set<String>()
-        candidateDirs = candidateDirs.filter { visited.insert($0.standardizedFileURL.path).inserted }
+        var visitedDirs = Set<String>()
+        candidateDirs = candidateDirs.filter { visitedDirs.insert($0.standardizedFileURL.path).inserted }
 
+        var depMap: [String: URL] = [:]
         for fwRoot in candidateDirs {
             var isDir: ObjCBool = false
             guard fm.fileExists(atPath: fwRoot.path, isDirectory: &isDir), isDir.boolValue else { continue }
             guard let items = try? fm.contentsOfDirectory(at: fwRoot, includingPropertiesForKeys: nil) else { continue }
-
             for item in items.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
                 let depBinary: URL?
                 if item.pathExtension == "framework" {
-                    depBinary = frameworkExecutable(in: item)
+                    var ignoredLogs: [(String, SystemLogLevel)] = []
+                    depBinary = frameworkExecutable(in: item, logs: &ignoredLogs)
                 } else if item.pathExtension == "dylib" {
                     depBinary = item
                 } else {
@@ -737,20 +1054,234 @@ public final class ModulePluginLoader: ObservableObject {
                 }
                 guard let depURL = depBinary else { continue }
                 let key = depURL.lastPathComponent
-                if loadedDependencyHandles[key] != nil { continue }
-
-                if let handle = dlopen(depURL.path, RTLD_LAZY | RTLD_GLOBAL) {
-                    loadedDependencyHandles[key] = handle
-                    log("[\(pluginID)] 预载私有依赖：\(key)", level: .info)
-                } else {
-                    let err = String(cString: dlerror())
-                    log("[\(pluginID)] 预载私有依赖失败（\(key)）：\(err)", level: .warn)
+                if depMap[key] == nil {
+                    depMap[key] = depURL
                 }
+            }
+        }
+        return depMap
+    }
+
+    /// 解析 Mach-O（含 Fat binary arm64 slice）直接引用的 `@rpath/...` 动态库 basename
+    nonisolated private static func directRPathDependencies(of binaryURL: URL) -> [String] {
+        guard let data = try? Data(contentsOf: binaryURL, options: .mappedIfSafe),
+              data.count >= MemoryLayout<mach_header_64>.size else {
+            return []
+        }
+
+        return data.withUnsafeBytes { rawBuf -> [String] in
+            guard let base = rawBuf.baseAddress else { return [] }
+            let total = rawBuf.count
+            guard total >= 4 else { return [] }
+
+            let magic = base.loadUnaligned(as: UInt32.self)
+            var sliceOffset = 0
+            var sliceSize = total
+
+            if magic == FAT_MAGIC || magic == FAT_CIGAM {
+                guard total >= MemoryLayout<fat_header>.size else { return [] }
+                let fatHdr = base.loadUnaligned(as: fat_header.self)
+                let swap = (magic == FAT_CIGAM)
+                let nfat = Int(swap ? fatHdr.nfat_arch.bigEndian : fatHdr.nfat_arch)
+                let archSize = MemoryLayout<fat_arch>.size
+                guard MemoryLayout<fat_header>.size + nfat * archSize <= total else { return [] }
+                var found = false
+                for i in 0..<nfat {
+                    let arch = base.advanced(by: MemoryLayout<fat_header>.size + i * archSize).loadUnaligned(as: fat_arch.self)
+                    let cputype = Int32(bitPattern: swap ? UInt32(bitPattern: arch.cputype).bigEndian : UInt32(bitPattern: arch.cputype))
+                    if cputype == CPU_TYPE_ARM64 {
+                        sliceOffset = Int(swap ? arch.offset.bigEndian : arch.offset)
+                        sliceSize = Int(swap ? arch.size.bigEndian : arch.size)
+                        found = true
+                        break
+                    }
+                }
+                guard found, sliceOffset + sliceSize <= total else { return [] }
+            } else if magic == FAT_MAGIC_64 || magic == FAT_CIGAM_64 {
+                guard total >= MemoryLayout<fat_header>.size else { return [] }
+                let fatHdr = base.loadUnaligned(as: fat_header.self)
+                let swap = (magic == FAT_CIGAM_64)
+                let nfat = Int(swap ? fatHdr.nfat_arch.bigEndian : fatHdr.nfat_arch)
+                let archSize = MemoryLayout<fat_arch_64>.size
+                guard MemoryLayout<fat_header>.size + nfat * archSize <= total else { return [] }
+                var found = false
+                for i in 0..<nfat {
+                    let arch = base.advanced(by: MemoryLayout<fat_header>.size + i * archSize).loadUnaligned(as: fat_arch_64.self)
+                    let cputype = Int32(bitPattern: swap ? UInt32(bitPattern: arch.cputype).bigEndian : UInt32(bitPattern: arch.cputype))
+                    if cputype == CPU_TYPE_ARM64 {
+                        sliceOffset = Int(swap ? arch.offset.bigEndian : arch.offset)
+                        sliceSize = Int(swap ? arch.size.bigEndian : arch.size)
+                        found = true
+                        break
+                    }
+                }
+                guard found, sliceOffset + sliceSize <= total else { return [] }
+            }
+
+            guard sliceSize >= MemoryLayout<mach_header_64>.size else { return [] }
+            let sliceBase = base.advanced(by: sliceOffset)
+            let hdrMagic = sliceBase.loadUnaligned(as: UInt32.self)
+            guard hdrMagic == MH_MAGIC_64 else { return [] }
+            let hdr = sliceBase.loadUnaligned(as: mach_header_64.self)
+            let ncmds = Int(hdr.ncmds)
+            let cmdsEnd = min(sliceSize, MemoryLayout<mach_header_64>.size + Int(hdr.sizeofcmds))
+
+            var deps: [String] = []
+            var seen = Set<String>()
+            var offset = MemoryLayout<mach_header_64>.size
+            let loadTypes: Set<UInt32> = [
+                UInt32(LC_LOAD_DYLIB),
+                UInt32(LC_LOAD_WEAK_DYLIB),
+                UInt32(LC_REEXPORT_DYLIB),
+                UInt32(LC_LAZY_LOAD_DYLIB)
+            ]
+
+            for _ in 0..<ncmds {
+                guard offset + MemoryLayout<load_command>.size <= cmdsEnd else { break }
+                let lc = sliceBase.advanced(by: offset).loadUnaligned(as: load_command.self)
+                let cmdsize = Int(lc.cmdsize)
+                guard cmdsize >= MemoryLayout<load_command>.size, offset + cmdsize <= cmdsEnd else { break }
+                if loadTypes.contains(lc.cmd), cmdsize >= MemoryLayout<dylib_command>.size {
+                    let dylibCmd = sliceBase.advanced(by: offset).loadUnaligned(as: dylib_command.self)
+                    let nameOff = Int(dylibCmd.dylib.name.offset)
+                    if nameOff >= MemoryLayout<dylib_command>.size, nameOff < cmdsize {
+                        let strStart = sliceBase.advanced(by: offset + nameOff).assumingMemoryBound(to: CChar.self)
+                        let maxLen = cmdsize - nameOff
+                        let nameData = Data(bytes: strStart, count: maxLen)
+                        if let nul = nameData.firstIndex(of: 0),
+                           let rawPath = String(data: nameData[..<nul], encoding: .utf8),
+                           rawPath.hasPrefix("@rpath/") {
+                            let baseName = (rawPath as NSString).lastPathComponent
+                            if !baseName.isEmpty && seen.insert(baseName).inserted {
+                                deps.append(baseName)
+                            }
+                        }
+                    }
+                }
+                offset += cmdsize
+            }
+            return deps
+        }
+    }
+
+    /// 预加载插件实际直接/间接引用的私有第三方动态框架（后序拓扑加载，跳过未被 Mach-O 直接引用的扩展库）
+    nonisolated private static func preloadBundledDependencies(
+        for pluginID: String,
+        directory: URL,
+        binaryURL: URL,
+        loadedKeys: inout Set<String>,
+        newHandles: inout [(String, UInt)],
+        logs: inout [(String, SystemLogLevel)]
+    ) {
+        let depMap = collectBundledDependencyMap(directory: directory, binaryURL: binaryURL)
+        guard !depMap.isEmpty else { return }
+
+        var visited = Set<String>()
+        var loadOrder: [String] = []
+
+        func visit(fileURL: URL) {
+            for depName in directRPathDependencies(of: fileURL) {
+                guard let depURL = depMap[depName], !visited.contains(depName) else { continue }
+                visited.insert(depName)
+                visit(fileURL: depURL)
+                loadOrder.append(depName)
+            }
+        }
+
+        visit(fileURL: binaryURL)
+        for key in loadOrder {
+            guard !loadedKeys.contains(key), let depURL = depMap[key] else { continue }
+            if let handle = dlopen(depURL.path, RTLD_LAZY | RTLD_GLOBAL) {
+                loadedKeys.insert(key)
+                newHandles.append((key, UInt(bitPattern: handle)))
+                logs.append(("[\(pluginID)] 预载私有依赖：\(key)", .info))
+            } else {
+                let err = String(cString: dlerror())
+                logs.append(("[\(pluginID)] 预载私有依赖失败（\(key)）：\(err)", .warn))
             }
         }
     }
 
-    private func locateBinary(manifest: GnoixPluginManifest, directory: URL) -> URL? {
+    private func preloadBundledDependencies(for pluginID: String, directory: URL, binaryURL: URL) {
+        var loadedKeys = Set(loadedDependencyHandles.keys)
+        var newHandles: [(String, UInt)] = []
+        var logs: [(String, SystemLogLevel)] = []
+        Self.preloadBundledDependencies(
+            for: pluginID,
+            directory: directory,
+            binaryURL: binaryURL,
+            loadedKeys: &loadedKeys,
+            newHandles: &newHandles,
+            logs: &logs
+        )
+        for (msg, lvl) in logs { log(msg, level: lvl) }
+        for (key, bits) in newHandles {
+            if loadedDependencyHandles[key] == nil, let ptr = UnsafeMutableRawPointer(bitPattern: bits) {
+                loadedDependencyHandles[key] = ptr
+            }
+        }
+    }
+
+    /// 兜底全量预载（仅在按需加载后 dlopen 主插件失败时触发；优先加载 Python / NodeMobile 基础运行时）
+    nonisolated private static func preloadAllBundledDependenciesFallback(
+        for pluginID: String,
+        directory: URL,
+        binaryURL: URL,
+        loadedKeys: inout Set<String>,
+        newHandles: inout [(String, UInt)],
+        logs: inout [(String, SystemLogLevel)]
+    ) -> Bool {
+        let depMap = collectBundledDependencyMap(directory: directory, binaryURL: binaryURL)
+        let pendingKeys = depMap.keys.filter { !loadedKeys.contains($0) }
+        guard !pendingKeys.isEmpty else { return false }
+
+        let priority: [String: Int] = ["Python": 0, "NodeMobile": 1]
+        let sortedKeys = pendingKeys.sorted { lhs, rhs in
+            let lRank = priority[lhs] ?? 10
+            let rRank = priority[rhs] ?? 10
+            if lRank != rRank { return lRank < rRank }
+            return lhs < rhs
+        }
+
+        var loadedAny = false
+        for key in sortedKeys {
+            guard let depURL = depMap[key], !loadedKeys.contains(key) else { continue }
+            if let handle = dlopen(depURL.path, RTLD_LAZY | RTLD_GLOBAL) {
+                loadedKeys.insert(key)
+                newHandles.append((key, UInt(bitPattern: handle)))
+                loadedAny = true
+                logs.append(("[\(pluginID)] 兜底预载依赖：\(key)", .info))
+            }
+        }
+        return loadedAny
+    }
+
+    private func preloadAllBundledDependenciesFallback(for pluginID: String, directory: URL, binaryURL: URL) -> Bool {
+        var loadedKeys = Set(loadedDependencyHandles.keys)
+        var newHandles: [(String, UInt)] = []
+        var logs: [(String, SystemLogLevel)] = []
+        let loadedAny = Self.preloadAllBundledDependenciesFallback(
+            for: pluginID,
+            directory: directory,
+            binaryURL: binaryURL,
+            loadedKeys: &loadedKeys,
+            newHandles: &newHandles,
+            logs: &logs
+        )
+        for (msg, lvl) in logs { log(msg, level: lvl) }
+        for (key, bits) in newHandles {
+            if loadedDependencyHandles[key] == nil, let ptr = UnsafeMutableRawPointer(bitPattern: bits) {
+                loadedDependencyHandles[key] = ptr
+            }
+        }
+        return loadedAny
+    }
+
+    nonisolated private static func locateBinary(
+        manifest: GnoixPluginManifest,
+        directory: URL,
+        logs: inout [(String, SystemLogLevel)]
+    ) -> URL? {
         let fm = FileManager.default
 
         // 0. 显式指定（用户安装的插件可在 manifest.json 里写 binaryPath）
@@ -760,22 +1291,22 @@ public final class ModulePluginLoader: ObservableObject {
             let url = directory.appendingPathComponent(relative).standardizedFileURL
             let targetPath = url.path
             guard targetPath.hasPrefix(base + "/") else {
-                log("[\(manifest.id)] manifest.binaryPath=(\(relative)) 逃逸插件目录，已拒绝", level: .error)
+                logs.append(("[\(manifest.id)] manifest.binaryPath=(\(relative)) 逃逸插件目录，已拒绝", .error))
                 return nil
             }
             if fm.fileExists(atPath: url.path) { return url }
-            log("[\(manifest.id)] manifest.binaryPath=(\(relative)) 不存在，回退自动探测", level: .warn)
+            logs.append(("[\(manifest.id)] manifest.binaryPath=(\(relative)) 不存在，回退自动探测", .warn))
         }
 
         // 1. directory 本身就是 .framework
         if directory.pathExtension == "framework" {
-            if let url = frameworkExecutable(in: directory) { return url }
+            if let url = frameworkExecutable(in: directory, logs: &logs) { return url }
         }
 
         // 2. directory 是插件目录，里面找 *.framework / *.dylib
         if let items = try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) {
             for item in items where item.pathExtension == "framework" {
-                if let url = frameworkExecutable(in: item) { return url }
+                if let url = frameworkExecutable(in: item, logs: &logs) { return url }
             }
             for item in items where item.pathExtension == "dylib" {
                 return item
@@ -784,9 +1315,19 @@ public final class ModulePluginLoader: ObservableObject {
         return nil
     }
 
+    private func locateBinary(manifest: GnoixPluginManifest, directory: URL) -> URL? {
+        var logs: [(String, SystemLogLevel)] = []
+        let result = Self.locateBinary(manifest: manifest, directory: directory, logs: &logs)
+        for (msg, lvl) in logs { log(msg, level: lvl) }
+        return result
+    }
+
     /// 读取 framework 内的可执行文件：优先 CFBundleExecutable，回退目录同名文件。
     /// 第 4 批 hotd0g：CFBundleExecutable 必须位于 framework 目录内，防止 ../ 路径逃逸。
-    private func frameworkExecutable(in frameworkURL: URL) -> URL? {
+    nonisolated private static func frameworkExecutable(
+        in frameworkURL: URL,
+        logs: inout [(String, SystemLogLevel)]
+    ) -> URL? {
         let fm = FileManager.default
         let basePath = frameworkURL.standardizedFileURL.path
         let plistURL = frameworkURL.appendingPathComponent("Info.plist")
@@ -796,16 +1337,16 @@ public final class ModulePluginLoader: ObservableObject {
             let url = frameworkURL.appendingPathComponent(exe).standardizedFileURL
             if url.path.hasPrefix(basePath + "/"), fm.fileExists(atPath: url.path) { return url }
             if !url.path.hasPrefix(basePath + "/") {
-                log("框架 \(frameworkURL.lastPathComponent) 的 CFBundleExecutable 逃逸目录，已忽略", level: .warn)
+                logs.append(("框架 \(frameworkURL.lastPathComponent) 的 CFBundleExecutable 逃逸目录，已忽略", .warn))
             }
         }
         let fallback = frameworkURL.appendingPathComponent(frameworkURL.deletingPathExtension().lastPathComponent)
         return fm.fileExists(atPath: fallback.path) ? fallback : nil
     }
 
-    private static let signStampFilename = ".gnoix_sign_stamp"
+    nonisolated private static let signStampFilename = ".gnoix_sign_stamp"
 
-    private struct ResolvedSigningCredentials {
+    private struct ResolvedSigningCredentials: Sendable {
         let p12Data: Data
         let password: String
         let provisionPath: String?
@@ -889,7 +1430,7 @@ public final class ModulePluginLoader: ObservableObject {
     }
 
     /// 流式计算文件内容的 SHA256（分块读取，避免把整个二进制载入内存）
-    private func sha256Hex(ofFileAt url: URL) -> String? {
+    nonisolated private static func sha256Hex(ofFileAt url: URL) -> String? {
         guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? handle.close() }
         var hasher = SHA256()
@@ -940,11 +1481,11 @@ public final class ModulePluginLoader: ObservableObject {
         return SymmetricKey(data: data)
     }
 
-    /// 计算插件嵌套依赖清单哈希：覆盖
+    /// 计算插件嵌套依赖清单指纹（高速元数据版）：覆盖
     /// 1) `<pluginDir>/Frameworks` 与 `<framework>/Frameworks` 下全部文件；
     /// 2) 插件目录内任意层级的 `*.dylib`（如 HotSpot21 下的 libTvboxJITWorker / libjvm / 原生桥接库）。
-    /// 按相对路径排序后拼接 相对路径 + 文件 SHA256，再整体 SHA256。
-    private func dependencyManifestHash(directory: URL, binaryURL: URL) -> String {
+    /// 使用 lstat(size, mtime, inode) 替代对上百 MB 依赖文件做全量 SHA256，123 个文件耗时从 ~800ms 降至 ~3ms。
+    nonisolated private static func dependencyManifestHash(directory: URL, binaryURL: URL) -> String {
         let fm = FileManager.default
         let rootPath = directory.standardizedFileURL.path
         let mainBinaryPath = binaryURL.standardizedFileURL.path
@@ -972,7 +1513,12 @@ public final class ModulePluginLoader: ObservableObject {
             let underFrameworks = rel.hasPrefix("Frameworks/") || (components.count > 1 && components.dropLast().contains("Frameworks"))
             let isDylib = url.pathExtension.lowercased() == "dylib"
             guard underFrameworks || isDylib else { continue }
-            entries[rel] = sha256Hex(ofFileAt: url) ?? "unreadable"
+            var st = stat()
+            if Darwin.lstat(stdPath, &st) == 0 {
+                entries[rel] = "\(st.st_size)|\(st.st_mtimespec.tv_sec).\(st.st_mtimespec.tv_nsec)|\(st.st_ino)"
+            } else {
+                entries[rel] = "unreadable"
+            }
         }
         var hasher = SHA256()
         if entries.isEmpty {
@@ -985,35 +1531,46 @@ public final class ModulePluginLoader: ObservableObject {
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
-    /// 计算当前外部插件的签名指纹（v5：证书哈希 + 宿主 BundleID/版本 Build + 插件 id/版本 + 主二进制 SHA256 + 嵌套 Mach-O/Frameworks 清单哈希），
-    /// 并用 Keychain 私有组中的 HMAC 密钥生成签名戳。v5 同时使旧版 ZSign（CDHashes2 缺少主 CodeDirectory 哈希项）与旧缓存戳强制重签一次。
-    private func computeSigningFingerprint(directory: URL, manifest: GnoixPluginManifest, binaryURL: URL) -> String? {
-        guard let cred = resolvePluginSigningCredentials() else {
-            return nil
-        }
+    /// 计算当前外部插件的签名指纹（v6：证书哈希 + 宿主 BundleID + 插件 id/版本 + 主二进制 SHA256 + 嵌套依赖元数据指纹）。
+    /// 移除 hostShortVersion#hostBuild：同证书同 BundleID 升级宿主 Build 不再触发全量重签 123 个 Mach-O。
+    nonisolated private static func computeSigningFingerprint(
+        directory: URL,
+        manifest: GnoixPluginManifest,
+        binaryURL: URL,
+        cred: ResolvedSigningCredentials,
+        hmacKey: SymmetricKey,
+        hostBundleId: String
+    ) -> String? {
         guard let contentHash = sha256Hex(ofFileAt: binaryURL) else {
             return nil
         }
-        guard let hmacKey = stampHmacKey() else {
-            NSLog("[PluginLoader] ⚠️ 无法取得插件签名戳 HMAC 密钥")
-            return nil
-        }
         let certHash = SHA256.hash(data: cred.p12Data).compactMap { String(format: "%02x", $0) }.joined()
-        let hostBundleId = Bundle.main.bundleIdentifier ?? "cn.oily.gnoix"
-        let hostShortVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
-        let hostBuild = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""
         let depsHash = dependencyManifestHash(directory: directory, binaryURL: binaryURL)
-        let raw = "v5|\(certHash)|\(hostBundleId)|\(hostShortVersion)#\(hostBuild)|\(manifest.id)|\(manifest.version)|\(contentHash)|\(depsHash)"
+        let raw = "v6|\(certHash)|\(hostBundleId)|\(manifest.id)|\(manifest.version)|\(contentHash)|\(depsHash)"
         let code = HMAC<SHA256>.authenticationCode(for: Data(raw.utf8), using: hmacKey)
         let mac = code.map { String(format: "%02x", $0) }.joined()
         return "\(raw)|hmac=\(mac)"
     }
 
-    private func isSignatureCacheValid(directory: URL, manifest: GnoixPluginManifest, binaryURL: URL) -> Bool {
-        guard let expected = computeSigningFingerprint(directory: directory, manifest: manifest, binaryURL: binaryURL) else {
+    nonisolated private static func isSignatureCacheValid(
+        directory: URL,
+        manifest: GnoixPluginManifest,
+        binaryURL: URL,
+        cred: ResolvedSigningCredentials,
+        hmacKey: SymmetricKey,
+        hostBundleId: String
+    ) -> Bool {
+        guard let expected = computeSigningFingerprint(
+            directory: directory,
+            manifest: manifest,
+            binaryURL: binaryURL,
+            cred: cred,
+            hmacKey: hmacKey,
+            hostBundleId: hostBundleId
+        ) else {
             return false
         }
-        let stampURL = directory.appendingPathComponent(Self.signStampFilename)
+        let stampURL = directory.appendingPathComponent(signStampFilename)
         guard let saved = try? String(contentsOf: stampURL, encoding: .utf8) else {
             return false
         }
@@ -1025,21 +1582,42 @@ public final class ModulePluginLoader: ObservableObject {
         return diff == 0
     }
 
-    private func writeSignatureStamp(directory: URL, manifest: GnoixPluginManifest, binaryURL: URL) {
-        guard let fingerprint = computeSigningFingerprint(directory: directory, manifest: manifest, binaryURL: binaryURL) else { return }
-        let stampURL = directory.appendingPathComponent(Self.signStampFilename)
+    nonisolated private static func writeSignatureStamp(
+        directory: URL,
+        manifest: GnoixPluginManifest,
+        binaryURL: URL,
+        cred: ResolvedSigningCredentials,
+        hmacKey: SymmetricKey,
+        hostBundleId: String
+    ) {
+        guard let fingerprint = computeSigningFingerprint(
+            directory: directory,
+            manifest: manifest,
+            binaryURL: binaryURL,
+            cred: cred,
+            hmacKey: hmacKey,
+            hostBundleId: hostBundleId
+        ) else { return }
+        let stampURL = directory.appendingPathComponent(signStampFilename)
         try? fingerprint.write(to: stampURL, atomically: true, encoding: .utf8)
     }
 
-    private func resignIfPossible(directory: URL, manifest: GnoixPluginManifest? = nil, binaryURL: URL? = nil) -> Bool {
-        guard let cred = resolvePluginSigningCredentials() else {
-            log("重签跳过：未找到与宿主同 Team ID 的可用签名证书", level: .error)
+    nonisolated private static func resignIfPossible(
+        directory: URL,
+        manifest: GnoixPluginManifest?,
+        binaryURL: URL?,
+        cred: ResolvedSigningCredentials?,
+        hmacKey: SymmetricKey?,
+        hostBundleId: String,
+        logs: inout [(String, SystemLogLevel)]
+    ) -> Bool {
+        guard let cred else {
+            logs.append(("重签跳过：未找到与宿主同 Team ID 的可用签名证书", .error))
             return false
         }
-        let hostBundleId = Bundle.main.bundleIdentifier ?? "cn.oily.gnoix"
         let fm = FileManager.default
         // 主动丢弃旧签名戳与文件级切片缓存，确保本次是完整重签而不是复用可能损坏的旧签名结果
-        try? fm.removeItem(at: directory.appendingPathComponent(Self.signStampFilename))
+        try? fm.removeItem(at: directory.appendingPathComponent(signStampFilename))
         try? fm.removeItem(at: directory.appendingPathComponent(".gnoix_slice_sign_cache.plist"))
         do {
             try ZSignBridge.signContainerMachOFiles(
@@ -1052,15 +1630,55 @@ public final class ModulePluginLoader: ObservableObject {
             // 严格校验所有 Mach-O（含 HotSpot21 嵌套 dylib）：页哈希、CMS 签名槽与 CDHashes2 必须完整一致。
             // 任一文件签名失败/半签名时拒绝写入缓存戳，避免旧坏签名被永久复用。
             try ZSignBridge.verifyContainerMachOFiles(directory.path)
-            if let manifest, let binaryURL {
-                writeSignatureStamp(directory: directory, manifest: manifest, binaryURL: binaryURL)
+            if let manifest, let binaryURL, let hmacKey {
+                writeSignatureStamp(
+                    directory: directory,
+                    manifest: manifest,
+                    binaryURL: binaryURL,
+                    cred: cred,
+                    hmacKey: hmacKey,
+                    hostBundleId: hostBundleId
+                )
             }
-            log("已使用[\(cred.label)]完成插件递归重签并通过签名校验：\(directory.lastPathComponent)", level: .info)
+            logs.append(("已使用[\(cred.label)]完成插件递归重签并通过签名校验：\(directory.lastPathComponent)", .info))
             return true
         } catch {
-            log("使用[\(cred.label)]重签失败：\(error.localizedDescription)", level: .error)
+            logs.append(("使用[\(cred.label)]重签失败：\(error.localizedDescription)", .error))
             return false
         }
+    }
+
+    private func isSignatureCacheValid(directory: URL, manifest: GnoixPluginManifest, binaryURL: URL) -> Bool {
+        guard let cred = resolvePluginSigningCredentials(), let hmacKey = stampHmacKey() else {
+            return false
+        }
+        let hostBundleId = Bundle.main.bundleIdentifier ?? "cn.oily.gnoix"
+        return Self.isSignatureCacheValid(
+            directory: directory,
+            manifest: manifest,
+            binaryURL: binaryURL,
+            cred: cred,
+            hmacKey: hmacKey,
+            hostBundleId: hostBundleId
+        )
+    }
+
+    private func resignIfPossible(directory: URL, manifest: GnoixPluginManifest? = nil, binaryURL: URL? = nil) -> Bool {
+        let cred = resolvePluginSigningCredentials()
+        let hmacKey = stampHmacKey()
+        let hostBundleId = Bundle.main.bundleIdentifier ?? "cn.oily.gnoix"
+        var logs: [(String, SystemLogLevel)] = []
+        let ok = Self.resignIfPossible(
+            directory: directory,
+            manifest: manifest,
+            binaryURL: binaryURL,
+            cred: cred,
+            hmacKey: hmacKey,
+            hostBundleId: hostBundleId,
+            logs: &logs
+        )
+        for (msg, lvl) in logs { log(msg, level: lvl) }
+        return ok
     }
 
     /// 当用户新导入/更换企业证书或一年分发证书后，立即用新证书重签全部已安装的外部插件

@@ -151,6 +151,8 @@ public final class OTAInstallerService: ObservableObject {
     private var deliveredByteRanges: [(start: Int64, end: Int64)] = []
     private var hostPackageTotalBytes: Int64 = 0
     private var hostExitScheduled = false
+    /// 仅当本次 OTA 安装目标确实是当前运行的宿主 App 时才允许自动退出覆盖安装。
+    private var currentIsHostPackage = false
     
     private init() {
         self.isRootCATrusted = UserDefaults.standard.bool(forKey: "gnoix_root_ca_trusted")
@@ -791,8 +793,14 @@ public final class OTAInstallerService: ObservableObject {
     
     // MARK: - 文件分块流式传输
 
+    private static func isCurrentHostBundleID(_ bundleID: String) -> Bool {
+        let hostID = Bundle.main.bundleIdentifier ?? "cn.oily.gnoix"
+        return bundleID.caseInsensitiveCompare(hostID) == .orderedSame
+    }
+
     private func finishPackageDelivery(rangeStart: Int64, length: Int64, isFullFile: Bool, connection: NWConnection) {
-        let isHost = (self.currentBundleID == (Bundle.main.bundleIdentifier ?? "") || self.currentBundleID.hasPrefix("cn.oily.Gnoix") || self.currentAppName.lowercased().contains("gnoix"))
+        // 严格精确匹配当前运行的宿主 Bundle ID，避免按名称包含 gnoix 或前缀误判非宿主应用并退出宿主。
+        let isHost = self.currentIsHostPackage
         if !isHost {
             if isFullFile {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
@@ -1084,6 +1092,7 @@ public final class OTAInstallerService: ObservableObject {
         self.currentPackagePath = ipaURL.path
         self.currentBundleID = bundleID
         self.currentAppName = appName
+        self.currentIsHostPackage = Self.isCurrentHostBundleID(bundleID)
         self.currentAppVersion = appVersion ?? (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0.0"
         deliveryLock.lock()
         deliveredByteRanges.removeAll()

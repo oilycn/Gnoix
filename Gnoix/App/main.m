@@ -1,4 +1,6 @@
 #import <Foundation/Foundation.h>
+#import <Security/Security.h>
+#import <sys/utsname.h>
 #import <dlfcn.h>
 #import <sys/stat.h>
 #import <unistd.h>
@@ -893,6 +895,460 @@ static void setupGuestCrashReporter(void) {
     sigaction(SIGTRAP, &sa, NULL);
 }
 
+// MARK: - 单开内置 TXM / JIT 辅助调试器（纯 ObjC，避免在客态进程加载 GnoixHostUI.framework）
+
+@interface GnoixSingleOpenNSExtension : NSObject
++ (nullable instancetype)extensionWithIdentifier:(NSString *)identifier error:(NSError **)error;
+@property (nonatomic, copy, nullable) NSArray<NSString *> *preferredLanguages;
+@property (nonatomic, copy, nullable) void (^requestCancellationBlock)(NSUUID *uuid, NSError * _Nullable error);
+@property (nonatomic, copy, nullable) void (^requestInterruptionBlock)(NSUUID *uuid);
+- (void)beginExtensionRequestWithInputItems:(nullable NSArray *)inputItems
+                                 completion:(void (^)(NSUUID * _Nullable requestIdentifier))completion;
+- (int)pidForRequestIdentifier:(NSUUID *)requestIdentifier;
+- (void)_kill:(int)signal;
+@end
+
+static id g_singleOpenTXMHelperExtension = nil;
+static NSUUID *g_singleOpenTXMHelperRequestID = nil;
+
+static BOOL gnoix_deviceHasTXM(void) {
+    NSOperatingSystemVersion ver = [NSProcessInfo processInfo].operatingSystemVersion;
+    if (ver.majorVersion < 26) {
+        return NO;
+    }
+    struct utsname systemInfo;
+    uname(&systemInfo);
+    NSString *hardware = [NSString stringWithUTF8String:systemInfo.machine] ?: @"";
+    if (ver.majorVersion >= 27) {
+        return ![hardware isEqualToString:@"iPad8,11"] && ![hardware isEqualToString:@"iPad8,12"];
+    }
+    NSString *prefix = nil;
+    NSInteger minMajor = 0;
+    NSInteger minMinor = 0;
+    if ([hardware hasPrefix:@"iPad"]) {
+        prefix = @"iPad";
+        minMajor = 14;
+        minMinor = 5;
+    } else if ([hardware hasPrefix:@"iPhone"]) {
+        prefix = @"iPhone";
+        minMajor = 14;
+        minMinor = 2;
+    } else {
+        return NO;
+    }
+    NSString *rest = [hardware substringFromIndex:prefix.length];
+    NSArray<NSString *> *parts = [rest componentsSeparatedByString:@","];
+    if (parts.count != 2) return NO;
+    NSInteger hwMajor = parts[0].integerValue;
+    NSInteger hwMinor = parts[1].integerValue;
+    return (hwMajor > minMajor) || (hwMajor == minMajor && hwMinor >= minMinor);
+}
+
+static void gnoix_appendUniqueGroup(NSMutableArray *groups, id candidate) {
+    if (![candidate isKindOfClass:[NSString class]]) return;
+    NSString *str = (NSString *)candidate;
+    if (str.length == 0 || [str containsString:@"*"] || [str isEqualToString:@"com.apple.token"]) return;
+    if (![groups containsObject:str]) {
+        [groups addObject:str];
+    }
+}
+
+static NSData *gnoix_queryKeychainData(NSString *service, NSString *account, NSString *accessGroup) {
+    NSMutableDictionary *query = [NSMutableDictionary dictionaryWithDictionary:@{
+        (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+        (__bridge id)kSecAttrService: service,
+        (__bridge id)kSecAttrAccount: account,
+        (__bridge id)kSecReturnData: @YES,
+        (__bridge id)kSecMatchLimit: (__bridge id)kSecMatchLimitOne,
+    }];
+    if (accessGroup.length > 0) {
+        query[(__bridge id)kSecAttrAccessGroup] = accessGroup;
+    }
+    CFTypeRef result = NULL;
+    OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &result);
+    if (status == errSecSuccess && result != NULL) {
+        return CFBridgingRelease(result);
+    }
+    if (result != NULL) {
+        CFRelease(result);
+    }
+    return nil;
+}
+
+static NSData *gnoix_decodePairingJSONFromRawData(NSData *rawData, BOOL expectBase64String) {
+    if (rawData.length == 0) return nil;
+    NSData *jsonData = rawData;
+    if (expectBase64String) {
+        NSString *b64 = [[NSString alloc] initWithData:rawData encoding:NSUTF8StringEncoding];
+        if (b64.length == 0) return nil;
+        jsonData = [[NSData alloc] initWithBase64EncodedString:b64 options:0];
+        if (jsonData.length == 0) return nil;
+    }
+    NSError *err = nil;
+    id obj = [NSJSONSerialization JSONObjectWithData:jsonData options:0 error:&err];
+    if (err || ![obj isKindOfClass:[NSDictionary class]]) {
+        return nil;
+    }
+    return jsonData;
+}
+
+static NSData *gnoix_loadPairingJSONDataFromKeychain(void) {
+    NSMutableArray *candidateGroups = [NSMutableArray array];
+
+    // 1. 解析 embedded.mobileprovision
+    NSString *profileTeamID = nil;
+    NSString *profileAppID = nil;
+    NSArray *profileGroups = @[];
+    NSString *provPath = [[NSBundle mainBundle] pathForResource:@"embedded" ofType:@"mobileprovision"];
+    if (!provPath) {
+        provPath = [[NSBundle mainBundle].bundlePath stringByAppendingPathComponent:@"embedded.mobileprovision"];
+    }
+    if (provPath && [[NSFileManager defaultManager] fileExistsAtPath:provPath]) {
+        NSData *provData = [NSData dataWithContentsOfFile:provPath];
+        NSData *xmlStart = [@"<?xml" dataUsingEncoding:NSUTF8StringEncoding];
+        NSData *xmlEnd = [@"</plist>" dataUsingEncoding:NSUTF8StringEncoding];
+        if (provData.length > 0) {
+            NSRange startRange = [provData rangeOfData:xmlStart options:0 range:NSMakeRange(0, provData.length)];
+            if (startRange.location != NSNotFound) {
+                NSRange searchEnd = NSMakeRange(startRange.location, provData.length - startRange.location);
+                NSRange endRange = [provData rangeOfData:xmlEnd options:NSDataSearchBackwards range:searchEnd];
+                if (endRange.location != NSNotFound && endRange.location >= startRange.location) {
+                    NSData *plistData = [provData subdataWithRange:NSMakeRange(startRange.location, NSMaxRange(endRange) - startRange.location)];
+                    NSDictionary *plist = [NSPropertyListSerialization propertyListWithData:plistData options:0 format:nil error:nil];
+                    if ([plist isKindOfClass:[NSDictionary class]]) {
+                        NSArray *teams = plist[@"TeamIdentifier"];
+                        if ([teams isKindOfClass:[NSArray class]]) {
+                            for (id t in teams) {
+                                if ([t isKindOfClass:[NSString class]] && [(NSString *)t length] > 0) {
+                                    profileTeamID = (NSString *)t;
+                                    break;
+                                }
+                            }
+                        }
+                        NSDictionary *ent = plist[@"Entitlements"];
+                        if ([ent isKindOfClass:[NSDictionary class]]) {
+                            if ([ent[@"application-identifier"] isKindOfClass:[NSString class]]) {
+                                profileAppID = ent[@"application-identifier"];
+                            }
+                            if ([ent[@"keychain-access-groups"] isKindOfClass:[NSArray class]]) {
+                                profileGroups = ent[@"keychain-access-groups"];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. 读取运行时 Entitlements
+    NSString *runtimeAppID = nil;
+    NSArray *runtimeGroups = @[];
+    GnoixSecTaskRef task = SecTaskCreateFromSelf(NULL);
+    if (task) {
+        CFErrorRef err = NULL;
+        CFTypeRef appIDRef = SecTaskCopyValueForEntitlement(task, CFSTR("application-identifier"), &err);
+        if (err) { CFRelease(err); err = NULL; }
+        if (appIDRef) {
+            id obj = CFBridgingRelease(appIDRef);
+            if ([obj isKindOfClass:[NSString class]]) runtimeAppID = obj;
+        }
+        CFTypeRef groupsRef = SecTaskCopyValueForEntitlement(task, CFSTR("keychain-access-groups"), &err);
+        if (err) { CFRelease(err); err = NULL; }
+        if (groupsRef) {
+            id obj = CFBridgingRelease(groupsRef);
+            if ([obj isKindOfClass:[NSArray class]]) runtimeGroups = obj;
+        }
+        CFRelease((CFTypeRef)task);
+    }
+
+    // 3. 按与 SecureStore 一致的顺序组装候选 Keychain 组
+    if (profileTeamID.length > 0) {
+        gnoix_appendUniqueGroup(candidateGroups, [NSString stringWithFormat:@"%@.cn.oily.gnoix.private", profileTeamID]);
+    }
+    gnoix_appendUniqueGroup(candidateGroups, runtimeAppID);
+    for (id g in runtimeGroups) gnoix_appendUniqueGroup(candidateGroups, g);
+    gnoix_appendUniqueGroup(candidateGroups, profileAppID);
+    for (id g in profileGroups) gnoix_appendUniqueGroup(candidateGroups, g);
+    [candidateGroups addObject:[NSNull null]]; // default access group
+
+    NSString *service = [NSBundle mainBundle].bundleIdentifier ?: @"cn.oily.Gnoix";
+    NSArray<NSString *> *accounts = @[@"gnoix_pairing_backup_v1", @"gnoix_pairing_backup_prev_v1"];
+    for (NSString *account in accounts) {
+        for (id groupObj in candidateGroups) {
+            NSString *group = (groupObj == [NSNull null]) ? nil : (NSString *)groupObj;
+            NSData *raw = gnoix_queryKeychainData(service, account, group);
+            NSData *decoded = gnoix_decodePairingJSONFromRawData(raw, YES);
+            if (decoded.length > 0) {
+                return decoded;
+            }
+        }
+    }
+
+    // 4. 兼容旧版默认组 Keychain 备份
+    NSData *legacyRaw = gnoix_queryKeychainData(@"cn.oily.gnoix.pairing.backup", @"primary_device_pairing_v1", nil);
+    return gnoix_decodePairingJSONFromRawData(legacyRaw, NO);
+}
+
+static NSString *gnoix_findLiveProcessBundleID(void) {
+    NSString *plugInsPath = [NSBundle mainBundle].builtInPlugInsPath;
+    if (plugInsPath.length == 0) return nil;
+    NSString *hostID = [NSBundle mainBundle].bundleIdentifier ?: @"";
+    NSFileManager *fm = [NSFileManager defaultManager];
+
+    NSMutableArray<NSString *> *candidates = [NSMutableArray array];
+    [candidates addObject:[plugInsPath stringByAppendingPathComponent:@"LiveProcess.appex"]];
+    [candidates addObject:[plugInsPath stringByAppendingPathComponent:@"GnoixProcess.appex"]];
+    NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:plugInsPath error:nil];
+    for (NSString *name in items) {
+        if (![name.lowercaseString hasSuffix:@".appex"]) continue;
+        NSString *full = [plugInsPath stringByAppendingPathComponent:name];
+        if (![candidates containsObject:full]) {
+            [candidates addObject:full];
+        }
+    }
+
+    for (NSString *extPath in candidates) {
+        BOOL isDir = NO;
+        if (![fm fileExistsAtPath:extPath isDirectory:&isDir] || !isDir) continue;
+        NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:[extPath stringByAppendingPathComponent:@"Info.plist"]];
+        if (![info isKindOfClass:[NSDictionary class]]) continue;
+        BOOL isPrimaryName = ([extPath.lastPathComponent isEqualToString:@"LiveProcess.appex"] ||
+                              [extPath.lastPathComponent isEqualToString:@"GnoixProcess.appex"]);
+        if (!isPrimaryName) {
+            NSDictionary *nsExt = info[@"NSExtension"];
+            NSString *principal = [nsExt isKindOfClass:[NSDictionary class]] ? nsExt[@"NSExtensionPrincipalClass"] : nil;
+            if (![principal isKindOfClass:[NSString class]] || ![principal isEqualToString:@"LiveProcessHandler"]) {
+                continue;
+            }
+        }
+        NSString *exeName = info[@"CFBundleExecutable"] ?: @"LiveProcess";
+        NSString *exePath = [extPath stringByAppendingPathComponent:exeName];
+        if (![fm fileExistsAtPath:exePath]) continue;
+        NSString *extID = info[@"CFBundleIdentifier"];
+        if (![extID isKindOfClass:[NSString class]] || extID.length == 0) continue;
+        if (hostID.length > 0 && ![extID hasPrefix:hostID]) continue;
+        return extID;
+    }
+    return nil;
+}
+
+static void gnoix_installRBSTargetHookIfNeeded(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        if (@available(iOS 17.0, *)) {
+            Class rbsTargetCls = NSClassFromString(@"RBSTarget");
+            if (!rbsTargetCls) return;
+            SEL targetSel = NSSelectorFromString(@"targetWithPid:environmentIdentifier:");
+            Method m = class_getClassMethod(rbsTargetCls, targetSel);
+            if (!m) return;
+            id (*origImp)(id, SEL, int, NSString *) = (id (*)(id, SEL, int, NSString *))method_getImplementation(m);
+            if (!origImp) return;
+            IMP hookedImp = imp_implementationWithBlock(^id(id selfCls, int pid, NSString *envId) {
+                NSString *resolvedEnvId = envId;
+                if ([resolvedEnvId isKindOfClass:[NSString class]] && [resolvedEnvId containsString:@"LiveProcess"]) {
+                    resolvedEnvId = [NSString stringWithFormat:@"LiveProcess:%d", pid];
+                }
+                return origImp(selfCls, targetSel, pid, resolvedEnvId);
+            });
+            method_setImplementation(m, hookedImp);
+        }
+    });
+}
+
+static void gnoix_dumpHelperStatusLog(NSString *statusPath) {
+    if (statusPath.length == 0) return;
+    NSString *content = [NSString stringWithContentsOfFile:statusPath encoding:NSUTF8StringEncoding error:nil];
+    if (content.length == 0) return;
+    NSString *trimmed = [content stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (trimmed.length > 0) {
+        NSString *compact = [trimmed stringByReplacingOccurrencesOfString:@"\n" withString:@" | "];
+        writeBootLog(@"🧾 [单开TXM辅助日志] %@", compact);
+    }
+}
+
+static BOOL gnoix_spawnSingleOpenJITHelper(NSString *docs, BOOL requiresResident) {
+    if (docs.length == 0) {
+        writeBootLog(@"⚠️ [单启动端内JIT] 缺少 Documents 路径，跳过内置辅助进程");
+        return NO;
+    }
+
+    NSData *pairingData = gnoix_loadPairingJSONDataFromKeychain();
+    if (pairingData.length == 0) {
+        writeBootLog(@"⚠️ [单启动端内JIT] 未能从 Keychain 读取有效配对凭证，跳过内置辅助进程");
+        return NO;
+    }
+
+    NSString *liveProcessID = gnoix_findLiveProcessBundleID();
+    if (liveProcessID.length == 0) {
+        writeBootLog(@"⚠️ [单启动端内JIT] 未找到可用的 LiveProcess.appex，跳过内置辅助进程");
+        return NO;
+    }
+
+    Class extCls = NSClassFromString(@"NSExtension");
+    if (!extCls) {
+        writeBootLog(@"⚠️ [单启动端内JIT] 当前运行时缺少 NSExtension 类");
+        return NO;
+    }
+
+    gnoix_installRBSTargetHookIfNeeded();
+
+    NSString *statusPath = [docs stringByAppendingPathComponent:@"GnoixTXMHelperStatus.log"];
+    [[NSFileManager defaultManager] removeItemAtPath:statusPath error:nil];
+
+    NSURL *docsURL = [NSURL fileURLWithPath:docs isDirectory:YES];
+    NSError *bmErr = nil;
+    NSData *docsBookmark = [docsURL bookmarkDataWithOptions:(NSURLBookmarkCreationOptions)0x800
+                             includingResourceValuesForKeys:nil
+                                              relativeToURL:nil
+                                                      error:&bmErr];
+    if (!docsBookmark) {
+        bmErr = nil;
+        docsBookmark = [docsURL bookmarkDataWithOptions:NSURLBookmarkCreationMinimalBookmark
+                         includingResourceValuesForKeys:nil
+                                          relativeToURL:nil
+                                                  error:&bmErr];
+    }
+    NSArray *bookmarks = docsBookmark ? @[docsBookmark] : @[];
+
+    NSString *lcHomePath = [docs stringByDeletingLastPathComponent];
+    NSDictionary *userInfo = @{
+        @"GnoixTXMHelperMode": @YES,
+        @"txmTargetPID": @(getpid()),
+        @"txmRequiresResident": @(requiresResident),
+        @"txmPairingJSONData": pairingData,
+        @"lcHomePath": lcHomePath ?: @"",
+        @"txmStatusPath": statusPath,
+        @"workerBookmarks": bookmarks,
+    };
+
+    NSError *extErr = nil;
+    GnoixSingleOpenNSExtension *ext = [extCls extensionWithIdentifier:liveProcessID error:&extErr];
+    if (!ext) {
+        writeBootLog(@"⚠️ [单启动端内JIT] 创建 NSExtension (%@) 失败: %@", liveProcessID, extErr.localizedDescription ?: @"unknown");
+        return NO;
+    }
+    ext.preferredLanguages = @[];
+
+    __block int helperPID = 0;
+    __block BOOL helperTerminated = NO;
+    __block BOOL jitAlreadyActivated = NO;
+    __block NSString *termReason = nil;
+    ext.requestCancellationBlock = ^(NSUUID *uuid, NSError * _Nullable error) {
+        (void)uuid;
+        NSString *msg = [NSString stringWithFormat:@"cancelled(pid=%d,err=%@)", helperPID, error.localizedDescription ?: @"none"];
+        if (jitAlreadyActivated) {
+            writeBootLog(@"ℹ️ [单启动端内JIT] 辅助进程已收尾退出: %@", msg);
+        } else {
+            writeBootLog(@"⚠️ [单启动端内JIT] 辅助进程取消: %@", msg);
+        }
+        helperTerminated = YES;
+        termReason = msg;
+    };
+    ext.requestInterruptionBlock = ^(NSUUID *uuid) {
+        (void)uuid;
+        NSString *msg = [NSString stringWithFormat:@"interrupted(pid=%d)", helperPID];
+        if (jitAlreadyActivated) {
+            writeBootLog(@"ℹ️ [单启动端内JIT] 辅助进程已收尾退出: %@", msg);
+        } else {
+            writeBootLog(@"⚠️ [单启动端内JIT] 辅助进程中断: %@", msg);
+        }
+        helperTerminated = YES;
+        termReason = msg;
+    };
+
+    NSExtensionItem *item = [[NSExtensionItem alloc] init];
+    item.userInfo = userInfo;
+
+    writeBootLog(@"⚡️ [单启动端内JIT] 正在拉起内置辅助调试进程 (%@, targetPID=%d, resident=%d, pairingBytes=%lu, bookmarks=%lu)...",
+                 liveProcessID, getpid(), requiresResident ? 1 : 0, (unsigned long)pairingData.length, (unsigned long)bookmarks.count);
+
+    __block BOOL reqDone = NO;
+    __block NSUUID *reqID = nil;
+    [ext beginExtensionRequestWithInputItems:@[item]
+                                  completion:^(NSUUID * _Nullable requestIdentifier) {
+        reqID = requestIdentifier;
+        if (requestIdentifier) {
+            helperPID = [ext pidForRequestIdentifier:requestIdentifier];
+        }
+        reqDone = YES;
+    }];
+
+    NSDate *spawnDeadline = [NSDate dateWithTimeIntervalSinceNow:8.0];
+    while (!reqDone && [spawnDeadline timeIntervalSinceNow] > 0) {
+        [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
+    }
+
+    if (!reqDone || !reqID || helperPID <= 0) {
+        writeBootLog(@"⚠️ [单启动端内JIT] 拉起 LiveProcess 辅助进程超时或无有效 PID (done=%d, pid=%d)", reqDone, helperPID);
+        if ([ext respondsToSelector:@selector(_kill:)]) {
+            [ext _kill:SIGKILL];
+        }
+        return NO;
+    }
+
+    // 静态持有扩展句柄，防止 ARC 释放导致 runningboardd 提前回收常驻 TXM 调试进程
+    g_singleOpenTXMHelperExtension = ext;
+    g_singleOpenTXMHelperRequestID = reqID;
+    writeBootLog(@"✅ [单启动端内JIT] 辅助进程已启动 helperPID=%d reqID=%@", helperPID, reqID.UUIDString);
+
+    NSDate *waitDeadline = [NSDate dateWithTimeIntervalSinceNow:35.0];
+    NSString *finalStatus = nil;
+    BOOL jitEnabledAtDetect = NO;
+    NSDate *postJITGraceDeadline = nil;
+    off_t lastStatusSize = -1;
+    while ([waitDeadline timeIntervalSinceNow] > 0) {
+        [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
+        if (!jitEnabledAtDetect && gnoix_isJITEnabled()) {
+            jitEnabledAtDetect = YES;
+            jitAlreadyActivated = YES;
+            postJITGraceDeadline = [NSDate dateWithTimeIntervalSinceNow:0.06];
+        }
+        struct stat statusSt;
+        if (stat(statusPath.fileSystemRepresentation, &statusSt) == 0 && statusSt.st_size != lastStatusSize) {
+            lastStatusSize = statusSt.st_size;
+            NSString *statusText = [NSString stringWithContentsOfFile:statusPath encoding:NSUTF8StringEncoding error:nil];
+            if (statusText.length > 0) {
+                if ([statusText containsString:@"txm_attached:"]) {
+                    finalStatus = @"txm_attached";
+                    break;
+                }
+                if ([statusText containsString:@"jit_detached_ok:"]) {
+                    finalStatus = @"jit_detached_ok";
+                    break;
+                }
+                if ([statusText containsString:@"txm_failed:"]) {
+                    finalStatus = @"txm_failed";
+                    break;
+                }
+            }
+        }
+        if (jitEnabledAtDetect && postJITGraceDeadline && [postJITGraceDeadline timeIntervalSinceNow] <= 0) {
+            finalStatus = @"cs_debugged";
+            break;
+        }
+        if (helperTerminated) {
+            finalStatus = termReason ?: @"terminated";
+            break;
+        }
+    }
+
+    gnoix_dumpHelperStatusLog(statusPath);
+    BOOL enabled = gnoix_isJITEnabled();
+    if (enabled) {
+        writeBootLog(@"✅ [单启动端内JIT] 已成功为 pid=%d 激活原生 JIT (CS_DEBUGGED=YES, status=%@, resident=%d)",
+                     getpid(), finalStatus ?: @"ok", requiresResident ? 1 : 0);
+    } else {
+        writeBootLog(@"⚠️ [单启动端内JIT] 激活未完成 (status=%@, termReason=%@)，继续启动客态应用",
+                     finalStatus ?: @"timeout", termReason ?: @"none");
+    }
+
+    if (!requiresResident && (finalStatus != nil || !enabled)) {
+        g_singleOpenTXMHelperExtension = nil;
+        g_singleOpenTXMHelperRequestID = nil;
+    }
+    return enabled;
+}
+
 int main(int argc, char *argv[]) {
     @autoreleasepool {
         NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
@@ -1191,33 +1647,6 @@ int main(int argc, char *argv[]) {
                     }];
                 }
             }
-            if (needInternalJIT && !gnoix_isJITEnabled()) {
-                Class jitBridge = NSClassFromString(@"GnoixMultitaskJITBridge");
-                SEL enableSel = NSSelectorFromString(@"enableJITForPID:completion:");
-                if (jitBridge && [jitBridge respondsToSelector:enableSel]) {
-                    writeBootLog(@"⚡️ [单启动端内JIT] 正在为新进程 pid=%d 通过本地 debugserver 激活原生 JIT...", getpid());
-                    __block BOOL jitFinished = NO;
-                    __block BOOL jitOK = NO;
-                    __block NSString *jitErr = nil;
-                    void (*invokeFn)(id, SEL, pid_t, void (^)(BOOL, NSString *)) =
-                        (void (*)(id, SEL, pid_t, void (^)(BOOL, NSString *)))objc_msgSend;
-                    invokeFn(jitBridge, enableSel, getpid(), ^(BOOL ok, NSString *errMsg) {
-                        jitOK = ok;
-                        jitErr = errMsg;
-                        jitFinished = YES;
-                    });
-                    // 首次运行可能触发宿主自动下载并挂载 DDI（约 20MB），等待放宽到 60s；失败时回调会立刻结束等待
-                    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:60.0];
-                    while (!jitFinished && !gnoix_isJITEnabled() && [deadline timeIntervalSinceNow] > 0) {
-                        [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
-                    }
-                    if (jitOK || gnoix_isJITEnabled()) {
-                        writeBootLog(@"✅ [单启动端内JIT] 已成功为 pid=%d 激活原生 JIT (CS_DEBUGGED=YES)", getpid());
-                    } else {
-                        writeBootLog(@"⚠️ [单启动端内JIT] 激活未完成 (finished=%d, err=%@)，继续启动客态应用", jitFinished, jitErr ?: @"timeout");
-                    }
-                }
-            }
             if (!launchRequestID || launchRequestID.length == 0) {
                 // 没有来自 UI 的有效 launchRequestID，说明上次容器应用已退出或崩溃，本次属于用户点击桌面图标或冷启动
                 writeBootLog(@"检测到无有效 launchRequestID (属于冷启动或崩溃后重启)，自动清理残余并直接进入宿主 UI");
@@ -1243,6 +1672,10 @@ int main(int argc, char *argv[]) {
                 setenv("LC_HOME_PATH", home, 1);
             } else if (docs) {
                 setenv("LC_HOME_PATH", [[docs stringByDeletingLastPathComponent] UTF8String], 1);
+            }
+
+            if (needInternalJIT && !gnoix_isJITEnabled()) {
+                (void)gnoix_spawnSingleOpenJITHelper(docs, gnoix_deviceHasTXM());
             }
             
             // 确保沙盒必需的 Tweaks 目录存在，避免符号链接失败

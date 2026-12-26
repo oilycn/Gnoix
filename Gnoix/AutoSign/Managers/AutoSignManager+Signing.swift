@@ -84,7 +84,11 @@ extension AutoSignManager {
 
             // 云端预检拦截（证书专题第 2 步）：本轮有子操作被预检拦截时转入证书复用决策弹窗，
             // 不弹聚合失败提示；聚合明细保留在状态文案中，决策完成（导入/吊销）后自动重跑全部续签
-            if !renewErrors.isEmpty, self.consumeCertReuseBlock(since: operationStart, context: .manualRenewAll) {
+            if !renewErrors.isEmpty, self.consumeCertReuseBlock(
+                since: operationStart,
+                context: .manualRenewAll,
+                fallbackMessage: renewErrors.joined(separator: "\n")
+            ) {
                 self.statusMessage = "已续签 \(renewedCount) 个应用，部分应用未完成:\n" + renewErrors.joined(separator: "\n") + "\n⏸ 其中证书获取被云端预检拦截，请在弹窗中处理后自动重试。"
                 return
             }
@@ -364,7 +368,11 @@ extension AutoSignManager {
         let res = await performRenewInternal(force: force)
         isProcessing = false
         // 云端预检拦截（证书专题第 2 步）：转入证书复用决策弹窗，不显示普通失败文案
-        if !res.success, consumeCertReuseBlock(since: operationStart, context: .performRenew(force: force)) {
+        if !res.success, consumeCertReuseBlock(
+            since: operationStart,
+            context: .performRenew(force: force),
+            fallbackMessage: res.message
+        ) {
             return res
         }
         await MainActor.run {
@@ -401,6 +409,126 @@ extension AutoSignManager {
         return res
     }
     
+    /// 同步轻刷新宿主描述文件以对齐新旧证书（同 Team 免重签宿主，仅通过 misagent 注入同时包含新旧证书的 7 天描述文件）
+    @MainActor
+    public func lightweightSyncHostProfileForCertMatch(
+        targetCertSHA1: String? = nil
+    ) async -> (success: Bool, matchedBoth: Bool, message: String) {
+        guard isLoggedInApple, !config.appleID.isEmpty else {
+            return (false, false, "请先登录 Apple ID 后再执行轻同步。")
+        }
+        guard !isAdHocDirectSignMode else {
+            return (false, false, "当前为分发证书直签模式，无需执行 Apple ID 描述文件轻同步。")
+        }
+        guard let pairing = pairingFile, pairing.hasValidCredentials else {
+            return (false, false, "尚未导入有效设备配对文件，请先前往「容器 → 设置 → 设备配对凭证」导入配对文件。")
+        }
+
+        let (hostTeamID, _, _) = GnoixContainerManager.getHostProvisioningProfileDetails()
+        let p12TeamID: String? = {
+            if let data = UserDefaults.standard.data(forKey: "LCCertificateData"), data.count > 500 {
+                let kcPass = GnoixContainerManager.loadJITLessCertificatePassword()
+                let pass = kcPass.isEmpty ? (UserDefaults.standard.string(forKey: "LCCertificatePassword") ?? "") : kcPass
+                return GnoixContainerManager.getP12CertificateInfo(p12Data: data, password: pass).teamId
+            }
+            return nil
+        }()
+        if let hTeam = hostTeamID?.trimmingCharacters(in: .whitespacesAndNewlines), !hTeam.isEmpty,
+           let pTeam = p12TeamID?.trimmingCharacters(in: .whitespacesAndNewlines), !pTeam.isEmpty,
+           hTeam.caseInsensitiveCompare(pTeam) != .orderedSame {
+            return (false, false, "宿主与当前登录账号不属于同一 Team，请使用「重签宿主 App」完成对齐。")
+        }
+
+        // 仅从宿主 Bundle 原生 embedded.mobileprovision 提取当前二进制所绑定的原签名证书 SHA1
+        let origHostSHA1s: Set<String> = {
+            let candidates: [URL] = [
+                Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision"),
+                Bundle.main.bundleURL.appendingPathComponent("embedded.mobileprovision")
+            ].compactMap { $0 }
+            guard let url = candidates.first(where: { FileManager.default.fileExists(atPath: $0.path) }),
+                  let data = try? Data(contentsOf: url),
+                  let profile = ALTProvisioningProfile(data: data) else {
+                return []
+            }
+            return Set(profile.certificates.compactMap { cert -> String? in
+                guard let certData = cert.data else { return nil }
+                return CryptoKit.Insecure.SHA1.hash(data: certData).map { String(format: "%02x", $0) }.joined().lowercased()
+            })
+        }()
+
+        let targetSHA1Normalized = (targetCertSHA1 ?? effectiveSigningCertSHA1)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: ":", with: "")
+            .replacingOccurrences(of: " ", with: "")
+        guard !targetSHA1Normalized.isEmpty else {
+            return (false, false, "当前沙盒尚未保存可用的免 JIT 证书。")
+        }
+
+        let hostBundleID = Bundle.main.bundleIdentifier ?? "cn.oily.Gnoix"
+        do {
+            NSLog("[AutoSignManager] ⚡️ 尝试宿主描述文件轻同步 (BundleID: %@, 目标 SHA1: %@)...", hostBundleID, targetSHA1Normalized.uppercased())
+            let (profileData, _) = try await AppleAuthService.shared.fetchLatestProfileWithStoredToken(
+                bundleID: hostBundleID,
+                appName: "Gnoix",
+                anisetteServerURL: config.anisetteServerURL,
+                targetCertificateSHA1: targetSHA1Normalized,
+                targetDeviceUDID: pairing.udid,
+                preserveExactBundleID: false,
+                enableAppGroups: false,
+                forceCanonicalHostID: false
+            )
+            guard let newProfile = ALTProvisioningProfile(data: profileData) else {
+                return (false, false, "无法解析云端返回的描述文件，请执行「重签宿主 App」。")
+            }
+            let newSHA1s = Set(newProfile.certificates.compactMap { cert -> String? in
+                guard let certData = cert.data else { return nil }
+                return CryptoKit.Insecure.SHA1.hash(data: certData).map { String(format: "%02x", $0) }.joined().lowercased()
+            })
+
+            let hasOrigHost = origHostSHA1s.isEmpty || !origHostSHA1s.isDisjoint(with: newSHA1s)
+            guard hasOrigHost else {
+                return (false, false, "宿主原签名证书已被撤销，无法仅靠刷新描述文件对齐，请执行「重签宿主 App」。")
+            }
+            let hasP12 = newSHA1s.contains(targetSHA1Normalized)
+            guard hasP12 else {
+                return (false, false, "云端新描述文件暂未包含当前沙盒证书，请执行「重签宿主 App」。")
+            }
+
+            try await injectProfileOffMain(
+                profileData,
+                pairing: pairing,
+                skipWaitForNetworkRestore: true
+            )
+
+            // 落盘至 ProvisioningProfiles/Gnoix_latest.mobileprovision，供诊断与续签立即识别
+            if let docsDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
+                let profilesDir = docsDir.appendingPathComponent("ProvisioningProfiles", isDirectory: true)
+                try? FileManager.default.createDirectory(at: profilesDir, withIntermediateDirectories: true)
+                let savedURL = profilesDir.appendingPathComponent("Gnoix_latest.mobileprovision")
+                try? profileData.write(to: savedURL, options: [.atomic])
+            }
+
+            if let idx = sideloadedApps.firstIndex(where: { $0.isHostApp }) {
+                sideloadedApps[idx].expirationDate = newProfile.expirationDate
+                sideloadedApps[idx].signedCertSHA1 = targetSHA1Normalized.uppercased()
+                sideloadedApps[idx].needsReinstall = false
+                saveSideloadedApps()
+            }
+
+            GnoixContainerManager.invalidateDiagnosisCache()
+            GnoixContainerManager.ensureMainCertificateStoreHealed()
+            GnoixContainerManager.shared.invalidateAllContainerSignatures()
+            refreshCertInfo()
+
+            NSLog("[AutoSignManager] 🎉 宿主描述文件轻同步成功！新描述文件已同时包含宿主原证书与沙盒免 JIT 证书（免重签宿主）")
+            return (true, true, "已将新证书纳入宿主描述文件（免重签宿主），沙盒与插件已可直接使用。")
+        } catch {
+            NSLog("[AutoSignManager] ⚠️ 宿主描述文件轻同步未完成: %@", error.localizedDescription)
+            return (false, false, "轻同步宿主描述文件失败：\(error.localizedDescription)")
+        }
+    }
+
     // MARK: - 续签与重签智能决策 (对齐 SideStore 机制)
     
     /// 当前**实际用于签名**的证书指纹（即容器/第三方 App 真正使用的那张证书）。
@@ -488,7 +616,11 @@ extension AutoSignManager {
         let res = await renewSingleAppInternal(app)
         isProcessing = false
         // 云端预检拦截（证书专题第 2 步）：转入证书复用决策弹窗，不显示普通失败文案
-        if !res.success, consumeCertReuseBlock(since: operationStart, context: .renewSingleApp(app)) {
+        if !res.success, consumeCertReuseBlock(
+            since: operationStart,
+            context: .renewSingleApp(app),
+            fallbackMessage: res.message
+        ) {
             return res
         }
         await MainActor.run {
@@ -733,7 +865,10 @@ extension AutoSignManager {
             }
             
             // 备用通道：原生 Lockdown TLS misagent 服务 (支持局域网或 10.7.0.1 回环 VPN)
-            if !misagentSuccess && (!isNoWiFi || isVPNActive) && pairing.hasLockdownCredentials {
+            if !misagentSuccess
+                && (!isNoWiFi || isVPNActive)
+                && pairing.hasLockdownCredentials
+                && !SideRemoteInstallerService.shared.isLockdownRejected(for: pairing) {
                 do {
                     try await injectProfileViaLockdownOffMain(profileData, pairing: pairing)
                     misagentSuccess = true
@@ -776,6 +911,20 @@ extension AutoSignManager {
                 NSLog("[AutoSignManager] %@", successMsg + teamMismatchNote)
                 return (true, successMsg + teamMismatchNote)
             } else {
+                // 若已明确是配对凭证失效（InvalidHostID）且无可用回环通道，不再白跑打包与全量重签
+                let stoppedByInvalidHostID = pairingCredentialRejected
+                    || errorLogs.contains { $0.localizedCaseInsensitiveContains("InvalidHostID") }
+                if stoppedByInvalidHostID && !(pairing.hasRemotePairingCredentials && isVPNActive) {
+                    progress = 0.0
+                    let concise = errorLogs.last ?? "配对凭证已失效 (InvalidHostID)，请重新生成并导入。"
+                    let failMsg = concise.contains("InvalidHostID")
+                        ? concise
+                        : "配对凭证已失效 (InvalidHostID)，请清除后用 GnoixPair 重新生成并导入。"
+                    statusMessage = failMsg
+                    NSLog("[AutoSignManager] 🛑 检测到 InvalidHostID 且无可用回环通道，跳过无效的全量重签: %@", failMsg)
+                    return (false, failMsg)
+                }
+
                 // 🌟【第二阶段：智能自愈兜底覆盖安装】
                 // 仅当 misagent 写入受阻（iOS 17+ 权限阻断或 VPN 握手失败）时触发！
                 NSLog("[AutoSignManager] ⚠️ misagent 系统注入受阻，自动切入全量重签与覆盖安装保底自愈模式...")
@@ -789,6 +938,7 @@ extension AutoSignManager {
                 
                 if hasAvailablePackage {
                     statusMessage = "正在为《\(app.appName)》执行全量重签与覆盖安装 (自愈保底)..."
+                    let fallbackStart = Date()
                     let (installSuccess, installMsg) = await performInstallAppToSpringboard(app: app, pairing: pairing, showAlertOnFailure: false)
                     if installSuccess {
                         let successMsg: String
@@ -800,16 +950,23 @@ extension AutoSignManager {
                         statusMessage = successMsg + teamMismatchNote
                         NSLog("[AutoSignManager] %@", successMsg + teamMismatchNote)
                         return (true, successMsg + teamMismatchNote)
-                    } else {
-                        NSLog("[AutoSignManager] ⚠️ 全量覆盖自愈安装亦未完成: %@", installMsg)
                     }
+                    // 若本次自愈兜底因 7460 失败，不能误报续签成功，必须交回外层弹出单张证书撤销决策
+                    let blockFresh = AppleAuthService.shared.lastCloudCertReuseBlock.map { $0.recordedAt >= fallbackStart } ?? false
+                    let msgIsQuota = installMsg.contains("7460") || installMsg.lowercased().contains("maximum number of certificates")
+                    if blockFresh || msgIsQuota {
+                        progress = 0.0
+                        statusMessage = installMsg
+                        return (false, installMsg)
+                    }
+                    NSLog("[AutoSignManager] ⚠️ 全量覆盖自愈安装亦未完成: %@", installMsg)
                 }
                 
-                // 宿主应用若两阶段均受阻，给出明确诊断排查指引
+                // 宿主应用若两阶段均受阻，给出简短明确的错误原因
                 if app.isHostApp {
                     progress = 1.0
-                    let reason = errorLogs.isEmpty ? "本地调试通信未能建立连接" : errorLogs.joined(separator: "\n")
-                    let failMsg = "《\(app.appName)》的 7 天描述文件已拉取，但本地注入失败。\n\n原因：\(reason)\n\n排查建议：\n1. 确认已开启 10.7.0.1 回环 VPN（LocalDevVPN / WireGuard）或连接可用 Wi-Fi；\n2. 确认已在「容器 → 设置 → 设备配对凭证」导入有效配对文件后重试。"
+                    let reason = errorLogs.last ?? "本地连接未建立"
+                    let failMsg = "描述文件已拉取，但本地注入失败：\(reason)"
                     statusMessage = failMsg
                     return (false, failMsg)
                 }
@@ -1560,11 +1717,15 @@ extension AutoSignManager {
         
         // 2. 调用全套签名与安装引擎 (沿用该应用原本的签名通道，避免双通道模式下互相覆盖)
         let appSigningRoute = signingRoute(for: app)
+        let resignTargetOverride: String? = (app.isHostApp && appSigningRoute == .appleID && GnoixHostIdentity.isNonStandardIDForNewInstall)
+            ? GnoixHostIdentity.canonicalBundleID
+            : (app.isHostApp ? nil : app.bundleID)
         let (success, _, rawMessage) = await installExternalIPA(
             url: ipaURL,
-            targetBundleIDOverride: app.isHostApp ? nil : app.bundleID,
+            targetBundleIDOverride: resignTargetOverride,
             keepExtensionsOverride: app.isHostApp ? self.config.keepLiveContainerExtensions : nil,
-            signingRouteOverride: appSigningRoute
+            signingRouteOverride: appSigningRoute,
+            certReuseContextOverride: .resignAndInstallApp(app)
         )
         
         // 3. 核心闭环：若为宿主 Gnoix 重新签名成功，自动将本次使用的同源开发证书同步给容器沙盒，彻底杜绝 errno=1
@@ -1670,7 +1831,7 @@ extension AutoSignManager {
         }
 
         guard let pairing = pairingFile, pairing.hasValidCredentials else {
-            return (false, "请先前往「容器 → 设置 → 设备配对凭证」导入配对文件，并保持 10.7.0.1 回环通道连接。")
+            return (false, "请先前往「容器 → 设置 → 设备配对凭证」导入配对文件，并连接 Wi-Fi / 个人热点或开启回环通道。")
         }
 
         await MainActor.run {
@@ -2224,7 +2385,19 @@ extension AutoSignManager {
         }()
         let isCloneWithOverride = (targetBundleIDOverride?.isEmpty == false) && !isCanonicalHostOverride
         let isHostApp = isCanonicalHostOverride || (!isCloneWithOverride && IPAParserService.isHostApplication(bundleID: originalBundleID, appName: appName, specificTeamID: currentEffectiveTeamID))
-        let effectiveBundleIDToFetch = targetBundleIDOverride ?? (isHostApp ? hostRealID : originalBundleID)
+        let isHostCanonicalMigration: Bool = isHostApp && (
+            (isCanonicalHostOverride && (targetBundleIDOverride?.caseInsensitiveCompare(hostRealID) != .orderedSame))
+            || GnoixHostIdentity.isNonStandardIDForNewInstall
+        )
+        let effectiveBundleIDToFetch: String = {
+            if let overrideID = targetBundleIDOverride?.trimmingCharacters(in: .whitespacesAndNewlines), !overrideID.isEmpty {
+                return overrideID
+            }
+            if isHostCanonicalMigration {
+                return GnoixHostIdentity.canonicalBundleID ?? "cn.oily.gnoix"
+            }
+            return isHostApp ? hostRealID : originalBundleID
+        }()
         let enableAppGroups = self.config.enableAppGroupsOnSign
         let extractedAppGroups = enableAppGroups ? IPAParserService.shared.extractAppGroups(fromIPA: ipaURL) : []
         // P1: 提取原应用完整 entitlements（内嵌 profile + Mach-O 内嵌签名取并集），供能力补注册（P1-B）与签发后差异明示（P1-A）。
@@ -2242,7 +2415,7 @@ extension AutoSignManager {
         }
         var (profileData, actualBundleID): (Data, String)
         let profileFetchStart = Date()
-        if isHostApp,
+        if isHostApp && !isHostCanonicalMigration,
            let reused = AppleAuthService.shared.tryReuseHostEmbeddedProfile(
                expectedBundleID: effectiveBundleIDToFetch,
                expectedTeamID: currentEffectiveTeamID,
@@ -2266,7 +2439,8 @@ extension AutoSignManager {
                 preserveExactBundleID: isCloneWithOverride,
                 enableAppGroups: enableAppGroups,
                 requestedAppGroups: extractedAppGroups,
-                originalEntitlements: extractedOriginalEntitlements
+                originalEntitlements: extractedOriginalEntitlements,
+                forceCanonicalHostID: isHostCanonicalMigration
             )
         } catch {
             let errMsg = error.localizedDescription
@@ -2293,10 +2467,11 @@ extension AutoSignManager {
                     preserveExactBundleID: isCloneWithOverride,
                     enableAppGroups: enableAppGroups,
                     requestedAppGroups: extractedAppGroups,
-                    originalEntitlements: extractedOriginalEntitlements
+                    originalEntitlements: extractedOriginalEntitlements,
+                    forceCanonicalHostID: isHostCanonicalMigration
                 )
                 self.logSigning(">>> [官方通道] ✅ 全新开发者证书申请成功，已生成有效描述文件！")
-            } else if isHostApp, let fallbackData = SigningEngine.shared.loadHostEmbeddedProvisionData() {
+            } else if isHostApp && !isHostCanonicalMigration, let fallbackData = SigningEngine.shared.loadHostEmbeddedProvisionData() {
                 self.logSigning(">>> 💡 宿主开发者接口暂未生成新条目 (\(error.localizedDescription))，自动复用当前宿主有效描述文件以保证覆盖安装...")
                 profileData = fallbackData
                 actualBundleID = hostRealID
@@ -2336,7 +2511,8 @@ extension AutoSignManager {
                     preserveExactBundleID: isCloneWithOverride,
                     enableAppGroups: enableAppGroups,
                     requestedAppGroups: extractedAppGroups,
-                    originalEntitlements: extractedOriginalEntitlements
+                    originalEntitlements: extractedOriginalEntitlements,
+                    forceCanonicalHostID: isHostCanonicalMigration
                 )
             }
         }
@@ -2357,7 +2533,12 @@ extension AutoSignManager {
                 }
                 actualBundleID = hostProfile.bundleIdentifier
             } else {
-                actualBundleID = hostRealID
+                actualBundleID = isHostCanonicalMigration ? effectiveBundleIDToFetch : hostRealID
+            }
+            if isHostCanonicalMigration && actualBundleID.caseInsensitiveCompare(hostRealID) == .orderedSame {
+                let errMsg = "规范化迁移安全拦截：目标描述文件仍指向当前旧宿主 ID（\(hostRealID)），已中止安装以避免原地覆盖旧实例。"
+                self.logSigning(">>> ❌ \(errMsg)")
+                throw NSError(domain: "OfficialSignError", code: 9, userInfo: [NSLocalizedDescriptionKey: errMsg])
             }
         } else if let altProfile = ALTProvisioningProfile(data: profileData) {
             let profileAppID = altProfile.bundleIdentifier

@@ -16,6 +16,12 @@ public enum GnoixGitHubLinks {
     public static let issuesURL = URL(string: "https://github.com/\(owner)/\(repo)/issues")!
     public static let newIssueURL = URL(string: "https://github.com/\(owner)/\(repo)/issues/new")!
 
+    /// GnoixPair 配套配对文件生成工具（桌面版 + 安卓版）
+    public static let gnoixPairRepositoryURL = URL(string: "https://github.com/oilycn/GnoixPair")!
+    public static let gnoixPairReleasesURL = URL(string: "https://github.com/oilycn/GnoixPair/releases/latest")!
+    /// GnoixPair 安卓版 APK 官方下载直链（OTG 连接 iPhone，免电脑生成 Classic Lockdown 配对文件）
+    public static let gnoixPairAndroidAPKURL = URL(string: "https://update.gnoix.com/tools/GnoixPair-android.apk")!
+
     /// 统一把 "1.3.31" / "v1.3.31" 规范成 "v1.3.31"
     public static func releaseTag(for version: String) -> String {
         let clean = version.trimmingCharacters(in: .whitespacesAndNewlines)

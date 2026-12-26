@@ -47,19 +47,21 @@ struct StorageManagementView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 16) {
-                // 1. 顶部总览仪表盘卡片
+                // 1. 顶部总览卡片（对齐系统设置：App 大小 + 文稿与数据）
                 storageDashboardCard
-                
-                // 2. 一键智能安全清理卡片
-                smartCleanCard
-                
-                // 2.5 清理沙盒容器缓存卡片
-                containerCacheCleanCard
-                
-                // 3. 分类深度管理列表
+
+                // 2. 紧凑双行快捷清理卡片
+                quickCleanCard
+
+                // 3. 按体积降序排列的分类明细
                 categoriesSection
-                
-                // 4. 完整沙盒文件浏览器入口
+
+                // 3.5 App Group 共享容器（系统归入「系统数据」，独立展示）
+                if storageManager.overview.sharedGroupBytes > 0 {
+                    sharedGroupCard
+                }
+
+                // 4. 沙盒文件浏览器入口
                 fileExplorerEntranceCard
             }
             .padding(.horizontal, 16)
@@ -111,280 +113,317 @@ struct StorageManagementView: View {
             }
         }
         .onAppear {
-            storageManager.refreshStorage()
+            storageManager.refreshStorageIfStale(maxAge: 15)
         }
     }
     
-    // MARK: - 1. 顶部总览仪表盘
+    // MARK: - 1. 顶部总览卡片（对齐 iOS 设置口径，极简布局）
     private var storageDashboardCard: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .top) {
+        let topSummaries = Array(storageManager.overview.summaries.prefix(6))
+        return VStack(alignment: .leading, spacing: 16) {
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Gnoix 总占用（系统设置口径）")
+                    Text("已占用空间")
                         .font(.system(size: 13, weight: .medium))
                         .foregroundColor(.secondary)
-                    
-                    Text(storageManager.overview.formattedSettingsAligned)
-                        .font(.system(size: 32, weight: .bold, design: .rounded))
-                        .foregroundColor(.primary)
 
-                    Text("沙盒全部文件共 \(storageManager.overview.formattedAppUsage)（可回收缓存/临时 \(storageManager.overview.formattedPurgeableExcluded)，App Group 共享容器 \(storageManager.overview.formattedSharedGroup)，系统设置均不计入）")
-                        .font(.system(size: 11))
-                        .foregroundColor(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                    Text(storageManager.overview.formattedSettingsAligned)
+                        .font(.system(size: 34, weight: .bold, design: .rounded))
+                        .foregroundColor(.primary)
+                        .contentTransition(.numericText())
                 }
-                
+
                 Spacer()
-                
-                VStack(alignment: .trailing, spacing: 4) {
-                    Text("设备可用空间")
-                        .font(.system(size: 12))
-                        .foregroundColor(.secondary)
-                    Text(storageManager.overview.formattedDeviceFree)
-                        .font(.system(size: 15, weight: .semibold, design: .rounded))
-                        .foregroundColor(.secondary)
-                }
+
+                Text("可用 \(storageManager.overview.formattedDeviceFree)")
+                    .font(.system(size: 12, weight: .medium, design: .rounded))
+                    .foregroundColor(.secondary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Color(UIColor.tertiarySystemFill), in: Capsule())
             }
-            
-            // 多彩色段比例条 (仿 iOS 存储条)
+
+            // App 大小 / 文稿与数据 双列拆分（直接对应系统设置）
+            HStack(spacing: 10) {
+                storageMetricPill(title: "App 大小", value: storageManager.overview.formattedAppBundle)
+                storageMetricPill(title: "文稿与数据", value: storageManager.overview.formattedDocumentsAndData)
+            }
+
+            // 纤细多色占比条（严格按比例分配，避免溢出）
             GeometryReader { geo in
-                let totalWidth = geo.size.width
-                HStack(spacing: 2) {
-                    if storageManager.overview.summaries.isEmpty {
+                let active = storageManager.overview.summaries
+                let count = active.count
+                let spacing: CGFloat = 2
+                let usableWidth = max(0, geo.size.width - spacing * CGFloat(max(0, count - 1)))
+                HStack(spacing: spacing) {
+                    if active.isEmpty {
                         RoundedRectangle(cornerRadius: 4)
                             .fill(Color(UIColor.tertiarySystemFill))
-                            .frame(width: totalWidth)
+                            .frame(width: geo.size.width, height: 8)
                     } else {
-                        ForEach(storageManager.overview.summaries) { sum in
-                            let segWidth = max(totalWidth * CGFloat(sum.percentage), 4)
+                        ForEach(active) { sum in
                             RoundedRectangle(cornerRadius: 3)
                                 .fill(sum.category.color)
-                                .frame(width: segWidth)
+                                .frame(width: max(usableWidth * CGFloat(sum.percentage), 2), height: 8)
                         }
                     }
                 }
             }
-            .frame(height: 12)
-            .clipShape(RoundedRectangle(cornerRadius: 6))
-            
-            // 图例明细网格（大屏/iPad 自动扩展列数）
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 145), spacing: 10)], spacing: 8) {
-                ForEach(storageManager.overview.summaries) { sum in
-                    HStack(spacing: 6) {
-                        Circle()
-                            .fill(sum.category.color)
-                            .frame(width: 8, height: 8)
-                        Text(sum.category.title)
-                            .font(.system(size: 12))
-                            .foregroundColor(.secondary)
-                            .lineLimit(1)
-                        Spacer()
-                        Text(sum.formattedSize)
-                            .font(.system(size: 12, weight: .medium, design: .rounded))
-                            .foregroundColor(.primary)
+            .frame(height: 8)
+            .clipShape(RoundedRectangle(cornerRadius: 4))
+
+            if !topSummaries.isEmpty {
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 14), GridItem(.flexible(), spacing: 14)], spacing: 8) {
+                    ForEach(topSummaries) { sum in
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(sum.category.color)
+                                .frame(width: 7, height: 7)
+                            Text(sum.category.title)
+                                .font(.system(size: 12))
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                            Spacer(minLength: 4)
+                            Text(sum.formattedSize)
+                                .font(.system(size: 12, weight: .semibold, design: .rounded))
+                                .foregroundColor(.primary)
+                                .lineLimit(1)
+                        }
                     }
                 }
             }
-            .padding(.top, 4)
-
-            Text("统计口径：顶部总占用与系统设置“App 大小 + 文稿与数据”对齐（应用本体 + 沙盒文稿 / Library，不含可回收缓存、tmp 与 App Group 共享容器）；共享容器在下方单独列出，仍会占用设备总空间。")
-                .font(.system(size: 11))
-                .foregroundColor(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.top, 2)
         }
-        .padding(16)
+        .padding(18)
         .gnoixCard(radius: GnoixDS.cardRadius, tintWash: .purple)
     }
-    
-    // MARK: - 2. 一键智能安全清理卡片
-    private var smartCleanCard: some View {
-        HStack(spacing: 14) {
-            ZStack {
-                Circle()
-                    .fill(Color.green.opacity(0.12))
-                    .frame(width: 44, height: 44)
-                Image(systemName: "sparkles")
-                    .font(.system(size: 20, weight: .semibold))
-                    .foregroundColor(.green)
-            }
-            
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text("安全清理建议")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundColor(.primary)
-                    
-                    if storageManager.overview.safeCleanableBytes > 0 {
-                        Text(storageManager.overview.formattedSafeCleanable)
-                            .font(.system(size: 12, weight: .bold, design: .rounded))
-                            .foregroundColor(.green)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color.green.opacity(0.12))
-                            .clipShape(Capsule())
-                    }
-                }
-                
-                Text("安全清理临时构建包、网页图片缓存与过期系统日志，不会删除您的书籍、账号及安装的应用")
-                    .font(.system(size: 12))
-                    .foregroundColor(.secondary)
-                    .lineLimit(2)
-            }
-            
-            Spacer()
-            
-            Button {
-                showingSafeCleanConfirm = true
-            } label: {
-                Text("清理")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .background(Color.green)
-                    .clipShape(Capsule())
-            }
-            .disabled(storageManager.overview.safeCleanableBytes == 0)
-            .opacity(storageManager.overview.safeCleanableBytes == 0 ? 0.4 : 1.0)
+
+    private func storageMetricPill(title: String, value: String) -> some View {
+        HStack {
+            Text(title)
+                .font(.system(size: 12))
+                .foregroundColor(.secondary)
+            Spacer(minLength: 6)
+            Text(value)
+                .font(.system(size: 13, weight: .semibold, design: .rounded))
+                .foregroundColor(.primary)
+                .lineLimit(1)
         }
-        .padding(14)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(Color(UIColor.tertiarySystemFill).opacity(0.65), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    // MARK: - 2. 合并快捷清理卡片（应用缓存 / 容器缓存）
+    private var quickCleanCard: some View {
+        VStack(spacing: 0) {
+            quickCleanRow(
+                icon: "sparkles",
+                tint: .green,
+                title: "应用缓存",
+                subtitle: "临时文件、图片与日志",
+                sizeBytes: storageManager.overview.safeCleanableBytes,
+                action: { showingSafeCleanConfirm = true }
+            )
+
+            GnoixRowDivider(leadingInset: 58)
+
+            quickCleanRow(
+                icon: "cube.transparent.fill",
+                tint: .blue,
+                title: "容器缓存",
+                subtitle: "多开应用 Caches 与 tmp",
+                sizeBytes: storageManager.containerCacheBytes,
+                action: { showingContainerCacheCleanConfirm = true }
+            )
+        }
         .gnoixCard(radius: GnoixDS.cardRadius)
         .alert("确定要清理临时缓存吗？", isPresented: $showingSafeCleanConfirm) {
             Button("取消", role: .cancel) { }
             Button("立即清理", role: .destructive) {
                 Task {
                     let freed = await storageManager.cleanSafeCaches()
-                    showToast(message: "🎉 成功释放 \(ByteCountFormatter.string(fromByteCount: freed, countStyle: .file)) 存储空间")
+                    showToast(message: "已释放 \(ByteCountFormatter.string(fromByteCount: freed, countStyle: .file))")
                 }
             }
         } message: {
-            Text("将安全清空：\n• 临时解包与构建残留\n• 网络与海报图片缓存\n• 历史系统运行日志\n\n您的书籍、订阅源与容器多开应用不会受到任何影响。")
+            Text("将清空临时构建残留、网络与海报图片缓存及历史系统日志，不会删除书籍、账号与已安装应用。")
         }
-    }
-
-    // MARK: - 2.5 清理沙盒容器应用缓存卡片
-    private var containerCacheCleanCard: some View {
-        HStack(spacing: 14) {
-            ZStack {
-                Circle()
-                    .fill(Color.blue.opacity(0.12))
-                    .frame(width: 44, height: 44)
-                Image(systemName: "cube.transparent.fill")
-                    .font(.system(size: 20, weight: .semibold))
-                    .foregroundColor(.blue)
-            }
-
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text("清理容器缓存")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundColor(.primary)
-
-                    if storageManager.containerCacheBytes > 0 {
-                        Text(ByteCountFormatter.string(fromByteCount: storageManager.containerCacheBytes, countStyle: .file))
-                            .font(.system(size: 12, weight: .bold, design: .rounded))
-                            .foregroundColor(.blue)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color.blue.opacity(0.12))
-                            .clipShape(Capsule())
-                    }
-                }
-
-                Text("清空所有沙盒多开应用的 Library/Caches 与 tmp 临时缓存，保留账号登录与个人数据")
-                    .font(.system(size: 12))
-                    .foregroundColor(.secondary)
-                    .lineLimit(2)
-            }
-
-            Spacer()
-
-            Button {
-                showingContainerCacheCleanConfirm = true
-            } label: {
-                Text("清理")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .background(Color.blue)
-                    .clipShape(Capsule())
-            }
-            .disabled(storageManager.containerCacheBytes == 0)
-            .opacity(storageManager.containerCacheBytes == 0 ? 0.4 : 1.0)
-        }
-        .padding(14)
-        .gnoixCard(radius: GnoixDS.cardRadius)
         .alert("确定要清理所有容器缓存吗？", isPresented: $showingContainerCacheCleanConfirm) {
             Button("取消", role: .cancel) { }
             Button("立即清理", role: .destructive) {
                 Task {
                     let freed = await storageManager.cleanContainerCaches()
-                    showToast(message: "🧹 已释放容器缓存 \(ByteCountFormatter.string(fromByteCount: freed, countStyle: .file))")
+                    showToast(message: "已释放容器缓存 \(ByteCountFormatter.string(fromByteCount: freed, countStyle: .file))")
                 }
             }
         } message: {
-            Text("将清空所有已安装沙盒应用容器内的 Library/Caches 与 tmp 目录（如视频/图片/网页缓存），不会删除 Documents 文档、账号登录状态或应用配置。")
+            Text("将清空所有沙盒容器的 Library/Caches 与 tmp，保留文档、账号登录状态与配置。")
         }
     }
-    
-    // MARK: - 3. 分类深度管理列表
+
+    private func quickCleanRow(
+        icon: String,
+        tint: Color,
+        title: String,
+        subtitle: String,
+        sizeBytes: Int64,
+        action: @escaping () -> Void
+    ) -> some View {
+        HStack(spacing: 12) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(tint.opacity(0.13))
+                    .frame(width: 34, height: 34)
+                Image(systemName: icon)
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundColor(tint)
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundColor(.primary)
+                Text(subtitle)
+                    .font(.system(size: 12))
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 8)
+
+            if sizeBytes > 0 {
+                Text(ByteCountFormatter.string(fromByteCount: sizeBytes, countStyle: .file))
+                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                    .foregroundColor(tint)
+            }
+
+            Button(action: action) {
+                Text("清理")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(tint, in: Capsule())
+            }
+            .disabled(sizeBytes == 0)
+            .opacity(sizeBytes == 0 ? 0.35 : 1.0)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+    }
+
+    // MARK: - 3. 分类深度管理列表（按体积降序，不含 App Group）
+    private var sortedCategories: [StorageCategory] {
+        StorageCategory.allCases
+            .filter { $0 != .appGroup }
+            .sorted { lhs, rhs in
+                let lSize = categoryBytes(for: lhs)
+                let rSize = categoryBytes(for: rhs)
+                if lSize != rSize { return lSize > rSize }
+                return lhs.title < rhs.title
+            }
+    }
+
     private var categoriesSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("分类明细管理")
+        let cats = sortedCategories
+        return VStack(alignment: .leading, spacing: 8) {
+            Text("分类明细")
                 .font(.system(size: 13, weight: .medium))
                 .foregroundColor(.secondary)
                 .padding(.horizontal, 4)
-            
+
             VStack(spacing: 0) {
-                ForEach(StorageCategory.allCases) { cat in
+                ForEach(cats) { cat in
+                    let bytes = categoryBytes(for: cat)
                     Button {
                         activeCategory = cat
                     } label: {
                         HStack(spacing: 12) {
                             ZStack {
                                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .fill(cat.color.opacity(0.12))
-                                    .frame(width: 34, height: 34)
+                                    .fill(cat.color.opacity(bytes > 0 ? 0.13 : 0.07))
+                                    .frame(width: 32, height: 32)
                                 Image(systemName: cat.iconName)
-                                    .font(.system(size: 16, weight: .semibold))
-                                    .foregroundColor(cat.color)
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundColor(bytes > 0 ? cat.color : .secondary)
                             }
-                            
+
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(cat.title)
                                     .font(.system(size: 15, weight: .medium))
-                                    .foregroundColor(.primary)
-                                
+                                    .foregroundColor(bytes > 0 ? .primary : .secondary)
+
                                 Text(categorySubtext(for: cat))
                                     .font(.system(size: 12))
                                     .foregroundColor(.secondary)
+                                    .lineLimit(1)
                             }
-                            
+
                             Spacer()
-                            
+
                             Text(categorySizeText(for: cat))
                                 .font(.system(size: 14, weight: .semibold, design: .rounded))
-                                .foregroundColor(.primary)
-                            
+                                .foregroundColor(bytes > 0 ? .primary : .secondary)
+
                             Image(systemName: "chevron.right")
-                                .font(.system(size: 13, weight: .semibold))
+                                .font(.system(size: 12, weight: .semibold))
                                 .foregroundColor(Color(UIColor.tertiaryLabel))
                         }
                         .padding(.horizontal, 14)
-                        .padding(.vertical, 12)
+                        .padding(.vertical, 11)
                     }
-                    
-                    if cat != StorageCategory.allCases.last {
-                        GnoixRowDivider(leadingInset: 60)
+
+                    if cat != cats.last {
+                        GnoixRowDivider(leadingInset: 58)
                     }
                 }
             }
             .gnoixCard(radius: GnoixDS.cardRadius)
         }
     }
-    
+
+    // MARK: - 3.5 App Group 共享容器独立卡片（系统归入「系统数据」）
+    private var sharedGroupCard: some View {
+        Button {
+            activeCategory = .appGroup
+        } label: {
+            HStack(spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(StorageCategory.appGroup.color.opacity(0.13))
+                        .frame(width: 34, height: 34)
+                    Image(systemName: StorageCategory.appGroup.iconName)
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundColor(StorageCategory.appGroup.color)
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("App Group 共享容器")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundColor(.primary)
+                    Text("多开共享数据 · 系统归入「系统数据」")
+                        .font(.system(size: 12))
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                }
+
+                Spacer()
+
+                Text(storageManager.overview.formattedSharedGroup)
+                    .font(.system(size: 14, weight: .semibold, design: .rounded))
+                    .foregroundColor(.primary)
+
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(Color(UIColor.tertiaryLabel))
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+            .gnoixCard(radius: GnoixDS.cardRadius)
+        }
+        .buttonStyle(GnoixPressButtonStyle())
+    }
+
     // MARK: - 4. 完整沙盒文件浏览器入口
     private var fileExplorerEntranceCard: some View {
         Button {
@@ -392,66 +431,71 @@ struct StorageManagementView: View {
         } label: {
             HStack(spacing: 12) {
                 ZStack {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
                         .fill(Color.blue.opacity(0.12))
-                        .frame(width: 40, height: 40)
-                    Image(systemName: "folder.badge.gearshape")
-                        .font(.system(size: 18, weight: .semibold))
+                        .frame(width: 34, height: 34)
+                    Image(systemName: "folder.fill")
+                        .font(.system(size: 16, weight: .semibold))
                         .foregroundColor(.blue)
                 }
-                
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("沙盒文件深度浏览器")
-                        .font(.system(size: 15, weight: .semibold))
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("浏览沙盒文件")
+                        .font(.system(size: 15, weight: .medium))
                         .foregroundColor(.primary)
-                    Text("逐级查看 Documents 目录下所有文件、支持滑动删除、导出分享与内容预览")
+                    Text("查看 Documents 目录与导出管理")
                         .font(.system(size: 12))
                         .foregroundColor(.secondary)
                         .lineLimit(1)
                 }
-                
+
                 Spacer()
-                
+
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.system(size: 12, weight: .semibold))
                     .foregroundColor(Color(UIColor.tertiaryLabel))
             }
-            .padding(14)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
             .gnoixCard(radius: GnoixDS.cardRadius)
         }
         .buttonStyle(GnoixPressButtonStyle())
     }
-    
+
     // MARK: - 辅助计算
+    private func categoryBytes(for category: StorageCategory) -> Int64 {
+        storageManager.overview.summaries.first(where: { $0.category == category })?.size ?? 0
+    }
+
     private func categorySizeText(for category: StorageCategory) -> String {
         if let sum = storageManager.overview.summaries.first(where: { $0.category == category }) {
             return sum.formattedSize
         }
         return "0 KB"
     }
-    
+
     private func categorySubtext(for category: StorageCategory) -> String {
         switch category {
         case .app:
-            return "主程序、框架与内置资源（只读）"
+            return "主程序、框架与内置资源"
         case .system:
-            return "Library 系统数据（只读）"
+            return "Library 数据与系统配置"
         case .appGroup:
-            return "App Group 共享容器（系统不计入本 App，只读）"
+            return "多开共享数据与扩展容器（只读）"
         case .ipas:
             return "\(storageManager.ipaItems.count) 个安装包文件"
         case .container:
             return "\(storageManager.containerItems.count) 个多开容器应用"
         case .books:
-            return "\(storageManager.bookItems.count) 个本地书籍/漫画文件"
+            return "\(storageManager.bookItems.count) 个本地书籍/漫画"
         case .media:
             return "图片、海报及音视频缓存"
         case .logs:
-            return "\(storageManager.logItems.count) 个诊断与运行日志"
+            return "\(storageManager.logItems.count) 个运行日志"
         case .temp:
-            return "\(storageManager.tempItems.count) 个构建与解压残留"
+            return "\(storageManager.tempItems.count) 个临时与解压残留"
         case .other:
-            return "数据库与证书配置"
+            return "数据库与其它文档"
         }
     }
     

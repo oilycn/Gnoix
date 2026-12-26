@@ -202,7 +202,7 @@ struct SettingsView: View {
             }
         }
         .onAppear {
-            storageManager.refreshStorage()
+            storageManager.refreshStorageIfStale(maxAge: 60)
             syncThemeSettings()
         }
         .overlay {

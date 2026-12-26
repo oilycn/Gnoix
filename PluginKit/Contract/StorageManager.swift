@@ -86,11 +86,15 @@ public struct StorageItem: Identifiable, Hashable {
         ByteCountFormatter.string(fromByteCount: size, countStyle: .file)
     }
     
-    public var formattedDate: String {
-        guard let date = modificationDate else { return "未知日期" }
+    private static let itemDateFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd HH:mm"
-        return formatter.string(from: date)
+        return formatter
+    }()
+
+    public var formattedDate: String {
+        guard let date = modificationDate else { return "未知日期" }
+        return Self.itemDateFormatter.string(from: date)
     }
     
     public var fileExtension: String {
@@ -153,17 +157,23 @@ public struct CategorySummary: Identifiable {
 public struct StorageOverview {
     /// 含 Library/Caches 与 tmp 的沙盒全部占用（供应用内分类、清理参考）
     public var totalAppUsageBytes: Int64 = 0
-    /// 对齐系统设置的占用口径：扣除系统不计入/可自动回收的 Library/Caches 与 tmp
+    /// 对齐系统设置的占用口径：App 大小 + 文稿与数据（含专属 App Group、Caches 与 tmp）
     public var settingsAlignedBytes: Int64 = 0
-    /// 被系统设置口径排除的可回收缓存/临时数据大小
+    /// 被标记为可清理/可回收的 Library/Caches 与 tmp 数据大小
     public var purgeableExcludedBytes: Int64 = 0
-    /// App Group 共享容器占用（系统设置不计入当前 App 的“文稿与数据”）
+    /// App Group 共享容器占用
     public var sharedGroupBytes: Int64 = 0
+    /// 应用本体（App Bundle）体积，对应系统设置「App 大小」
+    public var appBundleBytes: Int64 = 0
+    /// 沙盒与附属扩展容器合计体积，对应系统设置「文稿与数据」
+    public var documentsAndDataBytes: Int64 = 0
+    /// 附属扩展（LiveProcess / VPN / Share 等）回报的独立沙盒容器合计体积
+    public var extensionContainerBytes: Int64 = 0
     public var deviceTotalBytes: Int64 = 0
     public var deviceFreeBytes: Int64 = 0
     public var safeCleanableBytes: Int64 = 0
     public var summaries: [CategorySummary] = []
-    
+
     public var formattedAppUsage: String {
         ByteCountFormatter.string(fromByteCount: totalAppUsageBytes, countStyle: .file)
     }
@@ -179,18 +189,35 @@ public struct StorageOverview {
     public var formattedSharedGroup: String {
         ByteCountFormatter.string(fromByteCount: sharedGroupBytes, countStyle: .file)
     }
-    
+
+    public var formattedAppBundle: String {
+        ByteCountFormatter.string(fromByteCount: appBundleBytes, countStyle: .file)
+    }
+
+    public var formattedDocumentsAndData: String {
+        ByteCountFormatter.string(fromByteCount: documentsAndDataBytes, countStyle: .file)
+    }
+
+    public var formattedExtensionContainer: String {
+        ByteCountFormatter.string(fromByteCount: extensionContainerBytes, countStyle: .file)
+    }
+
     public var formattedDeviceTotal: String {
         ByteCountFormatter.string(fromByteCount: deviceTotalBytes, countStyle: .file)
     }
-    
+
     public var formattedDeviceFree: String {
         ByteCountFormatter.string(fromByteCount: deviceFreeBytes, countStyle: .file)
     }
-    
+
     public var formattedSafeCleanable: String {
         ByteCountFormatter.string(fromByteCount: safeCleanableBytes, countStyle: .file)
     }
+}
+
+private struct FileInodeKey: Hashable {
+    let dev: dev_t
+    let ino: ino_t
 }
 
 // MARK: - 核心存储管理服务
@@ -216,8 +243,20 @@ public final class StorageManager: ObservableObject {
     
     private let fileManager = FileManager.default
     private var pendingRefresh = false
+    private var lastScanCompletedAt: Date?
     
     private init() {
+        refreshStorage()
+    }
+
+    /// 带 TTL 的按需刷新：扫描进行中或仍在缓存有效期内直接复用结果，避免切页重复全盘扫描
+    public func refreshStorageIfStale(maxAge: TimeInterval = 60) {
+        if isScanning { return }
+        if let last = lastScanCompletedAt,
+           overview.settingsAlignedBytes > 0,
+           Date().timeIntervalSince(last) < maxAge {
+            return
+        }
         refreshStorage()
     }
     
@@ -236,7 +275,15 @@ public final class StorageManager: ObservableObject {
             
             // 1. 获取真机磁盘总容量与剩余空间
             let (deviceTotal, deviceFree) = Self.getDeviceStorageInfo()
-            
+            let fm = FileManager.default
+            let docsURL = fm.urls(for: .documentDirectory, in: .userDomainMask).first
+            let libraryURL = fm.urls(for: .libraryDirectory, in: .userDomainMask).first
+            let cachesURL = fm.urls(for: .cachesDirectory, in: .userDomainMask).first
+            let tmpURL = fm.temporaryDirectory
+            let homeURL = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+            let docsPrefix = docsURL.map { $0.standardizedFileURL.resolvingSymlinksInPath().path + "/" } ?? ""
+            let libraryPrefix = libraryURL.map { $0.standardizedFileURL.resolvingSymlinksInPath().path + "/" } ?? ""
+
             // 2. 深度扫描各分类
             let ipas = Self.scanIPAFiles()
             let (containers, matchedDataDirs) = Self.scanContainerApplications()
@@ -246,14 +293,34 @@ public final class StorageManager: ObservableObject {
             let (mediaSize, mediaCount) = Self.calculateMediaCaches()
             var others = Self.scanOtherDocuments(ipaItems: ipas, matchedDataDirNames: matchedDataDirs)
             let apps = Self.scanAppBundle()
-            let (systems, groupItems) = Self.scanSystemData(mediaSize: mediaSize)
+            let groupItems = Self.scanAppGroupContainers()
             let containerCacheSize = Self.calculateContainerCachesSize()
 
-            // 补齐 Documents 中尚未被任何分类覆盖的剩余字节（例如 Downloads/Export 中非 IPA 文件、
-            // 嵌套目录、隐藏文件以及扫描期间新产生的文件），确保总占用与系统“文稿与数据”口径一致。
-            if let docsURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
-                let docsTotal = Self.calculateDirectorySize(docsURL)
-                let accountedDocs = ipas.reduce(Int64(0)) { $0 + $1.size }
+            // 按 inode 全局去重统计真实沙盒物理占用（覆盖 Documents / Library / tmp / SystemData 及隐藏文件）
+            #if targetEnvironment(macCatalyst)
+            let docsTotal: Int64 = 0
+            let sandboxTotal: Int64 = 0
+            let cachesSize: Int64 = 0
+            let tmpDirSize = temps.reduce(Int64(0)) { $0 + $1.size }
+            #else
+            var sandboxInodes = Set<FileInodeKey>()
+            let sandboxTotal = Self.calculateDirectorySize(homeURL, seenInodes: &sandboxInodes)
+            let docsTotal = docsURL.map { Self.calculateDirectorySize($0) } ?? 0
+            let cachesSize = cachesURL.map { Self.calculateDirectorySize($0) } ?? 0
+            let tmpDirSize = Self.calculateDirectorySize(tmpURL)
+            #endif
+
+            // 区分位于 Documents 与 Library/Application Support 下的安装包体积，确保分类之和精确闭合
+            let docsIPASize = ipas
+                .filter { !docsPrefix.isEmpty && $0.url.standardizedFileURL.resolvingSymlinksInPath().path.hasPrefix(docsPrefix) }
+                .reduce(Int64(0)) { $0 + $1.size }
+            let libraryIPASize = ipas
+                .filter { !libraryPrefix.isEmpty && $0.url.standardizedFileURL.resolvingSymlinksInPath().path.hasPrefix(libraryPrefix) }
+                .reduce(Int64(0)) { $0 + $1.size }
+
+            // 补齐 Documents 中尚未被分类覆盖的剩余字节
+            if let docsURL {
+                let accountedDocs = docsIPASize
                     + containers.reduce(Int64(0)) { $0 + $1.size }
                     + books.reduce(Int64(0)) { $0 + $1.size }
                     + logs.reduce(Int64(0)) { $0 + $1.size }
@@ -274,20 +341,56 @@ public final class StorageManager: ObservableObject {
             }
 
             // 3. 计算各类别体积
-            let ipaSize = ipas.reduce(0) { $0 + $1.size }
-            let containerSize = containers.reduce(0) { $0 + $1.size }
-            let bookSize = books.reduce(0) { $0 + $1.size }
-            let logSize = logs.reduce(0) { $0 + $1.size }
-            let tempSize = temps.reduce(0) { $0 + $1.size }
-            let otherSize = others.reduce(0) { $0 + $1.size }
-            let appSize = apps.reduce(0) { $0 + $1.size }
-            let systemSize = systems.reduce(0) { $0 + $1.size }
-            let groupSize = groupItems.reduce(0) { $0 + $1.size }
+            let ipaSize = ipas.reduce(Int64(0)) { $0 + $1.size }
+            let containerSize = containers.reduce(Int64(0)) { $0 + $1.size }
+            let bookSize = books.reduce(Int64(0)) { $0 + $1.size }
+            let logSize = logs.reduce(Int64(0)) { $0 + $1.size }
+            let tempSize = tmpDirSize
+            let otherSize = others.reduce(Int64(0)) { $0 + $1.size }
+            let appSize = apps.reduce(Int64(0)) { $0 + $1.size }
+            let groupSize = groupItems.reduce(Int64(0)) { $0 + $1.size }
 
-            let totalAppUsage = appSize + ipaSize + containerSize + bookSize + mediaSize + logSize + tempSize + otherSize + systemSize + groupSize
+            let systemSize = max(0, sandboxTotal - docsTotal - tempSize - mediaSize - libraryIPASize)
+            let extItems = Self.scanExtensionStorageReports()
+            let extContainerBytes = extItems.reduce(Int64(0)) { $0 + $1.size }
+            var systems: [StorageItem] = []
+            if systemSize > 0, let libraryURL {
+                systems.append(StorageItem(
+                    id: libraryURL.path,
+                    name: "Library 系统与应用数据",
+                    url: libraryURL,
+                    size: systemSize,
+                    isDirectory: true,
+                    category: .system,
+                    modificationDate: nil,
+                    isSystemProtected: true
+                ))
+            }
+            systems.append(contentsOf: extItems)
+            let totalSystemAndExtSize = systemSize + extContainerBytes
+
+            // 经真机实测对照：iOS「设置 → 储存空间 → Gnoix」计入 App 本体 + 沙盒全量（含 Caches/tmp/SystemData）+ 附属扩展容器，
+            // 但将共享 App Group 归入「系统数据」，因此顶部口径与「文稿与数据」仅统计本 App 沙盒 + 扩展容器。
+            let documentsAndDataBytes = sandboxTotal + extContainerBytes
+            let settingsAligned = appSize + documentsAndDataBytes
+            let totalAppUsage = settingsAligned + groupSize
+            let purgeableExcluded = min(documentsAndDataBytes, cachesSize + tmpDirSize)
             let safeCleanable = mediaSize + tempSize + logSize
-            
-            // 计算分类百分比
+
+            NSLog(
+                "[StorageManager] 📊 对齐总计=%@ (App本体=%@ | 文稿与数据=%@ [Docs=%@, Lib=%@, tmp=%@, 沙盒其它=%@, 扩展容器=%@]) | AppGroup=%@",
+                ByteCountFormatter.string(fromByteCount: settingsAligned, countStyle: .file),
+                ByteCountFormatter.string(fromByteCount: appSize, countStyle: .file),
+                ByteCountFormatter.string(fromByteCount: documentsAndDataBytes, countStyle: .file),
+                ByteCountFormatter.string(fromByteCount: docsTotal, countStyle: .file),
+                ByteCountFormatter.string(fromByteCount: mediaSize + libraryIPASize + systemSize, countStyle: .file),
+                ByteCountFormatter.string(fromByteCount: tempSize, countStyle: .file),
+                ByteCountFormatter.string(fromByteCount: max(0, sandboxTotal - docsTotal - tempSize - mediaSize - libraryIPASize - systemSize), countStyle: .file),
+                ByteCountFormatter.string(fromByteCount: extContainerBytes, countStyle: .file),
+                ByteCountFormatter.string(fromByteCount: groupSize, countStyle: .file)
+            )
+
+            // 计算本 App 分类百分比（不含系统归入「系统数据」的 App Group，确保占比条总和为 100%）
             var summaries: [CategorySummary] = []
             let catData: [(StorageCategory, Int64, Int)] = [
                 (.app, appSize, apps.count),
@@ -298,35 +401,24 @@ public final class StorageManager: ObservableObject {
                 (.temp, tempSize, temps.count),
                 (.logs, logSize, logs.count),
                 (.other, otherSize, others.count),
-                (.system, systemSize, systems.count),
-                (.appGroup, groupSize, groupItems.count)
+                (.system, totalSystemAndExtSize, systems.count)
             ]
-            
-            let safeTotal = max(totalAppUsage, 1)
-            for (cat, size, count) in catData {
-                if size > 0 {
-                    let pct = Double(size) / Double(safeTotal)
-                    summaries.append(CategorySummary(category: cat, size: size, itemCount: count, percentage: pct))
-                }
+
+            let safeTotal = max(settingsAligned, 1)
+            for (cat, size, count) in catData where size > 0 {
+                let pct = Double(size) / Double(safeTotal)
+                summaries.append(CategorySummary(category: cat, size: size, itemCount: count, percentage: pct))
             }
-            
-            // 系统“设置 → 储存空间”不会把可自动回收的 Library/Caches 与 tmp 计入 App 占用。
-            // 单独统计这两部分，给出与系统设置对齐的数值，避免总占用虚高。
-            let cachesSize: Int64 = {
-                guard let cachesDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return 0 }
-                return Self.calculateDirectorySize(cachesDir)
-            }()
-            let tmpDirSize = Self.calculateDirectorySize(FileManager.default.temporaryDirectory)
-            let purgeableExcluded = min(totalAppUsage, cachesSize + tmpDirSize)
-            // App Group 共享容器虽然计入磁盘已用，但系统设置“文稿与数据”不会归到当前 App 名下；
-            // 为保证页面总占用与设置对齐，系统设置口径同时扣除共享容器，仅在分类明细中单独展示。
-            let settingsAligned = max(0, totalAppUsage - purgeableExcluded - groupSize)
+            summaries.sort { $0.size > $1.size }
 
             let newOverview = StorageOverview(
                 totalAppUsageBytes: totalAppUsage,
                 settingsAlignedBytes: settingsAligned,
                 purgeableExcludedBytes: purgeableExcluded,
                 sharedGroupBytes: groupSize,
+                appBundleBytes: appSize,
+                documentsAndDataBytes: documentsAndDataBytes,
+                extensionContainerBytes: extContainerBytes,
                 deviceTotalBytes: deviceTotal,
                 deviceFreeBytes: deviceFree,
                 safeCleanableBytes: safeCleanable,
@@ -346,6 +438,7 @@ public final class StorageManager: ObservableObject {
                 self.tempItems = temps
                 self.otherItems = others
                 self.isScanning = false
+                self.lastScanCompletedAt = Date()
                 self.scanStatusText = "扫描完成"
                 if self.pendingRefresh {
                     self.pendingRefresh = false
@@ -481,6 +574,13 @@ public final class StorageManager: ObservableObject {
                 }
             }
         }
+        // 标记在下次启动 LiveProcess 时顺带清理其扩展私有容器缓存
+        if let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first {
+            let reportDir = docs.appendingPathComponent(".gnoix_ext_storage", isDirectory: true)
+            try? fm.createDirectory(at: reportDir, withIntermediateDirectories: true)
+            let flagURL = reportDir.appendingPathComponent("clean_liveprocess.flag")
+            try? Data("1".utf8).write(to: flagURL, options: [.atomic])
+        }
         return freed
     }
 
@@ -493,7 +593,7 @@ public final class StorageManager: ObservableObject {
         await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 let ipas = Self.scanIPAFiles()
-                for item in ipas {
+                for item in ipas where !item.isSystemProtected {
                     try? FileManager.default.removeItem(at: item.url)
                 }
                 continuation.resume()
@@ -576,40 +676,52 @@ public final class StorageManager: ObservableObject {
         var results: [StorageItem] = []
         let fm = FileManager.default
         let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first!
-        let searchDirs = [
-            docs,
-            docs.appendingPathComponent("IPAs", isDirectory: true),
-            docs.appendingPathComponent("Downloads", isDirectory: true),
-            docs.appendingPathComponent("LiveContainer/IPAs", isDirectory: true),
-            docs.appendingPathComponent("Export", isDirectory: true)
+        var searchDirs: [(url: URL, isProtected: Bool, includeDownloading: Bool)] = [
+            (docs, false, false),
+            (docs.appendingPathComponent("IPAs", isDirectory: true), false, false),
+            (docs.appendingPathComponent("Downloads", isDirectory: true), false, false),
+            (docs.appendingPathComponent("LiveContainer/IPAs", isDirectory: true), false, false),
+            (docs.appendingPathComponent("Export", isDirectory: true), false, false)
         ]
-        
+
+        // 额外暴露 Library/Application Support 下可能体积较大的安装包目录（自签续签备份加只读保护防误删）
+        if let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+            searchDirs.append((appSupport.appendingPathComponent("AutoSignIPAs", isDirectory: true), true, false))
+            searchDirs.append((appSupport.appendingPathComponent("AutoSignOutput", isDirectory: true), true, false))
+            searchDirs.append((appSupport.appendingPathComponent("MarketDownloads", isDirectory: true), false, true))
+        }
+
         var visitedPaths = Set<String>()
-        
-        for dir in searchDirs {
-            guard fm.fileExists(atPath: dir.path) else { continue }
-            if let enumerator = fm.enumerator(at: dir, includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey], options: [.skipsSubdirectoryDescendants]) {
+
+        for entry in searchDirs {
+            guard fm.fileExists(atPath: entry.url.path) else { continue }
+            if let enumerator = fm.enumerator(
+                at: entry.url,
+                includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey],
+                options: [.skipsSubdirectoryDescendants]
+            ) {
                 for case let fileURL as URL in enumerator {
                     let ext = fileURL.pathExtension.lowercased()
-                    if (ext == "ipa" || ext == "deb" || ext == "dylib") && !visitedPaths.contains(fileURL.path) {
-                        visitedPaths.insert(fileURL.path)
-                        let size = getFileSize(fileURL)
-                        let modDate = (try? fileURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
-                        results.append(StorageItem(
-                            id: fileURL.path,
-                            name: fileURL.lastPathComponent,
-                            url: fileURL,
-                            size: size,
-                            isDirectory: false,
-                            category: .ipas,
-                            modificationDate: modDate,
-                            isSystemProtected: false
-                        ))
-                    }
+                    let isAllowed = ext == "ipa" || ext == "deb" || ext == "dylib" || (entry.includeDownloading && ext == "downloading")
+                    guard isAllowed else { continue }
+                    let resolvedPath = fileURL.standardizedFileURL.resolvingSymlinksInPath().path
+                    guard visitedPaths.insert(resolvedPath).inserted else { continue }
+                    let size = getFileSize(fileURL)
+                    let modDate = (try? fileURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
+                    results.append(StorageItem(
+                        id: fileURL.path,
+                        name: fileURL.lastPathComponent,
+                        url: fileURL,
+                        size: size,
+                        isDirectory: false,
+                        category: .ipas,
+                        modificationDate: modDate,
+                        isSystemProtected: entry.isProtected
+                    ))
                 }
             }
         }
-        
+
         return results.sorted { $0.size > $1.size }
         #endif
     }
@@ -784,40 +896,27 @@ public final class StorageManager: ObservableObject {
     }
     
     private nonisolated static func calculateMediaCaches() -> (size: Int64, count: Int) {
+        #if targetEnvironment(macCatalyst)
+        return (0, 0)
+        #else
         var total: Int64 = 0
         var count: Int = 0
-        
-        // 1. Kingfisher 磁盘缓存大小
-        if let kfSize = try? ImageCache.default.diskStorage.totalSize() {
-            total += Int64(kfSize)
-            count += 1
-        }
-        
-        // 2. URLCache 大小
-        let urlCacheUsage = Int64(URLCache.shared.currentDiskUsage)
-        total += urlCacheUsage
-        if urlCacheUsage > 0 { count += 1 }
-        
-        #if !targetEnvironment(macCatalyst)
-        // 3. Library/Caches 其它非系统缓存大小
-        // Catalyst 未沙盒时跳过，避免把用户级缓存算作 App 缓存。
+        // 统一按物理磁盘块统计 Library/Caches 下所有非系统缓存（含 Kingfisher 与 URLCache 对应目录），
+        // 避免混用逻辑字节与磁盘分配块大小导致分类偏差。
         if let cachesDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first,
-           let cacheFiles = try? FileManager.default.contentsOfDirectory(at: cachesDir, includingPropertiesForKeys: nil) {
-            let urlCacheDirName = Bundle.main.bundleIdentifier ?? ""
+           let cacheFiles = try? FileManager.default.contentsOfDirectory(at: cachesDir, includingPropertiesForKeys: [.isDirectoryKey]) {
+            var seenInodes = Set<FileInodeKey>()
             for file in cacheFiles {
                 let name = file.lastPathComponent
-                if !name.hasPrefix("com.apple."),
-                   !name.contains("Kingfisher"),
-                   (urlCacheDirName.isEmpty || name != urlCacheDirName) {
-                    let s = calculateDirectorySize(file)
-                    total += s
-                    if s > 0 { count += 1 }
-                }
+                if name.hasPrefix("com.apple.") { continue }
+                let isDir = (try? file.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+                let s = isDir ? calculateDirectorySize(file, seenInodes: &seenInodes) : getFileSize(file)
+                total += s
+                if s > 0 { count += 1 }
             }
         }
+        return (total, count)
         #endif
-        
-        return (total, max(count, 1))
     }
     
     private nonisolated static func scanOtherDocuments(ipaItems: [StorageItem] = [], matchedDataDirNames: Set<String> = []) -> [StorageItem] {
@@ -981,45 +1080,97 @@ public final class StorageManager: ObservableObject {
         return ids
     }
 
-    private nonisolated static func scanSystemData(mediaSize: Int64) -> (systemItems: [StorageItem], groupItems: [StorageItem]) {
+    private nonisolated static func scanExtensionStorageReports() -> [StorageItem] {
         #if targetEnvironment(macCatalyst)
-        // Mac 未沙盒时 ~/Library 是用户级目录，扫描既慢又涉及隐私；App 自身占用由应用本体统计承担。
-        return ([], [])
+        return []
         #else
-        var results: [StorageItem] = []
+        let fm = FileManager.default
+        var reportDirs: [URL] = []
+        if let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first {
+            reportDirs.append(docs.appendingPathComponent(".gnoix_ext_storage", isDirectory: true))
+        }
+        for groupID in entitledAppGroupIdentifiers() {
+            if let groupURL = fm.containerURL(forSecurityApplicationGroupIdentifier: groupID) {
+                reportDirs.append(groupURL.appendingPathComponent(".gnoix_ext_storage", isDirectory: true))
+            }
+        }
+
+        struct ReportEntry {
+            let id: String
+            let name: String
+            let bytes: Int64
+            let updatedAt: TimeInterval
+            let fileURL: URL
+        }
+
+        var latestByID: [String: ReportEntry] = [:]
+        var seenDirs = Set<String>()
+        for dir in reportDirs {
+            let resolvedDir = dir.standardizedFileURL.resolvingSymlinksInPath()
+            guard seenDirs.insert(resolvedDir.path).inserted,
+                  let files = try? fm.contentsOfDirectory(at: resolvedDir, includingPropertiesForKeys: nil) else {
+                continue
+            }
+            for file in files where file.pathExtension.lowercased() == "json" {
+                guard let data = try? Data(contentsOf: file),
+                      let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                      let id = dict["id"] as? String, !id.isEmpty,
+                      let bytesNum = dict["bytes"] as? NSNumber else {
+                    continue
+                }
+                let bytes = bytesNum.int64Value
+                guard bytes > 0 else { continue }
+                let name = (dict["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? id
+                let updatedAt = (dict["updatedAt"] as? NSNumber)?.doubleValue ?? 0
+                if let existing = latestByID[id], existing.updatedAt >= updatedAt {
+                    continue
+                }
+                latestByID[id] = ReportEntry(
+                    id: id,
+                    name: name,
+                    bytes: bytes,
+                    updatedAt: updatedAt,
+                    fileURL: file
+                )
+            }
+        }
+
+        return latestByID.values
+            .sorted { $0.bytes > $1.bytes }
+            .map { entry in
+                StorageItem(
+                    id: "ext_storage_\(entry.id)",
+                    name: "\(entry.name)（扩展容器）",
+                    url: entry.fileURL,
+                    size: entry.bytes,
+                    isDirectory: true,
+                    category: .system,
+                    modificationDate: entry.updatedAt > 0 ? Date(timeIntervalSince1970: entry.updatedAt) : nil,
+                    isSystemProtected: true
+                )
+            }
+        #endif
+    }
+
+    private nonisolated static func scanAppGroupContainers() -> [StorageItem] {
+        #if targetEnvironment(macCatalyst)
+        return []
+        #else
         var groupItems: [StorageItem] = []
         let fm = FileManager.default
         let homePath = URL(fileURLWithPath: NSHomeDirectory()).standardizedFileURL.resolvingSymlinksInPath().path
 
-        // Library：Application Support / Caches / HTTPStorages / WebKit / Cookies / Snapshot 等，
-        // 扣除已计入「媒体与网络缓存」的部分，避免重复统计
-        if let libraryDir = fm.urls(for: .libraryDirectory, in: .userDomainMask).first {
-            let total = calculateDirectorySize(libraryDir)
-            let size = max(0, total - mediaSize)
-            if size > 0 {
-                results.append(StorageItem(
-                    id: libraryDir.path,
-                    name: "Library 系统与应用数据",
-                    url: libraryDir,
-                    size: size,
-                    isDirectory: true,
-                    category: .system,
-                    modificationDate: nil,
-                    isSystemProtected: true
-                ))
-            }
-        }
-
-        // 当前宿主真实已授权的全部 App Group 共享容器（可能包含迁移备份、共享插件数据、Guest 共享数据等）
+        // 当前宿主真实已授权的全部 App Group 共享容器
         var seenGroupPaths = Set<String>()
+        var seenInodes = Set<FileInodeKey>()
         for groupID in entitledAppGroupIdentifiers() {
             guard let url = fm.containerURL(forSecurityApplicationGroupIdentifier: groupID) else { continue }
             let resolved = url.standardizedFileURL.resolvingSymlinksInPath()
-            // 若系统 Hook 将某共享组映射到了宿主自身沙盒内（已由 Documents/Library 统计），则不重复计入
+            // 若系统 Hook 将某共享组映射到了宿主自身沙盒内（已由 sandboxTotal 统计），则不重复计入
             if resolved.path == homePath || resolved.path.hasPrefix(homePath + "/") { continue }
             guard seenGroupPaths.insert(resolved.path).inserted,
                   fm.fileExists(atPath: resolved.path) else { continue }
-            let size = calculateDirectorySize(resolved)
+            let size = calculateDirectorySize(resolved, seenInodes: &seenInodes)
             guard size > 0 else { continue }
             groupItems.append(StorageItem(
                 id: resolved.path,
@@ -1032,8 +1183,7 @@ public final class StorageManager: ObservableObject {
                 isSystemProtected: true
             ))
         }
-
-        return (results, groupItems)
+        return groupItems.sorted { $0.size > $1.size }
         #endif
     }
 
@@ -1084,24 +1234,51 @@ public final class StorageManager: ObservableObject {
     
     public nonisolated static func getFileSize(_ url: URL) -> Int64 {
         do {
-            let values = try url.resourceValues(forKeys: [.totalFileAllocatedSizeKey, .fileSizeKey])
+            let values = try url.resourceValues(forKeys: [.isSymbolicLinkKey, .totalFileAllocatedSizeKey, .fileSizeKey])
+            if values.isSymbolicLink == true {
+                return 0
+            }
             return Int64(values.totalFileAllocatedSize ?? values.fileSize ?? 0)
         } catch {
             return 0
         }
     }
-    
+
     public nonisolated static func calculateDirectorySize(_ dirURL: URL) -> Int64 {
+        var seenInodes = Set<FileInodeKey>()
+        return calculateDirectorySize(dirURL, seenInodes: &seenInodes)
+    }
+
+    private nonisolated static func calculateDirectorySize(_ dirURL: URL, seenInodes: inout Set<FileInodeKey>) -> Int64 {
         var totalSize: Int64 = 0
         let fm = FileManager.default
-        if let enumerator = fm.enumerator(at: dirURL, includingPropertiesForKeys: [.totalFileAllocatedSizeKey, .fileSizeKey, .isDirectoryKey], options: []) {
-            for case let fileURL as URL in enumerator {
-                if let isDir = try? fileURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory, isDir {
-                    continue
+        guard let enumerator = fm.enumerator(
+            at: dirURL,
+            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .totalFileAllocatedSizeKey, .fileSizeKey],
+            options: []
+        ) else {
+            return 0
+        }
+        for case let fileURL as URL in enumerator {
+            guard let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .totalFileAllocatedSizeKey, .fileSizeKey]) else {
+                continue
+            }
+            if values.isSymbolicLink == true || values.isRegularFile != true {
+                continue
+            }
+            var st = stat()
+            if lstat(fileURL.path, &st) == 0 {
+                let key = FileInodeKey(dev: st.st_dev, ino: st.st_ino)
+                guard seenInodes.insert(key).inserted else { continue }
+                if let allocated = values.totalFileAllocatedSize {
+                    totalSize += Int64(allocated)
+                } else if st.st_blocks > 0 {
+                    totalSize += Int64(st.st_blocks) * 512
+                } else {
+                    totalSize += Int64(values.fileSize ?? 0)
                 }
-                if let values = try? fileURL.resourceValues(forKeys: [.totalFileAllocatedSizeKey, .fileSizeKey]) {
-                    totalSize += Int64(values.totalFileAllocatedSize ?? values.fileSize ?? 0)
-                }
+            } else {
+                totalSize += Int64(values.totalFileAllocatedSize ?? values.fileSize ?? 0)
             }
         }
         return totalSize

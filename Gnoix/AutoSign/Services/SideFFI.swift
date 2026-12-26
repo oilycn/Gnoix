@@ -573,6 +573,15 @@ enum SideFFI {
             NSLog("[SideFFI] ✅ 成功从 App Bundle 加载 IDevice: %@", bundlePath)
             return h
         }
+        // App Extension（如 LiveProcess.appex）的 Bundle.main 位于 PlugIns/LiveProcess.appex，需要回溯两级至宿主 Frameworks/
+        let parentFrameworksPath = Bundle.main.bundleURL
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Frameworks/IDevice.framework/IDevice").path
+        if let h = dlopen(parentFrameworksPath, RTLD_LAZY | RTLD_LOCAL) {
+            NSLog("[SideFFI] ✅ 成功从宿主 Bundle Frameworks 加载 IDevice: %@", parentFrameworksPath)
+            return h
+        }
         if let h = dlopen("@rpath/IDevice.framework/IDevice", RTLD_LAZY | RTLD_LOCAL) {
             NSLog("[SideFFI] ✅ 成功从 @rpath 加载 IDevice")
             return h

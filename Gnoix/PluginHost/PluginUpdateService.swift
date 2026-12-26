@@ -220,23 +220,53 @@ public final class PluginUpdateService: ObservableObject {
         let destFile = tempDir.appendingPathComponent(filename)
 
         do {
-            try await downloadFile(
-                from: downloadURL,
-                to: destFile,
-                expectedBytes: expectedBytes
-            ) { [weak self] progress in
-                Task { @MainActor [weak self] in
-                    guard let self, case .downloading = self.installStates[pluginID] else { return }
-                    self.installStates[pluginID] = .downloading(progress: progress)
+            // 插件包若来自 GitHub（Releases / raw / githubusercontent），优先走当前加速节点，
+            // 失败自动切换其它节点，最后回退官方直连；每条线路下载后都执行 SHA-256 校验。
+            let candidates = Self.downloadCandidateURLs(for: downloadURL)
+            var lastDownloadError: Error?
+            var verified = false
+            for (index, candidate) in candidates.enumerated() {
+                try Task.checkCancellation()
+                if index > 0 || FileManager.default.fileExists(atPath: destFile.path) {
+                    try? FileManager.default.removeItem(at: destFile)
+                }
+                installStates[pluginID] = .downloading(progress: 0.0)
+                do {
+                    try await downloadFile(
+                        from: candidate,
+                        to: destFile,
+                        expectedBytes: expectedBytes
+                    ) { [weak self] progress in
+                        Task { @MainActor [weak self] in
+                            guard let self, case .downloading = self.installStates[pluginID] else { return }
+                            self.installStates[pluginID] = .downloading(progress: progress)
+                        }
+                    }
+
+                    installStates[pluginID] = .verifying
+                    let actualHash = try await Task.detached(priority: .userInitiated) {
+                        try Self.sha256Hex(of: destFile)
+                    }.value
+                    guard actualHash == normalizedHash else {
+                        let mismatch = PluginUpdateError.checksumMismatch(expected: normalizedHash, actual: actualHash)
+                        lastDownloadError = mismatch
+                        NSLog("[PluginUpdate] ⚠️ 插件下载线路校验不一致，切换下一线路 (%d/%d): %@",
+                              index + 1, candidates.count, candidate.absoluteString)
+                        try? FileManager.default.removeItem(at: destFile)
+                        continue
+                    }
+                    verified = true
+                    break
+                } catch {
+                    if Task.isCancelled || error is CancellationError { throw error }
+                    lastDownloadError = error
+                    try? FileManager.default.removeItem(at: destFile)
+                    NSLog("[PluginUpdate] ⚠️ 插件下载线路失败 (%d/%d) %@: %@",
+                          index + 1, candidates.count, candidate.absoluteString, error.localizedDescription)
                 }
             }
-
-            installStates[pluginID] = .verifying
-            let actualHash = try await Task.detached(priority: .userInitiated) {
-                try Self.sha256Hex(of: destFile)
-            }.value
-            guard actualHash == normalizedHash else {
-                throw PluginUpdateError.checksumMismatch(expected: normalizedHash, actual: actualHash)
+            guard verified else {
+                throw lastDownloadError ?? PluginUpdateError.downloadFailed("所有下载线路均失败")
             }
 
             installStates[pluginID] = .installing
@@ -290,20 +320,65 @@ public final class PluginUpdateService: ObservableObject {
 
     // MARK: - 网络请求与元数据解析
 
+    /// GitHub 插件包下载候选线路：当前加速节点 → 其它已配置节点 → 原始链接兜底。
+    nonisolated static func downloadCandidateURLs(for url: URL) -> [URL] {
+        var list = GitHubAccelerationHelper.isGitHubURL(url.absoluteString)
+            ? GitHubAccelerationHelper.candidateURLs(for: url)
+            : [url]
+        // 若索引里写的是某个已加速地址，cleanOriginalURLString 可能将其还原；
+        // 保留原始 URL 作为最后兜底，避免未知代理前缀导致所有线路失效。
+        if !list.contains(where: { $0.absoluteString == url.absoluteString }) {
+            list.append(url)
+        }
+        return list
+    }
+
+    nonisolated private static func metadataCandidateURLs(for url: URL) -> [URL] {
+        guard GitHubAccelerationHelper.isGitHubURL(url.absoluteString) else { return [url] }
+        if url.host?.lowercased() == "api.github.com" {
+            // GitHub API 多数公共镜像不支持，先直连；失败再尝试当前加速节点
+            let accelerated = GitHubAccelerationHelper.acceleratedURL(for: url)
+            var list = [url]
+            if accelerated.absoluteString != url.absoluteString {
+                list.append(accelerated)
+            }
+            return list
+        }
+        return downloadCandidateURLs(for: url)
+    }
+
     nonisolated static func fetchMetadataData(urlString: String) async throws -> Data {
         guard let url = URL(string: urlString), url.scheme?.lowercased() == "https" else {
             throw PluginUpdateError.insecureURL(urlString)
         }
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
-        request.setValue("GnoixPluginUpdater/1.0", forHTTPHeaderField: "User-Agent")
-        if url.host?.lowercased() == "api.github.com" {
-            request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        let candidates = metadataCandidateURLs(for: url)
+        var lastError: Error?
+        for (index, candidate) in candidates.enumerated() {
+            try Task.checkCancellation()
+            do {
+                var request = URLRequest(url: candidate, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+                request.setValue("GnoixPluginUpdater/1.0", forHTTPHeaderField: "User-Agent")
+                if url.host?.lowercased() == "api.github.com" {
+                    request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+                }
+                let (data, response) = try await URLSession.shared.data(for: request)
+                if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                    throw PluginUpdateError.invalidMetadata("HTTP \(http.statusCode)")
+                }
+                // 加速节点失败时可能返回 200 HTML 错误页，校验为 JSON 再接受，避免误判「暂无更新」
+                let trimmed = data.drop(while: { $0 == 0x20 || $0 == 0x0A || $0 == 0x0D || $0 == 0x09 })
+                guard let first = trimmed.first, first == 0x7B || first == 0x5B else {
+                    throw PluginUpdateError.invalidMetadata("响应不是有效 JSON")
+                }
+                return data
+            } catch {
+                if Task.isCancelled || error is CancellationError { throw error }
+                lastError = error
+                NSLog("[PluginUpdate] ⚠️ 插件元数据线路失败 (%d/%d) %@: %@",
+                      index + 1, candidates.count, candidate.absoluteString, error.localizedDescription)
+            }
         }
-        let (data, response) = try await URLSession.shared.data(for: request)
-        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            throw PluginUpdateError.invalidMetadata("HTTP \(http.statusCode)")
-        }
-        return data
+        throw lastError ?? PluginUpdateError.invalidMetadata("无法获取插件元数据")
     }
 
     /// 兼容三种响应结构：聚合索引 JSON、单插件 JSON、GitHub Releases API
@@ -448,7 +523,8 @@ public final class PluginUpdateService: ObservableObject {
         let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
 
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 120)
+        // 空闲 30 秒无数据即判定线路失效；代理节点卡死时快速切换下一节点
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
         request.setValue("GnoixPluginUpdater/1.0", forHTTPHeaderField: "User-Agent")
 
         let task = session.downloadTask(with: request)

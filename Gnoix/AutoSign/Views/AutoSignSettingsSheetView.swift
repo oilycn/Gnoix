@@ -631,7 +631,7 @@ struct AutoSignSettingsSheetView: View {
                                     icon: "person.badge.key.fill",
                                     iconColor: .blue,
                                     title: "登录 Apple ID",
-                                    subtitle: "7 天签名安装通道 · 需配对与回环写入桌面"
+                                    subtitle: "7 天签名安装通道 · 配对后 Wi-Fi / 热点免 VPN 直连"
                                 )
                                 Spacer()
                                 autoSignCapsuleBadge("保留通道", color: .blue)
@@ -836,7 +836,7 @@ struct AutoSignSettingsSheetView: View {
                                 icon: "slider.horizontal.3",
                                 iconColor: .indigo,
                                 title: "开发者工具",
-                                subtitle: manager.isAdHocDirectSignMode ? "同步外部 LC · 证书导出 · OTA · MCP" : "证书导出 · JIT 脚本 · MCP · 组件替换"
+                                subtitle: manager.isAdHocDirectSignMode ? "同步外部 LC · 证书导出 · OTA · MCP" : "证书导出 · MCP · 续签密钥 · 组件替换"
                             )
                             Spacer()
                             Image(systemName: "chevron.right")
@@ -1286,26 +1286,6 @@ struct AutoSignAdvancedSettingsView: View {
                     }
                 }
 
-                if !manager.isAdHocDirectSignMode {
-                    NavigationLink {
-                        SingleTaskJITScriptSettingsView()
-                    } label: {
-                        HStack {
-                            autoSignListRowLabel(
-                                icon: "curlybraces.square.fill",
-                                iconColor: .orange,
-                                title: "单开 JIT 启动脚本",
-                                subtitle: "自定义移交 StikDebug 的 JS 调试脚本"
-                            )
-                            Spacer()
-                            autoSignCapsuleBadge(
-                                GnoixContainerManager.singleTaskJITScriptMode.shortBadge,
-                                color: GnoixContainerManager.singleTaskJITScriptMode == .builtIn ? .secondary : .orange
-                            )
-                        }
-                    }
-                }
-
                 DisclosureGroup(isExpanded: $showShortcutsSecretSection) {
                     HStack {
                         Text("状态")
@@ -1479,11 +1459,18 @@ struct AutoSignAdvancedSettingsView: View {
 
 /// 独立 Apple ID 登录弹窗 (Sheet)
 struct AppleLoginSheetView: View {
+    private enum LoginField: Hashable {
+        case appleID
+        case password
+    }
+
     @Environment(\.presentationMode) var presentationMode
     @ObservedObject var manager = AutoSignManager.shared
     @State private var inputAppleID: String = ""
     @State private var inputPassword: String = ""
+    @State private var showPassword: Bool = false
     @State private var showingAnisetteConfigModal: Bool = false
+    @FocusState private var focusedField: LoginField?
     @FocusState private var is2FAFocused: Bool
     
     var body: some View {
@@ -1491,10 +1478,13 @@ struct AppleLoginSheetView: View {
             ScrollView {
                 if manager.showingTwoFactorInput {
                     twoFactorContentView
+                        .transition(.opacity.combined(with: .move(edge: .trailing)))
                 } else {
                     loginCredentialsContentView
+                        .transition(.opacity.combined(with: .move(edge: .leading)))
                 }
             }
+            .scrollDismissesKeyboard(.interactively)
             .background(Color(UIColor.systemGroupedBackground).ignoresSafeArea())
             .navigationTitle(LocalizedStringKey(manager.showingTwoFactorInput ? "双重认证" : "登录 Apple ID"))
             .navigationBarTitleDisplayMode(.inline)
@@ -1520,6 +1510,7 @@ struct AppleLoginSheetView: View {
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
                     Button("取消") {
+                        dismissKeyboard()
                         if manager.showingTwoFactorInput {
                             manager.cancelTwoFactor()
                         } else {
@@ -1535,6 +1526,7 @@ struct AppleLoginSheetView: View {
                             ProgressView().scaleEffect(0.8)
                         } else {
                             Button("确定") {
+                                dismissKeyboard()
                                 manager.submitTwoFactorCode()
                             }
                             .font(.system(size: 15, weight: .semibold))
@@ -1548,16 +1540,30 @@ struct AppleLoginSheetView: View {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
                         is2FAFocused = true
                     }
+                } else {
+                    is2FAFocused = false
+                }
+            }
+            .onChange(of: manager.isLoggingInApple) { loggingIn in
+                if loggingIn {
+                    dismissKeyboard()
+                }
+            }
+            .onChange(of: manager.isProcessing) { processing in
+                if processing {
+                    dismissKeyboard()
                 }
             }
             .onChange(of: manager.isLoggedInApple) { loggedIn in
                 if loggedIn {
+                    dismissKeyboard()
                     presentationMode.wrappedValue.dismiss()
                 }
             }
             .onChange(of: manager.showingAlert) { show in
                 // 收到提示弹窗且不是在等待 2FA 输入时，自动关闭登录窗口以展示返回弹窗
                 if show && !manager.showingTwoFactorInput {
+                    dismissKeyboard()
                     presentationMode.wrappedValue.dismiss()
                 }
             }
@@ -1571,26 +1577,73 @@ struct AppleLoginSheetView: View {
             }
         }
     }
+
+    private func dismissKeyboard() {
+        focusedField = nil
+        is2FAFocused = false
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+    }
+
+    private func triggerLogin() {
+        dismissKeyboard()
+        guard !manager.isLoggingInApple else { return }
+        let aid = inputAppleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pwd = inputPassword.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !aid.isEmpty else {
+            manager.alertMessage = "请先填写 Apple ID 账号邮箱"
+            manager.showingAlert = true
+            return
+        }
+        guard !pwd.isEmpty else {
+            manager.alertMessage = "请先填写 Apple ID 密码"
+            manager.showingAlert = true
+            return
+        }
+
+        manager.loginAppleID(appleID: aid, password: pwd) { _, _ in
+            // 🌟 只要有了最终结果（无论成功还是失败），立即关闭登录窗口
+            DispatchQueue.main.async {
+                dismissKeyboard()
+                presentationMode.wrappedValue.dismiss()
+            }
+        }
+    }
+
+    private func heroBadge(systemName: String) -> some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(
+                    LinearGradient(
+                        colors: [Color(red: 0.16, green: 0.54, blue: 1.0), Color(red: 0.28, green: 0.36, blue: 0.96)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+                .frame(width: 56, height: 56)
+                .shadow(color: Color.accentColor.opacity(0.28), radius: 10, x: 0, y: 5)
+            Image(systemName: systemName)
+                .font(.system(size: 25, weight: .semibold))
+                .foregroundColor(.white)
+        }
+    }
     
     @ViewBuilder
     private var twoFactorContentView: some View {
-        VStack(spacing: 22) {
-            Spacer().frame(height: 10)
+        VStack(spacing: 20) {
+            Spacer().frame(height: 6)
             
-            Image(systemName: "lock.shield.fill")
-                .font(.system(size: 48))
-                .foregroundColor(.accentColor)
+            heroBadge(systemName: "lock.shield.fill")
             
             VStack(spacing: 6) {
                 Text("输入 6 位验证码")
-                    .font(.system(size: 19, weight: .bold))
+                    .font(.system(size: 20, weight: .bold))
                 Text(manager.twoFactorMethod == "sms"
                      ? "已向您的受信任手机号发送短信验证码，请输入 6 位数字"
-                     : "Apple ID 已向您的受信任设备发送验证码，收不到弹窗可切换为短信验证")
+                     : "已向您的受信任设备发送验证码，收不到可切换短信验证")
                     .font(.system(size: 13))
                     .foregroundColor(.secondary)
                     .multilineTextAlignment(.center)
-                    .padding(.horizontal, 20)
+                    .padding(.horizontal, 16)
             }
 
             // 验证方式切换：受信任设备弹窗 / 短信验证
@@ -1603,11 +1656,15 @@ struct AppleLoginSheetView: View {
                         Text("设备弹窗")
                     }
                     .font(.system(size: 12.5, weight: .semibold))
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 7)
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 8)
                     .background(manager.twoFactorMethod == "trusteddevice" ? Color.accentColor.opacity(0.16) : Color(UIColor.secondarySystemGroupedBackground))
                     .foregroundColor(manager.twoFactorMethod == "trusteddevice" ? .accentColor : .secondary)
-                    .cornerRadius(9)
+                    .clipShape(Capsule())
+                    .overlay(
+                        Capsule()
+                            .stroke(manager.twoFactorMethod == "trusteddevice" ? Color.accentColor.opacity(0.35) : Color.primary.opacity(0.06), lineWidth: 0.8)
+                    )
                 }
                 .disabled(manager.isSendingTwoFactorCode || manager.isProcessing)
 
@@ -1624,11 +1681,15 @@ struct AppleLoginSheetView: View {
                             Text(manager.isSendingTwoFactorCode ? "发送中..." : "短信验证")
                         }
                         .font(.system(size: 12.5, weight: .semibold))
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 7)
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 8)
                         .background(manager.twoFactorMethod == "sms" ? Color.accentColor.opacity(0.16) : Color(UIColor.secondarySystemGroupedBackground))
                         .foregroundColor(manager.twoFactorMethod == "sms" ? .accentColor : .secondary)
-                        .cornerRadius(9)
+                        .clipShape(Capsule())
+                        .overlay(
+                            Capsule()
+                                .stroke(manager.twoFactorMethod == "sms" ? Color.accentColor.opacity(0.35) : Color.primary.opacity(0.06), lineWidth: 0.8)
+                        )
                     }
                     .disabled(manager.isSendingTwoFactorCode || manager.isProcessing)
                 } else {
@@ -1640,11 +1701,15 @@ struct AppleLoginSheetView: View {
                             Text(manager.isSendingTwoFactorCode ? "发送中..." : (manager.twoFactorMethod == "sms" ? "重发短信" : "改用短信验证"))
                         }
                         .font(.system(size: 12.5, weight: .semibold))
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 7)
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 8)
                         .background(manager.twoFactorMethod == "sms" ? Color.accentColor.opacity(0.16) : Color(UIColor.secondarySystemGroupedBackground))
                         .foregroundColor(manager.twoFactorMethod == "sms" ? .accentColor : .secondary)
-                        .cornerRadius(9)
+                        .clipShape(Capsule())
+                        .overlay(
+                            Capsule()
+                                .stroke(manager.twoFactorMethod == "sms" ? Color.accentColor.opacity(0.35) : Color.primary.opacity(0.06), lineWidth: 0.8)
+                        )
                     }
                     .disabled(manager.isSendingTwoFactorCode || manager.isProcessing)
                 }
@@ -1658,39 +1723,17 @@ struct AppleLoginSheetView: View {
                 .font(.system(size: 34, weight: .bold, design: .monospaced))
                 .multilineTextAlignment(.center)
                 .keyboardType(.numberPad)
+                .textContentType(.oneTimeCode)
+                .disabled(manager.isProcessing)
                 .padding(.vertical, 16)
                 .background(Color(UIColor.secondarySystemGroupedBackground))
-                .cornerRadius(14)
+                .cornerRadius(16)
                 .overlay(
-                    RoundedRectangle(cornerRadius: 14)
-                        .stroke(Color.primary.opacity(0.06), lineWidth: 0.5)
+                    RoundedRectangle(cornerRadius: 16)
+                        .stroke(is2FAFocused ? Color.accentColor.opacity(0.65) : Color.primary.opacity(0.08), lineWidth: is2FAFocused ? 1.5 : 0.8)
                 )
-                .padding(.horizontal, 28)
-            
-            VStack(spacing: 7) {
-                if manager.statusMessage.contains("过期") || manager.statusMessage.contains("失效") || manager.statusMessage.contains("新验证码") || manager.statusMessage.contains("不正确") || manager.statusMessage.contains("重新获取") || manager.statusMessage.contains("短信发送失败") {
-                    HStack(spacing: 5) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundColor(.orange)
-                        Text(manager.statusMessage)
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundColor(.orange)
-                            .multilineTextAlignment(.center)
-                    }
-                    .padding(8)
-                    .background(Color.orange.opacity(0.12))
-                    .cornerRadius(8)
-                }
-                
-                Text("💡 请留意屏幕弹出的官方「Apple ID 登录请求」6 位验证码")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundColor(.accentColor)
-                Text("若当前设备未直接弹窗，请查看您的其他受信任设备 (iPad/Mac/Apple Watch)")
-                    .font(.system(size: 11))
-                    .foregroundColor(.secondary)
-                    .multilineTextAlignment(.center)
-            }
-            .padding(.horizontal, 28)
+                .opacity(manager.isProcessing ? 0.6 : 1)
+                .padding(.horizontal, 20)
                 .onChange(of: manager.twoFactorCode) { newValue in
                     let filtered = newValue.filter { $0.isNumber }
                     if filtered.count > 6 {
@@ -1699,60 +1742,102 @@ struct AppleLoginSheetView: View {
                         manager.twoFactorCode = filtered
                     }
                     if filtered.count == 6 && !manager.isProcessing {
+                        dismissKeyboard()
                         manager.submitTwoFactorCode()
                     }
                 }
             
+            if manager.isProcessing {
+                HStack(spacing: 8) {
+                    ProgressView().scaleEffect(0.85)
+                    Text(manager.statusMessage.isEmpty ? "正在校验 6 位验证码…" : manager.statusMessage)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(.accentColor)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(Color.accentColor.opacity(0.08))
+                .cornerRadius(12)
+            } else if manager.statusMessage.contains("过期") || manager.statusMessage.contains("失效") || manager.statusMessage.contains("新验证码") || manager.statusMessage.contains("不正确") || manager.statusMessage.contains("重新获取") || manager.statusMessage.contains("短信发送失败") {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundColor(.orange)
+                        .font(.system(size: 12))
+                    Text(manager.statusMessage)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(.orange)
+                        .multilineTextAlignment(.center)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(Color.orange.opacity(0.12))
+                .cornerRadius(10)
+                .padding(.horizontal, 20)
+            }
+            
             Button(action: {
+                dismissKeyboard()
                 manager.submitTwoFactorCode()
             }) {
-                HStack {
+                HStack(spacing: 8) {
                     Spacer()
                     if manager.isProcessing {
                         ProgressView().progressViewStyle(CircularProgressViewStyle(tint: .white))
-                        Text("正在验证...")
-                            .font(.system(size: 15, weight: .semibold))
+                        Text("正在验证…")
+                            .font(.system(size: 16, weight: .semibold))
                             .foregroundColor(.white)
                     } else {
                         Text("提交验证码")
-                            .font(.system(size: 15, weight: .semibold))
+                            .font(.system(size: 16, weight: .semibold))
                             .foregroundColor(.white)
                     }
                     Spacer()
                 }
-                .frame(height: 48)
-                .background(manager.twoFactorCode.count == 6 && !manager.isProcessing ? Color.accentColor : Color(UIColor.systemGray4))
-                .cornerRadius(12)
+                .frame(height: 50)
+                .background(
+                    Group {
+                        if manager.twoFactorCode.count == 6 && !manager.isProcessing {
+                            LinearGradient(
+                                colors: [Color(red: 0.14, green: 0.52, blue: 1.0), Color(red: 0.27, green: 0.36, blue: 0.96)],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            )
+                        } else {
+                            Color(UIColor.systemGray4)
+                        }
+                    }
+                )
+                .cornerRadius(14)
+                .shadow(color: manager.twoFactorCode.count == 6 && !manager.isProcessing ? Color.accentColor.opacity(0.28) : .clear, radius: 8, x: 0, y: 4)
             }
             .disabled(manager.twoFactorCode.count < 6 || manager.isProcessing)
-            .padding(.horizontal, 28)
+            .padding(.horizontal, 20)
             
             Button(action: {
+                dismissKeyboard()
                 manager.cancelTwoFactor()
             }) {
                 Text("返回重新输入账号密码")
-                    .font(.system(size: 13, weight: .medium))
+                    .font(.system(size: 13.5, weight: .medium))
                     .foregroundColor(.secondary)
             }
+            .disabled(manager.isProcessing)
             
-            // 贴士
-            HStack(alignment: .top, spacing: 8) {
-                Image(systemName: "shield.lefthalf.filled")
-                    .foregroundColor(.blue)
-                    .font(.system(size: 13))
-                Text("安全提示：验证码仅用于向 Apple 换取开发者签名会话 Token，本地绝不保存您的密码。")
+            HStack(spacing: 6) {
+                Image(systemName: "lock.shield")
                     .font(.system(size: 12))
                     .foregroundColor(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                Text("若未弹出验证码，请查看其他受信任设备（iPad / Mac）。")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(.secondary)
             }
-            .padding(14)
-            .background(Color(UIColor.secondarySystemGroupedBackground))
-            .cornerRadius(12)
+            .multilineTextAlignment(.center)
             .padding(.horizontal, 20)
-            .padding(.top, 6)
+            .padding(.top, 2)
         }
         .padding(.horizontal, 16)
-        .padding(.top, 16)
+        .padding(.top, 14)
+        .padding(.bottom, 24)
         .confirmationDialog(
             manager.twoFactorSMSRecoveryMessage.isEmpty ? "短信发送失败" : manager.twoFactorSMSRecoveryMessage,
             isPresented: $manager.showingTwoFactorSMSRecovery,
@@ -1781,51 +1866,117 @@ struct AppleLoginSheetView: View {
     
     @ViewBuilder
     private var loginCredentialsContentView: some View {
-        VStack(spacing: 20) {
-            // 账号输入卡片
+        VStack(spacing: 18) {
+            // 顶部品牌视觉区
+            VStack(spacing: 10) {
+                heroBadge(systemName: "person.badge.key.fill")
+                
+                Text("Apple ID 开发者登录")
+                    .font(.system(size: 20, weight: .bold))
+                    .foregroundColor(.primary)
+                
+                Text("用于 7 天自签、自动续签与内置免 JIT 证书")
+                    .font(.system(size: 13))
+                    .foregroundColor(.secondary)
+                    .multilineTextAlignment(.center)
+            }
+            .padding(.top, 12)
+            .padding(.bottom, 4)
+
+            // 账号密码输入卡片
             VStack(spacing: 0) {
-                TextField("Apple ID 账号邮箱", text: $inputAppleID)
-                    .autocapitalization(.none)
-                    .disableAutocorrection(true)
-                    .keyboardType(.emailAddress)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 14)
+                HStack(spacing: 12) {
+                    Image(systemName: "envelope")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundColor(focusedField == .appleID ? .accentColor : .secondary)
+                        .frame(width: 20)
+                    
+                    TextField("Apple ID 账号邮箱", text: $inputAppleID)
+                        .focused($focusedField, equals: .appleID)
+                        .autocapitalization(.none)
+                        .disableAutocorrection(true)
+                        .keyboardType(.emailAddress)
+                        .textContentType(.username)
+                        .submitLabel(.next)
+                        .onSubmit {
+                            focusedField = .password
+                        }
+                        .disabled(manager.isLoggingInApple)
+                    
+                    if !inputAppleID.isEmpty && !manager.isLoggingInApple {
+                        Button {
+                            inputAppleID = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 15))
+                                .foregroundColor(Color(UIColor.tertiaryLabel))
+                        }
+                        .buttonStyle(PlainButtonStyle())
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 14)
                 
-                Divider().padding(.horizontal, 16)
+                Divider().padding(.leading, 48)
                 
-                SecureField("Apple ID 密码", text: $inputPassword)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 14)
+                HStack(spacing: 12) {
+                    Image(systemName: "lock")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundColor(focusedField == .password ? .accentColor : .secondary)
+                        .frame(width: 20)
+                    
+                    Group {
+                        if showPassword {
+                            TextField("Apple ID 密码", text: $inputPassword)
+                                .autocapitalization(.none)
+                                .disableAutocorrection(true)
+                        } else {
+                            SecureField("Apple ID 密码", text: $inputPassword)
+                        }
+                    }
+                    .focused($focusedField, equals: .password)
+                    .textContentType(.password)
+                    .submitLabel(.go)
+                    .onSubmit {
+                        triggerLogin()
+                    }
+                    .disabled(manager.isLoggingInApple)
+                    
+                    Button {
+                        showPassword.toggle()
+                    } label: {
+                        Image(systemName: showPassword ? "eye.slash" : "eye")
+                            .font(.system(size: 15))
+                            .foregroundColor(.secondary)
+                    }
+                    .buttonStyle(PlainButtonStyle())
+                    .disabled(manager.isLoggingInApple)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 14)
             }
             .background(Color(UIColor.secondarySystemGroupedBackground))
-            .cornerRadius(14)
+            .cornerRadius(16)
             .overlay(
-                RoundedRectangle(cornerRadius: 14)
-                    .stroke(Color.primary.opacity(0.04), lineWidth: 0.5)
+                RoundedRectangle(cornerRadius: 16)
+                    .stroke(focusedField != nil ? Color.accentColor.opacity(0.35) : Color.primary.opacity(0.06), lineWidth: 0.8)
             )
+            .opacity(manager.isLoggingInApple ? 0.6 : 1)
             
-            // 💡 极速直登小贴士
-            HStack(alignment: .top, spacing: 8) {
-                Image(systemName: "lightbulb.fill")
-                    .font(.system(size: 13))
-                    .foregroundColor(.orange)
-                    .padding(.top, 1)
-                Text("登录提示：系统会自动向您的 Apple 账户受信任设备推送官方 6 位验证码弹窗，请在收到后填入。")
-                    .font(.system(size: 11.5))
-                    .foregroundColor(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                Spacer()
-            }
-            .padding(.horizontal, 4)
-            
-            // 当前生效的 Anisette 服务器卡片 (点击快速打开全功能配置弹窗)
+            // 当前生效的 Anisette 引擎卡片 (点击快速打开配置弹窗)
             Button {
+                dismissKeyboard()
                 showingAnisetteConfigModal = true
             } label: {
                 HStack(spacing: 12) {
-                    Image(systemName: manager.config.anisetteMode == .remoteOnly ? "macmini.fill" : (manager.config.anisetteMode == .onDevice ? "iphone.gen3" : "bolt.shield.fill"))
-                        .font(.system(size: 22))
-                        .foregroundColor(.accentColor)
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(Color.accentColor.opacity(0.12))
+                            .frame(width: 36, height: 36)
+                        Image(systemName: manager.config.anisetteMode == .remoteOnly ? "macmini.fill" : (manager.config.anisetteMode == .onDevice ? "iphone.gen3" : "bolt.shield.fill"))
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundColor(.accentColor)
+                    }
                     
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 6) {
@@ -1851,107 +2002,122 @@ struct AppleLoginSheetView: View {
                     
                     HStack(spacing: 2) {
                         Text("切换")
-                            .font(.system(size: 12, weight: .medium))
+                            .font(.system(size: 12.5, weight: .medium))
                             .foregroundColor(.secondary)
                         Image(systemName: "chevron.right")
-                            .font(.system(size: 11))
-                            .foregroundColor(.secondary)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(Color(UIColor.tertiaryLabel))
                     }
                 }
-                .padding(14)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
                 .background(Color(UIColor.secondarySystemGroupedBackground))
                 .cornerRadius(14)
                 .overlay(
                     RoundedRectangle(cornerRadius: 14)
-                        .stroke(Color.primary.opacity(0.04), lineWidth: 0.5)
+                        .stroke(Color.primary.opacity(0.06), lineWidth: 0.6)
                 )
             }
             .buttonStyle(PlainButtonStyle())
+            .disabled(manager.isLoggingInApple)
+            .opacity(manager.isLoggingInApple ? 0.55 : 1)
             
-            // 实时登录进度指示卡片 (当登录进行中时直接在此窗口显示)
+            // 实时登录状态卡片（登录中平滑展示）
             if manager.isLoggingInApple {
-                VStack(spacing: 8) {
-                    HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(alignment: .top, spacing: 10) {
                         ProgressView()
-                            .scaleEffect(0.85)
-                        Text(manager.statusMessage.isEmpty ? "正在连接苹果服务器并进行开发者签名认证..." : manager.statusMessage)
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundColor(.accentColor)
-                            .lineLimit(2)
-                        Spacer()
+                            .scaleEffect(0.9)
+                            .padding(.top, 1)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(manager.statusMessage.isEmpty ? "正在连接 Apple 登录服务…" : manager.statusMessage)
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundColor(.primary)
+                                .lineLimit(2)
+                            if manager.statusMessage.contains("设备身份") {
+                                Text("Apple 近期对新设备身份校验较严，首次匹配约需 15～60 秒，请保持页面开启")
+                                    .font(.system(size: 11.5))
+                                    .foregroundColor(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            } else if manager.statusMessage.contains("重连") {
+                                Text("检测到短暂网络波动，正在自动恢复连接")
+                                    .font(.system(size: 11.5))
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                        Spacer(minLength: 0)
                     }
-                    ProgressView(value: manager.progress, total: 1.0)
+                    
+                    ProgressView(value: min(max(manager.progress, 0.05), 1.0), total: 1.0)
                         .progressViewStyle(LinearProgressViewStyle())
+                        .tint(.accentColor)
+                        .animation(.easeInOut(duration: 0.25), value: manager.progress)
                 }
                 .padding(14)
-                .background(Color(UIColor.secondarySystemGroupedBackground))
+                .background(Color.accentColor.opacity(0.08))
                 .cornerRadius(14)
                 .overlay(
                     RoundedRectangle(cornerRadius: 14)
-                        .stroke(Color.accentColor.opacity(0.18), lineWidth: 1)
+                        .stroke(Color.accentColor.opacity(0.22), lineWidth: 1)
                 )
+                .transition(.opacity.combined(with: .scale(scale: 0.98)))
             }
             
-            // 登录按钮
-            Button(action: {
-                guard !manager.isLoggingInApple else { return }
-                let aid = inputAppleID.trimmingCharacters(in: .whitespacesAndNewlines)
-                let pwd = inputPassword.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !aid.isEmpty else {
-                    manager.alertMessage = "请先填写 Apple ID 账号邮箱"
-                    manager.showingAlert = true
-                    return
-                }
-                guard !pwd.isEmpty else {
-                    manager.alertMessage = "请先填写 Apple ID 密码"
-                    manager.showingAlert = true
-                    return
-                }
-                
-                manager.loginAppleID(appleID: aid, password: pwd) { success, _ in
-                    // 🌟 只要有了最终结果（无论成功还是失败），立即关闭登录窗口
-                    DispatchQueue.main.async {
-                        presentationMode.wrappedValue.dismiss()
-                    }
-                }
-            }) {
+            // 主登录按钮
+            Button(action: triggerLogin) {
                 HStack(spacing: 8) {
                     Spacer()
                     if manager.isLoggingInApple {
                         ProgressView()
                             .progressViewStyle(CircularProgressViewStyle(tint: .white))
                             .scaleEffect(0.9)
-                        Text("登录中...")
-                            .font(.system(size: 15, weight: .semibold))
+                        Text("正在登录…")
+                            .font(.system(size: 16, weight: .semibold))
                             .foregroundColor(.white)
                     } else {
                         Text("登录")
-                            .font(.system(size: 15, weight: .semibold))
+                            .font(.system(size: 16, weight: .semibold))
                             .foregroundColor(.white)
                     }
                     Spacer()
                 }
-                .frame(height: 48)
-                .background(canLogin && !manager.isLoggingInApple ? Color.accentColor : Color(UIColor.systemGray4))
-                .cornerRadius(12)
+                .frame(height: 50)
+                .background(
+                    Group {
+                        if canLogin && !manager.isLoggingInApple {
+                            LinearGradient(
+                                colors: [Color(red: 0.14, green: 0.52, blue: 1.0), Color(red: 0.27, green: 0.36, blue: 0.96)],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            )
+                        } else {
+                            Color(UIColor.systemGray4)
+                        }
+                    }
+                )
+                .cornerRadius(14)
+                .shadow(color: canLogin && !manager.isLoggingInApple ? Color.accentColor.opacity(0.28) : .clear, radius: 8, x: 0, y: 4)
             }
             .disabled(!canLogin || manager.isLoggingInApple)
-            .padding(.top, 4)
+            .padding(.top, 2)
             
-            // 提示卡片
-            HStack(alignment: .top, spacing: 8) {
-                Image(systemName: "info.circle")
+            // 单条精简提示
+            HStack(alignment: .top, spacing: 6) {
+                Image(systemName: "lock.shield")
+                    .font(.system(size: 12))
                     .foregroundColor(.secondary)
-                    .font(.system(size: 13))
-                Text("提示：登录成功后将自动配置内置沙盒容器免 JIT 证书；若账号开启了双重认证，请留意受信任设备弹窗并填入 6 位验证码。")
+                    .padding(.top, 1)
+                Text("凭据仅用于向 Apple 申请签名会话，开启双重认证时将弹出 6 位验证码。")
                     .font(.system(size: 11.5))
                     .foregroundColor(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            .padding(.horizontal, 4)
+            .padding(.horizontal, 6)
         }
         .padding(.horizontal, 16)
-        .padding(.top, 16)
+        .padding(.top, 10)
+        .padding(.bottom, 28)
+        .animation(.easeInOut(duration: 0.22), value: manager.isLoggingInApple)
     }
     
     private var canLogin: Bool {
