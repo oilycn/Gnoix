@@ -19,6 +19,9 @@ final class GnoixMCPHostBridge: GnoixMCPHostBridging {
 
     private init() {}
 
+    /// install_from_url 异步任务注册表（内存态，重启失效）
+    private var installJobs: [String: [String: Any]] = [:]
+
     var primaryLANIPv4: String? {
         NetworkInterface.primaryLANIPv4()
     }
@@ -198,6 +201,10 @@ final class GnoixMCPHostBridge: GnoixMCPHostBridging {
                     logs.append("置顶状态设置为: \(pin)")
                 }
             }
+            if let jit = arguments["jit"] as? Bool {
+                cm.setJITEnabled(jit, for: app)
+                logs.append("JIT 设置为: \(jit)")
+            }
             return logs.isEmpty ? "未指定变更项" : logs.joined(separator: "\n")
 
         case "inspect_macho":
@@ -324,7 +331,14 @@ final class GnoixMCPHostBridge: GnoixMCPHostBridging {
                     "minimized": session.isMinimized,
                     "maximized": session.isMaximized,
                     "focused": manager.focusedSessionID == session.id,
-                    "keepAlive": session.keepAliveInBackground
+                    "keepAlive": session.keepAliveInBackground,
+                    "scale": Double(session.scaleRatio),
+                    "frame": {
+                        let v = session.sceneVC.view
+                        let f = v.window.map { v.convert(v.bounds, to: $0) } ?? v.frame
+                        return ["x": Double(f.origin.x), "y": Double(f.origin.y),
+                                "width": Double(f.width), "height": Double(f.height)]
+                    }()
                 ]
             }
             let data = try JSONSerialization.data(withJSONObject: sessions, options: [.prettyPrinted])
@@ -422,6 +436,140 @@ final class GnoixMCPHostBridge: GnoixMCPHostBridging {
             ]
             let data = try JSONSerialization.data(withJSONObject: status, options: [.prettyPrinted])
             return String(data: data, encoding: .utf8) ?? "{}"
+
+
+        case "install_ipa":
+            // ipa_path 设备路径，或 ipa_base64+file_name 落临时文件；走容器原生导入签名
+            let ipaURL: URL
+            if let path = arguments["ipa_path"] as? String, !path.isEmpty {
+                ipaURL = URL(fileURLWithPath: path)
+            } else if let b64 = arguments["ipa_base64"] as? String,
+                      let data = Data(base64Encoded: b64) {
+                let name = (arguments["file_name"] as? String) ?? "install.ipa"
+                ipaURL = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+                try data.write(to: ipaURL)
+            } else {
+                throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "需要 ipa_path 或 ipa_base64"])
+            }
+            guard FileManager.default.fileExists(atPath: ipaURL.path) else {
+                throw NSError(domain: "GnoixMCP", code: 404, userInfo: [NSLocalizedDescriptionKey: "IPA 不存在: \(ipaURL.path)"])
+            }
+            let result = await cm.installIPAIntoContainer(ipaURL: ipaURL)
+            if !result.success {
+                throw NSError(domain: "GnoixMCP", code: 500, userInfo: [NSLocalizedDescriptionKey: result.message])
+            }
+            return result.message
+
+        case "install_from_url":
+            guard let urlStr = arguments["url"] as? String, let url = URL(string: urlStr) else {
+                throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "缺少 url 参数"])
+            }
+            let jobID = UUID().uuidString
+            installJobs[jobID] = ["job_id": jobID, "status": "running", "url": urlStr]
+            Task { @MainActor in
+                do {
+                    let (tmp, _) = try await URLSession.shared.download(from: url)
+                    self.installJobs[jobID]?["status"] = "installing"
+                    let dest = FileManager.default.temporaryDirectory
+                        .appendingPathComponent(url.lastPathComponent.isEmpty ? "download.ipa" : url.lastPathComponent)
+                    try? FileManager.default.removeItem(at: dest)
+                    try FileManager.default.moveItem(at: tmp, to: dest)
+                    let result = await cm.installIPAIntoContainer(ipaURL: dest)
+                    self.installJobs[jobID]?["status"] = result.success ? "done" : "failed"
+                    self.installJobs[jobID]?["message"] = result.message
+                } catch {
+                    self.installJobs[jobID]?["status"] = "failed"
+                    self.installJobs[jobID]?["message"] = error.localizedDescription
+                }
+            }
+            return "已创建安装任务 job_id=\(jobID)，用 job_status 轮询"
+
+        case "job_status":
+            guard let jobID = arguments["job_id"] as? String, let job = installJobs[jobID] else {
+                throw NSError(domain: "GnoixMCP", code: 404, userInfo: [NSLocalizedDescriptionKey: "任务不存在: \(arguments["job_id"] ?? "")"])
+            }
+            let data = try JSONSerialization.data(withJSONObject: job, options: [.prettyPrinted])
+            return String(data: data, encoding: .utf8) ?? "{}"
+
+        case "uninstall_app":
+            guard let appId = arguments["app_id"] as? String,
+                  let app = cm.installedApps.first(where: { $0.id == appId || $0.name == appId || $0.folderName == appId }) else {
+                throw NSError(domain: "GnoixMCP", code: 404, userInfo: [NSLocalizedDescriptionKey: "应用不存在: \(arguments["app_id"] ?? "")"])
+            }
+            // deleteApp 内部先终止该应用全部会话；keep_data=true 保留数据容器
+            let keepData = arguments["keep_data"] as? Bool ?? false
+            cm.deleteApp(app, deleteData: !keepData)
+            return "已卸载「\(app.name)」\(keepData ? "（保留数据容器）" : "")"
+
+        case "keepalive", "set_keepalive":
+            guard let dataUUID = (arguments["data_uuid"] as? String) ?? (arguments["id"] as? String), !dataUUID.isEmpty,
+                  let session = GnoixMultitaskManager.shared.sessions.first(where: { $0.id == dataUUID }) else {
+                throw NSError(domain: "GnoixMCP", code: 404, userInfo: [NSLocalizedDescriptionKey: "会话不存在: \(arguments["data_uuid"] ?? arguments["id"] ?? "")"])
+            }
+            let target = (arguments["enabled"] as? Bool) ?? (arguments["flag"] as? Bool) ?? !session.keepAliveInBackground
+            if session.keepAliveInBackground != target {
+                GnoixMultitaskManager.shared.toggleBackgroundKeepAlive(for: dataUUID)
+            }
+            return "会话 \(dataUUID) 后台保活: \(target)"
+
+        case "window_action":
+            guard let dataUUID = (arguments["data_uuid"] as? String) ?? (arguments["id"] as? String),
+                  let action = arguments["action"] as? String else {
+                throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "需要 id（dataUUID）与 action"])
+            }
+            let manager = GnoixMultitaskManager.shared
+            if action == "closeAll" {
+                manager.terminateAllSessions()
+                return "已关闭全部会话"
+            }
+            guard let session = manager.sessions.first(where: { $0.id == dataUUID }) else {
+                throw NSError(domain: "GnoixMCP", code: 404, userInfo: [NSLocalizedDescriptionKey: "会话不存在: \(dataUUID)"])
+            }
+            let flag = arguments["flag"] as? Bool
+            switch action {
+            case "focus", "restore":
+                manager.restoreAndFocus(sessionID: dataUUID)
+            case "close", "terminate":
+                manager.terminateSession(dataUUID)
+            case "minimize":
+                manager.setMinimized(true, for: dataUUID)
+            case "setMinimized":
+                manager.setMinimized(flag ?? true, for: dataUUID)
+            case "maximize", "setMaximized":
+                let target = action == "maximize" ? !session.isMaximized : (flag ?? true)
+                if session.isMaximized != target { manager.toggleMaximize(for: dataUUID) }
+            case "pip", "setPiP":
+                let target = action == "pip" ? !session.isInPiP : (flag ?? true)
+                if target { manager.startPiP(for: dataUUID) } else { manager.stopPiP() }
+            case "rotate":
+                manager.toggleOrientation(for: dataUUID)
+            case "scale":
+                guard let value = arguments["value"] as? Double else {
+                    throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "scale 需要 value"])
+                }
+                manager.setScale(CGFloat(value), for: dataUUID)
+            case "keepalive":
+                let target = flag ?? !session.keepAliveInBackground
+                if session.keepAliveInBackground != target { manager.toggleBackgroundKeepAlive(for: dataUUID) }
+            case "restart":
+                manager.restartSession(dataUUID)
+            case "url":
+                guard let text = arguments["text"] as? String else {
+                    throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "url 需要 text"])
+                }
+                manager.forwardURLScheme(text, to: dataUUID)
+            case "nativeWindow":
+                manager.openInNativeWindow(sessionID: dataUUID)
+            case "savePreference":
+                manager.saveWindowPreference(for: session)
+            case "memoryWarning":
+                manager.handleMemoryPressure()
+            case "nativeAttach", "statusBar":
+                throw NSError(domain: "GnoixMCP", code: 501, userInfo: [NSLocalizedDescriptionKey: "window_action=\(action) 宿主无对应 API"])
+            default:
+                throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "未知 window_action: \(action)"])
+            }
+            return "window_action \(action) 已执行: \(dataUUID)"
 
         default:
             throw NSError(domain: "GnoixMCP", code: 404, userInfo: [NSLocalizedDescriptionKey: "未实现的调试工具: \(toolName)"])
