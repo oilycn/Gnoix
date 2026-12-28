@@ -26,6 +26,14 @@ typedef enum aauth_profile_type {
     AAUTH_PROFILE_GRANDSLAM = -2
 } aauth_profile_type;
 
+typedef enum aauth_adi_platform {
+    AAUTH_ADI_PLATFORM_AUTO = 0,
+    AAUTH_ADI_PLATFORM_MAC = 1,
+    AAUTH_ADI_PLATFORM_WINDOWS = 2,
+    AAUTH_ADI_PLATFORM_IPHONE = 3,
+    AAUTH_ADI_PLATFORM_ANDROID = 4
+} aauth_adi_platform;
+
 typedef enum aauth_status {
     AAUTH_OK = 0,
     AAUTH_INVALID_ARGUMENT = 1,
@@ -56,8 +64,17 @@ APPLE_AUTH_EXPORT aauth_status aauth_profile_import(const uint8_t* file,
                                                     const uint8_t hardware[20],
                                                     const char* filename,
                                                     aauth_profile** output);
+// Explicit ADI platform override (AAUTH_ADI_PLATFORM_AUTO detects from the profile).
+APPLE_AUTH_EXPORT aauth_status aauth_profile_import_for_platform(const uint8_t* file,
+                                                                 size_t file_size,
+                                                                 const uint8_t hardware[20],
+                                                                 const char* filename,
+                                                                 uint32_t platform,
+                                                                 aauth_profile** output);
 APPLE_AUTH_EXPORT void aauth_profile_free(aauth_profile* profile);
 APPLE_AUTH_EXPORT aauth_status aauth_profile_kind(const aauth_profile* profile, int* output);
+APPLE_AUTH_EXPORT aauth_status aauth_profile_platform(const aauth_profile* profile,
+                                                      uint32_t* output);
 APPLE_AUTH_EXPORT aauth_status aauth_profile_machine_id(const aauth_profile* profile,
                                                         uint8_t* output,
                                                         size_t capacity);
@@ -90,6 +107,17 @@ APPLE_AUTH_EXPORT aauth_status aauth_provisioning_begin(const uint8_t* challenge
                                                         const uint8_t body_entropy[84],
                                                         const uint8_t nonce[16],
                                                         aauth_provisioning** output);
+// Select an explicit GrandSlam ADI platform (AAUTH_ADI_PLATFORM_AUTO defaults to Windows).
+APPLE_AUTH_EXPORT aauth_status aauth_provisioning_begin_for_platform(const uint8_t* challenge,
+                                                                     size_t challenge_size,
+                                                                     const uint8_t hardware[20],
+                                                                     uint32_t unix_seconds,
+                                                                     uint32_t platform,
+                                                                     const uint8_t* selector,
+                                                                     size_t selector_size,
+                                                                     const uint8_t body_entropy[84],
+                                                                     const uint8_t nonce[16],
+                                                                     aauth_provisioning** output);
 APPLE_AUTH_EXPORT aauth_status aauth_provisioning_request(const aauth_provisioning* session,
                                                           uint8_t* output,
                                                           size_t capacity,

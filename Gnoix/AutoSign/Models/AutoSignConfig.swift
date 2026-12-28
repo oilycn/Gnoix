@@ -170,6 +170,12 @@ public struct AutoSignConfig: Codable, Equatable {
 
     /// 每个已安装应用实际使用的签名通道（key = 最终 Bundle ID）
     public var appSigningRoutes: [String: SigningRoute]
+
+    /// 安装被免费 Apple ID 3 应用上限拦截时，是否自动调用 3 App 突破插件并重试安装
+    public var autoThreeAppBypassEnabled: Bool
+
+    /// 3 App 突破插件是否允许自动联网获取/刷新签名 Profile（关闭后仅使用本地缓存）
+    public var allowThreeAppBypassProfileNetwork: Bool
     
     private enum CodingKeys: String, CodingKey {
         case anisetteMode, anisetteServerURL, appleID, renewThresholdDays
@@ -177,6 +183,7 @@ public struct AutoSignConfig: Codable, Equatable {
         case selectedTeamIDByAppleID, sendNotificationOnComplete, targetBundleID
         case clientInfo, userAgent, keepLiveContainerExtensions, enableAppGroupsOnSign
         case preferredSigningRoute, appSigningRoutes
+        case autoThreeAppBypassEnabled, allowThreeAppBypassProfileNetwork
     }
 
     public init(
@@ -193,7 +200,9 @@ public struct AutoSignConfig: Codable, Equatable {
         keepLiveContainerExtensions: Bool = true,
         enableAppGroupsOnSign: Bool = true,
         preferredSigningRoute: SigningRoute = .automatic,
-        appSigningRoutes: [String: SigningRoute] = [:]
+        appSigningRoutes: [String: SigningRoute] = [:],
+        autoThreeAppBypassEnabled: Bool = true,
+        allowThreeAppBypassProfileNetwork: Bool = true
     ) {
         self.anisetteMode = anisetteMode
         self.anisetteServerURL = anisetteServerURL
@@ -208,6 +217,8 @@ public struct AutoSignConfig: Codable, Equatable {
         self.enableAppGroupsOnSign = enableAppGroupsOnSign
         self.preferredSigningRoute = preferredSigningRoute
         self.appSigningRoutes = appSigningRoutes
+        self.autoThreeAppBypassEnabled = autoThreeAppBypassEnabled
+        self.allowThreeAppBypassProfileNetwork = allowThreeAppBypassProfileNetwork
         if !shortcutsSecretKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             self.shortcutsSecretKey = shortcutsSecretKey
         }
@@ -235,6 +246,8 @@ public struct AutoSignConfig: Codable, Equatable {
         let rawRoutes = try container.decodeIfPresent([String: SigningRoute].self, forKey: .appSigningRoutes) ?? [:]
         // 过滤历史/异常值：只持久化明确通道
         self.appSigningRoutes = rawRoutes.filter { $0.value != .automatic }
+        self.autoThreeAppBypassEnabled = try container.decodeIfPresent(Bool.self, forKey: .autoThreeAppBypassEnabled) ?? true
+        self.allowThreeAppBypassProfileNetwork = try container.decodeIfPresent(Bool.self, forKey: .allowThreeAppBypassProfileNetwork) ?? true
     }
 
     /// 编码时绝不写出 shortcutsSecretKey，确保 UD 配置不残留明文 secret。
@@ -253,6 +266,8 @@ public struct AutoSignConfig: Codable, Equatable {
         try container.encode(enableAppGroupsOnSign, forKey: .enableAppGroupsOnSign)
         try container.encode(preferredSigningRoute, forKey: .preferredSigningRoute)
         try container.encode(appSigningRoutes, forKey: .appSigningRoutes)
+        try container.encode(autoThreeAppBypassEnabled, forKey: .autoThreeAppBypassEnabled)
+        try container.encode(allowThreeAppBypassProfileNetwork, forKey: .allowThreeAppBypassProfileNetwork)
     }
     
     /// 默认配置

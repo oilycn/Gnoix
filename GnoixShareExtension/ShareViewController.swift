@@ -156,6 +156,43 @@ private final class ShareExtensionViewModel: ObservableObject {
     @Published var errorMessage: String?
     @Published var diagnosticText: String = ""
 
+    /// 根据当前分享内容动态生成「用 Gnoix 打开」的图标与副标题（入口常驻显示）
+    var hostOpenIconName: String {
+        if payloadIsFile {
+            let ext = URL(fileURLWithPath: sharedPreviewText ?? "").pathExtension.lowercased()
+            switch ext {
+            case "ipa": return "arrow.down.app.fill"
+            case "gnoixplugin": return "puzzlepiece.extension.fill"
+            case "gnoixvpnext": return "network.badge.shield.half.filled"
+            case "dylib", "deb": return "wrench.and.screwdriver.fill"
+            case "mobiledevicepairing", "plist": return "link.circle.fill"
+            case "p12", "pfx", "mobileprovision": return "checkmark.seal.fill"
+            default: return "doc.badge.arrow.up.fill"
+            }
+        }
+        return "arrow.up.forward.app.fill"
+    }
+
+    var hostOpenSubtitle: String {
+        if payloadIsFile {
+            let fileName = sharedPreviewText ?? "文件"
+            let ext = URL(fileURLWithPath: fileName).pathExtension.lowercased()
+            switch ext {
+            case "ipa": return "选择沙盒容器或签名至主屏幕安装此 IPA"
+            case "gnoixplugin": return "导入并安装此 Gnoix 宿主插件"
+            case "gnoixvpnext": return "导入并内嵌此 VPN 扩展组件"
+            case "dylib", "deb": return "导入到 Gnoix 公共沙盒插件库"
+            case "mobiledevicepairing", "plist": return "导入设备配对文件"
+            case "p12", "pfx", "mobileprovision": return "导入签名证书或描述文件"
+            default: return "在 Gnoix 中打开或导入「\(fileName)」"
+            }
+        }
+        if let url = payloadURLString, !url.isEmpty {
+            return "在 Gnoix 中打开此链接"
+        }
+        return "打开 Gnoix 主程序"
+    }
+
     weak var extensionContext: NSExtensionContext?
     private var groupContainers: [URL] = []
     private var iconDirectories: [URL] = []
@@ -958,17 +995,19 @@ private struct ShareExtensionRootView: View {
             ZStack {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
-                        if !viewModel.payloadIsIPA, let preview = viewModel.sharedPreviewText, !preview.isEmpty {
-                            sharedURLPreview(preview)
-                        }
-
                         let suggestedApps = viewModel.recommendedApps
-                        if viewModel.payloadIsIPA && suggestedApps.isEmpty {
-                            // IPA 且没有其他推荐应用时使用大区域入口
+                        if !suggestedApps.isEmpty {
+                            if let preview = viewModel.sharedPreviewText, !preview.isEmpty {
+                                sharedURLPreview(preview)
+                            }
+                            // 存在 URL/域名推荐应用时，「用 Gnoix 打开」常驻在推荐区第一位
+                            suggestedSection(apps: suggestedApps, showsInstallAction: true)
+                        } else {
+                            // 无推荐应用时始终常驻顶部「用 Gnoix 打开」入口（不再仅限 IPA）
                             gnoixOpenCard
-                        } else if viewModel.payloadIsIPA || !suggestedApps.isEmpty {
-                            // 存在 URL/域名推荐应用时保留 LC 风格「推荐」网格，并兼容展示安装入口
-                            suggestedSection(apps: suggestedApps, showsInstallAction: viewModel.payloadIsIPA)
+                            if !viewModel.payloadIsFile, let preview = viewModel.sharedPreviewText, !preview.isEmpty {
+                                sharedURLPreview(preview)
+                            }
                         }
 
                         if viewModel.isLoadingApps {
@@ -981,16 +1020,19 @@ private struct ShareExtensionRootView: View {
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 32)
                         } else if viewModel.apps.isEmpty {
-                            if viewModel.payloadIsIPA {
-                                Text("请先在 Gnoix 中添加容器应用；也可以点击上方「用 Gnoix 打开」直接安装 IPA。")
-                                    .font(.subheadline)
-                                    .foregroundStyle(.secondary)
-                                    .multilineTextAlignment(.center)
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 24)
-                            } else {
-                                emptyStateView
-                            }
+                            Text(viewModel.payloadIsIPA
+                                 ? "请先在 Gnoix 中添加容器应用；也可以点击上方「用 Gnoix 打开」直接安装 IPA。"
+                                 : "暂无已同步的容器应用；可直接点击上方「用 Gnoix 打开」导入文件或打开主程序。")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 24)
+                            Text("诊断: \(viewModel.diagnosticText)")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                                .multilineTextAlignment(.center)
+                                .frame(maxWidth: .infinity)
                         } else {
                             appSection(title: "应用", apps: viewModel.apps)
                         }
@@ -1044,7 +1086,7 @@ private struct ShareExtensionRootView: View {
                             )
                         )
                         .frame(width: 44, height: 44)
-                    Image(systemName: "arrow.down.app.fill")
+                    Image(systemName: viewModel.hostOpenIconName)
                         .font(.system(size: 20, weight: .semibold))
                         .foregroundStyle(.white)
                 }
@@ -1052,7 +1094,7 @@ private struct ShareExtensionRootView: View {
                     Text("用 Gnoix 打开")
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(.primary)
-                    Text("选择沙盒容器或签名至主屏幕安装此 IPA")
+                    Text(viewModel.hostOpenSubtitle)
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
@@ -1091,8 +1133,8 @@ private struct ShareExtensionRootView: View {
             viewModel.openInGnoix()
         } label: {
             VStack(spacing: 7) {
-                Image(systemName: "square.and.arrow.down")
-                    .font(.system(size: 25, weight: .semibold))
+                Image(systemName: viewModel.hostOpenIconName)
+                    .font(.system(size: 23, weight: .semibold))
                     .frame(width: 52, height: 52)
                     .foregroundStyle(.primary)
                     .background(Color(.secondarySystemBackground))

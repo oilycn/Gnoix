@@ -857,12 +857,31 @@ public final class AppUpdateService: NSObject, ObservableObject {
             // 更新前统一清理所有可能拖住旧宿主进程的后台活动（音乐、多任务/PiP、位置保活、残留 OTA 保活等）
             await HostUpdatePreparation.prepareForHostUpdate(stopVPN: false)
 
+            // 更新必须沿用宿主自身 Team 对应的归属账号，避免在第二个账号活跃时误签成新实例
+            let originalAccountEmail = AutoSignManager.shared.config.appleID.trimmingCharacters(in: .whitespacesAndNewlines)
+            var switchedHostAccount = false
+            if hostSigningRoute == .appleID,
+               let hostTeam = SigningEngine.shared.getCurrentAppTeamIdentifier()?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !hostTeam.isEmpty,
+               let hostOwner = AppleAccountStore.shared.record(forTeamID: hostTeam),
+               hostOwner.email.caseInsensitiveCompare(originalAccountEmail) != .orderedSame {
+                switchedHostAccount = AutoSignManager.shared.switchActiveAppleAccount(email: hostOwner.email, silent: true)
+                if switchedHostAccount {
+                    NSLog("[AppUpdateService] 👤 宿主更新已自动切回宿主归属账号: %@ (Team: %@)", hostOwner.email, hostTeam)
+                }
+            }
+
             NSLog("[AppUpdateService] 🚀 正在沿用宿主原有签名通道自动更新 (%@): %@", hostSigningRoute.title, savedURL.path)
             let result = await AutoSignManager.shared.installExternalIPA(
                 url: savedURL,
                 keepExtensionsOverride: true,
                 signingRouteOverride: hostSigningRoute
             )
+            if switchedHostAccount && !originalAccountEmail.isEmpty {
+                await MainActor.run {
+                    _ = AutoSignManager.shared.switchActiveAppleAccount(email: originalAccountEmail, silent: true)
+                }
+            }
             
             cancellable?.cancel()
             cancellable = nil

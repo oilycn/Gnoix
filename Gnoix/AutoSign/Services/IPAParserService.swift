@@ -986,6 +986,31 @@ public final class IPAParserService {
         
         return trimmed
     }
+
+    /// 校验单个 Bundle ID 分段是否符合苹果 10 位混合字母数字 Team ID 格式
+    private static func isTenCharAppleTeamIDSegment(_ segment: String) -> Bool {
+        segment.count == 10
+            && segment.allSatisfy { $0.isLetter || $0.isNumber }
+            && segment.contains { $0.isNumber }
+            && segment.contains { $0.isLetter }
+    }
+
+    /// 从 Bundle ID 提取苹果 10 位混合字母数字 Team ID（支持末尾 `.TEAMID` 以及扩展倒数第二段 `.TEAMID.ext`）
+    public static func extractEmbeddedTeamID(from bundleID: String) -> String? {
+        let trimmed = bundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let parts = trimmed.components(separatedBy: ".")
+        if parts.count >= 3, let last = parts.last, isTenCharAppleTeamIDSegment(last) {
+            return last.uppercased()
+        }
+        if parts.count >= 4 {
+            let secondToLast = parts[parts.count - 2]
+            if isTenCharAppleTeamIDSegment(secondToLast) {
+                return secondToLast.uppercased()
+            }
+        }
+        return nil
+    }
     
     /// SideStore 官方标准：生成符合 Apple 规范的基础 Bundle ID
     /// 核心铁律：底层的 isideload / apple_codesign 会且仅会在 Mach-O 代码签名时，

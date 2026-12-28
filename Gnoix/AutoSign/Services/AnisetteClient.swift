@@ -42,18 +42,19 @@ public final class AnisetteClient {
     /// - `.smartHybrid`：端内优先，失败时自动回退已配置的远程 Anisette 节点；
     /// - `.remoteOnly`：仅远程服务器。
     public func resolveAnisetteHeaders(
-        config: AutoSignConfig
+        config: AutoSignConfig,
+        accountScope: String? = nil
     ) async throws -> (headers: [String: String], engineName: String, source: AnisetteSource) {
         let trimmedRemote = config.anisetteServerURL.trimmingCharacters(in: .whitespacesAndNewlines)
 
         switch config.anisetteMode {
         case .onDevice:
-            let localHeaders = try await OnDeviceAnisetteProvider.shared.fetchHeaders()
+            let localHeaders = try await OnDeviceAnisetteProvider.shared.fetchHeaders(accountScope: accountScope)
             return (localHeaders, "端内 Anisette 引擎", .onDevice)
 
         case .smartHybrid:
             do {
-                let localHeaders = try await OnDeviceAnisetteProvider.shared.fetchHeaders()
+                let localHeaders = try await OnDeviceAnisetteProvider.shared.fetchHeaders(accountScope: accountScope)
                 return (localHeaders, "端内 Anisette 引擎", .onDevice)
             } catch {
                 NSLog("[Anisette] ⚠️ 端内引擎获取失败（%@），准备回退远程兜底节点...", error.localizedDescription)

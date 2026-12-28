@@ -12,6 +12,7 @@ public struct InstallTargetPickerModal: View {
     @ObservedObject private var autoSign = AutoSignManager.shared
     @State private var selectedOverrideBundleID: String = ""
     @State private var selectedSigningRoute: SigningRoute = .automatic
+    @State private var selectedAppleID: String = ""
     @State private var customDisplayName: String = ""
     @State private var showCustomSignOptions: Bool = false
     @State private var showingNonStandardConfirmModal: Bool = false
@@ -91,6 +92,7 @@ public struct InstallTargetPickerModal: View {
     private func commitPendingSigningRoute() {
         let route = effectiveSelectedSigningRoute
         autoSign.pendingInstallSigningRoute = (route == .customCertificate || route == .appleID) ? route : nil
+        autoSign.pendingInstallAppleID = (route == .appleID && !selectedAppleID.isEmpty) ? selectedAppleID : nil
     }
 
     private var normalizedDisplayNameOverride: String? {
@@ -103,6 +105,7 @@ public struct InstallTargetPickerModal: View {
         autoSign.pendingTargetBundleIDOverride = nil
         autoSign.pendingInstallSigningRoute = nil
         autoSign.pendingInstallDisplayName = nil
+        autoSign.pendingInstallAppleID = nil
         onDismiss()
     }
 
@@ -110,6 +113,7 @@ public struct InstallTargetPickerModal: View {
         autoSign.pendingTargetBundleIDOverride = nil
         autoSign.pendingInstallSigningRoute = nil
         autoSign.pendingInstallDisplayName = normalizedDisplayNameOverride
+        autoSign.pendingInstallAppleID = nil
         onSelectTarget(.sandbox)
     }
 
@@ -160,7 +164,7 @@ public struct InstallTargetPickerModal: View {
                     .ignoresSafeArea()
                     .contentShape(Rectangle())
                     .onTapGesture {
-                        onDismiss()
+                        cancelAndDismiss()
                     }
 
                 ScrollView(showsIndicators: false) {
@@ -220,6 +224,12 @@ public struct InstallTargetPickerModal: View {
                         springboardOptionCard
                             .padding(.top, autoSign.isAdHocDirectSignMode ? 0 : 12)
 
+                        // 多账号签名选择器（已保存 >= 2 个 Apple ID 且走 Apple ID 通道时展示）
+                        if effectiveSelectedSigningRoute == .appleID && autoSign.savedAppleAccounts.count >= 2 {
+                            appleAccountPickerRow
+                                .padding(.top, 10)
+                        }
+
                         // 自签自定义选项（Apple ID 7 天签名通道时展示：App Group 开关 & 复用已占用 App ID）
                         if effectiveSelectedSigningRoute == .appleID || (!autoSign.isAdHocDirectSignMode && !autoSign.hasCustomCertificate) {
                             customSignOptionsSection
@@ -247,6 +257,20 @@ public struct InstallTargetPickerModal: View {
             .frame(width: geo.size.width, height: geo.size.height, alignment: .center)
             .onAppear {
                 selectedSigningRoute = autoSign.defaultSigningRouteForNewInstall
+                let initialAccount = autoSign.displayedActiveAppleID.trimmingCharacters(in: .whitespacesAndNewlines)
+                selectedAppleID = initialAccount.isEmpty ? (autoSign.savedAppleAccounts.first?.email ?? "") : initialAccount
+                // 若正在安装宿主 IPA 且存在多账号，仅在本次弹窗内预选宿主归属账号，绝不改动当前页面账号
+                let isHostTarget = IPAParserService.isHostApplication(
+                    bundleID: autoSign.pendingInstallLocalMetadata?.bundleID ?? title,
+                    appName: title
+                )
+                if isHostTarget,
+                   autoSign.savedAppleAccounts.count >= 2,
+                   let hostTeam = SigningEngine.shared.getCurrentAppTeamIdentifier()?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !hostTeam.isEmpty,
+                   let hostOwner = AppleAccountStore.shared.record(forTeamID: hostTeam) {
+                    selectedAppleID = hostOwner.email
+                }
                 if autoSign.isAppleIDSigningAvailable && autoSign.isLoggedInApple && autoSign.registeredAppIDs.isEmpty {
                     Task {
                         _ = await autoSign.fetchAccountAppIDs()
@@ -563,6 +587,93 @@ public struct InstallTargetPickerModal: View {
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
+    // MARK: - 多账号签名选择
+
+    private var appleAccountPickerRow: some View {
+        let currentPageEmail = autoSign.displayedActiveAppleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let activeEmail = selectedAppleID.isEmpty ? currentPageEmail : selectedAppleID
+        let isTemporarySwitch = !activeEmail.isEmpty
+            && !currentPageEmail.isEmpty
+            && activeEmail.caseInsensitiveCompare(currentPageEmail) != .orderedSame
+        let activeSummary = autoSign.savedAppleAccounts.first { $0.id == activeEmail.lowercased() }
+        let quotaBadge: String? = {
+            if let used = activeSummary?.appIDUsedCount, let maxQ = activeSummary?.appIDMaxQuantity, maxQ > 0 {
+                return "\(used)/\(maxQ)"
+            }
+            if !isTemporarySwitch {
+                return "\(autoSign.effectiveUsedAppIDQuota)/\(autoSign.effectiveMaxAppIDQuota)"
+            }
+            return nil
+        }()
+
+        return HStack(spacing: 8) {
+            Image(systemName: "person.2.fill")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundColor(accentBlue)
+            Text("签名账号")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundColor(.secondary)
+            if isTemporarySwitch {
+                Text("仅本次")
+                    .font(.system(size: 9.5, weight: .bold))
+                    .foregroundColor(accentBlue)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(accentBlue.opacity(0.12)))
+            }
+
+            Spacer(minLength: 4)
+
+            Menu {
+                ForEach(autoSign.savedAppleAccounts) { acct in
+                    let isSelected = acct.id == activeEmail.lowercased()
+                    let label: String = {
+                        if let u = acct.appIDUsedCount, let m = acct.appIDMaxQuantity, m > 0 {
+                            return "\(acct.email) (\(u)/\(m))"
+                        }
+                        return acct.email
+                    }()
+                    Button {
+                        if !isSelected {
+                            selectedAppleID = acct.email
+                            selectedOverrideBundleID = ""
+                        }
+                    } label: {
+                        if isSelected {
+                            Label(label, systemImage: "checkmark")
+                        } else {
+                            Text(label)
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    Text(activeEmail.isEmpty ? "选择账号" : activeEmail)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if let quotaBadge {
+                        Text(quotaBadge)
+                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                            .foregroundColor(.purple)
+                    }
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundColor(.secondary)
+                }
+                .foregroundColor(.primary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(
+                    Capsule()
+                        .fill(optionSurface)
+                        .overlay(Capsule().strokeBorder(optionBorder, lineWidth: 0.8))
+                )
+            }
+        }
+        .padding(.horizontal, 4)
+    }
+
     // MARK: - 高级自签选项
 
     private var customSignOptionsSection: some View {
@@ -654,26 +765,31 @@ public struct InstallTargetPickerModal: View {
                         Label("自动 (使用原包 Bundle ID)", systemImage: selectedOverrideBundleID.isEmpty ? "checkmark" : "sparkles")
                     }
 
-                    let reusableList = autoSign.reusableRegisteredAppIDs
-                    if !reusableList.isEmpty {
-                        Divider()
-                        ForEach(reusableList) { item in
-                            Button {
-                                selectedOverrideBundleID = item.bundleIdentifier
-                            } label: {
-                                Label("\(item.name) (\(item.bundleIdentifier))", systemImage: selectedOverrideBundleID == item.bundleIdentifier ? "checkmark" : "app.badge")
+                    let isSameAsPageAccount = selectedAppleID.isEmpty
+                        || autoSign.displayedActiveAppleID.isEmpty
+                        || selectedAppleID.caseInsensitiveCompare(autoSign.displayedActiveAppleID) == .orderedSame
+                    if isSameAsPageAccount {
+                        let reusableList = autoSign.reusableRegisteredAppIDs
+                        if !reusableList.isEmpty {
+                            Divider()
+                            ForEach(reusableList) { item in
+                                Button {
+                                    selectedOverrideBundleID = item.bundleIdentifier
+                                } label: {
+                                    Label("\(item.name) (\(item.bundleIdentifier))", systemImage: selectedOverrideBundleID == item.bundleIdentifier ? "checkmark" : "app.badge")
+                                }
                             }
                         }
-                    }
 
-                    if autoSign.isLoggedInApple {
-                        Divider()
-                        Button {
-                            Task {
-                                _ = await autoSign.fetchAccountAppIDs(force: true)
+                        if autoSign.isLoggedInApple {
+                            Divider()
+                            Button {
+                                Task {
+                                    _ = await autoSign.fetchAccountAppIDs(force: true)
+                                }
+                            } label: {
+                                Label("刷新已占用 App ID 列表", systemImage: "arrow.clockwise")
                             }
-                        } label: {
-                            Label("刷新已占用 App ID 列表", systemImage: "arrow.clockwise")
                         }
                     }
                 } label: {
@@ -693,6 +809,14 @@ public struct InstallTargetPickerModal: View {
                     .background(Color.blue.opacity(0.1))
                     .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
+            }
+            if !selectedAppleID.isEmpty
+                && !autoSign.displayedActiveAppleID.isEmpty
+                && selectedAppleID.caseInsensitiveCompare(autoSign.displayedActiveAppleID) != .orderedSame {
+                Text("已临时切换安装账号，将自动按所选账号匹配 App ID")
+                    .font(.system(size: 10.5))
+                    .foregroundColor(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
         .padding(12)

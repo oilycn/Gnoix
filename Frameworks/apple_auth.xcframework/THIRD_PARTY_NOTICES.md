@@ -9,6 +9,10 @@ project's MIT license. SMS recovery and the C ABI were adapted for this SDK.
 The ADI implementation includes recovered protocol formulas and fixed algorithm
 parameters. The HTTPS transport embeds Apple's public Root CA certificate as a
 supplemental trust anchor while retaining peer and hostname verification.
+The FairPlay SINF, keybag and SIDB algorithms and fixed parameters were adapted
+from hyperion-cs/Appleseum's `applekit/internal/fairplay` implementation at
+`5794d6854b116813d7f34a02bb3734a8fd196f24`, licensed under Apache-2.0. The
+Apache-2.0 text is provided in `LICENSES/MbedTLS.txt`.
 
 External dependencies remain under their respective licenses; license texts are
 provided in `LICENSES/`:

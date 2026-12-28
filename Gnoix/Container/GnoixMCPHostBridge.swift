@@ -1,0 +1,451 @@
+//
+//  GnoixMCPHostBridge.swift
+//  Gnoix / Container
+//
+//  宿主侧 MCP 桥接实现与动态弹窗容器：
+//  - 向 `GnoixMCPRegistry` 提供容器状态指标、局域网 IP、插件导入与 10 项容器调试工具；
+//  - 未安装 `MCPPlugin` 时展示一键安装/本地导入引导页，热加载后自动无缝切换为完整控制台。
+//
+
+import Foundation
+import SwiftUI
+import UniformTypeIdentifiers
+import GnoixPluginKit
+
+@MainActor
+final class GnoixMCPHostBridge: GnoixMCPHostBridging {
+    static let shared = GnoixMCPHostBridge()
+
+    private init() {}
+
+    var primaryLANIPv4: String? {
+        NetworkInterface.primaryLANIPv4()
+    }
+
+    func statusMetrics() -> (installedAppsCount: Int, sharedTweaksCount: Int, isJITEnabled: Bool) {
+        let cm = GnoixContainerManager.shared
+        return (
+            installedAppsCount: cm.installedApps.count,
+            sharedTweaksCount: cm.getSharedTweaks().count,
+            isJITEnabled: LCMachOHelper.isJITEnabled()
+        )
+    }
+
+    func importTweakFile(at tempURL: URL, appId: String?, isShared: Bool) async throws -> String {
+        let cm = GnoixContainerManager.shared
+        if isShared {
+            let installed = try await cm.importSharedTweak(from: tempURL)
+            return "已成功导入公共插件: \(installed.joined(separator: ", "))"
+        }
+        guard let appId,
+              let app = cm.installedApps.first(where: { $0.id == appId || $0.name == appId }) else {
+            throw NSError(domain: "GnoixMCP", code: 404, userInfo: [NSLocalizedDescriptionKey: "缺少 app_id 或未找到应用"])
+        }
+        let installed = try await cm.importTweak(from: tempURL, for: app)
+        return "已成功为应用「\(app.name)」导入插件: \(installed.joined(separator: ", "))"
+    }
+
+    func executeContainerTool(name toolName: String, arguments: [String: Any]) async throws -> String {
+        let cm = GnoixContainerManager.shared
+        switch toolName {
+        case "list_sandbox_apps":
+            let apps = cm.installedApps.map { app -> [String: Any] in
+                return [
+                    "id": app.id,
+                    "name": app.name,
+                    "bundleId": app.bundleId,
+                    "version": app.version,
+                    "size": app.sizeString,
+                    "isPinned": app.isPinned,
+                    "launchMode": cm.launchMode(for: app).displayName,
+                    "installedDate": ISO8601DateFormatter().string(from: app.installedDate),
+                    "tweaksCount": app.tweaksCount,
+                    "enabledTweaksCount": app.enabledTweaksCount
+                ]
+            }
+            let data = try JSONSerialization.data(withJSONObject: apps, options: [.prettyPrinted])
+            return String(data: data, encoding: .utf8) ?? "[]"
+
+        case "get_app_info":
+            guard let appId = arguments["app_id"] as? String,
+                  let app = cm.installedApps.first(where: { $0.id == appId || $0.name == appId || $0.bundleId == appId }) else {
+                throw NSError(domain: "GnoixMCP", code: 404, userInfo: [NSLocalizedDescriptionKey: "未找到应用 ID/名称: \(arguments["app_id"] ?? "")"])
+            }
+            let tweaks = cm.getTweaks(for: app).map { t -> [String: Any] in
+                return ["id": t.id, "name": t.name, "fileName": t.fileName, "size": t.fileSizeString, "isEnabled": t.isEnabled]
+            }
+            let sharedEnabled = cm.enabledSharedTweakFileNames(for: app)
+            let sharedTweaks = cm.getSharedTweaks().map { t -> [String: Any] in
+                return ["id": t.id, "name": t.name, "fileName": t.fileName, "isEnabledForApp": sharedEnabled.contains(t.fileName)]
+            }
+            let executablePath = app.appURL.appendingPathComponent(app.appURL.deletingPathExtension().lastPathComponent).path
+            let isDylib = LCMachOHelper.isMachODylib(executablePath)
+            let hasTweakLoader = LCMachOHelper.hasTweakLoaderLoadCommand(inExecutable: executablePath)
+            let codeSigValid = LCMachOHelper.checkCodeSignature(executablePath)
+
+            let info: [String: Any] = [
+                "id": app.id,
+                "name": app.name,
+                "bundleId": app.bundleId,
+                "version": app.version,
+                "folderName": app.folderName,
+                "dataUUID": app.dataUUID,
+                "appURL": app.appURL.path,
+                "size": app.sizeString,
+                "launchMode": cm.launchMode(for: app).displayName,
+                "isJITEnabled": app.isJITEnabled,
+                "machO": [
+                    "isPatchedDylib": isDylib,
+                    "hasTweakLoader": hasTweakLoader,
+                    "codeSignatureValid": codeSigValid
+                ],
+                "localTweaks": tweaks,
+                "sharedTweaks": sharedTweaks
+            ]
+            let data = try JSONSerialization.data(withJSONObject: info, options: [.prettyPrinted])
+            return String(data: data, encoding: .utf8) ?? "{}"
+
+        case "list_tweaks":
+            let targetAppId = arguments["app_id"] as? String
+            var result: [String: Any] = [:]
+            if let appId = targetAppId, let app = cm.installedApps.first(where: { $0.id == appId || $0.name == appId }) {
+                let localTweaks = cm.getTweaks(for: app).map { t -> [String: Any] in
+                    return ["id": t.id, "name": t.name, "fileName": t.fileName, "size": t.fileSizeString, "isEnabled": t.isEnabled, "path": t.fileURL.path]
+                }
+                let enabledShared = cm.enabledSharedTweakFileNames(for: app)
+                let sharedTweaks = cm.getSharedTweaks().map { t -> [String: Any] in
+                    return ["id": t.id, "name": t.name, "fileName": t.fileName, "size": t.fileSizeString, "isEnabledForApp": enabledShared.contains(t.fileName), "path": t.fileURL.path]
+                }
+                result["app_id"] = app.id
+                result["app_name"] = app.name
+                result["local_tweaks"] = localTweaks
+                result["shared_tweaks"] = sharedTweaks
+            } else {
+                let globalShared = cm.getSharedTweaks().map { t -> [String: Any] in
+                    return ["id": t.id, "name": t.name, "fileName": t.fileName, "size": t.fileSizeString, "path": t.fileURL.path]
+                }
+                result["global_shared_tweaks"] = globalShared
+                result["shared_tweaks_dir"] = cm.sharedTweaksDirectory.path
+            }
+            let data = try JSONSerialization.data(withJSONObject: result, options: [.prettyPrinted])
+            return String(data: data, encoding: .utf8) ?? "{}"
+
+        case "toggle_tweak":
+            guard let appId = arguments["app_id"] as? String,
+                  let app = cm.installedApps.first(where: { $0.id == appId || $0.name == appId }) else {
+                throw NSError(domain: "GnoixMCP", code: 404, userInfo: [NSLocalizedDescriptionKey: "应用不存在: \(arguments["app_id"] ?? "")"])
+            }
+            guard let tweakId = arguments["tweak_id"] as? String else {
+                throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "缺少 tweak_id 参数"])
+            }
+            let enabled = arguments["enabled"] as? Bool ?? true
+            let isShared = arguments["is_shared"] as? Bool ?? false
+
+            if isShared {
+                guard let tweak = cm.getSharedTweaks().first(where: { $0.id == tweakId || $0.name == tweakId || $0.fileName == tweakId }) else {
+                    throw NSError(domain: "GnoixMCP", code: 404, userInfo: [NSLocalizedDescriptionKey: "公共插件不存在: \(tweakId)"])
+                }
+                cm.setSharedTweak(tweak, enabled: enabled, for: app)
+                return "公共插件「\(tweak.name)」在应用「\(app.name)」中已设为: \(enabled ? "启用" : "停用")"
+            } else {
+                guard let tweak = cm.getTweaks(for: app).first(where: { $0.id == tweakId || $0.name == tweakId || $0.fileName == tweakId }) else {
+                    throw NSError(domain: "GnoixMCP", code: 404, userInfo: [NSLocalizedDescriptionKey: "应用插件不存在: \(tweakId)"])
+                }
+                try cm.toggleTweak(tweak, isEnabled: enabled, for: app)
+                return "独立插件「\(tweak.name)」已成功设置为: \(enabled ? "启用 (.dylib)" : "停用 (.disabled)")"
+            }
+
+        case "delete_tweak":
+            guard let tweakId = arguments["tweak_id"] as? String else {
+                throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "缺少 tweak_id 参数"])
+            }
+            let isShared = arguments["is_shared"] as? Bool ?? false
+
+            if isShared {
+                guard let tweak = cm.getSharedTweaks().first(where: { $0.id == tweakId || $0.name == tweakId || $0.fileName == tweakId }) else {
+                    throw NSError(domain: "GnoixMCP", code: 404, userInfo: [NSLocalizedDescriptionKey: "公共插件不存在: \(tweakId)"])
+                }
+                try cm.deleteSharedTweak(tweak)
+                return "已成功删除公共插件: \(tweak.name)"
+            } else {
+                guard let appId = arguments["app_id"] as? String,
+                      let app = cm.installedApps.first(where: { $0.id == appId || $0.name == appId }) else {
+                    throw NSError(domain: "GnoixMCP", code: 404, userInfo: [NSLocalizedDescriptionKey: "缺少 app_id 或未找到应用"])
+                }
+                guard let tweak = cm.getTweaks(for: app).first(where: { $0.id == tweakId || $0.name == tweakId || $0.fileName == tweakId }) else {
+                    throw NSError(domain: "GnoixMCP", code: 404, userInfo: [NSLocalizedDescriptionKey: "应用插件不存在: \(tweakId)"])
+                }
+                try cm.deleteTweak(tweak, for: app)
+                return "已成功从应用「\(app.name)」中删除插件: \(tweak.name)"
+            }
+
+        case "update_app_config":
+            guard let appId = arguments["app_id"] as? String,
+                  let app = cm.installedApps.first(where: { $0.id == appId || $0.name == appId }) else {
+                throw NSError(domain: "GnoixMCP", code: 404, userInfo: [NSLocalizedDescriptionKey: "应用不存在: \(arguments["app_id"] ?? "")"])
+            }
+            var logs: [String] = []
+            if let modeStr = arguments["launch_mode"] as? String {
+                if let mode = ContainerAppLaunchMode(rawValue: modeStr) {
+                    cm.setLaunchMode(mode, for: app)
+                    logs.append("启动模式更新为: \(mode.displayName)")
+                }
+            }
+            if let pin = arguments["pin"] as? Bool {
+                if cm.isAppPinned(app) != pin {
+                    cm.togglePinApp(app)
+                    logs.append("置顶状态设置为: \(pin)")
+                }
+            }
+            return logs.isEmpty ? "未指定变更项" : logs.joined(separator: "\n")
+
+        case "inspect_macho":
+            guard let targetPath = arguments["path"] as? String else {
+                throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "缺少 path 参数"])
+            }
+            let resolvedPath: String
+            if targetPath.hasPrefix("/") {
+                resolvedPath = targetPath
+            } else {
+                if let app = cm.installedApps.first(where: { $0.id == targetPath || $0.name == targetPath }) {
+                    resolvedPath = app.appURL.appendingPathComponent(app.appURL.deletingPathExtension().lastPathComponent).path
+                } else {
+                    resolvedPath = cm.applicationsDirectory.appendingPathComponent(targetPath).path
+                }
+            }
+
+            let fm = FileManager.default
+            guard fm.fileExists(atPath: resolvedPath) else {
+                throw NSError(domain: "GnoixMCP", code: 404, userInfo: [NSLocalizedDescriptionKey: "文件不存在: \(resolvedPath)"])
+            }
+
+            let isMachO = LCMachOHelper.isMachOFile(resolvedPath)
+            let isDylib = LCMachOHelper.isMachODylib(resolvedPath)
+            let isPatched = LCMachOHelper.isMachOProperlyPatchedDylib(resolvedPath)
+            let codeSig = LCMachOHelper.checkCodeSignature(resolvedPath)
+            let hasTweakLoader = LCMachOHelper.hasTweakLoaderLoadCommand(inExecutable: resolvedPath)
+            let jbDeps = LCMachOHelper.unsupportedJailbreakDependencies(inBundle: resolvedPath)
+            let attr = (try? fm.attributesOfItem(atPath: resolvedPath)) ?? [:]
+            let fileSize = (attr[.size] as? Int64) ?? 0
+            let sizeStr = ByteCountFormatter.string(fromByteCount: fileSize, countStyle: .file)
+
+            let res: [String: Any] = [
+                "path": resolvedPath,
+                "fileSize": sizeStr,
+                "isMachOFile": isMachO,
+                "isMachODylib": isDylib,
+                "isPatchedDylibForContainer": isPatched,
+                "codeSignatureValid": codeSig,
+                "hasTweakLoader": hasTweakLoader,
+                "jailbreakDependencies": jbDeps
+            ]
+            let data = try JSONSerialization.data(withJSONObject: res, options: [.prettyPrinted])
+            return String(data: data, encoding: .utf8) ?? "{}"
+
+        case "resign_app_tweaks":
+            guard let appId = arguments["app_id"] as? String,
+                  let app = cm.installedApps.first(where: { $0.id == appId || $0.name == appId }) else {
+                throw NSError(domain: "GnoixMCP", code: 404, userInfo: [NSLocalizedDescriptionKey: "应用不存在: \(arguments["app_id"] ?? "")"])
+            }
+            cm.resignTweaksDirectory(cm.getTweaksDirectory(for: app), for: app)
+            cm.invalidateSignatureTag(for: app)
+            return "应用「\(app.name)」的全部插件目录已完成重新签名与权限校准"
+
+        case "launch_app":
+            guard let appId = arguments["app_id"] as? String,
+                  let app = cm.installedApps.first(where: { $0.id == appId || $0.name == appId }) else {
+                throw NSError(domain: "GnoixMCP", code: 404, userInfo: [NSLocalizedDescriptionKey: "应用不存在: \(arguments["app_id"] ?? "")"])
+            }
+            let mode = arguments["mode"] as? String ?? "follow_config"
+            if mode == "jit" {
+                Task {
+                    await GnoixContainerService.shared.launchAppWithInternalJIT(app)
+                }
+                return "已触发应用「\(app.name)」JIT 模式启动"
+            } else if mode == "multitask" {
+                GnoixContainerService.shared.launchAppInMultitask(app)
+                return "已在多任务浮窗中启动应用「\(app.name)」"
+            } else if mode == "classic" {
+                GnoixContainerService.shared.launchApp(app, withJIT: false, forceClassic: true)
+                return "已通过经典全屏单开启动应用「\(app.name)」"
+            } else {
+                GnoixContainerService.shared.launchApp(app)
+                return "已按默认配置启动应用「\(app.name)」"
+            }
+
+        case "terminate_app":
+            GnoixMultitaskManager.shared.terminateAllSessions()
+            return "已关闭全部多任务客态进程"
+
+        default:
+            throw NSError(domain: "GnoixMCP", code: 404, userInfo: [NSLocalizedDescriptionKey: "未实现的调试工具: \(toolName)"])
+        }
+    }
+}
+
+// MARK: - MCP 控制面板动态弹窗容器
+
+struct GnoixMCPHostSheetContainer: View {
+    @ObservedObject private var mcpRegistry = GnoixMCPRegistry.shared
+
+    var body: some View {
+        if mcpRegistry.isPluginLoaded,
+           let controlView = mcpRegistry.makeControlView() {
+            controlView
+        } else {
+            GnoixMCPPluginUnavailableSheet()
+        }
+    }
+}
+
+private struct GnoixMCPPluginUnavailableSheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var isWorking: Bool = false
+    @State private var statusMessage: String? = nil
+    @State private var errorMessage: String? = nil
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    HStack(spacing: 12) {
+                        Image(systemName: "terminal.fill")
+                            .font(.system(size: 28))
+                            .foregroundColor(.teal)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("AI 远程调试插件 (MCP)")
+                                .font(.headline)
+                            Text("MCP 调试服务已拆分为独立按需插件，支持 Claude Desktop / Cursor / Antigravity 远程排查沙盒应用与 Dylib，宿主保持轻纯净。")
+                                .font(.footnote)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    .padding(.vertical, 6)
+
+                    Button {
+                        installMCPPluginFromStoreOrEnableLocal()
+                    } label: {
+                        HStack(spacing: 8) {
+                            if isWorking {
+                                ProgressView()
+                            } else {
+                                Image(systemName: "arrow.down.circle.fill")
+                            }
+                            Text(isWorking ? "正在安装..." : "一键安装远程调试插件")
+                                .fontWeight(.semibold)
+                        }
+                    }
+                    .disabled(isWorking)
+
+                    if let statusMessage, !statusMessage.isEmpty {
+                        Text(statusMessage)
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                    if let errorMessage, !errorMessage.isEmpty {
+                        Text(errorMessage)
+                            .font(.caption)
+                            .foregroundColor(.red)
+                    }
+                } header: {
+                    Text("按需安装")
+                }
+
+                Section("手动导入 / 更多") {
+                    Button {
+                        pickLocalMCPPlugin()
+                    } label: {
+                        Label("导入本地 .gnoixplugin 插件包", systemImage: "doc.badge.plus")
+                    }
+                    .disabled(isWorking)
+
+                    Button {
+                        dismiss()
+                        NotificationCenter.default.post(name: NSNotification.Name("SwitchToSettingsTab"), object: nil)
+                    } label: {
+                        Label("前往设置 → 插件管理", systemImage: "puzzlepiece.extension")
+                    }
+                }
+            }
+            .navigationTitle("AI 插件调试 (MCP)")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("关闭") { dismiss() }
+                }
+            }
+        }
+    }
+
+    private func installMCPPluginFromStoreOrEnableLocal() {
+        isWorking = true
+        statusMessage = "正在检查本地插件状态..."
+        errorMessage = nil
+
+        Task { @MainActor in
+            defer { isWorking = false }
+
+            // 1. 本地已安装但未启用时直接启用并热加载
+            ModulePluginLoader.shared.refreshDiscoveredRecords()
+            if ModulePluginLoader.shared.records.contains(where: { $0.id.lowercased() == GnoixMCPRegistry.pluginID }) {
+                statusMessage = "正在启用已安装的远程调试插件..."
+                ModulePluginLoader.shared.setPluginEnabled(true, id: GnoixMCPRegistry.pluginID)
+                _ = ModulePluginLoader.shared.loadAll()
+                if GnoixMCPRegistry.shared.isPluginLoaded {
+                    statusMessage = "远程调试插件已就绪"
+                    return
+                }
+                errorMessage = "插件已启用，重启应用后生效。"
+                return
+            }
+
+            // 2. 从已订阅的插件源检索并经 SHA-256 校验安装
+            statusMessage = "正在从插件源检索远程调试插件..."
+            await PluginStoreService.shared.refreshCatalog(force: true)
+            guard let item = PluginStoreService.shared.items.first(where: { $0.id.lowercased() == GnoixMCPRegistry.pluginID }) else {
+                statusMessage = nil
+                errorMessage = "插件源中暂未上架「远程调试 (MCP)」插件，可先点击下方导入本地 .gnoixplugin 文件。"
+                return
+            }
+
+            do {
+                statusMessage = "正在下载并校验远程调试插件..."
+                _ = try await PluginStoreService.shared.install(item: item)
+                _ = ModulePluginLoader.shared.loadAll()
+                if GnoixMCPRegistry.shared.isPluginLoaded {
+                    statusMessage = "远程调试插件已安装并就绪"
+                } else {
+                    statusMessage = "插件已安装，重启应用后生效。"
+                }
+            } catch {
+                statusMessage = nil
+                errorMessage = "安装失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func pickLocalMCPPlugin() {
+        statusMessage = nil
+        errorMessage = nil
+        var types: [UTType] = []
+        if let custom = UTType(filenameExtension: "gnoixplugin") { types.append(custom) }
+        types.append(.zip)
+        types.append(.data)
+        DocumentPickerHelper.pickDocument(contentTypes: types, asCopy: true) { url in
+            Task { @MainActor in
+                do {
+                    let manifest = try ModulePluginLoader.shared.installPlugin(
+                        from: url,
+                        expectedID: GnoixMCPRegistry.pluginID
+                    )
+                    _ = ModulePluginLoader.shared.loadAll()
+                    statusMessage = "已安装 \(manifest.name) v\(manifest.version)"
+                    errorMessage = nil
+                } catch {
+                    errorMessage = error.localizedDescription
+                }
+            }
+        }
+    }
+}

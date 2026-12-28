@@ -102,7 +102,7 @@ typedef struct aauth_client_config {
     aauth_device_platform platform;
     const aauth_mac_device* mac_device;
     const aauth_iphone_device* iphone_device;
-    const char* serial_number; // NULL reuses the saved serial; empty/"0" means absent.
+    const char* serial_number; // NULL reuses saved serial (or generates one for new Mac/iPhone); empty/"0" omits it.
     const aauth_device_headers* headers;
     const char* headers_json; // Optional JSON object of string header overrides.
     const uint8_t* state;
@@ -250,6 +250,7 @@ typedef struct aauth_store_client aauth_store_client;
 typedef struct aauth_testflight_client aauth_testflight_client;
 typedef struct aauth_appstore_ios_client aauth_appstore_ios_client;
 typedef struct aauth_appstore_mac_client aauth_appstore_mac_client;
+typedef struct aauth_fairplay_account aauth_fairplay_account;
 
 // JSON feature flags, including "downloads". Download symbols are always present;
 // builds without APPLE_AUTH_WITH_DOWNLOADS return AAUTH_UNSUPPORTED.
@@ -290,6 +291,58 @@ APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_store_session_testflight_context(
     const aauth_store_session *session, const uint8_t *hardware20, size_t hardware_size,
     const char *headers_json, aauth_client_buffer *output);
 
+// FairPlay accounts own imported model keys and may be reused across download
+// clients. The logical payload must belong to the exact kbSync that produced
+// keybag. authorize_fairplay performs both operations atomically.
+APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_fairplay_account_create(
+    uint64_t dsid, uint32_t user, aauth_fairplay_account **output);
+APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_fairplay_account_from_keybag(
+    uint64_t dsid, const uint8_t *keybag, size_t keybag_size,
+    const uint8_t *logical52, size_t logical_size,
+    const uint8_t *hardware6, size_t hardware_size,
+    aauth_fairplay_account **output);
+APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_fairplay_account_add_model_key(
+    aauth_fairplay_account *account, uint32_t key_id,
+    const uint8_t *key, size_t key_size, int preferred);
+APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_fairplay_account_set_preferred_key(
+    aauth_fairplay_account *account, uint32_t key_id);
+APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_fairplay_account_serialize(
+    const aauth_fairplay_account *account, aauth_client_buffer *output);
+APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_fairplay_account_deserialize(
+    const uint8_t *data, size_t size, aauth_fairplay_account **output);
+APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_fairplay_account_save(
+    const aauth_fairplay_account *account, const char *path);
+APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_fairplay_account_load(
+    const char *path, aauth_fairplay_account **output);
+APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_store_client_authorize_fairplay(
+    aauth_store_client *client, aauth_store_session *session, const char *machine_name,
+    aauth_fairplay_account **output);
+APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_fairplay_account_info(
+    const aauth_fairplay_account *account, aauth_client_buffer *output);
+APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_fairplay_account_content_key(
+    const aauth_fairplay_account *account, const uint8_t *sinf, size_t sinf_size,
+    aauth_client_buffer *output);
+APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_fairplay_account_extract_recipe(
+    const aauth_fairplay_account *account, const uint8_t *sinf, size_t sinf_size,
+    aauth_client_buffer *output);
+APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_fairplay_account_synthesize_sinf(
+    const aauth_fairplay_account *account,
+    const uint8_t *content_key, size_t content_key_size,
+    const uint8_t *inner_iv, size_t inner_iv_size,
+    const uint8_t *rights, size_t rights_size,
+    uint64_t target_dsid, uint32_t key_id, const char *owner_name,
+    aauth_client_buffer *output);
+APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_fairplay_decrypt_ipa(
+    const char *source, const char *destination, const aauth_fairplay_account *account,
+    const uint8_t *fallback_sinf, size_t fallback_sinf_size, aauth_client_buffer *output);
+APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_fairplay_rebind_ipa(
+    const char *source, const char *destination,
+    const aauth_fairplay_account *source_account, const aauth_fairplay_account *target_account,
+    uint32_t target_key_id, aauth_client_buffer *output);
+APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_fairplay_verify_signature_preservation(
+    const char *original, const char *personalized, aauth_client_buffer *output);
+APPLE_AUTH_CLIENT_EXPORT void aauth_fairplay_account_free(aauth_fairplay_account *account);
+
 // JSON inputs use explicit lengths. options_json for TestFlight is an optional object
 // with headers (string map), deviceModel and deviceName. Returned query buffers contain
 // the original JSON/plist bytes; download results are JSON metadata, never archive bytes.
@@ -321,6 +374,9 @@ APPLE_AUTH_CLIENT_EXPORT aauth_status
 // include_sinf: 1 copies Apple-provided SINF records; 0 leaves the IPA unpersonalized.
 aauth_testflight_client_download_ipa(aauth_testflight_client *client, const char *bundle,
                                  const char *path, int include_sinf, aauth_client_buffer *output);
+APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_testflight_client_download_decrypted(
+    aauth_testflight_client *client, const char *bundle, const char *path,
+    const aauth_fairplay_account *account, aauth_client_buffer *output);
 APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_appstore_ios_client_create(
     const uint8_t *context_json, size_t size, const aauth_client_options *transport,
     const char *headers_json, aauth_appstore_ios_client **output);
@@ -336,6 +392,14 @@ APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_appstore_ios_client_acquire_free(
 APPLE_AUTH_CLIENT_EXPORT aauth_status
 aauth_appstore_ios_client_download_ipa(aauth_appstore_ios_client *client, uint64_t app_id,
                                    const char *path, int include_sinf, aauth_client_buffer *output);
+APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_appstore_ios_client_set_fairplay_account(
+    aauth_appstore_ios_client *client, const aauth_fairplay_account *account);
+APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_appstore_ios_client_download_decrypted(
+    aauth_appstore_ios_client *client, uint64_t app_id, const char *path,
+    const aauth_fairplay_account *account, aauth_client_buffer *output);
+APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_appstore_ios_client_download_signed(
+    aauth_appstore_ios_client *client, uint64_t app_id, const char *path,
+    const aauth_fairplay_account *target_account, aauth_client_buffer *output);
 APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_appstore_mac_client_create(
     const aauth_store_session *session, const char *store_directory, const char *country,
     const aauth_client_options *options, const aauth_device_headers *headers,

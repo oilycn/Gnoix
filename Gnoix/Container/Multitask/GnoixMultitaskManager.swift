@@ -11,11 +11,16 @@ import Combine
 import AVKit
 import AVFoundation
 import Kingfisher
+import GnoixPluginKit
 
 @MainActor
 public final class GnoixMultitaskSession: ObservableObject, Identifiable {
     public let id: String // container dataUUID
     public let app: ContainerAppItem
+    /// 窗口标题：多数据容器时带容器名（如「Muse · 大壮」）
+    @MainActor public var displayName: String {
+        ContainerDataProfileManager.shared.displayName(for: app, dataUUID: id)
+    }
     /// 后台退出重开时需要替换为新的 Scene VC，因此不能是 let
     public var sceneVC: LCMultitaskSceneViewController
     public let launchTimestamp: Date = Date()
@@ -617,6 +622,23 @@ public final class GnoixMultitaskManager: NSObject, ObservableObject {
             ? ud.bool(forKey: Self.hideStatusBarInFullscreenKey) : false
         self.autoCollapseDockOnFullscreen = ud.object(forKey: Self.autoCollapseDockOnFullscreenKey) != nil
             ? ud.bool(forKey: Self.autoCollapseDockOnFullscreenKey) : true
+        // v4 一次性纠偏：旧版本默认值曾把每个已打开应用的每应用偏好写成 keepAlive=false，
+        // 导致升级后即使用户已开启全局默认保活，历史应用仍会在切后台时被暂停/回收。
+        let perAppKeepAliveMigrationKey = "GnoixMultitask_KeepAlivePerAppMigrated_v4"
+        if !ud.bool(forKey: perAppKeepAliveMigrationKey) {
+            ud.set(true, forKey: perAppKeepAliveMigrationKey)
+            let prefsKey = "GnoixMultitask_PerAppWindowPrefs_v1"
+            if let data = ud.data(forKey: prefsKey),
+               var all = try? JSONDecoder().decode([String: GnoixAppWindowPreference].self, from: data),
+               !all.isEmpty {
+                for key in all.keys {
+                    all[key]?.keepAliveInBackground = true
+                }
+                if let fixed = try? JSONEncoder().encode(all) {
+                    ud.set(fixed, forKey: prefsKey)
+                }
+            }
+        }
         self.defaultDockCollapsed = ud.object(forKey: Self.defaultDockCollapsedKey) != nil
             ? ud.bool(forKey: Self.defaultDockCollapsedKey) : false
         let savedOpacity = ud.object(forKey: Self.collapsedDockOpacityKey) != nil
@@ -727,7 +749,14 @@ public final class GnoixMultitaskManager: NSObject, ObservableObject {
     }
 
     public func activeSession(for app: ContainerAppItem) -> GnoixMultitaskSession? {
-        sessions.first { $0.id == app.dataUUID || $0.app.folderName == app.folderName }
+        // 只按 dataUUID 判重：同一 .app 的不同数据容器是不同账号实例，
+        // 按 folderName 判重会让第二个容器启动时聚焦第一个窗口，看起来像没隔离。
+        sessions.first { $0.id == app.dataUUID }
+    }
+
+    /// 同一 .app 文件夹下的全部会话（覆盖安装/删除时需要全部结束）
+    public func allSessions(forFolderName folderName: String) -> [GnoixMultitaskSession] {
+        sessions.filter { $0.app.folderName == folderName }
     }
 
     private func makeSceneViewController(app: ContainerAppItem, dataUUID: String) -> LCMultitaskSceneViewController {
@@ -751,7 +780,7 @@ public final class GnoixMultitaskManager: NSObject, ObservableObject {
         GnoixSwitcherPluginManager.shared.loadHostSwitcherPluginIfNeeded()
         GnoixMultitaskOverlayController.shared.ensureWindowAttached()
 
-        if let existing = sessions.first(where: { $0.id == dataUUID || $0.app.folderName == app.folderName }) {
+        if let existing = sessions.first(where: { $0.id == dataUUID }) {
             if let explicitMax = overrideMaximized, existing.isMaximized != explicitMax {
                 existing.isMaximized = explicitMax
                 existing.sceneVC.isNativeWindow = explicitMax
@@ -798,7 +827,7 @@ public final class GnoixMultitaskManager: NSObject, ObservableObject {
     }
 
     private func launchInNativeWindowMode(app: ContainerAppItem, dataUUID: String) {
-        if let existing = sessions.first(where: { $0.id == dataUUID || $0.app.folderName == app.folderName }) {
+        if let existing = sessions.first(where: { $0.id == dataUUID }) {
             openInNativeWindow(sessionID: existing.id)
             return
         }
@@ -846,9 +875,11 @@ public final class GnoixMultitaskManager: NSObject, ObservableObject {
                 session.sceneVC.setSceneForeground(false)
             }
         }
-        // 释放宿主图片内存，降低后台被 jetsam 的概率（回到前台会按需重新加载）
+        // 释放宿主图片/网络/模块缓存，降低后台被 jetsam 的概率（回到前台会按需重新加载）
         ImageCache.default.clearMemoryCache()
         KingfisherManager.shared.cache.clearMemoryCache()
+        URLCache.shared.removeAllCachedResponses()
+        ShellMemoryPressureCenter.shared.broadcast()
         // FBScene.foreground 只能让客态以为在前台；宿主自身若被 iOS 挂起，
         // RunningBoard 仍会很快杀掉扩展。这里启动静音后台音频，把宿主保持为后台音频进程。
         MultitaskBackgroundKeepAlive.shared.update(for: sessions)

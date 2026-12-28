@@ -13,15 +13,15 @@ public enum RenewExecutionPhase: String, AppEnum, Sendable {
     public static var caseDisplayRepresentations: [RenewExecutionPhase: DisplayRepresentation] = [
         .full: DisplayRepresentation(
             title: "完整一键续签 (默认)",
-            subtitle: "联网申请并自动注入，适合 Wi-Fi 或常规使用"
+            subtitle: "联网申请并立即注入；Wi‑Fi/热点推荐（Lockdown 免开 VPN）"
         ),
         .preFetchOnly: DisplayRepresentation(
             title: "第一步：仅联网预下载描述文件",
-            subtitle: "免 Wi-Fi 续签前段，保持蜂窝流量开启时使用"
+            subtitle: "5G 两段续签前段，保持蜂窝开启时执行"
         ),
         .injectOnly: DisplayRepresentation(
             title: "第二步：仅离线卡点注入描述文件",
-            subtitle: "免 Wi-Fi 续签后段，在关闭蜂窝流量后断网注入"
+            subtitle: "5G 两段续签后段，关闭蜂窝并等待 1 秒后执行"
         )
     ]
 }
@@ -33,7 +33,7 @@ public struct AutoRenewAppsIntent: AppIntent {
     public static var title: LocalizedStringResource = "一键续签全部已安装应用"
     
     public static var description = IntentDescription(
-        "在系统后台直接静默刷新并续签全部已安装应用的证书，延长 7 天有效期。支持筛选阶段实现免 Wi-Fi 全自动断网卡点续签。"
+        "在系统后台按归属账号静默续签全部已登录 Apple ID 的 7 天签名应用（含宿主），自动隔离多账号防串号浪费配额。支持 Wi‑Fi/热点一步续签，也支持分阶段实现 5G 免 Wi‑Fi 两段断网续签。"
     )
     
     /// 核心参数：设为 false，确保指令在后台完全静默执行，绝不跳转到 App 前台！
@@ -41,43 +41,99 @@ public struct AutoRenewAppsIntent: AppIntent {
     
     @Parameter(
         title: "执行阶段",
-        description: "选择续签模式：默认完整一键续签；可切换为第一步（联网预下载）或第二步（离线断网注入）",
+        description: "选择续签模式：默认完整一键续签；5G 纯蜂窝请分两步执行（预下载 → 关闭蜂窝等待 1 秒 → 离线注入 → 打开蜂窝）",
         default: .full
     )
     public var phase: RenewExecutionPhase
+
+    @Parameter(
+        title: "忽略阈值强制续签",
+        description: "开启后忽略自动续签天数阈值，强制刷新全部 Apple ID 应用",
+        default: false
+    )
+    public var forceRenew: Bool
     
     public static var parameterSummary: some ParameterSummary {
-        Summary("使用 \(\.$phase) 续签全部已安装应用")
+        Summary("使用 \(\.$phase) 续签全部已安装应用") {
+            \.$forceRenew
+        }
     }
     
     public init() {
         self.phase = .full
+        self.forceRenew = false
     }
     
-    public init(phase: RenewExecutionPhase) {
+    public init(phase: RenewExecutionPhase, forceRenew: Bool = false) {
         self.phase = phase
+        self.forceRenew = forceRenew
     }
     
-    public func perform() async throws -> some IntentResult & ProvidesDialog {
-        let (success, message, count) = await AutoSignManager.shared.renewAllManagedAppsInBackground(phase: phase)
-        
-        let dialogText: String
-        if success {
-            switch phase {
-            case .full:
-                dialogText = count > 1 
-                    ? "已在后台成功续签 \(count) 个应用！有效期已延长 7 天。" 
-                    : "已在后台成功续签！有效期已延长 7 天。"
-            case .preFetchOnly:
-                dialogText = "已成功为 \(count) 个应用联网预下载最新 7 天描述文件！请关闭蜂窝数据后继续执行第二步。"
-            case .injectOnly:
-                dialogText = "🎉 已成功趁隙将 7 天描述文件注入 \(count) 个应用！可重新恢复蜂窝数据。"
+    public func perform() async throws -> some IntentResult & ReturnsValue<String> & ProvidesDialog {
+        let (_, message, _) = await AutoSignManager.shared.renewAllManagedAppsInBackground(
+            phase: phase,
+            isManual: false,
+            manualForce: forceRenew
+        )
+        return .result(value: message, dialog: IntentDialog(stringLiteral: message))
+    }
+}
+
+/// 查询当前 Gnoix 证书剩余天数、配对模式与本机通道状态，供快捷指令条件判断或推送通知
+@available(iOS 16.0, *)
+public struct CheckAutoSignStatusIntent: AppIntent {
+    public static var title: LocalizedStringResource = "查看签名与证书状态"
+
+    public static var description = IntentDescription(
+        "返回 Gnoix 宿主与在管应用的最短剩余天数、当前配对模式及本机通道状态，适合在快捷指令自动化中做条件判断。"
+    )
+
+    public static var openAppWhenRun: Bool = false
+
+    public init() {}
+
+    public func perform() async throws -> some IntentResult & ReturnsValue<String> & ProvidesDialog {
+        let summary = await MainActor.run { () -> String in
+            let manager = AutoSignManager.shared
+            manager.ensureAccountsHydratedForBackgroundUse()
+            manager.refreshCertInfo()
+            let pairing = manager.pairingFile
+            let pairingText: String
+            if manager.pairingCredentialRejected {
+                pairingText = "已失效"
+            } else {
+                switch LoopbackVPNManager.pairingChannelMode(pairing) {
+                case .dual: pairingText = "双协议"
+                case .lockdownOnly: pairingText = "Lockdown"
+                case .remoteOnly: pairingText = "RemotePairing"
+                case .none: pairingText = "未导入"
+                }
             }
-        } else {
-            dialogText = message
+            let channel = LoopbackVPNManager.shared.assessInstallChannel(for: pairing)
+            let channelText = channel.ready ? channel.label : "未就绪"
+
+            let hostCert = SigningEngine.shared.inspectHostEmbeddedCertificate() ?? manager.certInfo
+            let hostLine: String
+            if hostCert.expirationDate == nil {
+                hostLine = "宿主：未配置"
+            } else if hostCert.status == .expired {
+                hostLine = "宿主：已过期"
+            } else {
+                hostLine = "宿主：剩余 \(hostCert.daysRemaining) 天"
+            }
+
+            let appleIDApps = manager.sideloadedApps.filter {
+                !$0.isHostApp && !$0.isInactive && manager.signingRoute(for: $0) == .appleID
+            }
+            var lines = [hostLine]
+            if let shortest = appleIDApps.min(by: { $0.daysRemaining < $1.daysRemaining }) {
+                lines.append("在管应用：\(appleIDApps.count) 个（最短《\(shortest.appName)》\(shortest.daysRemaining) 天）")
+            }
+            lines.append("配对：\(pairingText)")
+            lines.append("本机通道：\(channelText)")
+            return lines.joined(separator: "\n")
         }
-        
-        return .result(dialog: IntentDialog(stringLiteral: dialogText))
+        return .result(value: summary, dialog: IntentDialog(stringLiteral: summary))
     }
 }
 
@@ -96,6 +152,25 @@ public struct AutoSignShortcutsProvider: AppShortcutsProvider {
             ],
             shortTitle: "一键续签全部应用",
             systemImageName: "arrow.triangle.2.circlepath"
+        )
+        AppShortcut(
+            intent: CheckAutoSignStatusIntent(),
+            phrases: [
+                "查看 \(.applicationName) 证书状态",
+                "\(.applicationName) 签名状态"
+            ],
+            shortTitle: "查看签名状态",
+            systemImageName: "checkmark.shield"
+        )
+        AppShortcut(
+            intent: GnoixMusicPlayIntent(),
+            phrases: [
+                "使用 \(.applicationName) 播放音乐",
+                "\(.applicationName) 播放音乐",
+                "播放 \(.applicationName) 音乐"
+            ],
+            shortTitle: "播放音乐",
+            systemImageName: "music.note"
         )
     }
     

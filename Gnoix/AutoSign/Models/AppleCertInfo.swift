@@ -121,11 +121,21 @@ public struct AppleCertInfo: Codable, Equatable {
 public struct CloudCertItem: Identifiable, Equatable {
     public let id: String
     public let name: String
+    public let machineName: String?
     public let serialNumber: String
     public let status: String
     public let expirationDate: Date?
     public let sha1: String?
     public let isRevoked: Bool
+    public var relatedApps: [String]
+    
+    /// 优先显示签发工具/设备名（machineName），缺失时回退证书名
+    public var displaySourceTitle: String {
+        if let m = machineName?.trimmingCharacters(in: .whitespacesAndNewlines), !m.isEmpty {
+            return m
+        }
+        return name
+    }
     
     public var formattedExpirationDate: String {
         guard let exp = expirationDate else { return "无到期记录" }
@@ -146,18 +156,22 @@ public struct CloudCertItem: Identifiable, Equatable {
     public init(
         id: String,
         name: String,
+        machineName: String? = nil,
         serialNumber: String,
         status: String,
         expirationDate: Date?,
         sha1: String?,
-        isRevoked: Bool
+        isRevoked: Bool,
+        relatedApps: [String] = []
     ) {
         self.id = id
         self.name = name
+        self.machineName = machineName
         self.serialNumber = serialNumber
         self.status = status
         self.expirationDate = expirationDate
         self.sha1 = sha1
         self.isRevoked = isRevoked
+        self.relatedApps = relatedApps
     }
 }

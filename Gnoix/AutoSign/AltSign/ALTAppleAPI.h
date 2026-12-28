@@ -33,6 +33,9 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy, nullable) NSString *customUserAgent;
 @property (nonatomic, copy, nullable) void (^anisetteDataAsyncProvider)(void (^completionHandler)(ALTAnisetteData *_Nullable));
 
+/// 清理认证会话 Cookie，避免切换/新增多账号时携带旧账号 Cookie 触发风控
+- (void)clearAuthenticationCookies;
+
 /* Teams */
 - (void)fetchTeamsForAccount:(ALTAccount *)account session:(ALTAppleAPISession *)session
            completionHandler:(void (^)(NSArray<ALTTeam *> *_Nullable teams, NSError *_Nullable error))completionHandler;
@@ -61,6 +64,11 @@ NS_SWIFT_NAME(revoke(_:for:session:completionHandler:));
 - (void)revokeCertificateWithSerialNumber:(NSString *)serialNumber forTeam:(ALTTeam *)team session:(ALTAppleAPISession *)session
         completionHandler:(void (^)(BOOL success, NSError *_Nullable error))completionHandler
 NS_SWIFT_NAME(revokeCertificate(serialNumber:for:session:completionHandler:));
+
+/// 通过 Apple Portal v1 接口 DELETE services/v1/certificates/<id> 撤销单张开发证书（校验 HTTP 状态码与 errors 字段）
+- (void)revokeCertificateWithV1Identifier:(NSString *)certificateID forTeam:(ALTTeam *)team session:(ALTAppleAPISession *)session
+        completionHandler:(void (^)(BOOL success, NSError *_Nullable error))completionHandler
+NS_SWIFT_NAME(revokeCertificate(v1Identifier:for:session:completionHandler:));
 
 /* App IDs */
 - (void)fetchAppIDsForTeam:(ALTTeam *)team session:(ALTAppleAPISession *)session

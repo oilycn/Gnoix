@@ -1,9 +1,10 @@
 import Foundation
 import Security
+import CommonCrypto
 import GnoixPluginKit
 import apple_auth
 
-/// 端内 Anisette 设备指纹提供方（基于 apple-auth v0.1.5 C API）。
+/// 端内 Anisette 设备指纹提供方（基于 apple-auth v0.1.6 C API）。
 ///
 /// 职责：
 /// - 首次使用时直连 `*.apple.com` 完成 `lookup -> midStart -> midFinish` 设备激活；
@@ -48,39 +49,55 @@ public final class OnDeviceAnisetteProvider: @unchecked Sendable {
 
     // MARK: - 内部状态（仅在 workQueue 串行访问）
 
+    private struct ScopedClient {
+        var handle: OpaquePointer
+        var isProvisioned: Bool
+    }
+
     private let workQueue = DispatchQueue(label: "cn.oily.gnoix.ondevice-anisette", qos: .userInitiated)
-    private var clientHandle: OpaquePointer?
-    private var isProvisionedInMemory: Bool = false
+    private var scopedClients: [String: ScopedClient] = [:]
+    /// 记录本进程内对指定账号槽已被 Apple 拒绝的 MID 前缀，防止重置后又从全局旧轨或其他槽把同一失效身份拷贝回来
+    private var rejectedMidPrefixesByScope: [String: Set<String>] = [:]
 
     private init() {}
 
     deinit {
-        if let handle = clientHandle {
-            aauth_client_free(handle)
+        for client in scopedClients.values {
+            aauth_client_free(client.handle)
         }
     }
 
     // MARK: - 对外接口
 
-    /// 获取端内派生的 Anisette 请求头（首次自动激活并加密落盘，后续纯本地派生）。
-    public func fetchHeaders() async throws -> [String: String] {
-        try await withCheckedThrowingContinuation { continuation in
+    /// 获取端内派生的 Anisette 请求头（按 Apple ID 隔离独立设备槽，首次自动激活并加密落盘，后续纯本地派生）。
+    public func fetchHeaders(accountScope: String? = nil) async throws -> [String: String] {
+        let normalizedEmail = Self.normalizedEmail(accountScope)
+        let scopeTag = KeychainBridge.scopeTag(for: normalizedEmail)
+        let cacheKey = scopeTag ?? ""
+        let scopeDesc = normalizedEmail != nil ? "账号槽(\(scopeTag ?? ""))" : "全局槽"
+
+        return try await withCheckedThrowingContinuation { continuation in
             workQueue.async { [self] in
                 do {
-                    let handle = try self.ensureClientOnQueue()
-                    if !self.isProvisionedInMemory {
-                        NSLog("[OnDeviceAnisette] 🚀 首次端内激活（直连 *.apple.com lookup→midStart→midFinish）...")
-                        let status = aauth_client_provision(handle)
+                    var client = try self.ensureClientOnQueue(
+                        normalizedEmail: normalizedEmail,
+                        scopeTag: scopeTag,
+                        cacheKey: cacheKey
+                    )
+                    if !client.isProvisioned {
+                        NSLog("[OnDeviceAnisette] 🚀 首次端内激活 [%@]（直连 *.apple.com lookup→midStart→midFinish）...", scopeDesc)
+                        let status = aauth_client_provision(client.handle)
                         guard status == AAUTH_OK else {
-                            self.releaseClientOnQueue()
+                            self.releaseClientOnQueue(cacheKey: cacheKey)
                             throw Self.makeNativeError(status)
                         }
-                        self.isProvisionedInMemory = true
-                        NSLog("[OnDeviceAnisette] ✅ 端内设备身份激活成功")
+                        client.isProvisioned = true
+                        self.scopedClients[cacheKey] = client
+                        NSLog("[OnDeviceAnisette] ✅ 端内设备身份激活成功 [%@]", scopeDesc)
                     }
 
                     let rawHeadersData = try Self.readClientBuffer { out in
-                        aauth_client_headers(handle, out)
+                        aauth_client_headers(client.handle, out)
                     }
                     guard let dict = try JSONSerialization.jsonObject(with: rawHeadersData, options: []) as? [String: String],
                           let mid = dict["X-Apple-I-MD-M"] ?? dict["X-Apple-MD-M"], !mid.isEmpty,
@@ -88,16 +105,26 @@ public final class OnDeviceAnisetteProvider: @unchecked Sendable {
                         throw ProviderError.invalidResponse("端内派生头缺少必要字段（MID/OTP）")
                     }
 
-                    // 第 0 批 hotd0g：Keychain 单轨；若设备处于锁定状态（errSecInteractionNotAllowed）绝不当作缺失重建
-                    if SecureStore.readStatus(for: KeychainBridge.stateStoreKey) == errSecInteractionNotAllowed
-                        || SecureStore.readStatus(for: KeychainBridge.keyStoreKey) == errSecInteractionNotAllowed {
+                    let stateAccount = KeychainBridge.stateAccount(for: scopeTag)
+                    let keyAccount = KeychainBridge.keyAccount(for: scopeTag)
+                    let stateStoreKey = KeychainBridge.storeKey(for: stateAccount)
+                    let keyStoreKey = KeychainBridge.storeKey(for: keyAccount)
+
+                    // Keychain 单轨；若设备处于锁定状态（errSecInteractionNotAllowed）绝不当作缺失重建
+                    if SecureStore.readStatus(for: stateStoreKey) == errSecInteractionNotAllowed
+                        || SecureStore.readStatus(for: keyStoreKey) == errSecInteractionNotAllowed {
                         throw ProviderError.keychainError(errSecInteractionNotAllowed)
                     }
-                    if KeychainBridge.load(account: KeychainBridge.stateAccount) == nil
-                        || KeychainBridge.load(account: KeychainBridge.keyAccount) == nil {
-                        try self.persistEncryptedStateOnQueue(handle: handle, midPrefix: String(mid.prefix(8)))
-                    } else if KeychainBridge.loadMidPrefix() == nil {
-                        KeychainBridge.saveMidPrefix(String(mid.prefix(8)))
+                    let allowLegacy = (scopeTag == nil)
+                    if KeychainBridge.load(account: stateAccount, allowLegacyFallback: allowLegacy) == nil
+                        || KeychainBridge.load(account: keyAccount, allowLegacyFallback: allowLegacy) == nil {
+                        try self.persistEncryptedStateOnQueue(
+                            handle: client.handle,
+                            midPrefix: String(mid.prefix(8)),
+                            scopeTag: scopeTag
+                        )
+                    } else if KeychainBridge.loadMidPrefix(scopeTag: scopeTag) == nil {
+                        KeychainBridge.saveMidPrefix(String(mid.prefix(8)), scopeTag: scopeTag)
                     }
 
                     continuation.resume(returning: dict)
@@ -109,10 +136,12 @@ public final class OnDeviceAnisetteProvider: @unchecked Sendable {
     }
 
     /// 读取当前端内身份持久化状态（Keychain 只读查询；不触发懒迁移写副作用与联网）。
-    public func identityStatus() -> IdentityStatus {
-        let data = KeychainBridge.loadReadOnly(account: KeychainBridge.stateAccount)
+    public func identityStatus(accountScope: String? = nil) -> IdentityStatus {
+        let scopeTag = KeychainBridge.scopeTag(for: Self.normalizedEmail(accountScope))
+        let allowLegacy = (scopeTag == nil)
+        let data = KeychainBridge.loadReadOnly(account: KeychainBridge.stateAccount(for: scopeTag), allowLegacyFallback: allowLegacy)
         let bytes = data?.count ?? 0
-        let prefix = KeychainBridge.loadMidPrefixReadOnly()
+        let prefix = KeychainBridge.loadMidPrefixReadOnly(scopeTag: scopeTag)
         return IdentityStatus(
             isProvisioned: bytes > 0,
             midPrefix: prefix,
@@ -120,16 +149,49 @@ public final class OnDeviceAnisetteProvider: @unchecked Sendable {
         )
     }
 
-    /// 彻底重置端内身份（释放内存句柄 + 删除 Keychain 与旧版沙盒残留），下次使用时重新激活。
-    public func resetIdentity() async {
+    /// 重置端内身份：传 `accountScope` 时仅重置该账号独立槽，不影响其他账号与全局槽；传 `nil` 时清理全局槽与当前活跃账号槽。
+    public func resetIdentity(accountScope: String? = nil) async {
+        let normalizedEmail = Self.normalizedEmail(accountScope)
+        let scopeTag = KeychainBridge.scopeTag(for: normalizedEmail)
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             workQueue.async { [self] in
-                self.releaseClientOnQueue()
-                KeychainBridge.delete(account: KeychainBridge.stateAccount)
-                KeychainBridge.delete(account: KeychainBridge.keyAccount)
-                KeychainBridge.deleteMidPrefix()
-                SandboxBackup.deleteAll()
-                NSLog("[OnDeviceAnisette] 🧹 已重置端内设备身份快照（Keychain 单轨）")
+                if let scopeTag {
+                    self.releaseClientOnQueue(cacheKey: scopeTag)
+                    if let oldPrefix = KeychainBridge.loadMidPrefixReadOnly(scopeTag: scopeTag), !oldPrefix.isEmpty {
+                        self.rejectedMidPrefixesByScope[scopeTag, default: []].insert(oldPrefix)
+                    }
+                    KeychainBridge.delete(account: KeychainBridge.stateAccount(for: scopeTag), includeLegacy: false)
+                    KeychainBridge.delete(account: KeychainBridge.keyAccount(for: scopeTag), includeLegacy: false)
+                    KeychainBridge.deleteMidPrefix(scopeTag: scopeTag)
+                    // 关键防护：若该老账号原本绑定了全局旧轨快照，重置时必须同步清理全局旧轨并拉黑其前缀，
+                    // 否则下一轮 ensureClientOnQueue 会把失效的旧快照又平滑复制回该账号槽导致死循环 -22410。
+                    if let normalizedEmail, self.shouldInheritGlobalLegacyIdentity(forEmail: normalizedEmail) {
+                        if let legacyPrefix = KeychainBridge.loadMidPrefixReadOnly(scopeTag: nil), !legacyPrefix.isEmpty {
+                            self.rejectedMidPrefixesByScope[scopeTag, default: []].insert(legacyPrefix)
+                        }
+                        KeychainBridge.delete(account: KeychainBridge.stateAccount, includeLegacy: true)
+                        KeychainBridge.delete(account: KeychainBridge.keyAccount, includeLegacy: true)
+                        KeychainBridge.deleteMidPrefix(scopeTag: nil)
+                        SandboxBackup.deleteAll()
+                        NSLog("[OnDeviceAnisette] 🧹 已同步清理老账号关联的全局旧轨快照，防止 -22410 死循环")
+                    }
+                    NSLog("[OnDeviceAnisette] 🧹 已重置端内设备身份快照 [账号槽(%@)]", scopeTag)
+                } else {
+                    for key in Array(self.scopedClients.keys) {
+                        self.releaseClientOnQueue(cacheKey: key)
+                    }
+                    KeychainBridge.delete(account: KeychainBridge.stateAccount, includeLegacy: true)
+                    KeychainBridge.delete(account: KeychainBridge.keyAccount, includeLegacy: true)
+                    KeychainBridge.deleteMidPrefix(scopeTag: nil)
+                    if let activeEmail = Self.normalizedEmail(SecureStore.value(for: "gnoix_apple_id")),
+                       let activeTag = KeychainBridge.scopeTag(for: activeEmail) {
+                        KeychainBridge.delete(account: KeychainBridge.stateAccount(for: activeTag), includeLegacy: false)
+                        KeychainBridge.delete(account: KeychainBridge.keyAccount(for: activeTag), includeLegacy: false)
+                        KeychainBridge.deleteMidPrefix(scopeTag: activeTag)
+                    }
+                    SandboxBackup.deleteAll()
+                    NSLog("[OnDeviceAnisette] 🧹 已重置端内设备身份快照（全局槽 + 当前活跃账号槽）")
+                }
                 continuation.resume()
             }
         }
@@ -137,87 +199,186 @@ public final class OnDeviceAnisetteProvider: @unchecked Sendable {
 
     // MARK: - 专用队列原生句柄管理
 
-    private func releaseClientOnQueue() {
-        if let handle = clientHandle {
-            aauth_client_free(handle)
-            clientHandle = nil
+    private static func normalizedEmail(_ email: String?) -> String? {
+        guard let trimmed = email?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !trimmed.isEmpty else {
+            return nil
         }
-        isProvisionedInMemory = false
+        return trimmed
     }
 
-    private func ensureClientOnQueue() throws -> OpaquePointer {
-        if let existing = clientHandle {
+    private func releaseClientOnQueue(cacheKey: String) {
+        if let existing = scopedClients.removeValue(forKey: cacheKey) {
+            aauth_client_free(existing.handle)
+        }
+    }
+
+    /// 仅当老单账号的 boundMachineID 与全局旧轨一致（或全局仅此 1 个且尚未绑定 MID）时才继承全局旧轨，
+    /// 新添加的第二个账号绝不继承旧 client_info 快照，避免触发 -22410。
+    private func shouldInheritGlobalLegacyIdentity(forEmail normalizedEmail: String) -> Bool {
+        let record = AppleAccountStore.shared.record(forEmail: normalizedEmail)
+        let boundMID = record?.boundMachineID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !boundMID.isEmpty,
+           let legacyPrefix = KeychainBridge.loadMidPrefixReadOnly(scopeTag: nil),
+           !legacyPrefix.isEmpty,
+           boundMID.hasPrefix(legacyPrefix) {
+            return true
+        }
+        let summaries = AppleAccountStore.shared.allSummaries()
+        if boundMID.isEmpty && summaries.count == 1 && summaries[0].id == normalizedEmail {
+            return true
+        }
+        return false
+    }
+
+    private func ensureClientOnQueue(
+        normalizedEmail: String?,
+        scopeTag: String?,
+        cacheKey: String
+    ) throws -> ScopedClient {
+        if let existing = scopedClients[cacheKey] {
             return existing
         }
 
-        // 第 0 批 hotd0g：Keychain 单轨；新旧轨任意一项处于锁定状态都绝不当成缺失而删除/重建身份
-        let stateStatus = SecureStore.readStatus(for: KeychainBridge.stateStoreKey)
-        let keyStatus = SecureStore.readStatus(for: KeychainBridge.keyStoreKey)
-        let legacyStateStatus = KeychainBridge.legacyReadStatus(account: KeychainBridge.stateAccount)
-        let legacyKeyStatus = KeychainBridge.legacyReadStatus(account: KeychainBridge.keyAccount)
-        if stateStatus == errSecInteractionNotAllowed ||
-            keyStatus == errSecInteractionNotAllowed ||
-            legacyStateStatus == errSecInteractionNotAllowed ||
-            legacyKeyStatus == errSecInteractionNotAllowed {
+        let stateAccount = KeychainBridge.stateAccount(for: scopeTag)
+        let keyAccount = KeychainBridge.keyAccount(for: scopeTag)
+        let stateStoreKey = KeychainBridge.storeKey(for: stateAccount)
+        let keyStoreKey = KeychainBridge.storeKey(for: keyAccount)
+
+        let allowLegacy = (scopeTag == nil)
+        let stateStatus = SecureStore.readStatus(for: stateStoreKey)
+        let keyStatus = SecureStore.readStatus(for: keyStoreKey)
+        if stateStatus == errSecInteractionNotAllowed || keyStatus == errSecInteractionNotAllowed {
             throw ProviderError.keychainError(errSecInteractionNotAllowed)
         }
+        if allowLegacy {
+            let legacyStateStatus = KeychainBridge.legacyReadStatus(account: KeychainBridge.stateAccount)
+            let legacyKeyStatus = KeychainBridge.legacyReadStatus(account: KeychainBridge.keyAccount)
+            if legacyStateStatus == errSecInteractionNotAllowed || legacyKeyStatus == errSecInteractionNotAllowed {
+                throw ProviderError.keychainError(errSecInteractionNotAllowed)
+            }
+        }
 
-        // 1. 仅从 Keychain 加密快照恢复（不再有沙盒双备份轨）
-        if let encryptedState = KeychainBridge.load(account: KeychainBridge.stateAccount) {
-            let keychainKey = KeychainBridge.load(account: KeychainBridge.keyAccount)
+        // 1. 优先从本作用域 Keychain 加密快照恢复
+        if let encryptedState = KeychainBridge.load(account: stateAccount, allowLegacyFallback: allowLegacy) {
+            let keychainKey = KeychainBridge.load(account: keyAccount, allowLegacyFallback: allowLegacy)
             if keychainKey == nil {
-                let currentKeyStatus = SecureStore.readStatus(for: KeychainBridge.keyStoreKey)
-                let currentLegacyKeyStatus = KeychainBridge.legacyReadStatus(account: KeychainBridge.keyAccount)
+                let currentKeyStatus = SecureStore.readStatus(for: keyStoreKey)
                 if currentKeyStatus != errSecItemNotFound && currentKeyStatus != errSecSuccess {
                     throw ProviderError.keychainError(currentKeyStatus)
                 }
-                if currentLegacyKeyStatus != errSecItemNotFound && currentLegacyKeyStatus != errSecSuccess {
-                    throw ProviderError.keychainError(currentLegacyKeyStatus)
+                if allowLegacy {
+                    let currentLegacyKeyStatus = KeychainBridge.legacyReadStatus(account: KeychainBridge.keyAccount)
+                    if currentLegacyKeyStatus != errSecItemNotFound && currentLegacyKeyStatus != errSecSuccess {
+                        throw ProviderError.keychainError(currentLegacyKeyStatus)
+                    }
                 }
             }
             do {
-                let plainState = try decryptState(encryptedState, key: keychainKey)
+                let plainState = try decryptState(encryptedState, key: keychainKey, scopeTag: scopeTag)
                 let restored = try Self.createNativeClient(initialState: plainState)
-                self.clientHandle = restored
-                self.isProvisionedInMemory = true
-                NSLog("[OnDeviceAnisette] 🔐 已从 Keychain 加密快照恢复端内身份（%d 字节）", encryptedState.count)
-                return restored
+                let client = ScopedClient(handle: restored, isProvisioned: true)
+                self.scopedClients[cacheKey] = client
+                let scopeDesc = scopeTag != nil ? "账号槽(\(scopeTag!))" : "全局槽"
+                NSLog("[OnDeviceAnisette] 🔐 已从 Keychain 加密快照恢复端内身份 [%@]（%d 字节）", scopeDesc, encryptedState.count)
+                return client
             } catch let providerError as ProviderError {
                 if case .keychainError = providerError {
                     throw providerError
                 }
                 NSLog("[OnDeviceAnisette] ⚠️ Keychain 加密快照恢复失败（%@），清理损坏快照并重建身份", providerError.localizedDescription)
-                KeychainBridge.delete(account: KeychainBridge.stateAccount)
-                KeychainBridge.delete(account: KeychainBridge.keyAccount)
-                KeychainBridge.deleteMidPrefix()
+                KeychainBridge.delete(account: stateAccount, includeLegacy: allowLegacy)
+                KeychainBridge.delete(account: keyAccount, includeLegacy: allowLegacy)
+                KeychainBridge.deleteMidPrefix(scopeTag: scopeTag)
             } catch {
                 NSLog("[OnDeviceAnisette] ⚠️ Keychain 加密快照恢复失败（%@），清理损坏快照并重建身份", error.localizedDescription)
-                KeychainBridge.delete(account: KeychainBridge.stateAccount)
-                KeychainBridge.delete(account: KeychainBridge.keyAccount)
-                KeychainBridge.deleteMidPrefix()
+                KeychainBridge.delete(account: stateAccount, includeLegacy: allowLegacy)
+                KeychainBridge.delete(account: keyAccount, includeLegacy: allowLegacy)
+                KeychainBridge.deleteMidPrefix(scopeTag: scopeTag)
+            }
+        }
+
+        // 2. 老单账号平滑迁移：仅当确认该账号绑定了全局旧轨 MID（或全局仅此 1 个账号且未绑定）且未被本进程拒绝时，复制到独立槽
+        let rejectedPrefixes = scopeTag.flatMap { self.rejectedMidPrefixesByScope[$0] } ?? []
+        if let scopeTag, let normalizedEmail, shouldInheritGlobalLegacyIdentity(forEmail: normalizedEmail) {
+            let legacyPrefix = KeychainBridge.loadMidPrefixReadOnly(scopeTag: nil)
+            if legacyPrefix.map({ !rejectedPrefixes.contains($0) }) ?? true,
+               let legacyEnc = KeychainBridge.loadReadOnly(account: KeychainBridge.stateAccount, allowLegacyFallback: true),
+               let legacyKey = KeychainBridge.loadReadOnly(account: KeychainBridge.keyAccount, allowLegacyFallback: true),
+               legacyKey.count == 32 {
+                do {
+                    let plainState = try decryptState(legacyEnc, key: legacyKey, scopeTag: nil)
+                    let restored = try Self.createNativeClient(initialState: plainState)
+                    try KeychainBridge.save(legacyKey, account: keyAccount, includeLegacyDelete: false)
+                    try KeychainBridge.save(legacyEnc, account: stateAccount, includeLegacyDelete: false)
+                    if let legacyPrefix {
+                        KeychainBridge.saveMidPrefix(legacyPrefix, scopeTag: scopeTag)
+                    }
+                    let client = ScopedClient(handle: restored, isProvisioned: true)
+                    self.scopedClients[cacheKey] = client
+                    NSLog("[OnDeviceAnisette] 🔄 已将老账号匹配的全局旧轨快照平滑复制至独立槽(%@)", scopeTag)
+                    return client
+                } catch {
+                    NSLog("[OnDeviceAnisette] ⚠️ 继承全局旧轨快照失败（%@），将直接激活新身份", error.localizedDescription)
+                }
+            }
+        }
+
+        // 2.5 同机已验证可用身份复用：如真实 Mac 允许多 Apple ID 共用同一受信任设备硬件身份，
+        //     避免为老账号从零激活新身份撞上 Apple -29004 / -332000 限流；复制到独立槽后互不干扰销毁。
+        if let scopeTag, let normalizedEmail {
+            let peerCandidates = AppleAccountStore.shared.allSummaries().filter {
+                $0.id != normalizedEmail && $0.hasGrandSlamTicket
+            }
+            for peer in peerCandidates {
+                guard let peerTag = KeychainBridge.scopeTag(for: peer.id) else { continue }
+                let peerPrefix = KeychainBridge.loadMidPrefixReadOnly(scopeTag: peerTag)
+                if let peerPrefix, rejectedPrefixes.contains(peerPrefix) { continue }
+                guard let peerEnc = KeychainBridge.loadReadOnly(account: KeychainBridge.stateAccount(for: peerTag), allowLegacyFallback: false),
+                      let peerKey = KeychainBridge.loadReadOnly(account: KeychainBridge.keyAccount(for: peerTag), allowLegacyFallback: false),
+                      peerKey.count == 32 else {
+                    continue
+                }
+                do {
+                    let plainState = try decryptState(peerEnc, key: peerKey, scopeTag: peerTag)
+                    let restored = try Self.createNativeClient(initialState: plainState)
+                    try KeychainBridge.save(peerKey, account: keyAccount, includeLegacyDelete: false)
+                    try KeychainBridge.save(peerEnc, account: stateAccount, includeLegacyDelete: false)
+                    if let peerPrefix, !peerPrefix.isEmpty {
+                        KeychainBridge.saveMidPrefix(peerPrefix, scopeTag: scopeTag)
+                    }
+                    let client = ScopedClient(handle: restored, isProvisioned: true)
+                    self.scopedClients[cacheKey] = client
+                    NSLog("[OnDeviceAnisette] 🤝 复用同机已验证可用的端内设备身份 [来源: %@ -> 账号槽(%@), MID 前缀: %@…]", peer.email, scopeTag, peerPrefix ?? "未知")
+                    return client
+                } catch {
+                    NSLog("[OnDeviceAnisette] ⚠️ 复用同机身份(%@)失败（%@），继续尝试下一个候选", peer.email, error.localizedDescription)
+                }
             }
         }
 
         let fresh = try Self.createNativeClient(initialState: nil)
-        self.clientHandle = fresh
-        self.isProvisionedInMemory = false
-        return fresh
+        let client = ScopedClient(handle: fresh, isProvisioned: false)
+        self.scopedClients[cacheKey] = client
+        return client
     }
 
-    private func persistEncryptedStateOnQueue(handle: OpaquePointer, midPrefix: String) throws {
+    private func persistEncryptedStateOnQueue(handle: OpaquePointer, midPrefix: String, scopeTag: String?) throws {
         let plainState = try Self.readClientBuffer { out in
             aauth_client_state(handle, out)
         }
-        let key = try Self.loadOrCreateEncryptionKey()
+        let key = try Self.loadOrCreateEncryptionKey(scopeTag: scopeTag)
         let encrypted = try Self.encryptState(plainState, key: key)
 
-        // 第 0 批 hotd0g：Keychain 单轨持久化（state + key + midPrefix），不再写沙盒 state.enc/state.key
-        try KeychainBridge.save(key, account: KeychainBridge.keyAccount)
-        try KeychainBridge.save(encrypted, account: KeychainBridge.stateAccount)
-        KeychainBridge.saveMidPrefix(midPrefix)
-        // 清理旧版沙盒残留
-        SandboxBackup.deleteAll()
-        NSLog("[OnDeviceAnisette] 💾 端内加密状态快照已写入 Keychain 唯一轨（%d 字节，MID 前缀: %@…）", encrypted.count, midPrefix)
+        let includeLegacy = (scopeTag == nil)
+        try KeychainBridge.save(key, account: KeychainBridge.keyAccount(for: scopeTag), includeLegacyDelete: includeLegacy)
+        try KeychainBridge.save(encrypted, account: KeychainBridge.stateAccount(for: scopeTag), includeLegacyDelete: includeLegacy)
+        KeychainBridge.saveMidPrefix(midPrefix, scopeTag: scopeTag)
+        if includeLegacy {
+            SandboxBackup.deleteAll()
+        }
+        let scopeDesc = scopeTag != nil ? "账号槽(\(scopeTag!))" : "全局槽"
+        NSLog("[OnDeviceAnisette] 💾 端内加密状态快照已写入 Keychain [%@]（%d 字节，MID 前缀: %@…）", scopeDesc, encrypted.count, midPrefix)
     }
 
     private static func createNativeClient(initialState: Data?) throws -> OpaquePointer {
@@ -288,18 +449,21 @@ public final class OnDeviceAnisetteProvider: @unchecked Sendable {
 
     // MARK: - 静态加密（AES-256-GCM，使用 apple_auth 原生实现）
 
-    private static func loadOrCreateEncryptionKey() throws -> Data {
-        if SecureStore.readStatus(for: KeychainBridge.keyStoreKey) == errSecInteractionNotAllowed ||
-            KeychainBridge.legacyReadStatus(account: KeychainBridge.keyAccount) == errSecInteractionNotAllowed {
+    private static func loadOrCreateEncryptionKey(scopeTag: String? = nil) throws -> Data {
+        let keyAccount = KeychainBridge.keyAccount(for: scopeTag)
+        let keyStoreKey = KeychainBridge.storeKey(for: keyAccount)
+        let allowLegacy = (scopeTag == nil)
+        if SecureStore.readStatus(for: keyStoreKey) == errSecInteractionNotAllowed ||
+            (allowLegacy && KeychainBridge.legacyReadStatus(account: KeychainBridge.keyAccount) == errSecInteractionNotAllowed) {
             throw ProviderError.keychainError(errSecInteractionNotAllowed)
         }
-        if let existing = KeychainBridge.load(account: KeychainBridge.keyAccount), existing.count == 32 {
+        if let existing = KeychainBridge.load(account: keyAccount, allowLegacyFallback: allowLegacy), existing.count == 32 {
             return existing
         }
         let key = try readClientBuffer { out in
             aauth_client_generate_session_key(out)
         }
-        try KeychainBridge.save(key, account: KeychainBridge.keyAccount)
+        try KeychainBridge.save(key, account: keyAccount, includeLegacyDelete: allowLegacy)
         return key
     }
 
@@ -319,12 +483,13 @@ public final class OnDeviceAnisetteProvider: @unchecked Sendable {
         }
     }
 
-    private func decryptState(_ encrypted: Data, key explicitKey: Data? = nil) throws -> Data {
+    private func decryptState(_ encrypted: Data, key explicitKey: Data? = nil, scopeTag: String? = nil) throws -> Data {
         let resolvedKey: Data? = {
             if let explicitKey, explicitKey.count == 32 {
                 return explicitKey
             }
-            if let kcKey = KeychainBridge.load(account: KeychainBridge.keyAccount), kcKey.count == 32 {
+            let allowLegacy = (scopeTag == nil)
+            if let kcKey = KeychainBridge.load(account: KeychainBridge.keyAccount(for: scopeTag), allowLegacyFallback: allowLegacy), kcKey.count == 32 {
                 return kcKey
             }
             return nil
@@ -622,13 +787,41 @@ private enum KeychainBridge {
     // 旧版直写 Keychain（默认组、固定 service）仅用于升级迁移读取，迁移后删除
     private static let legacyService = "cn.oily.gnoix.anisette.ondevice"
 
-    private static func storeKey(for account: String) -> String {
+    static func scopeTag(for email: String?) -> String? {
+        guard let normalized = email?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !normalized.isEmpty,
+              let data = normalized.data(using: .utf8) else {
+            return nil
+        }
+        var digest = [UInt8](repeating: 0, count: Int(CC_SHA256_DIGEST_LENGTH))
+        data.withUnsafeBytes { ptr in
+            _ = CC_SHA256(ptr.baseAddress, CC_LONG(data.count), &digest)
+        }
+        return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func stateAccount(for scopeTag: String?) -> String {
+        guard let scopeTag, !scopeTag.isEmpty else { return stateAccount }
+        return "\(stateAccount)-\(scopeTag)"
+    }
+
+    static func keyAccount(for scopeTag: String?) -> String {
+        guard let scopeTag, !scopeTag.isEmpty else { return keyAccount }
+        return "\(keyAccount)-\(scopeTag)"
+    }
+
+    static func midPrefixKey(for scopeTag: String?) -> String {
+        guard let scopeTag, !scopeTag.isEmpty else { return midPrefixStoreKey }
+        return "\(midPrefixStoreKey)_\(scopeTag)"
+    }
+
+    static func storeKey(for account: String) -> String {
         if account == stateAccount { return stateStoreKey }
         if account == keyAccount { return keyStoreKey }
         return "gnoix_ondevice_\(account)"
     }
 
-    static func save(_ data: Data, account: String) throws {
+    static func save(_ data: Data, account: String, includeLegacyDelete: Bool = true) throws {
         let key = storeKey(for: account)
         let b64 = data.base64EncodedString()
         let ok = SecureStore.setVerified(b64, for: key)
@@ -637,22 +830,25 @@ private enum KeychainBridge {
             let status = SecureStore.readStatus(for: key)
             throw OnDeviceAnisetteProvider.ProviderError.keychainError(status == errSecSuccess ? errSecNotAvailable : status)
         }
-        deleteLegacy(account: account)
+        if includeLegacyDelete {
+            deleteLegacy(account: account)
+        }
     }
 
-    static func loadReadOnly(account: String) -> Data? {
+    static func loadReadOnly(account: String, allowLegacyFallback: Bool = true) -> Data? {
         let key = storeKey(for: account)
         if let b64 = SecureStore.value(for: key), let data = Data(base64Encoded: b64) {
             return data
         }
-        return loadLegacy(account: account)
+        return allowLegacyFallback ? loadLegacy(account: account) : nil
     }
 
-    static func load(account: String) -> Data? {
+    static func load(account: String, allowLegacyFallback: Bool = true) -> Data? {
         let key = storeKey(for: account)
         if let b64 = SecureStore.value(for: key), let data = Data(base64Encoded: b64) {
             return data
         }
+        guard allowLegacyFallback else { return nil }
         // 升级迁移：读取旧版直写 Keychain 条目，写入私有组并回读验证后删旧
         if let legacy = loadLegacy(account: account) {
             let b64 = legacy.base64EncodedString()
@@ -669,35 +865,40 @@ private enum KeychainBridge {
         return nil
     }
 
-    static func delete(account: String) {
+    static func delete(account: String, includeLegacy: Bool = true) {
         SecureStore.removeValue(for: storeKey(for: account))
-        deleteLegacy(account: account)
+        if includeLegacy {
+            deleteLegacy(account: account)
+        }
     }
 
-    static func saveMidPrefix(_ prefix: String) {
-        SecureStore.set(prefix, for: midPrefixStoreKey)
-        UserDefaults.standard.removeObject(forKey: midPrefixDefaultsKey)
+    static func saveMidPrefix(_ prefix: String, scopeTag: String? = nil) {
+        SecureStore.set(prefix, for: midPrefixKey(for: scopeTag))
+        if scopeTag == nil {
+            UserDefaults.standard.removeObject(forKey: midPrefixDefaultsKey)
+        }
     }
 
-    static func loadMidPrefixReadOnly() -> String? {
-        if let v = SecureStore.value(for: midPrefixStoreKey), !v.isEmpty {
+    static func loadMidPrefixReadOnly(scopeTag: String? = nil) -> String? {
+        if let v = SecureStore.value(for: midPrefixKey(for: scopeTag)), !v.isEmpty {
             return v
         }
-        if let legacy = UserDefaults.standard.string(forKey: midPrefixDefaultsKey), !legacy.isEmpty {
+        if scopeTag == nil, let legacy = UserDefaults.standard.string(forKey: midPrefixDefaultsKey), !legacy.isEmpty {
             return legacy
         }
         return nil
     }
 
-    static func loadMidPrefix() -> String? {
-        if let v = SecureStore.value(for: midPrefixStoreKey), !v.isEmpty {
-            if UserDefaults.standard.object(forKey: midPrefixDefaultsKey) != nil {
+    static func loadMidPrefix(scopeTag: String? = nil) -> String? {
+        let key = midPrefixKey(for: scopeTag)
+        if let v = SecureStore.value(for: key), !v.isEmpty {
+            if scopeTag == nil, UserDefaults.standard.object(forKey: midPrefixDefaultsKey) != nil {
                 UserDefaults.standard.removeObject(forKey: midPrefixDefaultsKey)
             }
             return v
         }
-        if let legacy = UserDefaults.standard.string(forKey: midPrefixDefaultsKey), !legacy.isEmpty {
-            if SecureStore.setVerified(legacy, for: midPrefixStoreKey) {
+        if scopeTag == nil, let legacy = UserDefaults.standard.string(forKey: midPrefixDefaultsKey), !legacy.isEmpty {
+            if SecureStore.setVerified(legacy, for: key) {
                 UserDefaults.standard.removeObject(forKey: midPrefixDefaultsKey)
             }
             return legacy
@@ -705,9 +906,11 @@ private enum KeychainBridge {
         return nil
     }
 
-    static func deleteMidPrefix() {
-        SecureStore.removeValue(for: midPrefixStoreKey)
-        UserDefaults.standard.removeObject(forKey: midPrefixDefaultsKey)
+    static func deleteMidPrefix(scopeTag: String? = nil) {
+        SecureStore.removeValue(for: midPrefixKey(for: scopeTag))
+        if scopeTag == nil {
+            UserDefaults.standard.removeObject(forKey: midPrefixDefaultsKey)
+        }
     }
 
     static func legacyReadStatus(account: String) -> OSStatus {

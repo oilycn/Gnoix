@@ -182,7 +182,7 @@ public struct ContainerSharedTweakManagerView: View {
             }
         }
         .sheet(isPresented: $showingMCPSheet) {
-            GnoixMCPControlView()
+            GnoixMCPHostSheetContainer()
         }
         .alert("清空公共沙盒插件库", isPresented: $showingCleanConfirm) {
             Button("清空全部", role: .destructive) {

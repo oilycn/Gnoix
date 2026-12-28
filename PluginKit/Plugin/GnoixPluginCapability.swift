@@ -109,15 +109,95 @@ public protocol GnoixMusicWidgetExtrasProviding: AnyObject {
     var widgetMusicExtras: GnoixMusicWidgetExtras? { get }
 }
 
+/// 3 App 突破插件状态（无界面后台插件）。
+public struct GnoixThreeAppBypassStatus: Equatable {
+    public var machine: String
+    public var build: String
+    public var kernelUUID: String
+    public var profileReady: Bool
+    public var profileMessage: String
+    public var isRunning: Bool
+    /// 本次宿主进程是否已经执行过内核读写/沙盒逃逸（直到宿主重启前生效）。
+    public var isSessionExploited: Bool
+    public var lastResultMessage: String?
+    public var recentLogs: [String]
+
+    public init(
+        machine: String,
+        build: String,
+        kernelUUID: String,
+        profileReady: Bool,
+        profileMessage: String,
+        isRunning: Bool,
+        isSessionExploited: Bool,
+        lastResultMessage: String?,
+        recentLogs: [String]
+    ) {
+        self.machine = machine
+        self.build = build
+        self.kernelUUID = kernelUUID
+        self.profileReady = profileReady
+        self.profileMessage = profileMessage
+        self.isRunning = isRunning
+        self.isSessionExploited = isSessionExploited
+        self.lastResultMessage = lastResultMessage
+        self.recentLogs = recentLogs
+    }
+}
+
+/// 3 App 突破执行结果。
+public struct GnoixThreeAppBypassResult: Equatable {
+    public var success: Bool
+    public var message: String
+    public var removedCount: Int
+    public var alreadyAbsentCount: Int
+    public var failedCount: Int
+
+    public init(
+        success: Bool,
+        message: String,
+        removedCount: Int,
+        alreadyAbsentCount: Int,
+        failedCount: Int
+    ) {
+        self.success = success
+        self.message = message
+        self.removedCount = removedCount
+        self.alreadyAbsentCount = alreadyAbsentCount
+        self.failedCount = failedCount
+    }
+}
+
+/// 无界面 3 App 突破能力提供者（由 ThreeAppBypassPlugin 实现并在宿主启动时注册）。
+public protocol GnoixThreeAppBypassProviding: AnyObject {
+    /// 同步状态快照：只读取内存缓存，不得执行网络或内核操作。
+    func status() -> GnoixThreeAppBypassStatus
+    /// 获取/刷新当前机型与系统 Build 的签名 Profile。
+    func refreshProfile(allowNetwork: Bool) async throws -> GnoixThreeAppBypassStatus
+    /// 执行一次 3 App 突破（内核读写 → 沙盒逃逸 → 移除限制 xattr），可安全在后台线程完成。
+    func executeBypass(allowNetwork: Bool) async throws -> GnoixThreeAppBypassResult
+    /// 请求取消正在执行的突破任务。
+    func cancelCurrentRun()
+}
+
+public extension Notification.Name {
+    /// 能力插件注册/状态变化通知（主线程发布，供设置页刷新状态）。
+    static let gnoixPluginCapabilitiesDidChange = Notification.Name("GnoixPluginCapabilitiesDidChange")
+    /// 3 App 突破执行/Profile 状态变化通知。
+    static let gnoixThreeAppBypassStatusDidChange = Notification.Name("GnoixThreeAppBypassStatusDidChange")
+}
+
 /// 宿主共享的能力插件注册表。
 public final class GnoixPluginCapabilityRegistry: @unchecked Sendable {
     public static let shared = GnoixPluginCapabilityRegistry()
 
     public static let minimuxerCapabilityID = "minimuxer"
+    public static let threeAppBypassCapabilityID = "threeappbypass"
 
     private let lock = NSLock()
     private var registeredCapabilityIDs: Set<String> = []
     private var minimuxerProvider: GnoixMinimuxerProvider?
+    private var threeAppBypassProvider: GnoixThreeAppBypassProviding?
 
     private init() {}
 
@@ -135,6 +215,26 @@ public final class GnoixPluginCapabilityRegistry: @unchecked Sendable {
         lock.lock()
         registeredCapabilityIDs.insert(key)
         lock.unlock()
+        NotificationCenter.default.post(name: .gnoixPluginCapabilitiesDidChange, object: nil)
+    }
+
+    /// 注册无界面 3 App 突破插件；同时标记 threeappbypass 能力已就绪。
+    public func registerThreeAppBypassProvider(_ provider: GnoixThreeAppBypassProviding) {
+        lock.lock()
+        threeAppBypassProvider = provider
+        registeredCapabilityIDs.insert(Self.threeAppBypassCapabilityID)
+        lock.unlock()
+        NotificationCenter.default.post(name: .gnoixPluginCapabilitiesDidChange, object: nil)
+    }
+
+    public func currentThreeAppBypassProvider() -> GnoixThreeAppBypassProviding? {
+        lock.lock()
+        defer { lock.unlock() }
+        return threeAppBypassProvider
+    }
+
+    public var hasThreeAppBypassProvider: Bool {
+        currentThreeAppBypassProvider() != nil
     }
 
     public func hasCapability(id: String) -> Bool {

@@ -64,9 +64,27 @@ public enum GnoixHostIdentity {
         canonicalBundleID.map { "\($0).gnoixprocess" }
     }
 
+    /// 判断当前运行宿主是否本身已经是「某个已保存多账号的规范宿主 ID」，
+    /// 避免在切换活跃账号到第二个 Apple ID 时误弹「宿主标识规范化」提示。
+    public static var isCurrentBundleCanonicalForSavedAccount: Bool {
+        let current = currentBundleID.lowercased()
+        if current == "cn.oily.gnoix" { return true }
+        guard let hostTeam = SigningEngine.shared.getCurrentAppTeamIdentifier()?.trimmingCharacters(in: .whitespacesAndNewlines),
+              isValidTeamID(hostTeam) else {
+            return false
+        }
+        guard current.hasPrefix("cn.oily.gnoix.") && current.contains(hostTeam.lowercased()) else {
+            return false
+        }
+        return AppleAccountStore.shared.record(forTeamID: hostTeam) != nil
+    }
+
     /// 是否需要迁移（当前运行的 ID 与规范 ID 不一致）
     public static var needsMigration: Bool {
         if UserDefaults.standard.bool(forKey: "gnoix_dismiss_host_identity_migration") {
+            return false
+        }
+        if isCurrentBundleCanonicalForSavedAccount {
             return false
         }
         guard let canonical = canonicalBundleID?.lowercased(), !currentBundleID.isEmpty else { return false }

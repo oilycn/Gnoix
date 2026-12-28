@@ -5,7 +5,9 @@ import CommonCrypto
 import Kingfisher
 
 /// 自动解密图片处理器 (支持 AES-128-CBC 等加密图源，并支持解密后安全下采样)
-/// 当图片为加密数据时自动识别并解密，正常图片直接透传或按需安全下采样，确保零报错与高帧率
+/// 当图片为加密数据时自动识别并解密，正常图片直接透传或按需安全下采样，确保零报错与高帧率。
+/// 注意：本类型仅为兼容既有 `.gnoixplugin` ABI 而保留在 PluginKit，仅供影视插件按需显式调用，
+/// 宿主不应将其挂入 Kingfisher 全局 `defaultOptions`。
 public struct AutoDecryptImageProcessor: ImageProcessor {
     public static let `default` = AutoDecryptImageProcessor()
     public static let poster = AutoDecryptImageProcessor(maxPixelSize: 640)

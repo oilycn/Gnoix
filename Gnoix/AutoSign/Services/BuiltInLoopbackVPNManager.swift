@@ -1,6 +1,7 @@
 import Foundation
 import Combine
 import NetworkExtension
+import GnoixPluginKit
 
 /// Gnoix 内置回环 VPN 管理器（Network Extension Packet Tunnel）。
 ///
@@ -49,7 +50,7 @@ public final class BuiltInLoopbackVPNManager: ObservableObject {
     }
 
     private func setupUnifiedObservers() {
-        let proxy = ProxyVPNManager.shared
+        let proxy = GnoixProxyVPNRegistry.shared
         let eligibility = ProxyVPNEligibility.shared
 
         proxy.$isEnabled.sink { [weak self] enabled in
@@ -79,7 +80,7 @@ public final class BuiltInLoopbackVPNManager: ObservableObject {
                 self.extensionProfileAuthorized = eligibility.extensionHasVPNEntitlement
             }
             if !available && self.isEnabled && !self.isBusy {
-                Task { await ProxyVPNManager.shared.stop() }
+                Task { await GnoixProxyVPNRegistry.shared.stop() }
             }
         }.store(in: &unifiedCancellables)
     }
@@ -120,7 +121,7 @@ public final class BuiltInLoopbackVPNManager: ObservableObject {
             if extensionPresent != e.extensionPresent { extensionPresent = e.extensionPresent }
             if hostProfileAuthorized != e.hostHasVPNEntitlement { hostProfileAuthorized = e.hostHasVPNEntitlement }
             if extensionProfileAuthorized != e.extensionHasVPNEntitlement { extensionProfileAuthorized = e.extensionHasVPNEntitlement }
-            let nextEnabled = ProxyVPNManager.shared.isEnabled
+            let nextEnabled = GnoixProxyVPNRegistry.shared.isEnabled
             if isEnabled != nextEnabled { isEnabled = nextEnabled }
             return
         }
@@ -145,8 +146,8 @@ public final class BuiltInLoopbackVPNManager: ObservableObject {
 
     public func refreshStatus() {
         if usesUnifiedVPN {
-            ProxyVPNManager.shared.refreshVPNStatus()
-            let nextEnabled = ProxyVPNManager.shared.isEnabled
+            GnoixProxyVPNRegistry.shared.refreshVPNStatus()
+            let nextEnabled = GnoixProxyVPNRegistry.shared.isEnabled
             if isEnabled != nextEnabled { isEnabled = nextEnabled }
             return
         }
@@ -173,7 +174,7 @@ public final class BuiltInLoopbackVPNManager: ObservableObject {
 
     public func start() async {
         if usesUnifiedVPN {
-            await ProxyVPNManager.shared.startLoopbackOnlyIfNeeded()
+            await GnoixProxyVPNRegistry.shared.startLoopbackOnlyIfNeeded()
             return
         }
         refreshEligibility()
@@ -187,7 +188,7 @@ public final class BuiltInLoopbackVPNManager: ObservableObject {
         defer { isBusy = false }
 
         // iOS 同时仅允许一个活跃 Packet Tunnel，开启内置回环前先断开内置网络代理
-        _ = await ProxyVPNManager.shared.stopAndWaitUntilDisconnected()
+        _ = await GnoixProxyVPNRegistry.shared.stopAndWaitUntilDisconnected()
 
         do {
             let managers = try await Self.loadAllManagers()
@@ -226,7 +227,7 @@ public final class BuiltInLoopbackVPNManager: ObservableObject {
 
     public func stop() async {
         if usesUnifiedVPN {
-            await ProxyVPNManager.shared.stop()
+            await GnoixProxyVPNRegistry.shared.stop()
             return
         }
         var waitTicks = 0
@@ -269,7 +270,7 @@ public final class BuiltInLoopbackVPNManager: ObservableObject {
     @discardableResult
     public func stopAndWaitUntilDisconnected(timeout: TimeInterval = 3.0) async -> Bool {
         if usesUnifiedVPN {
-            return await ProxyVPNManager.shared.stopAndWaitUntilDisconnected(timeout: timeout)
+            return await GnoixProxyVPNRegistry.shared.stopAndWaitUntilDisconnected(timeout: timeout)
         }
         if manager == nil, let managers = try? await Self.loadAllManagers() {
             let matched = matchManager(in: managers)

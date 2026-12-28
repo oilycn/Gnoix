@@ -247,7 +247,7 @@ final class GnoixFloatingWindowCardView: UIView {
         statusDot.layer.cornerRadius = 3.5
         statusDot.backgroundColor = .systemOrange
 
-        titleLabel.text = session.app.name
+        titleLabel.text = session.displayName
         titleLabel.font = .systemFont(ofSize: 13, weight: .semibold)
         titleLabel.textColor = .label
         titleLabel.lineBreakMode = .byTruncatingTail
@@ -413,7 +413,7 @@ final class GnoixFloatingWindowCardView: UIView {
 
             completion(elements)
         }
-        return UIMenu(title: session.app.name, children: [deferred])
+        return UIMenu(title: session.displayName, children: [deferred])
     }
 
     func mountSceneViewController(_ sceneVC: LCMultitaskSceneViewController) {
@@ -510,9 +510,9 @@ final class GnoixFloatingWindowCardView: UIView {
 
         let scalePct = Int(round(session.scaleRatio * 100))
         if abs(session.scaleRatio - 1.0) >= 0.02 {
-            titleLabel.text = "\(session.app.name) · \(scalePct)%"
+            titleLabel.text = "\(session.displayName) · \(scalePct)%"
         } else {
-            titleLabel.text = session.app.name
+            titleLabel.text = session.displayName
         }
 
         layer.cornerRadius = isMax ? 0 : 16

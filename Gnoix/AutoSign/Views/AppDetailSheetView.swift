@@ -310,7 +310,23 @@ public struct AppDetailSheetView: View {
                         .padding(.horizontal, 16)
                         .padding(.vertical, 13)
 
-                        if !manager.config.appleID.isEmpty {
+                        if let signedEmail = currentApp.signedAppleID, !signedEmail.isEmpty {
+                            Divider().padding(.leading, 16)
+
+                            HStack {
+                                Text("签名账号")
+                                    .font(.system(size: 14))
+                                    .foregroundColor(.primary)
+                                Spacer()
+                                Text(signedEmail)
+                                    .font(.system(size: 13))
+                                    .foregroundColor(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 13)
+                        } else if !manager.config.appleID.isEmpty {
                             Divider().padding(.leading, 16)
 
                             HStack {

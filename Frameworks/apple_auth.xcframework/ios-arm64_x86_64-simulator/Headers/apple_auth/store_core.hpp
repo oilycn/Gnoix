@@ -3,6 +3,18 @@
 
 namespace apple_auth {
 
+// Paired values from one kbSync generation. The logical payload must be kept
+// with the exact packet sent to machine authorization; another generation
+// cannot import the returned keybag.
+struct KbSyncPair {
+    Bytes packet;
+    std::array<std::uint8_t, 52> logical{};
+};
+
+APPLE_AUTH_EXPORT KbSyncPair generate_kbsync_pair(std::uint64_t dsid,
+                                                  ByteView hardware,
+                                                  ByteView entropy = {});
+
 // Hardware: 6 bytes for Store, 20 for TestFlight. Empty entropy uses the SDK CSPRNG.
 APPLE_AUTH_EXPORT Bytes generate_kbsync(std::uint64_t dsid,
                                         ByteView hardware,

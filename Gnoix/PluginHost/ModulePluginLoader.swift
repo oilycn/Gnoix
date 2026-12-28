@@ -117,8 +117,65 @@ public final class ModulePluginLoader: ObservableObject {
     private var loadedDependencyHandles: [String: UnsafeMutableRawPointer] = [:]
     /// 按需懒加载插件（首屏不阻塞主线程，首次进入对应模块/详情页时再加载）
     private static let lazyOnDemandPluginIDs: Set<String> = ["tvbox-runtime"]
+    /// 延迟加载插件的附加元信息侧表（不改动 GnoixPluginManifest 结构体布局，保持 ABI 兼容）
+    private struct DeferredPluginMeta {
+        let lazyLoad: Bool
+        let targetModuleID: String?
+        let loadingTitle: String?
+    }
+    private var deferredPluginMetaByID: [String: DeferredPluginMeta] = [:]
     private var deferredPlugins: [String: (manifest: GnoixPluginManifest, directory: URL, source: GnoixPluginRecord.Source)] = [:]
     private var deferredLoadTasks: [String: Task<Bool, Never>] = [:]
+
+    /// 判断插件是否应按需延迟加载（优先读 manifest 可选字段，其次兼容历史 tvbox-runtime）
+    private func isLazyOnDemandPlugin(id: String) -> Bool {
+        if let meta = deferredPluginMetaByID[id] {
+            return meta.lazyLoad
+        }
+        return Self.lazyOnDemandPluginIDs.contains(id)
+    }
+
+    /// 返回指定模块所依赖且当前仍待加载的延迟插件 ID（无则返回 nil）
+    public func pendingDeferredPluginID(forModuleID moduleID: String) -> String? {
+        for (pluginID, _) in deferredPlugins {
+            let target = deferredPluginMetaByID[pluginID]?.targetModuleID
+                ?? (pluginID == "tvbox-runtime" ? GnoixBuiltinModuleID.yingmu : nil)
+            if target == moduleID, isDeferredPluginPending(id: pluginID) {
+                return pluginID
+            }
+        }
+        for (pluginID, _) in deferredLoadTasks {
+            let target = deferredPluginMetaByID[pluginID]?.targetModuleID
+                ?? (pluginID == "tvbox-runtime" ? GnoixBuiltinModuleID.yingmu : nil)
+            if target == moduleID, isDeferredPluginPending(id: pluginID) {
+                return pluginID
+            }
+        }
+        return nil
+    }
+
+    /// 延迟插件加载等待文案
+    public func deferredLoadingTitle(forPluginID id: String) -> String {
+        if let title = deferredPluginMetaByID[id]?.loadingTitle, !title.isEmpty {
+            return title
+        }
+        if id == "tvbox-runtime" {
+            return "正在准备影核运行时…"
+        }
+        if let name = deferredPlugins[id]?.manifest.name ?? records.first(where: { $0.id == id })?.name, !name.isEmpty {
+            return "正在准备 \(name)…"
+        }
+        return "正在准备运行时组件…"
+    }
+
+    /// 触发指定模块依赖的延迟插件在后台异步加载
+    public func ensureDeferredPluginsLoaded(forModuleID moduleID: String) {
+        if let pluginID = pendingDeferredPluginID(forModuleID: moduleID) {
+            Task { [weak self] in
+                _ = await self?.ensureDeferredPluginLoadedAsync(id: pluginID)
+            }
+        }
+    }
 
     /// 查询指定延迟插件是否仍待加载或正在后台加载中
     public func isDeferredPluginPending(id: String) -> Bool {
@@ -552,6 +609,18 @@ public final class ModulePluginLoader: ObservableObject {
             let url = directory.appendingPathComponent(name)
             guard let data = try? Data(contentsOf: url) else { continue }
             if let m = try? JSONDecoder().decode(GnoixPluginManifest.self, from: data) {
+                if let raw = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+                    let lazyFlag = raw["lazyLoad"] as? Bool
+                    let targetMod = raw["deferredForModuleID"] as? String
+                    let loadingText = raw["deferredLoadingTitle"] as? String
+                    if lazyFlag != nil || targetMod != nil || loadingText != nil {
+                        deferredPluginMetaByID[m.id] = DeferredPluginMeta(
+                            lazyLoad: lazyFlag ?? Self.lazyOnDemandPluginIDs.contains(m.id),
+                            targetModuleID: targetMod,
+                            loadingTitle: loadingText
+                        )
+                    }
+                }
                 return m
             }
         }
@@ -591,7 +660,7 @@ public final class ModulePluginLoader: ObservableObject {
             let outcome: GnoixPluginLoadOutcome
             if !enabled {
                 outcome = .skipped("已禁用")
-            } else if Self.lazyOnDemandPluginIDs.contains(item.manifest.id), loadedHandles[item.manifest.id] == nil {
+            } else if isLazyOnDemandPlugin(id: item.manifest.id), loadedHandles[item.manifest.id] == nil {
                 deferredPlugins[item.manifest.id] = (item.manifest, item.directory, item.source)
                 outcome = .skipped("后台准备中")
             } else {

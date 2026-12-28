@@ -495,7 +495,7 @@ public struct ContainerCertDiagnosisSheetView: View {
             // 解决方案 A：一键重签宿主 (对齐 SideStore)
             Button {
                 guard !autoSignManager.isProcessing else { return }
-                if GnoixHostIdentity.isNonStandardIDForNewInstall {
+                if GnoixHostIdentity.isNonStandardIDForNewInstall && !GnoixHostIdentity.isCurrentBundleCanonicalForSavedAccount {
                     withAnimation(.spring(response: 0.35, dampingFraction: 0.82)) {
                         showingNonStandardConfirmModal = true
                     }

@@ -54,18 +54,11 @@ public enum PluginStoreCategory: String, CaseIterable, Identifiable, Codable {
             }
         }
 
-        switch pluginID.lowercased() {
-        case "yingmu", "hongguo", "video":
-            return .media
-        case "novel", "bookshelf":
-            return .reading
-        case "music":
-            return .music
-        case "tvbox-runtime", "minimuxer":
+        let lowerID = pluginID.lowercased()
+        if lowerID.contains("runtime") || lowerID.contains("engine") || lowerID.contains("bridge") {
             return .runtime
-        default:
-            return .utility
         }
+        return .utility
     }
 }
 

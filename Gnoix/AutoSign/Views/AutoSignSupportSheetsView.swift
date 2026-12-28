@@ -225,7 +225,48 @@ final class HealthCheckViewModel: ObservableObject {
             let probe = LoopbackVPNManager.shared.probeChannel(includeSelfCandidates: true)
             // 按当前配对文件协议做通道判定：RemotePairing-only 不把免 VPN 62078 直连算作就绪
             let assessment = LoopbackVPNManager.shared.assessInstallChannel(for: pairingSnapshot)
-            
+            // 检测到回环接口但端口未通时，额外做一次带失败原因的 62078 诊断（不增加正常路径开销）
+            let needsLoopbackDiagnostic = (assessment.loopbackDetected && !assessment.ready)
+                || (probe.kind == .loopbackVPN && !probe.verified)
+            let loopbackDiag: LoopbackVPNManager.HostPortProbeDiagnostic? = needsLoopbackDiagnostic
+                ? LoopbackVPNManager.probeHostPortDiagnostic(host: "10.7.0.1", port: 62078, timeoutSeconds: 0.6)
+                : nil
+            let interfaceSummary = LoopbackVPNManager.shared.activeLoopbackInterfaceSummary() ?? "utun (10.7.*)"
+            let wifiActive = NetworkInterface.isWiFiActive()
+            let pairingModeDescription: String = {
+                guard let pairing = pairingSnapshot, pairing.hasValidCredentials else { return "未导入有效配对文件" }
+                if pairing.hasLockdownCredentials && pairing.hasRemotePairingCredentials {
+                    return "双协议（Lockdown + RemotePairing）"
+                }
+                if pairing.hasLockdownCredentials { return "Lockdown" }
+                if pairing.hasRemotePairingCredentials { return "RemotePairing" }
+                return "未导入有效配对文件"
+            }()
+            let isDualPairing = pairingSnapshot?.hasLockdownCredentials == true
+                && pairingSnapshot?.hasRemotePairingCredentials == true
+            let diagSuffix = loopbackDiag.map { "（\($0.reason)）" } ?? ""
+            let loopbackFailureTitle: String = {
+                let reason = loopbackDiag?.reason ?? ""
+                if reason.contains("连接被拒绝") { return "回环未打通：10.7.0.1 连接被拒绝" }
+                if reason.contains("超时") { return "回环未打通：10.7.0.1 握手超时" }
+                if reason.contains("无路由") { return "回环未打通：10.7.0.1 无路由" }
+                if reason.contains("操作不允许") { return "回环未打通：10.7.0.1 访问被拒绝" }
+                return "回环未打通：10.7.0.1 未响应"
+            }()
+            let localDevVPNTip: String = wifiActive
+                ? "请打开 LocalDevVPN → 设置，将 Device IP 设为 10.7.0.0/24（不要填成本机 Tunnel IP 10.7.1.1/32），保存后断开再重连；并确认系统当前 VPN 确实是 LocalDevVPN，而非其它代理。"
+                : "iOS 在蜂窝数据开启时会拒绝 LocalDevVPN 的回环新连接；请连接 Wi‑Fi/热点后重测，或保持 LocalDevVPN 连接并在控制中心临时关闭蜂窝数据后再重测（LocalDevVPN 在断网瞬间仍可用）。"
+            let loopbackFailureHint: String = {
+                let head = "配对：\(pairingModeDescription)。检测到回环接口 \(interfaceSummary)（LocalDevVPN 隧道已建立），但 10.7.0.1:62078 不可用\(diagSuffix)。"
+                if wifiActive {
+                    return "\(head)\n当前已连接 Wi‑Fi/热点：\(localDevVPNTip)\n并确认「设置 → 隐私与安全性 → 本地网络」中 Gnoix 已开启。"
+                }
+                let dualNote = isDualPairing
+                    ? "双协议任一通道都需要可用网络：Wi‑Fi/热点下 Lockdown 可走免 VPN 直连；纯蜂窝/5G 下只能走 10.7.0.1 回环。"
+                    : "纯蜂窝/5G 下只能走 10.7.0.1 回环。"
+                return "\(head)\n当前为蜂窝网络且未连接 Wi‑Fi/热点。\(dualNote)\(localDevVPNTip)\n若关闭蜂窝后仍不稳定，再把 LocalDevVPN 的 Device IP 改为 10.7.0.0/24 保存并重连；同时确认「本地网络」中 Gnoix 已开启。"
+            }()
+
             DispatchQueue.main.async {
                 self.isTesting = false
                 LoopbackVPNManager.shared.recordProbeResult(probe)
@@ -234,6 +275,12 @@ final class HealthCheckViewModel: ObservableObject {
                     pairing: pairingSnapshot,
                     rejected: pairingRejected
                 )
+                let pairingNote: String = {
+                    if pairingSnapshot == nil {
+                        return " 尚未导入配对文件，导入后即可使用该通道。"
+                    }
+                    return " 当前配对文件缺少有效密钥材料，请重新导入。"
+                }()
                 if let pairing = pairingSnapshot, pairing.hasValidCredentials {
                     if pairingRejected {
                         self.probeKind = .none
@@ -248,40 +295,94 @@ final class HealthCheckViewModel: ObservableObject {
                         self.needsLoopback = false
                         self.vpnSuccess = true
                         self.vpnVerified = true
-                        if isDirect {
+                        if assessment.isCellularGlitch {
+                            self.probeKind = .loopbackVPN
+                            self.needsLoopback = false
+                            self.vpnSuccess = true
+                            self.vpnVerified = true
+                            self.vpnStatusText = "回环 VPN 已就绪（5G 断网卡点）"
+                            self.vpnHintText = "已检测到回环接口 \(interfaceSummary)。当前为纯蜂窝网络，安装或续签时会自动引导临时关闭蜂窝完成握手；后台自动续签请使用快捷指令「免 Wi‑Fi 两段续签」（也可连 Wi‑Fi 或开热点直通）。"
+                        } else if isDirect {
                             self.vpnStatusText = "免 VPN 直连已就绪"
-                            self.vpnHintText = "Lockdown 62078 通道已通过真实握手。"
+                            self.vpnHintText = assessment.loopbackVerified
+                                ? "Lockdown 62078 直连与 10.7.0.1 回环 VPN 均已握手，当前优先走免 VPN 直连。"
+                                : "Lockdown 62078 通道已通过真实握手。"
                         } else if pairing.hasRemotePairingCredentials && !pairing.hasLockdownCredentials {
                             self.vpnStatusText = "回环 VPN 已就绪"
-                            self.vpnHintText = "RemotePairing RSD 已通过 10.7.0.1 回环握手。"
+                            self.vpnHintText = assessment.label.contains("RSD")
+                                ? "RemotePairing RSD 已通过 10.7.0.1 回环握手。"
+                                : "10.7.0.1 回环通道已握手，安装时将自动匹配 RemotePairing 端口。"
                         } else {
                             self.vpnStatusText = "回环 VPN 已就绪"
                             self.vpnHintText = "本机通道已通过 10.7.0.1 回环握手。"
                         }
                     } else {
                         let remoteOnly = pairing.hasRemotePairingCredentials && !pairing.hasLockdownCredentials
-                        self.probeKind = .none
-                        self.needsLoopback = remoteOnly
+                        let loopbackDetected = assessment.loopbackDetected
+                        self.needsLoopback = remoteOnly && !loopbackDetected
                         self.vpnSuccess = false
-                        self.vpnVerified = false
-                        if remoteOnly {
+                        self.vpnVerified = probe.verified
+                        if loopbackDetected {
+                            // 已建起回环接口但 10.7.0.1 握手未通：区分失败原因与双协议前提
+                            self.probeKind = .loopbackVPN
+                            self.vpnStatusText = remoteOnly
+                                ? "RemotePairing 未就绪：\(loopbackFailureTitle)"
+                                : loopbackFailureTitle
+                            self.vpnHintText = loopbackFailureHint
+                        } else if remoteOnly {
+                            self.probeKind = .none
                             self.vpnStatusText = "需要本地回环 VPN"
                             self.vpnHintText = "RemotePairing 模式必须开启本地回环 VPN；或导入 GnoixPair Lockdown 配对文件自动合并后走 Wi‑Fi 免 VPN 直连。"
                         } else {
+                            self.probeKind = probe.kind == .none ? nil : probe.kind
                             self.vpnStatusText = "通道未就绪"
                             self.vpnHintText = "连接 Wi‑Fi/热点可免 VPN 直连；纯蜂窝请开启本地回环 VPN。"
                         }
                     }
                 } else {
-                    let isInvalidFile = pairingSnapshot != nil
-                    self.probeKind = .none
+                    // 本机通道体检应如实展示 VPN/直连探测结果，不能因为尚未导入配对文件就忽略探测结果
                     self.needsLoopback = false
-                    self.vpnSuccess = false
-                    self.vpnVerified = false
-                    self.vpnStatusText = isInvalidFile ? "配对文件无效" : "未导入配对文件"
-                    self.vpnHintText = isInvalidFile
-                        ? "配对文件缺少有效密钥材料，请重新导入。"
-                        : "Lockdown 凭证支持 Wi‑Fi 免 VPN 直连；RemotePairing 凭证需本地回环 VPN。"
+                    self.vpnVerified = probe.verified
+                    switch probe.kind {
+                    case .directMapped:
+                        self.probeKind = .directMapped
+                        self.vpnSuccess = probe.verified
+                        self.vpnStatusText = "免 VPN 直连已就绪"
+                        self.vpnHintText = "Lockdown 62078 通道已通过真实握手。" + pairingNote
+                    case .loopbackVPN, .routerReflect:
+                        self.probeKind = .loopbackVPN
+                        if probe.verified {
+                            self.vpnSuccess = true
+                            self.vpnVerified = true
+                            self.vpnStatusText = "回环 VPN 已就绪"
+                            let addr = probe.utunAddress ?? probe.endpoint
+                            self.vpnHintText = "已通过 10.7.0.1 回环握手（\(addr)）。" + pairingNote
+                        } else if assessment.isCellularGlitch {
+                            self.vpnSuccess = true
+                            self.vpnVerified = true
+                            self.vpnStatusText = "回环 VPN 已就绪（5G 断网卡点）"
+                            self.vpnHintText = "已检测到回环接口 \(interfaceSummary)。当前为纯蜂窝网络，安装或续签时会自动引导临时关闭蜂窝完成握手；后台自动续签请使用快捷指令「免 Wi‑Fi 两段续签」。" + pairingNote
+                        } else if probe.utunAddress?.hasPrefix("10.7.") == true {
+                            self.vpnSuccess = false
+                            self.vpnStatusText = "\(loopbackFailureTitle)（回环接口已建立）"
+                            self.vpnHintText = loopbackFailureHint + pairingNote
+                        } else {
+                            self.vpnSuccess = false
+                            self.vpnStatusText = "VPN 接口未打通 10.7.0.1 回环"
+                            let addrInfo = probe.utunAddress.map { "（\($0)）" } ?? ""
+                            self.vpnHintText = "检测到非 10.7.* 的代理/VPN 接口\(addrInfo)，未放行 10.7.0.1 回环。请切换至 LocalDevVPN / WireGuard / 内置回环，或在当前代理配置中放行 10.7.0.1。" + pairingNote
+                        }
+                    case .selfLAN, .selfLoopback:
+                        self.probeKind = probe.kind
+                        self.vpnSuccess = probe.verified
+                        self.vpnStatusText = probe.verified ? "检测到本机自连通道" : "本机自连通道未握手"
+                        self.vpnHintText = "当前为非标准通道，iOS 升级后可能失效，建议使用 10.7.0.1 回环 VPN。" + pairingNote
+                    case .none:
+                        self.probeKind = nil
+                        self.vpnSuccess = false
+                        self.vpnStatusText = "未检测到可用通道"
+                        self.vpnHintText = "连接 Wi‑Fi/热点可免 VPN 直连；纯蜂窝请开启 10.7.0.1 回环 VPN（Clash Mi / WireGuard / 内置回环）。" + pairingNote
+                    }
                 }
             }
         }
@@ -633,7 +734,7 @@ struct HealthCheckSheetView: View {
                 .font(.system(size: 14.5, weight: .semibold))
 
             ruleRow(icon: "bolt.fill", color: .blue, text: "Lockdown：Wi‑Fi/热点免 VPN 直连，回环可兜底")
-            ruleRow(icon: "infinity", color: .teal, text: "RemotePairing：必须开启本地回环 VPN")
+            ruleRow(icon: "infinity", color: .teal, text: "RemotePairing：需本地回环 VPN（5G 下支持断网卡点）")
             ruleRow(icon: "square.stack.3d.up.fill", color: .purple, text: "双协议：任一可用通道即可")
         }
         .padding(16)

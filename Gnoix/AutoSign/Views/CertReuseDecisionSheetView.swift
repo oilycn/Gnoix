@@ -41,7 +41,7 @@ struct CertReuseDecisionSheetView: View {
 
     private var selectedCertLooksLikeGnoix: Bool {
         guard let cert = selectedCert else { return false }
-        return cert.name.lowercased().contains("gnoix")
+        return (cert.machineName ?? cert.name).lowercased().contains("gnoix")
     }
 
     var body: some View {
@@ -127,6 +127,19 @@ struct CertReuseDecisionSheetView: View {
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
+            if let targetEmail = manager.pendingCertReuseAccountEmail, !targetEmail.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "person.circle")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(.secondary)
+                    Text("目标账号：\(targetEmail)")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundColor(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+
             if let nearest = manager.pendingCertReuseInfo?.nearestExpiration {
                 HStack(spacing: 6) {
                     Image(systemName: "calendar")
@@ -158,7 +171,9 @@ struct CertReuseDecisionSheetView: View {
                     Divider().padding(.leading, 14)
                 }
                 let isSelected = selectedSerial == cert.serialNumber
-                let isGnoixNamed = cert.name.lowercased().contains("gnoix")
+                let sourceTitle = cert.displaySourceTitle
+                let cleanMachine = cert.machineName?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let isGnoixNamed = (cleanMachine ?? cert.name).lowercased().contains("gnoix")
                 Button {
                     selectedSerial = isSelected ? nil : cert.serialNumber
                     UISelectionFeedbackGenerator().selectionChanged()
@@ -168,23 +183,41 @@ struct CertReuseDecisionSheetView: View {
                             .font(.system(size: 17, weight: .semibold))
                             .foregroundColor(isSelected ? .accentColor : Color(UIColor.tertiaryLabel))
 
-                        VStack(alignment: .leading, spacing: 2) {
+                        VStack(alignment: .leading, spacing: 3) {
                             HStack(spacing: 6) {
-                                Text(cert.name)
-                                    .font(.system(size: 13.5, weight: .medium))
+                                Text(sourceTitle)
+                                    .font(.system(size: 13.5, weight: .semibold))
                                     .lineLimit(1)
-                                if isGnoixNamed {
+                                if let cleanMachine, !cleanMachine.isEmpty {
+                                    Text("来源: \(cleanMachine)")
+                                        .font(.system(size: 9.5, weight: .semibold))
+                                        .foregroundColor(isGnoixNamed ? .orange : .blue)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 1.5)
+                                        .background((isGnoixNamed ? Color.orange : Color.blue).opacity(0.12), in: Capsule())
+                                } else if isGnoixNamed {
                                     Text("同名 Gnoix")
-                                        .font(.system(size: 10, weight: .semibold))
+                                        .font(.system(size: 9.5, weight: .semibold))
                                         .foregroundColor(.orange)
                                         .padding(.horizontal, 6)
-                                        .padding(.vertical, 2)
+                                        .padding(.vertical, 1.5)
                                         .background(Color.orange.opacity(0.12), in: Capsule())
                                 }
                             }
+                            if !cert.relatedApps.isEmpty {
+                                Text("关联应用：\(cert.relatedApps.joined(separator: "、"))")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundColor(.orange)
+                                    .lineLimit(2)
+                            } else {
+                                Text("本机未检测到关联应用（其它设备或历史工具）")
+                                    .font(.system(size: 11.5))
+                                    .foregroundColor(.green)
+                                    .lineLimit(1)
+                            }
                             if let exp = cert.expirationDate {
                                 Text("到期日：\(Self.dateText(exp)) · 序列号尾号 \(String(cert.serialNumber.suffix(6)))")
-                                    .font(.system(size: 11.5))
+                                    .font(.system(size: 11))
                                     .foregroundColor(.secondary)
                                     .lineLimit(1)
                             }
@@ -265,13 +298,31 @@ struct CertReuseDecisionSheetView: View {
         }
         isRevoking = true
         revokeError = nil
+        let targetEmail = manager.pendingCertReuseAccountEmail?.trimmingCharacters(in: .whitespacesAndNewlines)
         Task {
+            let scopedSnapshot: AutoSignManager.ScopedAppleAccountSnapshot? = await MainActor.run {
+                if let targetEmail, !targetEmail.isEmpty,
+                   targetEmail.caseInsensitiveCompare(manager.config.appleID) != .orderedSame {
+                    return manager.beginScopedAppleAccount(email: targetEmail)
+                }
+                return nil
+            }
+            defer {
+                if let scopedSnapshot {
+                    Task { @MainActor in
+                        manager.restoreScopedAccountSnapshot(scopedSnapshot)
+                    }
+                }
+            }
             do {
                 _ = try await AppleAuthService.shared.revokeSingleDevelopmentCertificate(
                     serialNumber: cert.serialNumber,
                     anisetteServerURL: manager.config.anisetteServerURL
                 )
                 await MainActor.run {
+                    if let scopedSnapshot {
+                        manager.restoreScopedAccountSnapshot(scopedSnapshot)
+                    }
                     self.isRevoking = false
                     self.selectedSerial = nil
                     self.manager.statusMessage = "已撤销所选证书，正在继续原任务..."
@@ -386,7 +437,18 @@ struct CertReuseDecisionSheetView: View {
     private func performImport() {
         guard let url = selectedP12URL else { return }
         let trimmedPass = p12Password.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetEmail = manager.pendingCertReuseAccountEmail?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let scopedSnapshot: AutoSignManager.ScopedAppleAccountSnapshot? = {
+            if let targetEmail, !targetEmail.isEmpty,
+               targetEmail.caseInsensitiveCompare(manager.config.appleID) != .orderedSame {
+                return manager.beginScopedAppleAccount(email: targetEmail)
+            }
+            return nil
+        }()
         let res = containerManager.importP12Certificate(url: url, password: trimmedPass, asSharedCloudBackup: true)
+        if let scopedSnapshot {
+            manager.restoreScopedAccountSnapshot(scopedSnapshot)
+        }
         if res.success {
             manager.retryAfterCertReuseResolution()
         } else {
@@ -399,11 +461,35 @@ struct CertReuseDecisionSheetView: View {
     private func loadCloudCerts() {
         isLoadingCerts = true
         loadError = nil
+        let targetEmail = manager.pendingCertReuseAccountEmail?.trimmingCharacters(in: .whitespacesAndNewlines)
         Task {
+            let scopedSnapshot: AutoSignManager.ScopedAppleAccountSnapshot? = await MainActor.run {
+                if let targetEmail, !targetEmail.isEmpty,
+                   targetEmail.caseInsensitiveCompare(manager.config.appleID) != .orderedSame {
+                    return manager.beginScopedAppleAccount(email: targetEmail)
+                }
+                return nil
+            }
+            defer {
+                if let scopedSnapshot {
+                    Task { @MainActor in
+                        manager.restoreScopedAccountSnapshot(scopedSnapshot)
+                    }
+                }
+            }
             do {
-                let items = try await AppleAuthService.shared.fetchCloudCertificates(
+                let teamID = manager.currentEffectiveTeamID
+                async let certsTask = AppleAuthService.shared.fetchCloudCertificates(
                     anisetteServerURL: manager.config.anisetteServerURL
                 )
+                async let relatedTask = manager.resolveRelatedAppsByCertSHA1(forTeamID: teamID)
+                var items = try await certsTask
+                let relatedMap = await relatedTask
+                for i in items.indices {
+                    if let sha = items[i].sha1?.lowercased(), let apps = relatedMap[sha] {
+                        items[i].relatedApps = apps
+                    }
+                }
                 await MainActor.run {
                     self.cloudCerts = items
                     if let selected = self.selectedSerial,

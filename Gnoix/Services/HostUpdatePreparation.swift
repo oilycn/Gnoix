@@ -10,16 +10,15 @@ import GnoixPluginKit
 @MainActor
 public enum HostUpdatePreparation {
     public static func prepareForHostUpdate(stopVPN: Bool) async {
-        // 1. 暂停宿主进程内的音乐播放并清除锁屏 Now Playing
-        if let provider = ModuleRegistry.shared.nowPlaying as? GnoixMusicWidgetProviding,
-           let state = provider.widgetMusicState, state.isPlaying {
-            provider.widgetTogglePlayPause()
-            NSLog("[HostUpdatePreparation] 🔇 已暂停正在播放的 Gnoix 音乐")
+        // 1. 暂停宿主进程内的媒体播放并清除锁屏 Now Playing（通过通用协议，不强转具体插件）
+        if let nowPlaying = ModuleRegistry.shared.nowPlaying {
+            nowPlaying.pauseForHostUpdateIfNeeded()
+            NSLog("[HostUpdatePreparation] 🔇 已通知当前播放模块暂停播放")
         }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
 
-        // 2. 通知动态插件停止各自的保活能力（如定位插件 RelocPlugin 的 CoreLocation 后台保活）
-        NotificationCenter.default.post(name: NSNotification.Name("GnoixPrepareForHostUpdate"), object: nil)
+        // 2. 通知动态插件停止各自的保活能力（如定位插件的后台保活）
+        NotificationCenter.default.post(name: GnoixCrossModuleEvents.hostWillPrepareForUpdate, object: nil)
 
         // 3. 关闭全部多任务客态会话、画中画与宿主静音音频保活，避免客态音频/位置/扩展进程拖住旧宿主
         let manager = GnoixMultitaskManager.shared
@@ -46,7 +45,7 @@ public enum HostUpdatePreparation {
             if await BuiltInLoopbackVPNManager.shared.stopAndWaitUntilDisconnected() {
                 NSLog("[HostUpdatePreparation] 🔌 更新前已断开内置回环/代理 VPN")
             }
-            if await ProxyVPNManager.shared.stopAndWaitUntilDisconnected() {
+            if await GnoixProxyVPNRegistry.shared.stopAndWaitUntilDisconnected() {
                 NSLog("[HostUpdatePreparation] 🔌 更新前已断开代理 VPN")
             }
         }

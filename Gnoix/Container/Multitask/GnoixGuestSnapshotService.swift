@@ -124,9 +124,11 @@ final class GnoixGuestSnapshotService {
     }
 
     @objc private func handleEnterBackground() {
-        // 不再清空：宿主回到前台后切换器可直接复用上一次快照，避免重新抓取全部客态。
-        // 真正的内存兜底交给 didReceiveMemoryWarning。
-        NSLog("[TaskSwitcher] 宿主进入后台，保留 %ld 张快照缓存（内存警告时释放）", cache.count)
+        // 宿主进入后台后立即释放内存中的快照位图（最多约 64MB）；磁盘文件保留，
+        // 回到前台切换器仍可直接从磁盘懒加载，避免长时间后台被 jetsam 回收。
+        let count = cache.count
+        cache.removeAll()
+        NSLog("[TaskSwitcher] 宿主进入后台，已释放 %ld 张快照内存缓存（磁盘快照保留）", count)
     }
 
     // MARK: - 对外接口

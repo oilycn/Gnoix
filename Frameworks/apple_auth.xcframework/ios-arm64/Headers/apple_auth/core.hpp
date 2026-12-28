@@ -45,8 +45,9 @@ enum class ProfileKind {
 };
 
 enum class ProfilePlatform : std::uint32_t {
-    mac = 1, // Shared by Mac and iPhone device profiles.
+    mac = 1,
     windows = 2,
+    iphone = 3,
     android = 4
 };
 
@@ -76,6 +77,10 @@ class Profile {
   public:
     APPLE_AUTH_EXPORT static Profile
     import_file(ByteView file, const HardwareId& hardware, std::string_view filename);
+    APPLE_AUTH_EXPORT static Profile import_file(ByteView file,
+                                                 const HardwareId& hardware,
+                                                 std::string_view filename,
+                                                 ProfilePlatform platform);
     APPLE_AUTH_EXPORT ProfileKind kind() const noexcept;
     APPLE_AUTH_EXPORT ProfilePlatform platform() const noexcept;
     APPLE_AUTH_EXPORT MachineId machine_id() const noexcept;

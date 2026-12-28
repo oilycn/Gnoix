@@ -114,12 +114,12 @@ static NSData *ExtractCertificateData(id obj)
 
 - (instancetype)initWithResponseDictionary:(NSDictionary *)responseDictionary
 {
-    NSString *identifier = responseDictionary[@"id"] ?: responseDictionary[@"certRequestId"] ?: responseDictionary[@"certificateId"] ?: responseDictionary[@"serialNum"] ?: responseDictionary[@"serialNumber"];
+    NSString *identifier = responseDictionary[@"certificateId"] ?: responseDictionary[@"id"] ?: responseDictionary[@"certRequestId"] ?: responseDictionary[@"serialNum"] ?: responseDictionary[@"serialNumber"];
     
     NSDictionary *attributesDictionary = responseDictionary[@"attributes"] ?: responseDictionary;
     if (identifier == nil)
     {
-        identifier = attributesDictionary[@"id"] ?: attributesDictionary[@"certRequestId"] ?: attributesDictionary[@"certificateId"] ?: attributesDictionary[@"serialNum"] ?: attributesDictionary[@"serialNumber"];
+        identifier = attributesDictionary[@"certificateId"] ?: attributesDictionary[@"id"] ?: attributesDictionary[@"certRequestId"] ?: attributesDictionary[@"serialNum"] ?: attributesDictionary[@"serialNumber"];
     }
     
     NSData *data = ExtractCertificateData(responseDictionary);
@@ -152,7 +152,27 @@ static NSData *ExtractCertificateData(id obj)
         _identifier = [identifier copy];
         _machineName = [machineName copy];
         _machineIdentifier = [machineIdentifier copy];
-        _status = [attributesDictionary[@"status"] copy] ?: [responseDictionary[@"status"] copy] ?: @"ACTIVE";
+        NSString *explicitStatus = [attributesDictionary[@"status"] isKindOfClass:[NSString class]] ? attributesDictionary[@"status"]
+            : ([responseDictionary[@"status"] isKindOfClass:[NSString class]] ? responseDictionary[@"status"] : nil);
+        NSString *statusString = [attributesDictionary[@"statusString"] isKindOfClass:[NSString class]] ? attributesDictionary[@"statusString"]
+            : ([responseDictionary[@"statusString"] isKindOfClass:[NSString class]] ? responseDictionary[@"statusString"] : nil);
+        id statusCodeObj = responseDictionary[@"statusCode"] ?: attributesDictionary[@"statusCode"];
+        if (explicitStatus.length > 0)
+        {
+            _status = [explicitStatus copy];
+        }
+        else if (statusString.length > 0)
+        {
+            _status = ([statusString caseInsensitiveCompare:@"Revoked"] == NSOrderedSame) ? @"REVOKED" : @"ACTIVE";
+        }
+        else if ([statusCodeObj respondsToSelector:@selector(integerValue)] && [statusCodeObj integerValue] == 1)
+        {
+            _status = @"REVOKED";
+        }
+        else
+        {
+            _status = @"ACTIVE";
+        }
     }
     
     return self;

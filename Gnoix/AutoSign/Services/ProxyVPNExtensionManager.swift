@@ -9,17 +9,33 @@ import GnoixPluginKit
 /// 主 IPA 不再内置约 11MB（压缩后）的 sing-box / Libbox 扩展；P12 宿主可按需下载本组件，
 /// 随后通过「内嵌并重签覆盖安装」把扩展写入 Gnoix.app/PlugIns/。
 @MainActor
-public final class ProxyVPNExtensionManager: ObservableObject {
+public final class ProxyVPNExtensionManager: ObservableObject, GnoixProxyVPNExtensionBridging {
     public static let shared = ProxyVPNExtensionManager()
 
     public static let storageFolderName = "GnoixVPNExtension"
     public static let downloadURL = URL(string: "https://update.gnoix.com/plugins/GnoixVPNExtension.zip")!
+    public static let proxyPluginID = "proxyvpn"
+    public static let proxyPluginIndexURL = URL(string: "https://update.gnoix.com/plugins/index.json")!
 
     @Published public private(set) var isWorking: Bool = false
     @Published public private(set) var statusMessage: String? = nil
     @Published public private(set) var lastError: String? = nil
 
-    private init() {}
+    private var stateCancellables = Set<AnyCancellable>()
+
+    private init() {
+        GnoixProxyVPNExtensionState.shared.bridge = self
+        Publishers.Merge3(
+            $isWorking.map { _ in () },
+            $statusMessage.map { _ in () },
+            $lastError.map { _ in () }
+        )
+        .receive(on: DispatchQueue.main)
+        .sink { _ in
+            GnoixProxyVPNExtensionState.shared.syncFromBridge()
+        }
+        .store(in: &stateCancellables)
+    }
 
     public var storageDirectoryURL: URL {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
@@ -83,7 +99,160 @@ public final class ProxyVPNExtensionManager: ObservableObject {
         return nil
     }
 
-    /// 从官方 R2 下载 VPN 扩展包，保存到持久化源库后触发内嵌重签并拉起 OTA 安装。
+    // MARK: - 代理插件联动安装（方案 B：插件与扩展分开分发，前端一键联动）
+
+    private struct ProxyPluginIndexCandidate {
+        let downloadURL: URL
+        let sha256: String?
+        let size: Int64?
+        let apiVersion: Int
+    }
+
+    private func resolveProxyPluginIndexCandidate() async throws -> ProxyPluginIndexCandidate? {
+        var urls: [URL] = PluginStoreService.shared.sources
+            .filter(\.isEnabled)
+            .compactMap { URL(string: $0.url) }
+        if !urls.contains(where: { $0.absoluteString.caseInsensitiveCompare(Self.proxyPluginIndexURL.absoluteString) == .orderedSame }) {
+            urls.append(Self.proxyPluginIndexURL)
+        }
+
+        var lastError: Error?
+        var seen = Set<String>()
+        for url in urls {
+            guard url.scheme?.lowercased() == "https" else { continue }
+            let key = url.absoluteString.lowercased()
+            guard seen.insert(key).inserted else { continue }
+            do {
+                var req = URLRequest(url: url)
+                req.cachePolicy = .reloadIgnoringLocalCacheData
+                req.timeoutInterval = 20
+                let (data, response) = try await URLSession.shared.data(for: req)
+                guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                    continue
+                }
+                if let candidate = Self.parseProxyPluginCandidate(from: data) {
+                    return candidate
+                }
+            } catch {
+                lastError = error
+            }
+        }
+        if let lastError {
+            throw lastError
+        }
+        return nil
+    }
+
+    nonisolated private static func parseProxyPluginCandidate(from data: Data) -> ProxyPluginIndexCandidate? {
+        guard let root = try? JSONSerialization.jsonObject(with: data) else { return nil }
+        let items: [[String: Any]]
+        if let dict = root as? [String: Any], let plugins = dict["plugins"] as? [[String: Any]] {
+            items = plugins
+        } else if let arr = root as? [[String: Any]] {
+            items = arr
+        } else {
+            return nil
+        }
+        guard let entry = items.first(where: {
+            ($0["id"] as? String)?.caseInsensitiveCompare(proxyPluginID) == .orderedSame
+        }) else {
+            return nil
+        }
+        let rawURL = (entry["downloadURL"] as? String)
+            ?? (entry["downloadUrl"] as? String)
+            ?? (entry["url"] as? String)
+        guard let rawURL,
+              let dlURL = URL(string: rawURL),
+              dlURL.scheme?.lowercased() == "https" else {
+            return nil
+        }
+        let sha = entry["sha256"] as? String
+        let size: Int64? = {
+            if let v = entry["size"] as? Int64 { return v }
+            if let v = entry["size"] as? Int { return Int64(v) }
+            if let v = entry["fileSize"] as? Int64 { return v }
+            if let v = entry["fileSize"] as? Int { return Int64(v) }
+            return nil
+        }()
+        let apiVer = (entry["apiVersion"] as? Int) ?? ModulePluginLoader.apiVersion
+        return ProxyPluginIndexCandidate(downloadURL: dlURL, sha256: sha, size: size, apiVersion: apiVer)
+    }
+
+    /// 确保 `ProxyVPNPlugin` 已安装并加载；若远端索引暂未上架或网络失败，返回温和提示且不阻断扩展安装。
+    public func ensureProxyVPNPluginInstalledIfNeeded(updateStatus: Bool = true) async -> (ready: Bool, notice: String?) {
+        if GnoixProxyVPNRegistry.shared.isPluginLoaded {
+            return (true, nil)
+        }
+
+        // 1. 本地已安装但未启用/未加载时直接启用并加载
+        let discovered = ModulePluginLoader.shared.discover()
+        if discovered.contains(where: { $0.manifest.id.caseInsensitiveCompare(Self.proxyPluginID) == .orderedSame }) {
+            if updateStatus {
+                statusMessage = "正在启用已安装的网络代理插件..."
+            }
+            ModulePluginLoader.shared.setPluginEnabled(true, id: Self.proxyPluginID)
+            _ = ModulePluginLoader.shared.loadAll()
+            if GnoixProxyVPNRegistry.shared.isPluginLoaded {
+                Self.log("已自动启用并热加载本地网络代理插件")
+                return (true, nil)
+            }
+        }
+
+        // 2. 从插件源索引拉取并经官方 SHA-256 校验管线安装
+        do {
+            if updateStatus {
+                statusMessage = "正在获取网络代理插件信息..."
+            }
+            guard let candidate = try await resolveProxyPluginIndexCandidate() else {
+                let msg = "插件源中暂未找到「网络代理」插件，可先导入本地 .gnoixplugin 文件。"
+                Self.log(msg, level: .warn)
+                return (false, msg)
+            }
+            if updateStatus {
+                statusMessage = "正在下载并校验网络代理插件..."
+            }
+            _ = try await PluginUpdateService.shared.downloadAndInstallPackage(
+                pluginID: Self.proxyPluginID,
+                downloadURL: candidate.downloadURL,
+                expectedSHA256: candidate.sha256,
+                expectedBytes: candidate.size,
+                apiVersion: candidate.apiVersion
+            )
+            _ = ModulePluginLoader.shared.loadAll()
+            if GnoixProxyVPNRegistry.shared.isPluginLoaded {
+                Self.log("网络代理插件联动安装并热加载成功")
+                return (true, nil)
+            }
+            return (false, "网络代理插件已安装，重启应用后生效。")
+        } catch {
+            let msg = "网络代理插件联动安装失败：\(error.localizedDescription)"
+            Self.log(msg, level: .warn)
+            return (false, msg)
+        }
+    }
+
+    /// 仅安装/启用 565 KB「网络代理」插件（免重签宿主，适用于 VPN 扩展已内嵌或提前配置订阅）。
+    public func installProxyPluginOnly() async -> (success: Bool, message: String) {
+        guard beginWorking(status: "正在联动安装网络代理插件...") else {
+            return (false, lastError ?? "当前有任务正在执行")
+        }
+        defer { isWorking = false }
+
+        let result = await ensureProxyVPNPluginInstalledIfNeeded(updateStatus: true)
+        if result.ready {
+            let msg = "网络代理插件已就绪"
+            statusMessage = msg
+            lastError = nil
+            return (true, msg)
+        } else {
+            let msg = result.notice ?? "网络代理插件安装失败"
+            statusMessage = nil
+            lastError = msg
+            return (false, msg)
+        }
+    }
+
+    /// 从官方 R2 一键联动下载「网络代理」插件 + VPN 扩展包，保存到持久化源库后触发内嵌重签并拉起 OTA 安装。
     public func downloadAndInstall() async -> (success: Bool, message: String) {
         if let credentialError = preflightCredentialError() {
             lastError = credentialError
@@ -91,16 +260,26 @@ public final class ProxyVPNExtensionManager: ObservableObject {
             Self.log(credentialError, level: .warn)
             return (false, credentialError)
         }
-        guard beginWorking(status: "正在下载 VPN 扩展组件...") else {
+        guard beginWorking(status: "正在准备网络代理与 VPN 扩展...") else {
             return (false, lastError ?? "当前有任务正在执行")
         }
         defer { isWorking = false }
+
+        var pluginNotice: String? = nil
+        if !GnoixProxyVPNRegistry.shared.isPluginLoaded {
+            statusMessage = "正在联动安装网络代理插件..."
+            let pluginRes = await ensureProxyVPNPluginInstalledIfNeeded(updateStatus: true)
+            if !pluginRes.ready {
+                pluginNotice = pluginRes.notice
+            }
+        }
 
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("GnoixVPNExtDownload-\(UUID().uuidString)", isDirectory: true)
         do {
             try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: tempDir) }
 
+            statusMessage = "正在下载 VPN 扩展组件..."
             Self.log("开始下载 \(Self.downloadURL.absoluteString)")
             var request = URLRequest(url: Self.downloadURL)
             request.cachePolicy = .reloadIgnoringLocalCacheData
@@ -128,7 +307,13 @@ public final class ProxyVPNExtensionManager: ObservableObject {
             try data.write(to: localZip, options: .atomic)
             statusMessage = "下载完成，正在校验并解压 VPN 扩展..."
             Self.log("下载完成，大小 \(data.count) 字节，SHA-256=\(sha256Hex)，开始校验与解压")
-            return try await installPackageCore(from: localZip)
+            let extResult = try await installPackageCore(from: localZip)
+            if let pluginNotice, extResult.success {
+                let merged = "\(extResult.message)\n（提示：\(pluginNotice)）"
+                statusMessage = merged
+                return (true, merged)
+            }
+            return extResult
         } catch {
             let msg = error.localizedDescription
             Self.log("下载/安装失败: \(msg)", level: .error)
@@ -151,6 +336,9 @@ public final class ProxyVPNExtensionManager: ObservableObject {
         }
         defer { isWorking = false }
         do {
+            if !GnoixProxyVPNRegistry.shared.isPluginLoaded {
+                _ = await ensureProxyVPNPluginInstalledIfNeeded(updateStatus: false)
+            }
             Self.log("开始导入本地扩展包: \(sourceURL.lastPathComponent)")
             return try await installPackageCore(from: sourceURL)
         } catch {
@@ -190,9 +378,9 @@ public final class ProxyVPNExtensionManager: ObservableObject {
         }.value
         Self.log("扩展组件已保存到持久化组件库，开始内嵌重签")
 
-        if ProxyVPNManager.shared.isEnabled {
+        if GnoixProxyVPNRegistry.shared.isEnabled {
             statusMessage = "正在断开当前 VPN 以准备覆盖重签..."
-            _ = await ProxyVPNManager.shared.stopAndWaitUntilDisconnected()
+            _ = await GnoixProxyVPNRegistry.shared.stopAndWaitUntilDisconnected()
         }
 
         statusMessage = "扩展组件已保存，正在内嵌并重签宿主..."

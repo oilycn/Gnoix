@@ -125,7 +125,7 @@ extension GnoixMultitaskOverlayController {
             let manager = GnoixMultitaskManager.shared
             // 运行中的应用到前台，绝不能再走 launchOrToggleApp 的「当前前台 → 最小化」分支
             if let existing = manager.sessions.first(where: {
-                $0.id == app.dataUUID || $0.app.folderName == app.folderName
+                $0.id == app.dataUUID
             }) {
                 let sessionID = existing.id
                 // 直接以目标会话为落点关闭切换器：避免先飞回旧焦点卡片、再播一次聚焦，形成两次过渡

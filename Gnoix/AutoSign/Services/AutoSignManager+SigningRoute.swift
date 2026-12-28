@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import GnoixPluginKit
 
 @MainActor
@@ -153,9 +154,32 @@ extension AutoSignManager {
         return !isAdHocDirectSignMode
     }
 
-    /// 当前活跃且占用免费 Apple ID 3 槽位名额的应用数量。
+    /// 当前活跃的 Apple ID 7 天签名应用数量。
     public var activeAppleIDRoutedAppCount: Int {
         sideloadedApps.filter { !$0.isInactive && signingRoute(for: $0) == .appleID }.count
+    }
+
+    /// 自动检测当前设备或账号是否已解除免费 Apple ID 的 3 应用活跃上限：
+    /// 1) 已实际安装超过 3 个活跃 Apple ID 应用；
+    /// 2) 开发者账号配额大于 10（付费个人/组织账号）；
+    /// 3) 宿主 `.app` 上的 `com.apple.installd.validatedByFreeProfile` 扩展属性已被 3 App Bypass 移除（ENOATTR）。
+    /// 注意：若 getxattr 返回 EPERM 或属性仍存在，则保守视为未突破。
+    public var isThreeAppLimitBypassed: Bool {
+        if activeAppleIDRoutedAppCount > 3 {
+            return true
+        }
+        if appIDMaxQuantity > 10 {
+            return true
+        }
+        if !SigningEngine.shared.isHostDistributionSigned {
+            let key = "com.apple.installd.validatedByFreeProfile"
+            errno = 0
+            let size = getxattr(Bundle.main.bundlePath, key, nil, 0, 0, 0)
+            if size < 0 && errno == ENOATTR {
+                return true
+            }
+        }
+        return false
     }
 
     /// 清理孤儿签名通道记录（与当前在管应用 Bundle ID 对齐）。

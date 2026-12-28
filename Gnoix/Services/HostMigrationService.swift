@@ -13,6 +13,7 @@
 
 import Foundation
 import ZIPFoundation
+import GnoixPluginKit
 
 public final class HostMigrationService {
     public static let shared = HostMigrationService()
@@ -23,24 +24,56 @@ public final class HostMigrationService {
     private static let selfExportedBackupsKey = "gnoix_host_migration_self_exported_v1"
     private static let dismissedBackupsKey = "gnoix_host_migration_dismissed_v1"
 
-    /// 需要迁移的数据目录（相对 Documents）
-    private static let migratableFolders = [
-        "Applications", "Data", "Tweaks", "LiveContainer", "MultitaskControl",
-        "VideoJSSources", "YingMuJSSources", "Books"
+    /// 宿主核心迁移目录（相对 Documents）
+    private static let hostCoreFolders = [
+        "Applications", "Data", "Tweaks", "LiveContainer", "MultitaskControl"
     ]
 
-    /// 需要迁移的根目录单文件（相对 Documents：书架/书源库、观看历史、音乐收藏与歌单等）
-    private static let migratableRootFiles = [
-        "legado.db",
-        "gnoix_history.json",
-        "yingmu_history.json",
-        "gnoix_favorite_music.json",
-        "gnoix_music_history.json",
-        "gnoix_user_playlists.json",
-        "gnoix_music_sources.json"
-    ]
+    /// 历史未注册插件遗留数据兜底清单（插件已卸载或旧版插件尚未通过 ModuleMigrationRegistry 上报时使用）
+    private static let legacyUnregisteredPluginFallback = GnoixModuleMigrationSpec(
+        documentsFolders: ["VideoJSSources", "YingMuJSSources", "Books"],
+        documentsRootFiles: [
+            "legado.db",
+            "gnoix_history.json",
+            "yingmu_history.json",
+            "gnoix_favorite_music.json",
+            "gnoix_music_history.json",
+            "gnoix_user_playlists.json",
+            "gnoix_music_sources.json"
+        ],
+        defaultsPrefixes: [
+            "YingMu_", "bookSource", "WFTV_ContentSources", "WFTV_LiveSources"
+        ]
+    )
+
+    private static var migratableFolders: [String] {
+        let pluginSpec = ModuleMigrationRegistry.shared.aggregatedSpec()
+        var result: [String] = []
+        var seen = Set<String>()
+        for f in hostCoreFolders + pluginSpec.documentsFolders + legacyUnregisteredPluginFallback.documentsFolders
+        where seen.insert(f).inserted {
+            result.append(f)
+        }
+        return result
+    }
+
+    private static var migratableRootFiles: [String] {
+        let pluginSpec = ModuleMigrationRegistry.shared.aggregatedSpec()
+        var result: [String] = []
+        var seen = Set<String>()
+        for f in pluginSpec.documentsRootFiles + legacyUnregisteredPluginFallback.documentsRootFiles
+        where seen.insert(f).inserted {
+            result.append(f)
+        }
+        return result
+    }
 
     private static let defaultsSnapshotFileName = "GnoixDefaultsSnapshot.plist"
+
+    /// 宿主核心偏好前缀
+    private static let hostCoreDefaultsPrefixes = [
+        "Gnoix_", "GnoixContainer_", "GnoixMultitask_"
+    ]
 
     /// 允许跨实例同步的业务偏好键前缀/精确键（严格排除 Apple ID 令牌、证书与迁移标记）
     private static func shouldMigrateDefaultsKey(_ key: String) -> Bool {
@@ -53,10 +86,10 @@ public final class HostMigrationService {
         for b in blockedSubstrings where key.localizedCaseInsensitiveContains(b) {
             return false
         }
-        let allowedPrefixes = [
-            "Gnoix_", "YingMu_", "GnoixContainer_", "GnoixMultitask_",
-            "bookSource", "WFTV_ContentSources", "WFTV_LiveSources"
-        ]
+        let pluginSpec = ModuleMigrationRegistry.shared.aggregatedSpec()
+        let allowedPrefixes = hostCoreDefaultsPrefixes
+            + pluginSpec.defaultsPrefixes
+            + legacyUnregisteredPluginFallback.defaultsPrefixes
         return allowedPrefixes.contains { key.hasPrefix($0) }
     }
 
@@ -130,9 +163,11 @@ public final class HostMigrationService {
         try? fm.removeItem(at: tmpURL)
         try? fm.removeItem(at: payloadURL)
         try fm.createDirectory(at: payloadURL, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: payloadURL) }
 
         var packed = 0
-        for folder in Self.migratableFolders {
+        let foldersToMigrate = Self.migratableFolders
+        for folder in foldersToMigrate {
             let dir = docs.appendingPathComponent(folder)
             var isDir: ObjCBool = false
             guard fm.fileExists(atPath: dir.path, isDirectory: &isDir), isDir.boolValue else { continue }
@@ -152,7 +187,8 @@ public final class HostMigrationService {
             }
         }
 
-        for rootFile in Self.migratableRootFiles {
+        let rootFilesToMigrate = Self.migratableRootFiles
+        for rootFile in rootFilesToMigrate {
             let srcFile = docs.appendingPathComponent(rootFile)
             guard fm.fileExists(atPath: srcFile.path) else { continue }
             do {
@@ -301,6 +337,8 @@ public final class HostMigrationService {
         var matchingFiles = 0
         var extractionFailures = 0
         var looksLikeSingleAppArchive = false
+        let foldersToMigrate = Self.migratableFolders
+        let rootFilesToMigrate = Self.migratableRootFiles
 
         for entry in archive {
             let normalizedPath = entry.path.replacingOccurrences(of: "\\", with: "/")
@@ -334,9 +372,9 @@ public final class HostMigrationService {
             }
 
             // 2. 恢复 Documents 根目录下的核心业务数据文件（书架库、历史、歌单等）
-            if entry.type == .file, Self.migratableRootFiles.contains(fileName),
+            if entry.type == .file, rootFilesToMigrate.contains(fileName),
                components.count <= 2,
-               !components.contains(where: { Self.migratableFolders.contains($0) }) {
+               !components.contains(where: { foldersToMigrate.contains($0) }) {
                 matchingFiles += 1
                 let dest = docs.appendingPathComponent(fileName, isDirectory: false)
                 do {
@@ -359,7 +397,7 @@ public final class HostMigrationService {
             }
 
             // 3. 恢复可迁移目录（兼容外层多包了 Documents/ 或 GnoixMigration/ 的情况）
-            guard let dataRootIndex = components.firstIndex(where: { Self.migratableFolders.contains($0) }) else {
+            guard let dataRootIndex = components.firstIndex(where: { foldersToMigrate.contains($0) }) else {
                 continue
             }
             let relativeComponents = Array(components[dataRootIndex...])
@@ -539,6 +577,57 @@ public final class HostMigrationService {
     /// 是否已导入过（避免每次启动都提示）
     public var hasImported: Bool {
         UserDefaults.standard.bool(forKey: Self.importedFlagKey)
+    }
+
+    /// 清理 tmp 中因中断或 OOM 遗留的迁移备份临时目录/压缩包
+    public func cleanupAbandonedTempFiles() {
+        let fm = FileManager.default
+        let tmpDir = fm.temporaryDirectory
+        guard let items = try? fm.contentsOfDirectory(
+            at: tmpDir,
+            includingPropertiesForKeys: [.totalFileAllocatedSizeKey, .fileAllocatedSizeKey, .isDirectoryKey],
+            options: []
+        ) else { return }
+
+        var removedCount = 0
+        var reclaimedBytes: Int64 = 0
+        for item in items {
+            let name = item.lastPathComponent
+            let isAbandonedPayload = name.hasPrefix("GnoixMigrationPayload-")
+            let isAbandonedZip = name.hasPrefix("GnoixMigration-") && name.lowercased().hasSuffix(".zip")
+            guard isAbandonedPayload || isAbandonedZip else { continue }
+
+            let size = Self.directoryOrFileSize(item, fm: fm)
+            if (try? fm.removeItem(at: item)) != nil {
+                removedCount += 1
+                reclaimedBytes += size
+            }
+        }
+        if removedCount > 0 {
+            let desc = ByteCountFormatter.string(fromByteCount: reclaimedBytes, countStyle: .file)
+            NSLog("[HostMigration] 🧹 已自动清理 %d 个遗留迁移临时项，释放 %@", removedCount, desc)
+        }
+    }
+
+    private static func directoryOrFileSize(_ url: URL, fm: FileManager) -> Int64 {
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else { return 0 }
+        if !isDir.boolValue {
+            let vals = try? url.resourceValues(forKeys: [.totalFileAllocatedSizeKey, .fileAllocatedSizeKey])
+            return Int64(vals?.totalFileAllocatedSize ?? vals?.fileAllocatedSize ?? 0)
+        }
+        var total: Int64 = 0
+        if let enumerator = fm.enumerator(
+            at: url,
+            includingPropertiesForKeys: [.totalFileAllocatedSizeKey, .fileAllocatedSizeKey],
+            options: []
+        ) {
+            for case let fileURL as URL in enumerator {
+                let vals = try? fileURL.resourceValues(forKeys: [.totalFileAllocatedSizeKey, .fileAllocatedSizeKey])
+                total += Int64(vals?.totalFileAllocatedSize ?? vals?.fileAllocatedSize ?? 0)
+            }
+        }
+        return total
     }
 }
 

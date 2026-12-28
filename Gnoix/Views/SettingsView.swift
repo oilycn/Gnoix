@@ -38,7 +38,6 @@ struct SettingsView: View {
     @State private var showingAlert = false
     @State private var alertMessage = ""
     @State private var showSourceSwitchToast = false
-    @State private var showingAddCustomWebPage = false
     @State private var showingConfigExporter = false
     @State private var exportConfigDocument: AppConfigBackupDocument?
     @State private var exportShareURL: URL?
@@ -116,9 +115,6 @@ struct SettingsView: View {
             Button("确定") { }
         } message: {
             Text(alertMessage)
-        }
-        .sheet(isPresented: $showingAddCustomWebPage) {
-            AddCustomWebPageView()
         }
         .sheet(isPresented: $showingSponsorSheet) {
             SponsorView()
@@ -557,7 +553,7 @@ struct SettingsView: View {
     }
 
     private var tabBarCustomizationSummary: String {
-        let visibleCount = ShellTabLayout.allTabs(hasCustomPages: !preferencesManager.enabledCustomWebPages.isEmpty).count
+        let visibleCount = ShellTabLayout.allTabs().count
         let defaultPage = preferencesManager.effectiveLaunchPage
         let defaultName = (defaultPage == .container && AutoSignManager.shared.isAdHocDirectSignMode) ? "自签" : defaultPage.displayName
         if UserPreferencesManager.isDetachedTabSupported, let detached = preferencesManager.preferences.detachedTab {
@@ -818,7 +814,6 @@ struct SettingsView: View {
         isProcessingConfig = true
         processingStatusText = "正在导出备份..."
 
-        let curCustomWebPages = preferencesManager.preferences.customWebPages
         let curAutoPlay = preferencesManager.preferences.autoPlay
         let curQuality = preferencesManager.preferences.quality.rawValue
         let curTheme = preferencesManager.preferences.theme.rawValue
@@ -828,7 +823,6 @@ struct SettingsView: View {
                 version: 2,
                 exportedAt: Date().timeIntervalSince1970,
                 modulePayloads: ModuleBackupRegistry.shared.exportAll(),
-                customWebPages: curCustomWebPages,
                 userPreferences: UserPreferencesBackup(
                     theme: curTheme,
                     autoPlay: curAutoPlay,
@@ -1008,13 +1002,6 @@ struct SettingsView: View {
                         merge: true
                     )
 
-                    // 自定义页面合并
-                    if let pages = backup.customWebPages, !pages.isEmpty {
-                        let res = self.preferencesManager.mergeCustomWebPages(pages)
-                        summary.customWebPagesAdded = res.added
-                        summary.customWebPagesUpdated = res.updated
-                    }
-
                     // 用户偏好恢复
                     if let prefs = backup.userPreferences {
                         if let themeStr = prefs.theme, let theme = Theme(rawValue: themeStr) {
@@ -1061,7 +1048,6 @@ struct SettingsView: View {
                     NotificationCenter.default.post(name: NSNotification.Name("ContentSourcesChanged"), object: nil)
                     NotificationCenter.default.post(name: Notification.Name("replaceRulesChanged"), object: nil)
                     NotificationCenter.default.post(name: NSNotification.Name("ReplaceRulesChanged"), object: nil)
-                    NotificationCenter.default.post(name: NSNotification.Name("CustomWebPagesChanged"), object: nil)
                     NotificationCenter.default.post(name: NSNotification.Name("PlayHistoryChanged"), object: nil)
 
                     // 弹出专属高质感结果卡片，确保 100% 可见
@@ -1090,14 +1076,6 @@ struct SettingsView: View {
             return backup
         }
 
-        // 5. 兼容自定义页面列表 [CustomWebPage] 或单个页面
-        if let pages = try? decoder.decode([CustomWebPage].self, from: data), !pages.isEmpty {
-            return AppConfigBackup(customWebPages: pages)
-        }
-        if let singlePage = try? decoder.decode(CustomWebPage.self, from: data) {
-            return AppConfigBackup(customWebPages: [singlePage])
-        }
-
         return nil
     }
 
@@ -1120,8 +1098,6 @@ struct SettingsView: View {
     }
 
     private struct AppConfigImportSummary {
-        var customWebPagesAdded: Int = 0
-        var customWebPagesUpdated: Int = 0
         var playHistoryAdded: Int = 0
         var playHistoryUpdated: Int = 0
         var restoredPreferences: Bool = false
@@ -1131,9 +1107,6 @@ struct SettingsView: View {
         var description: String {
             var lines: [String] = []
             lines.append(contentsOf: moduleMessages)
-            if customWebPagesAdded > 0 || customWebPagesUpdated > 0 {
-                lines.append("自定义页面：新增 \(customWebPagesAdded) / 更新 \(customWebPagesUpdated)")
-            }
             if playHistoryAdded > 0 || playHistoryUpdated > 0 {
                 lines.append("播放历史记录：已恢复 \(playHistoryAdded + playHistoryUpdated) 条")
             }
@@ -1148,8 +1121,6 @@ struct SettingsView: View {
     }
 }
 
-private struct DummyBackupCodable: Codable {}
-
 private struct UserPreferencesBackup: Codable {
     var theme: String?
     var autoPlay: Bool?
@@ -1161,30 +1132,26 @@ private struct UserPreferencesBackup: Codable {
     var detachedTab: String?
 }
 
-
 private struct AppConfigBackup: Codable {
     var version: Int = 2
     var exportedAt: TimeInterval = Date().timeIntervalSince1970
     /// 各模块自报的备份片段（moduleID → JSON 字符串）。宿主不认识其内部结构。
     var modulePayloads: [String: String] = [:]
-    var customWebPages: [CustomWebPage]? = []
     var userPreferences: UserPreferencesBackup? = nil
 
     enum CodingKeys: String, CodingKey {
-        case version, exportedAt, modulePayloads, customWebPages, userPreferences
+        case version, exportedAt, modulePayloads, userPreferences
     }
 
     init(
         version: Int = 2,
         exportedAt: TimeInterval = Date().timeIntervalSince1970,
         modulePayloads: [String: String] = [:],
-        customWebPages: [CustomWebPage]? = nil,
         userPreferences: UserPreferencesBackup? = nil
     ) {
         self.version = version
         self.exportedAt = exportedAt
         self.modulePayloads = modulePayloads
-        self.customWebPages = customWebPages
         self.userPreferences = userPreferences
     }
 
@@ -1193,19 +1160,6 @@ private struct AppConfigBackup: Codable {
         self.version = (try? container.decodeIfPresent(Int.self, forKey: .version)) ?? 1
         self.exportedAt = (try? container.decodeIfPresent(TimeInterval.self, forKey: .exportedAt)) ?? Date().timeIntervalSince1970
         self.modulePayloads = (try? container.decodeIfPresent([String: String].self, forKey: .modulePayloads)) ?? [:]
-
-        // 容错解析 customWebPages
-        var parsedWebPages: [CustomWebPage] = []
-        if var unkeyed = try? container.nestedUnkeyedContainer(forKey: .customWebPages) {
-            while !unkeyed.isAtEnd {
-                if let item = try? unkeyed.decode(CustomWebPage.self) {
-                    parsedWebPages.append(item)
-                } else {
-                    _ = try? unkeyed.decode(DummyBackupCodable.self)
-                }
-            }
-        }
-        self.customWebPages = parsedWebPages.isEmpty ? nil : parsedWebPages
         self.userPreferences = try? container.decodeIfPresent(UserPreferencesBackup.self, forKey: .userPreferences)
     }
 }
@@ -1239,10 +1193,6 @@ struct TabBarCustomizationView: View {
     @ObservedObject private var autoSignManager = AutoSignManager.shared
     @State private var editMode: EditMode = .inactive
     @State private var folderStyle: ShellTabLayout.PluginFolderPresentationStyle = ShellTabLayout.PluginFolderPresentationStyle.current
-
-    private var hasCustomPages: Bool {
-        !preferencesManager.enabledCustomWebPages.isEmpty
-    }
 
     private var availableTabs: [AppLaunchPage] {
         preferencesManager.availableTabs
@@ -1591,7 +1541,7 @@ struct TabBarCustomizationView: View {
     // MARK: - 更多模块（超出底部栏上限）
 
     private var overflowModulesSection: some View {
-        let all = ShellTabLayout.allTabs(hasCustomPages: hasCustomPages)
+        let all = ShellTabLayout.allTabs()
         let overflow = ShellTabLayout.overflowTabs(from: all)
         return Group {
             if !overflow.isEmpty {

@@ -44,8 +44,14 @@ struct GnoixHostOpenRequest: Codable {
     let timestamp: Double
 }
 
-@MainActor
+enum GnoixHostOpenPayload {
+    case file(URL)
+    case url(URL)
+    case none
+}
+
 enum GnoixShareBridge {
+    private static let publishQueue = DispatchQueue(label: "cn.oily.gnoix.sharebridge.publish", qos: .utility)
     static let snapshotFileName = "GnoixShareApps.json"
     static let iconsDirectoryName = "GnoixShareIcons"
     static let requestFileName = "GnoixLaunchRequest.json"
@@ -148,8 +154,14 @@ enum GnoixShareBridge {
 
     // MARK: - 发布应用快照到 App Group
 
+    /// 主线程只抓取不可变应用列表，Info.plist / 图标 / App Group 写盘全部移交串行后台队列，
+    /// 避免冷启动和切回前台时同步 I/O 卡住首帧甚至触发看门狗。
+    @MainActor
     static func publishCurrent() {
-        publish(apps: GnoixContainerManager.shared.installedApps)
+        let apps = GnoixContainerManager.shared.installedApps
+        publishQueue.async {
+            publish(apps: apps)
+        }
     }
 
     static func publish(apps: [ContainerAppItem]) {
@@ -276,9 +288,8 @@ enum GnoixShareBridge {
         return found
     }
 
-    /// 读取并消费分享扩展「用 Gnoix 打开」请求，返回已激活安全作用域的文件 URL。
-    /// 宿主可能通过冷启动/热启动 URL 进入，这里只消费短时效请求，避免误用陈旧书签。
-    static func consumeHostOpenFileRequest(requestID: String?) -> URL? {
+    /// 读取并消费分享扩展「用 Gnoix 打开」请求，兼容文件与 URL（如插件、配置、链接、空附件唤醒）。
+    static func consumeHostOpenRequest(requestID: String?) -> GnoixHostOpenPayload {
         let fm = FileManager.default
         let now = Date().timeIntervalSince1970
         let containers = accessibleGroupContainers()
@@ -339,21 +350,36 @@ enum GnoixShareBridge {
                let bookmark = Data(base64Encoded: bookmarkBase64), !bookmark.isEmpty,
                let resolved = resolveBookmark(bookmark) {
                 clearArtifacts()
-                return resolved
+                return .file(resolved)
             }
-            if let payload = request.payloadURL,
-               let url = URL(string: payload), url.isFileURL,
-               fm.fileExists(atPath: url.path), fm.isReadableFile(atPath: url.path) {
-                clearArtifacts()
-                return url
+            if let payload = request.payloadURL, let url = URL(string: payload) {
+                if url.isFileURL {
+                    if fm.fileExists(atPath: url.path), fm.isReadableFile(atPath: url.path) {
+                        clearArtifacts()
+                        return .file(url)
+                    }
+                } else if let scheme = url.scheme, !scheme.isEmpty {
+                    clearArtifacts()
+                    return .url(url)
+                }
             }
+            clearArtifacts()
+            return .none
         }
 
         // 兜底：请求文件未写入成功时，仅接受 20 秒内的新鲜共享文件书签，避免误消费陈旧文件
         if let bookmark = pendingFileBookmarkData(maxAge: 20.0), !bookmark.isEmpty,
            let resolved = resolveBookmark(bookmark) {
             clearArtifacts()
-            return resolved
+            return .file(resolved)
+        }
+        return .none
+    }
+
+    /// 读取并消费分享扩展「用 Gnoix 打开」文件请求（兼容旧调用点）。
+    static func consumeHostOpenFileRequest(requestID: String?) -> URL? {
+        if case .file(let url) = consumeHostOpenRequest(requestID: requestID) {
+            return url
         }
         return nil
     }

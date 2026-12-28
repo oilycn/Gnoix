@@ -148,6 +148,8 @@ struct PersistedMarketDownloadMeta: Codable {
     let dest: MarketInstallDestination
     let currentURLString: String
     let targetBundleIDOverride: String?
+    let targetAppleIDOverride: String?
+    let targetSigningRouteRawValue: String?
     let downloadedBytes: Int64
     let totalExpectedBytes: Int64
     let isPaused: Bool
@@ -251,6 +253,10 @@ public final class IPAMarketDownloadManager: NSObject, ObservableObject {
     @Published public var showAlert: Bool = false
     /// 借壳更新/安装时绑定的目标 Bundle ID Override（按 app.id 隔离，避免并发下载串台）
     private var targetBundleIDOverrides: [Int: String] = [:]
+    /// 安装弹窗临时选中的签名账号 Override（按 app.id 隔离，仅作用于该次安装）
+    private var targetAppleIDOverrides: [Int: String] = [:]
+    /// 安装弹窗临时选中的签名通道 Override（按 app.id 隔离）
+    private var targetSigningRouteOverrides: [Int: SigningRoute] = [:]
 
     // 全局活跃任务看板 (供主界面横幅展示)
     @Published public var activeTaskTitle: String? = nil
@@ -327,6 +333,8 @@ public final class IPAMarketDownloadManager: NSObject, ObservableObject {
                 dest: info.dest,
                 currentURLString: urlString,
                 targetBundleIDOverride: targetBundleIDOverrides[appId],
+                targetAppleIDOverride: targetAppleIDOverrides[appId],
+                targetSigningRouteRawValue: targetSigningRouteOverrides[appId]?.rawValue,
                 downloadedBytes: downloadedBytes,
                 totalExpectedBytes: totalExpected,
                 isPaused: isPaused
@@ -371,6 +379,14 @@ public final class IPAMarketDownloadManager: NSObject, ObservableObject {
 
             if let override = meta.targetBundleIDOverride, !override.isEmpty {
                 targetBundleIDOverrides[appId] = override
+            }
+            if let appleID = meta.targetAppleIDOverride, !appleID.isEmpty {
+                targetAppleIDOverrides[appId] = appleID
+            }
+            if let routeRaw = meta.targetSigningRouteRawValue,
+               let route = SigningRoute(rawValue: routeRaw),
+               route != .automatic {
+                targetSigningRouteOverrides[appId] = route
             }
 
             let expected = ctx.totalExpectedBytes
@@ -483,6 +499,24 @@ public final class IPAMarketDownloadManager: NSObject, ObservableObject {
             targetBundleIDOverrides[app.id] = cleanOverride
         } else {
             targetBundleIDOverrides.removeValue(forKey: app.id)
+        }
+        let pendingRoute = AutoSignManager.shared.takePendingInstallSigningRoute()
+        let pendingAppleID = AutoSignManager.shared.pendingInstallAppleID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        AutoSignManager.shared.pendingInstallAppleID = nil
+        if destination == .springboard {
+            if let pendingRoute, pendingRoute != .automatic {
+                targetSigningRouteOverrides[app.id] = pendingRoute
+            } else {
+                targetSigningRouteOverrides.removeValue(forKey: app.id)
+            }
+            if let pendingAppleID, !pendingAppleID.isEmpty, pendingRoute != .customCertificate {
+                targetAppleIDOverrides[app.id] = pendingAppleID
+            } else {
+                targetAppleIDOverrides.removeValue(forKey: app.id)
+            }
+        } else {
+            targetSigningRouteOverrides.removeValue(forKey: app.id)
+            targetAppleIDOverrides.removeValue(forKey: app.id)
         }
 
         let gen = UIImpactFeedbackGenerator(style: .medium)
@@ -975,16 +1009,23 @@ public final class IPAMarketDownloadManager: NSObject, ObservableObject {
                 }
 
             case .springboard:
-                let explicitOverride = await MainActor.run { () -> String? in
-                    if let bound = self.targetBundleIDOverrides[appId], !bound.isEmpty {
-                        return bound
-                    }
-                    // 若用户未通过弹窗显式指定其他借壳 ID，则自动检查该应用此前是否以借壳方式自签安装
-                    let manualPending = AutoSignManager.shared.pendingTargetBundleIDOverride?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                    if manualPending.isEmpty {
-                        return MarketAppInstallHelper.matchedSideloadedBundleID(for: context.app)
-                    }
-                    return nil
+                let (explicitOverride, routeOverride, appleIDOverride) = await MainActor.run { () -> (String?, SigningRoute?, String?) in
+                    let resolvedOverride: String? = {
+                        if let bound = self.targetBundleIDOverrides[appId], !bound.isEmpty {
+                            return bound
+                        }
+                        // 若用户未通过弹窗显式指定其他借壳 ID，则自动检查该应用此前是否以借壳方式自签安装
+                        let manualPending = AutoSignManager.shared.pendingTargetBundleIDOverride?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        if manualPending.isEmpty {
+                            return MarketAppInstallHelper.matchedSideloadedBundleID(for: context.app)
+                        }
+                        return nil
+                    }()
+                    return (
+                        resolvedOverride,
+                        self.targetSigningRouteOverrides[appId],
+                        self.targetAppleIDOverrides[appId]
+                    )
                 }
                 if let explicitOverride {
                     NSLog("[IPAMarketDownload] 🔏 下载完成，识别到借壳 Bundle ID (%@)，正在为《%@》原位覆盖自签更新...", explicitOverride, context.app.title)
@@ -993,7 +1034,9 @@ public final class IPAMarketDownloadManager: NSObject, ObservableObject {
                 }
                 let (success, _, message) = await AutoSignManager.shared.installExternalIPA(
                     url: finalIPA,
-                    targetBundleIDOverride: explicitOverride
+                    targetBundleIDOverride: explicitOverride,
+                    signingRouteOverride: routeOverride,
+                    appleIDOverride: appleIDOverride
                 )
                 try? fm.removeItem(at: finalIPA)
 
@@ -1019,6 +1062,8 @@ public final class IPAMarketDownloadManager: NSObject, ObservableObject {
         self.taskProgressMap.removeValue(forKey: appId)
         self.activeDownloadsMetadata.removeValue(forKey: appId)
         self.targetBundleIDOverrides.removeValue(forKey: appId)
+        self.targetAppleIDOverrides.removeValue(forKey: appId)
+        self.targetSigningRouteOverrides.removeValue(forKey: appId)
         self.setContext(nil, for: appId)
         try? FileManager.default.removeItem(at: MarketDownloadRegistry.resumeDataURL(for: appId))
         self.refreshGlobalBanner()

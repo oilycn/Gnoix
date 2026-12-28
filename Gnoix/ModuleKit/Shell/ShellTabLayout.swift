@@ -24,8 +24,8 @@ public enum ShellTabLayout {
     }
 
     /// 全部可见页面：用户排序 + 所有已注册模块（按 descriptor.order）
-    public static func allTabs(hasCustomPages: Bool) -> [AppLaunchPage] {
-        var tabs = UserPreferencesManager.shared.effectiveVisibleTabs(hasCustomPages: hasCustomPages)
+    public static func allTabs(hasCustomPages: Bool = false) -> [AppLaunchPage] {
+        var tabs = UserPreferencesManager.shared.effectiveVisibleTabs(hasCustomPages: false)
         for module in ModuleRegistry.shared.sortedModules {
             let page = AppLaunchPage(rawValue: module.descriptor.id) ?? .module(module.descriptor.id)
             if !tabs.contains(page),

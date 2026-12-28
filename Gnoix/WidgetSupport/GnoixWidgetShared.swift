@@ -385,6 +385,7 @@ public enum GnoixWidgetLinks {
     public static let plugins = URL(string: "gnoix://widget/plugins")!
     public static let importIPA = URL(string: "gnoix://widget/import")!
     public static let musicOpen = URL(string: "gnoix://widget/music")!
+    public static let musicPlay = URL(string: "gnoix://widget/music/play")!
     public static let musicToggle = URL(string: "gnoix://widget/music/toggle")!
     public static let musicNext = URL(string: "gnoix://widget/music/next")!
     public static let musicPrevious = URL(string: "gnoix://widget/music/previous")!

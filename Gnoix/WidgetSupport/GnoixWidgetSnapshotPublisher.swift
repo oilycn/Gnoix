@@ -11,6 +11,11 @@ import GnoixPluginKit
 public final class GnoixWidgetSnapshotPublisher: ObservableObject {
     public static let shared = GnoixWidgetSnapshotPublisher()
 
+    /// App Group 快照写入与 Widget 时间线刷新全部走串行后台队列：
+    /// WidgetKit / 文件系统在后台唤醒、存储紧张或长时间退后台时可能阻塞，
+    /// 留在主线程会拖慢冷启动甚至在切回前台时触发看门狗闪退。
+    private static let snapshotWriteQueue = DispatchQueue(label: "cn.oily.gnoix.widget.snapshot.write", qos: .utility)
+
     private struct LastMusicProgressAnchor {
         let title: String
         let duration: Double
@@ -70,6 +75,16 @@ public final class GnoixWidgetSnapshotPublisher: ObservableObject {
         registerWidgetCommandObserver()
         consumeSharedWidgetCommandIfNeeded()
         GnoixShareBridge.publishCurrent()
+
+        NotificationCenter.default.addObserver(
+            forName: GnoixCrossModuleEvents.widgetMusicSnapshotDirty,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.publish(forceReload: true)
+            }
+        }
 
         let auto = AutoSignManager.shared
         let container = GnoixContainerManager.shared
@@ -443,6 +458,42 @@ public final class GnoixWidgetSnapshotPublisher: ObservableObject {
         NSLog("[WidgetRenew] %@：%@", result.success ? "✅ 续签完成" : "❌ 续签失败", result.message)
     }
 
+    /// 处理来自桌面 Widget 的音乐深链路由（music/*），返回 true 表示已消费。
+    public func handleWidgetMusicURL(path: String) -> Bool {
+        let normalized = path.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+        guard normalized.hasPrefix("music") else { return false }
+
+        if normalized.contains("play") {
+            Task { @MainActor in
+                let ok = await GnoixMusicShortcutCoordinate.playMusicFromShortcut()
+                NSLog("[MusicShortcut] URL 触发播放音乐: %@", ok ? "成功" : "失败")
+                self.publish(forceReload: true)
+            }
+            return true
+        }
+
+        let provider = ModuleRegistry.shared.nowPlaying as? GnoixMusicWidgetProviding
+        if normalized.contains("toggle") {
+            provider?.widgetTogglePlayPause()
+        } else if normalized.contains("next") {
+            provider?.widgetPlayNext()
+        } else if normalized.contains("previous") {
+            provider?.widgetPlayPrevious()
+        } else {
+            NotificationCenter.default.post(
+                name: GnoixCrossModuleEvents.switchToModuleTabRequested,
+                object: nil,
+                userInfo: ["moduleID": GnoixBuiltinModuleID.music]
+            )
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.publish(forceReload: true)
+            }
+        }
+        return true
+    }
+
     /// 在当前宿主进程直接控制音乐插件并立刻刷新 Widget 快照。
     @discardableResult
     public func performMusicWidgetCommand(_ action: GnoixWidgetMusicCommandAction) -> Bool {
@@ -509,15 +560,17 @@ public final class GnoixWidgetSnapshotPublisher: ObservableObject {
         nextStatusOnly?.music = nil
         let statusChanged = (prevStatusOnly != nextStatusOnly)
         let musicChanged = (lastComparableSnapshot?.music != comparable.music) || progressJumped
-        let wrote = GnoixWidgetShared.writeSnapshot(snapshot)
-        if wrote {
-            lastComparableSnapshot = comparable
-            if forceReload || (statusChanged && musicChanged) {
+        lastComparableSnapshot = comparable
+        let reloadStatus = forceReload || statusChanged
+        let reloadMusic = forceReload || musicChanged
+        Self.snapshotWriteQueue.async {
+            guard GnoixWidgetShared.writeSnapshot(snapshot) else { return }
+            if reloadStatus && reloadMusic {
                 WidgetCenter.shared.reloadTimelines(ofKind: GnoixWidgetKinds.status)
                 WidgetCenter.shared.reloadTimelines(ofKind: GnoixWidgetKinds.music)
-            } else if statusChanged {
+            } else if reloadStatus {
                 WidgetCenter.shared.reloadTimelines(ofKind: GnoixWidgetKinds.status)
-            } else if musicChanged {
+            } else if reloadMusic {
                 WidgetCenter.shared.reloadTimelines(ofKind: GnoixWidgetKinds.music)
             }
         }

@@ -842,6 +842,8 @@ public final class SigningEngine {
         public let bundleIDPattern: String
         public let isWildcard: Bool
         public let hasVPN: Bool
+        public let appDisplayName: String
+        public let certSHA1s: [String]
     }
 
     nonisolated public static func parseProvisionMetadata(from data: Data) -> ProvisionProfileMetadata? {
@@ -862,12 +864,23 @@ public final class SigningEngine {
         let teamID = ((plist["TeamIdentifier"] as? [String])?.first ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         let expirationDate = plist["ExpirationDate"] as? Date
+        var rawAppName = (plist["AppIDName"] as? String) ?? (plist["Name"] as? String) ?? ""
+        rawAppName = rawAppName.replacingOccurrences(of: "iOS Team Provisioning Profile: ", with: "")
+        if rawAppName.hasPrefix("XC ") {
+            rawAppName = String(rawAppName.dropFirst(3))
+        }
+        rawAppName = rawAppName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let certSHA1s: [String] = (plist["DeveloperCertificates"] as? [Data] ?? []).map { certData in
+            Insecure.SHA1.hash(data: certData).map { String(format: "%02x", $0) }.joined().lowercased()
+        }
         return ProvisionProfileMetadata(
             teamID: teamID,
             expirationDate: expirationDate,
             bundleIDPattern: bundleIDPattern,
             isWildcard: bundleIDPattern.contains("*"),
-            hasVPN: entitlementsHaveVPNPermission(entitlements)
+            hasVPN: entitlementsHaveVPNPermission(entitlements),
+            appDisplayName: rawAppName.isEmpty ? bundleIDPattern : rawAppName,
+            certSHA1s: certSHA1s
         )
     }
 

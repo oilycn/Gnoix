@@ -42,6 +42,9 @@ public struct SideloadedApp: Identifiable, Codable, Equatable {
     /// 本次签名实际使用的开发者 Team identifier (可选；旧版本记录无此字段，解码为 nil)
     /// 用于续签时与当前生效 Team 比对：不同 Team 签出的应用无法直接续期描述文件，需全量重签重装
     public var teamID: String?
+
+    /// 本次签名归属的 Apple ID 邮箱（可选；多账号续签时用于自动切换至对应账号）
+    public var signedAppleID: String?
     
     /// 是否需要全量重签覆盖安装 (如证书变更、版本更新等)
     public var needsReinstall: Bool
@@ -54,7 +57,7 @@ public struct SideloadedApp: Identifiable, Codable, Equatable {
     
     enum CodingKeys: String, CodingKey {
         case bundleID, originalBundleID, appName, version, isHostApp, isExternal, iconBase64, installedDate, expirationDate, localIPAPath
-        case signedCertSHA1, needsReinstall, isInactive, deactivatedDate, teamID
+        case signedCertSHA1, needsReinstall, isInactive, deactivatedDate, teamID, signedAppleID
     }
     
     public init(from decoder: Decoder) throws {
@@ -62,7 +65,7 @@ public struct SideloadedApp: Identifiable, Codable, Equatable {
         bundleID = try container.decode(String.self, forKey: .bundleID)
         originalBundleID = try container.decodeIfPresent(String.self, forKey: .originalBundleID)
         appName = try container.decode(String.self, forKey: .appName)
-        version = try container.decode(String.self, forKey: .version)
+        version = try container.decodeIfPresent(String.self, forKey: .version) ?? "1.0"
         isHostApp = try container.decodeIfPresent(Bool.self, forKey: .isHostApp) ?? false
         isExternal = try container.decodeIfPresent(Bool.self, forKey: .isExternal) ?? false
         iconBase64 = try container.decodeIfPresent(String.self, forKey: .iconBase64)
@@ -74,6 +77,7 @@ public struct SideloadedApp: Identifiable, Codable, Equatable {
         isInactive = try container.decodeIfPresent(Bool.self, forKey: .isInactive) ?? false
         deactivatedDate = try container.decodeIfPresent(Date.self, forKey: .deactivatedDate)
         teamID = try container.decodeIfPresent(String.self, forKey: .teamID)
+        signedAppleID = try container.decodeIfPresent(String.self, forKey: .signedAppleID)
     }
     
     /// 剩余有效天数 (向上取整：如 6天1小时 算 7天)
@@ -118,6 +122,7 @@ public struct SideloadedApp: Identifiable, Codable, Equatable {
         localIPAPath: String? = nil,
         signedCertSHA1: String? = nil,
         teamID: String? = nil,
+        signedAppleID: String? = nil,
         needsReinstall: Bool = false,
         isInactive: Bool = false,
         deactivatedDate: Date? = nil
@@ -134,6 +139,7 @@ public struct SideloadedApp: Identifiable, Codable, Equatable {
         self.localIPAPath = localIPAPath
         self.signedCertSHA1 = signedCertSHA1
         self.teamID = teamID
+        self.signedAppleID = signedAppleID
         self.needsReinstall = needsReinstall
         self.isInactive = isInactive
         self.deactivatedDate = deactivatedDate

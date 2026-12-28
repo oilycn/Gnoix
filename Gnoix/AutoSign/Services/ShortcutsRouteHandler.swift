@@ -6,7 +6,7 @@ public final class ShortcutsRouteHandler {
     public static let shared = ShortcutsRouteHandler()
     
     public enum Action {
-        case renew(force: Bool)
+        case renew(force: Bool, phase: RenewExecutionPhase)
         case status
         case unknown(String)
     }
@@ -43,7 +43,17 @@ public final class ShortcutsRouteHandler {
             }
             let forceParam = components?.queryItems?.first(where: { $0.name.lowercased() == "force" })?.value
             let force = (forceParam?.lowercased() == "true" || forceParam == "1")
-            return .renew(force: force)
+            let phaseParam = components?.queryItems?.first(where: { $0.name.lowercased() == "phase" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let phase: RenewExecutionPhase
+            switch phaseParam?.lowercased() {
+            case "prefetchonly", "prefetch":
+                phase = .preFetchOnly
+            case "injectonly", "inject":
+                phase = .injectOnly
+            default:
+                phase = .full
+            }
+            return .renew(force: force, phase: phase)
         } else if fullRoute.contains("autosign/status") || host == "status" {
             return .status
         }

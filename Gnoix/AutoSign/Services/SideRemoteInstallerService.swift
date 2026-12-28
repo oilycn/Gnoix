@@ -1183,7 +1183,7 @@ public final class SideRemoteInstallerService {
         
         // 2. 始终加入 10.7.0.1 标准回环地址 (支持 WireGuard 本地虚拟网卡与软路由 NAT 反弹；因有下方 isHostPortReachable 毫秒级非阻塞预检，绝不阻塞界面)
         // 在免 Wi-Fi 蜂窝网络或已开启标准回环 VPN 模式下将其置于首位，确保直连 TUN 网卡
-        if isNoWiFi || (isVPNActive && utunInfo.ipAddress?.hasPrefix("10.7.0.") == true) {
+        if isNoWiFi || (isVPNActive && utunInfo.ipAddress?.hasPrefix("10.7.") == true) {
             if !candidateIPs.contains("10.7.0.1") {
                 candidateIPs.insert("10.7.0.1", at: 0)
             }
@@ -1363,9 +1363,18 @@ public final class SideRemoteInstallerService {
             }
             
             // 1.5 核心自愈：仅当 Bonjour 完全未发现任何可用端口时，才尝试本地动态端口盲扫自愈；
-            // 若 Bonjour 已经发现有效端口，严禁向无关随机端口发起连接，杜绝 Rust 阻塞卡死！
-            if !stopRemoteForLockdownFallback && !isNoWiFi && RemotePairingPortDiscoverer.shared.allDiscoveredPorts.isEmpty {
-                for ip in candidateIPs where ip != "127.0.0.1" {
+            // Wi‑Fi 环境下扫描全部候选 IP；5G 断网窗口下仅当 10.7.0.1:62078 已打通时才扫 10.7.0.1，
+            // 解决重启后动态 RSD 端口漂移导致断网/快捷指令第二步连接失败的问题。
+            let canScanInOfflineGlitchWindow = isNoWiFi
+                && candidateIPs.contains("10.7.0.1")
+                && LoopbackVPNManager.isHostPortReachable(host: "10.7.0.1", ports: [62078], timeoutSeconds: 0.25)
+            if !stopRemoteForLockdownFallback
+                && (!isNoWiFi || canScanInOfflineGlitchWindow)
+                && RemotePairingPortDiscoverer.shared.allDiscoveredPorts.isEmpty {
+                let scanHosts = isNoWiFi
+                    ? ["10.7.0.1"]
+                    : candidateIPs.filter { $0 != "127.0.0.1" }
+                for ip in scanHosts {
                     if stopRemoteForLockdownFallback { break }
                     let scannedPorts = scanLocalDynamicRemotePairingPorts(on: ip, excluding: triedPorts, maxResults: 5)
                     for port in scannedPorts {
@@ -4403,6 +4412,26 @@ public final class RemotePairingPortDiscoverer: NSObject, NetServiceBrowserDeleg
         return nil
     }
     
+    /// 探测与判定共用的 RSD 候选端口：持久化缓存端口 + 本次 Bonjour 实时发现端口。
+    /// 注意：`invalidateAndRefresh` 或冷启动会清空实时列表，必须保留 UserDefaults 最近有效端口兜底。
+    public var candidatePorts: [UInt16] {
+        var result: [UInt16] = []
+        lock.lock()
+        let live = _discoveredPorts
+        lock.unlock()
+        for p in live where p > 0 && !result.contains(p) {
+            result.append(p)
+        }
+        if let cached = UserDefaults.standard.value(forKey: "DiscoveredRemotePairingPort") as? Int,
+           cached > 0, cached <= Int(UInt16.max) {
+            let port = UInt16(cached)
+            if !result.contains(port) {
+                result.append(port)
+            }
+        }
+        return result
+    }
+
     public var allDiscoveredPorts: [UInt16] {
         lock.lock()
         defer { lock.unlock() }

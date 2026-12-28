@@ -50,6 +50,19 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         ensureCookiesDirectoryExists()
         setupKingfisher()
         setupTabBarAppearance()
+        // 绑定代理 VPN 插件桥接与纯回环兜底（未安装 ProxyVPNPlugin 时回环 VPN 仍可独立工作）
+        GnoixProxyVPNRegistry.shared.onRefreshHostLoopbackStatus = {
+            LoopbackVPNManager.shared.refreshStatus()
+        }
+        GnoixProxyVPNRegistry.shared.onReadVault = { purpose in
+            GnoixVault.shared.read(purpose: purpose)
+        }
+        GnoixProxyVPNRegistry.shared.onStoreVault = { purpose, data in
+            try GnoixVault.shared.store(purpose: purpose, data: data)
+        }
+        GnoixProxyVPNRegistry.shared.registerFallback(ProxyVPNLoopbackFallback.shared)
+        _ = ProxyVPNExtensionManager.shared
+        GnoixMCPRegistry.shared.hostBridge = GnoixMCPHostBridge.shared
         // 仅设置代理，权限申请延后到首次进入前台后（见 applicationDidBecomeActive），避免与首帧渲染抢时间
         UNUserNotificationCenter.current().delegate = self
         
@@ -67,13 +80,6 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         // 导致「快捷指令」列表里看不到 Gnoix。调用必须异步延后，iOS 16/17 启动期同步调用会卡启动屏。
         refreshAppShortcutRegistration(delay: 2.0)
         
-        // 若此前开启了 MCP 智能体插件调试服务，自动恢复启动
-        if UserDefaults.standard.bool(forKey: GnoixMCPServer.mcpEnabledKey) {
-            Task { @MainActor in
-                GnoixMCPServer.shared.start()
-            }
-        }
-        
         // 后台静默上报匿名日活心跳（仅每日 1 次随机匿名 UUID，供官网实时统计使用人数）
         GnoixUsageStatsService.shared.reportDailyActiveIfNeeded()
 
@@ -82,8 +88,9 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
             _ = IPAMarketDownloadManager.shared
         }
 
-        // 尽早注册 Widget 音乐控制命令桥，保证后台被 Widget 按钮唤起时也能直接控制播放
-        Task { @MainActor in
+        // 尽早注册 Widget 音乐控制命令桥，保证后台被 Widget 按钮唤起时也能直接控制播放；
+        // 延后到首帧之后，避免与 SceneDelegate 建窗抢主线程（快照写盘与 Widget 刷新已在后台队列执行）。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
             GnoixWidgetSnapshotPublisher.shared.start()
         }
 
@@ -230,11 +237,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         let downloader = ImageDownloader.default
         downloader.downloadTimeout = 10.0
         downloader.authenticationChallengeResponder = PermissiveImageAuthenticationChallengeResponder.shared
-        
-        // 全局启用自动解密图片处理器 (支持加密图片实时解密与缓存)
-        KingfisherManager.shared.defaultOptions = [
-            .processor(AutoDecryptImageProcessor.default)
-        ]
+        // 宿主不再挂入具体插件的 AES 图片解密处理器；影视插件在自身视图/注册器内按需处理。
     }
 
     func application(_ application: UIApplication, supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {

@@ -5,6 +5,7 @@ import Security
 import Combine
 import AVFoundation
 import Darwin
+import GnoixPluginKit
 
 /// 极速音频后台保活引擎 (Feather / ForgeSign / SideStore 行业成熟方案)
 public final class InstallKeepAlive {
@@ -1185,10 +1186,10 @@ public final class OTAInstallerService: ObservableObject {
         
         NSLog("[OTAInstaller] 🚀 正在唤起系统 OTA 协议: %@", itmsURLString)
         let isHostOverwrite = bundleID.caseInsensitiveCompare(Bundle.main.bundleIdentifier ?? "") == .orderedSame
-        if isHostOverwrite && (BuiltInLoopbackVPNManager.shared.isEnabled || ProxyVPNManager.shared.isEnabled) {
+        if isHostOverwrite && (BuiltInLoopbackVPNManager.shared.isEnabled || GnoixProxyVPNRegistry.shared.isEnabled) {
             Task { @MainActor in
                 _ = await BuiltInLoopbackVPNManager.shared.stopAndWaitUntilDisconnected()
-                _ = await ProxyVPNManager.shared.stopAndWaitUntilDisconnected()
+                _ = await GnoixProxyVPNRegistry.shared.stopAndWaitUntilDisconnected()
                 UIApplication.shared.open(itmsURL, options: [:]) { success in
                     NSLog("[OTAInstaller] itms-services 打开回调(已自动断开内置 VPN): %d", success)
                 }

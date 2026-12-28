@@ -1964,8 +1964,15 @@ public final class GnoixContainerManager: ObservableObject {
                 ?? bundleId
             info["name"] = fallback.isEmpty ? bundleId : fallback
         }
-        if info["isolateAppGroup"] == nil { info["isolateAppGroup"] = false }
-        if info["spoofIdentifierForVendor"] == nil { info["spoofIdentifierForVendor"] = false }
+        // 新容器默认隔离 App Group + 伪装 IDFV：否则多开实例共享 App Group 容器与 identifierForVendor，容易串号。
+        // 存量容器保留原值、不静默迁移，避免切过去后旧共享目录里的登录态丢失。
+        let isBrandNewContainer = !existedBefore && !containerInfoExisted
+        if info["isolateAppGroup"] == nil { info["isolateAppGroup"] = isBrandNewContainer }
+        if info["spoofIdentifierForVendor"] == nil { info["spoofIdentifierForVendor"] = isBrandNewContainer }
+        if (info["spoofIdentifierForVendor"] as? Bool) == true,
+           ((info["spoofedIdentifierForVendor"] as? String) ?? "").isEmpty {
+            info["spoofedIdentifierForVendor"] = UUID().uuidString
+        }
         info["bundleId"] = bundleId
 
         let changed = !containerInfoExisted || !NSDictionary(dictionary: info).isEqual(to: originalInfo)
@@ -2577,6 +2584,67 @@ public final class GnoixContainerManager: ObservableObject {
 
     private var lastScannedAppsFingerprint: String = ""
 
+    /// Keychain 组撞号修复：两个容器同组会共享登录态（多开串号）。
+    /// 保留先到者，其余重新分配空闲组（下次启动生效，需重新登录）。
+    public func repairDuplicateKeychainGroups() {
+        let fm = FileManager.default
+        let base = fm.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("Data/Application", isDirectory: true)
+        guard let dirs = try? fm.contentsOfDirectory(at: base, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else { return }
+        var owner: [Int: String] = [:]
+        var used = Set<Int>()
+        var duplicates: [(URL, [String: Any])] = []
+        for dir in dirs.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+            let url = dir.appendingPathComponent("LCContainerInfo.plist")
+            guard let data = try? Data(contentsOf: url),
+                  let info = (try? PropertyListSerialization.propertyList(from: data, options: [], format: nil)) as? [String: Any] else { continue }
+            let group = (info["keychainGroupId"] as? NSNumber)?.intValue ?? 0
+            if owner[group] == nil {
+                owner[group] = dir.lastPathComponent
+                used.insert(group)
+            } else {
+                duplicates.append((url, info))
+            }
+        }
+        for (url, var info) in duplicates {
+            guard let free = (0..<128).first(where: { !used.contains($0) }) else { break }
+            used.insert(free)
+            info["keychainGroupId"] = NSNumber(value: free)
+            if let data = try? PropertyListSerialization.data(fromPropertyList: info, format: .binary, options: 0) {
+                try? data.write(to: url, options: .atomic)
+            }
+            NSLog("[Container] 🔑 Keychain 组撞号修复 %@ -> 组 %d", url.deletingLastPathComponent().lastPathComponent, free)
+        }
+    }
+
+    /// 存量清理：独立分身曾继承源应用的数据容器清单（正交性污染）。
+    /// 移除指向其他应用默认容器的条目，只保留本应用自己的。
+    public func repairInheritedContainerLists() {
+        let fm = FileManager.default
+        guard let subdirs = try? fm.contentsOfDirectory(at: applicationsDirectory, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else { return }
+        var ownerByUUID: [String: String] = [:]
+        var infos: [(folder: String, info: [String: Any])] = []
+        for dir in subdirs where dir.pathExtension == "app" {
+            guard let info = GnoixContainerService.shared.readAppInfo(folderName: dir.lastPathComponent) else { continue }
+            infos.append((dir.lastPathComponent, info))
+            if let uuid = info["LCDataUUID"] as? String { ownerByUUID[uuid] = dir.lastPathComponent }
+        }
+        for (folder, var info) in infos {
+            guard var list = info["GnoixDataContainers"] as? [[String: Any]] else { continue }
+            let own = info["LCDataUUID"] as? String
+            let before = list.count
+            list.removeAll { entry in
+                guard let uuid = entry["uuid"] as? String, uuid != own,
+                      let owner = ownerByUUID[uuid], owner != folder else { return false }
+                return true
+            }
+            if list.count != before {
+                info["GnoixDataContainers"] = list
+                _ = GnoixContainerService.shared.writeAppInfo(folderName: folder, info: info)
+                NSLog("[Container] 🧹 清理分身继承的容器清单 %@ (%d->%d)", folder, before, list.count)
+            }
+        }
+    }
+
     public func scanInstalledApps(force: Bool = true) {
         let fm = FileManager.default
         let appsDir = applicationsDirectory
@@ -2601,6 +2669,10 @@ public final class GnoixContainerManager: ObservableObject {
                 return
             }
         }
+
+        repairDuplicateKeychainGroups()
+        repairInheritedContainerLists()
+        ContainerDataProfileManager.shared.invalidateProfileNameCache()
 
         // 自动平铺迁移：如果检测到旧版嵌套 Documents/Applications/<UUID>/*.app，自动平铺移动至 Documents/Applications/*.app
         for folderURL in subdirs {
@@ -3240,9 +3312,9 @@ public final class GnoixContainerManager: ObservableObject {
                     finalDisplayName = cleanedOverrideName.isEmpty ? targetApp.name : appName
                     folderUUID = targetApp.dataUUID
 
-                    // 若目标应用正在多任务中运行，先结束其子进程释放文件句柄后再覆盖
+                    // 若目标应用正在多任务中运行，先结束其全部子进程释放文件句柄后再覆盖
                     await MainActor.run {
-                        if let running = GnoixMultitaskManager.shared.activeSession(for: targetApp) {
+                        for running in GnoixMultitaskManager.shared.allSessions(forFolderName: targetApp.folderName) {
                             GnoixMultitaskManager.shared.terminateSession(running.id)
                         }
                     }
@@ -3546,6 +3618,8 @@ public final class GnoixContainerManager: ObservableObject {
                 lcDict[UDKey.Container.selectedContainer] = newUUID
                 lcDict["bundlePath"] = candidateFolder
                 lcDict["LCContainers"] = [["folderName": newUUID, "name": "Default"]]
+                // 独立分身与数据容器正交：不继承源应用的数据容器清单
+                lcDict["GnoixDataContainers"] = [["uuid": newUUID, "name": "默认容器", "createdAt": Date().timeIntervalSince1970]]
 
                 guard GnoixContainerService.shared.writeAppInfo(folderName: candidateFolder, info: lcDict) else {
                     throw NSError(domain: "GnoixContainer", code: 3, userInfo: [NSLocalizedDescriptionKey: "多开分身元数据写入失败"])
@@ -4173,6 +4247,14 @@ public final class GnoixContainerManager: ObservableObject {
         guard inFlightLaunchAppId == nil else { return }
         inFlightLaunchAppId = app.id
 
+        // 经典单开读 LCDataUUID：从容器入口启动时先切默认容器
+        if !useMultitask {
+            let diskUUID = GnoixContainerService.shared.readAppInfo(folderName: app.folderName)?["LCDataUUID"] as? String
+            if let diskUUID, !diskUUID.isEmpty, diskUUID != app.dataUUID {
+                ContainerDataProfileManager.shared.setActiveProfile(app.dataUUID, for: app)
+            }
+        }
+
         if targetJIT && !Self.isHostJITEnabled() && !useMultitask {
             if AutoSignManager.shared.pairingFile == nil || (requiresTXMDebugger && !canUseBuiltInSingleOpenTXM) {
                 Task { @MainActor in
@@ -4462,15 +4544,18 @@ public final class GnoixContainerManager: ObservableObject {
 
         let lcAppInfoURL = appBundleURL.appendingPathComponent("LCAppInfo.plist")
         guard let lcInfo = GnoixContainerService.shared.readAppInfo(folderName: app.folderName),
-              let diskUUID = lcInfo["LCDataUUID"] as? String,
-              !diskUUID.isEmpty else {
+              let defaultUUID = lcInfo["LCDataUUID"] as? String,
+              !defaultUUID.isEmpty else {
             reportLaunchValidationFailure("LCAppInfo.plist 缺失或 LCDataUUID 无效", appPath: lcAppInfoURL.path)
             return
         }
-        guard diskUUID == app.dataUUID else {
+        // 多数据容器入口：app.dataUUID 可以是非默认容器，只要在容器清单内即合法
+        let knownUUIDs = ((lcInfo["GnoixDataContainers"] as? [[String: Any]]) ?? []).compactMap { $0["uuid"] as? String }
+        guard defaultUUID == app.dataUUID || knownUUIDs.contains(app.dataUUID) else {
             reportLaunchValidationFailure("列表中的容器 UUID 与 LCAppInfo.plist 不一致，请重新扫描", appPath: app.folderName)
             return
         }
+        let diskUUID = app.dataUUID
         let dataURL = dataDirectory.appendingPathComponent(diskUUID, isDirectory: true)
         do {
             _ = try Self.createContainerDataDirectory(uuid: diskUUID, bundleId: app.bundleId, baseDirectory: dataDirectory, fileManager: fm)

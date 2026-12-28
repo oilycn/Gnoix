@@ -29,12 +29,10 @@ public struct CloudCertificatesSheetView: View {
         certificates.filter { $0.isRevoked }.count
     }
 
-    /// 当前本机正在使用的证书 SHA1（用于区分本机证书与其它设备/工具的证书）
+    /// 当前本机正在使用的证书 SHA1（按当前账号/Team 取对应指纹，避免多账号下误标宿主证书）
     private var localCertificateSHA1: String? {
-        guard let data = UserDefaults.standard.data(forKey: "LCCertificateData"), data.count >= 500 else { return nil }
-        let kcPass = GnoixContainerManager.loadJITLessCertificatePassword()
-        let pass = kcPass.isEmpty ? (UserDefaults.standard.string(forKey: "LCCertificatePassword") ?? "") : kcPass
-        return GnoixContainerManager.getP12CertificateInfo(p12Data: data, password: pass).certSHA1?.lowercased()
+        let sha = manager.effectiveSigningCertSHA1(forEmail: manager.config.appleID, teamID: manager.currentEffectiveTeamID)
+        return sha.isEmpty ? nil : sha.lowercased()
     }
 
     private func isCurrentLocalCertificate(_ cert: CloudCertItem) -> Bool {
@@ -202,7 +200,7 @@ public struct CloudCertificatesSheetView: View {
                     Text(manager.config.appleID.isEmpty ? "当前开发者账户" : manager.config.appleID)
                         .font(.system(size: 15, weight: .bold))
                         .foregroundColor(.primary)
-                    Text("Team ID: \(manager.certInfo.teamID)")
+                    Text("Team ID: \(manager.currentEffectiveTeamID ?? manager.certInfo.teamID)")
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundColor(.secondary)
                 }
@@ -244,9 +242,18 @@ public struct CloudCertificatesSheetView: View {
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 6) {
-                        Text(cert.name)
+                        Text(cert.displaySourceTitle)
                             .font(.system(size: 14, weight: .bold))
                             .foregroundColor(.primary)
+                        if let machine = cert.machineName?.trimmingCharacters(in: .whitespacesAndNewlines), !machine.isEmpty {
+                            Text("来源: \(machine)")
+                                .font(.system(size: 10, weight: .semibold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.blue.opacity(0.12))
+                                .foregroundColor(.blue)
+                                .clipShape(Capsule())
+                        }
                         if !cert.isRevoked && isCurrentLocalCertificate(cert) {
                             Text("本机当前")
                                 .font(.system(size: 10, weight: .semibold))
@@ -255,7 +262,7 @@ public struct CloudCertificatesSheetView: View {
                                 .background(Color.green.opacity(0.14))
                                 .foregroundColor(.green)
                                 .clipShape(Capsule())
-                        } else if !cert.isRevoked && cert.name.lowercased().contains("gnoix") {
+                        } else if !cert.isRevoked && (cert.machineName ?? cert.name).lowercased().contains("gnoix") {
                             Text("同名 Gnoix · 可能其它设备")
                                 .font(.system(size: 10, weight: .semibold))
                                 .padding(.horizontal, 6)
@@ -263,6 +270,20 @@ public struct CloudCertificatesSheetView: View {
                                 .background(Color.orange.opacity(0.14))
                                 .foregroundColor(.orange)
                                 .clipShape(Capsule())
+                        }
+                    }
+                    
+                    if !cert.isRevoked {
+                        if !cert.relatedApps.isEmpty {
+                            Text("关联应用：\(cert.relatedApps.joined(separator: "、"))")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundColor(.orange)
+                                .lineLimit(2)
+                        } else {
+                            Text("本机未检测到关联应用（其它设备或历史工具）")
+                                .font(.system(size: 11))
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
                         }
                     }
                     
@@ -432,9 +453,18 @@ public struct CloudCertificatesSheetView: View {
         errorMessage = nil
         Task {
             do {
-                let items = try await AppleAuthService.shared.fetchCloudCertificates(
+                let teamID = manager.currentEffectiveTeamID
+                async let certsTask = AppleAuthService.shared.fetchCloudCertificates(
                     anisetteServerURL: manager.config.anisetteServerURL
                 )
+                async let relatedTask = manager.resolveRelatedAppsByCertSHA1(forTeamID: teamID)
+                var items = try await certsTask
+                let relatedMap = await relatedTask
+                for i in items.indices {
+                    if let sha = items[i].sha1?.lowercased(), let apps = relatedMap[sha] {
+                        items[i].relatedApps = apps
+                    }
+                }
                 await MainActor.run {
                     self.certificates = items
                     self.isLoading = false

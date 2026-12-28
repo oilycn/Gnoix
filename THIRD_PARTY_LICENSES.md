@@ -19,6 +19,8 @@ Gnoix is built on top of several outstanding open-source projects. We gratefully
 | **libbox (SagerNet/sing-box)** (`Frameworks/Libbox.xcframework`) | Built-in iOS network proxy Packet Tunnel core | GNU GPL-3.0 (+ §7 Terms) | https://github.com/SagerNet/sing-box |
 | **sing-geosite / sing-geoip (.srs)** (`GnoixProxyTunnel/Resources/`) | Lightweight binary routing rule-sets (`geosite-cn.srs`, `geoip-cn.srs`) | GNU GPL-3.0 | https://github.com/SagerNet/sing-geosite |
 | **lvguo-core** (`HongGuoPlugin/Vendor/lvguo`) | 红果独立插件的本地分集、取流与本地媒体服务（不包含在开源宿主与官方 IPA 中） | GNU GPL-3.0 | https://github.com/Amor5207/lvguo-core |
+| **lara-f2** (`ThreeAppBypassPlugin/Sources/Lara`, 最小化裁剪) | 3 App 突破插件的数据型内核读写、沙盒逃逸与 APFS ownership 实现 | GNU AGPL-3.0（Terminus 衍生部分 GPL-3.0） | https://github.com/Ping-2o/lara-f2 |
+| **Gnoix-ThreeAppBypassPlugin** (`ThreeAppBypassPlugin/`) | 无界面 3 App 自动突破插件（宿主 Build 227+ 能力插件） | GNU AGPL-3.0 | https://github.com/oilycn/Gnoix-ThreeAppBypassPlugin |
 
 ## License Summary
 

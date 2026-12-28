@@ -19,6 +19,8 @@ public struct ContainerDataProfile: Identifiable, Equatable {
     public let createdAt: TimeInterval
     public let isActive: Bool
     public let sizeBytes: Int64
+    public var isolateAppGroup: Bool = false
+    public var spoofIdentifierForVendor: Bool = false
 
     public var formattedSize: String {
         ByteCountFormatter.string(fromByteCount: sizeBytes, countStyle: .file)
@@ -39,6 +41,34 @@ public final class ContainerDataProfileManager {
             .appendingPathComponent("Data", isDirectory: true)
             .appendingPathComponent("Application", isDirectory: true)
             .appendingPathComponent(uuid, isDirectory: true)
+    }
+
+    private func readContainerInfo(for uuid: String) -> [String: Any] {
+        let url = dataFolderURL(for: uuid).appendingPathComponent("LCContainerInfo.plist")
+        guard let data = try? Data(contentsOf: url),
+              let dict = (try? PropertyListSerialization.propertyList(from: data, options: [], format: nil)) as? [String: Any] else {
+            return [:]
+        }
+        return dict
+    }
+
+    /// 逐容器隔离开关（写 LCContainerInfo.plist，LC 核心下次启动读取）。
+    /// 开启 App Group 隔离后客态读的是容器内独立目录，旧共享目录里的登录态不会带过来，需重新登录。
+    public func setIsolation(for uuid: String, isolateAppGroup: Bool? = nil, spoofIdentifierForVendor: Bool? = nil) {
+        var info = readContainerInfo(for: uuid)
+        if let isolateAppGroup { info["isolateAppGroup"] = isolateAppGroup }
+        if let spoofIdentifierForVendor {
+            info["spoofIdentifierForVendor"] = spoofIdentifierForVendor
+            if spoofIdentifierForVendor && ((info["spoofedIdentifierForVendor"] as? String) ?? "").isEmpty {
+                info["spoofedIdentifierForVendor"] = UUID().uuidString
+            }
+        }
+        let url = dataFolderURL(for: uuid).appendingPathComponent("LCContainerInfo.plist")
+        if let data = try? PropertyListSerialization.data(fromPropertyList: info, format: .binary, options: 0) {
+            try? data.write(to: url, options: .atomic)
+        }
+        NSLog("[DataProfile] 🔒 容器 %@ 隔离设置 isolateAppGroup=%@ spoofIDFV=%@", uuid,
+              String(describing: info["isolateAppGroup"]), String(describing: info["spoofIdentifierForVendor"]))
     }
 
     private func readLCInfo(for app: ContainerAppItem) -> [String: Any] {
@@ -95,14 +125,103 @@ public final class ContainerDataProfileManager {
             let name = (entry["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let createdAt = (entry["createdAt"] as? Double) ?? 0
             let size = directorySize(at: dataFolderURL(for: uuid))
+            let containerInfo = readContainerInfo(for: uuid)
             return ContainerDataProfile(
                 id: uuid,
                 name: (name?.isEmpty == false) ? name! : "数据容器",
                 createdAt: createdAt,
                 isActive: uuid == activeUUID,
-                sizeBytes: size
+                sizeBytes: size,
+                isolateAppGroup: (containerInfo["isolateAppGroup"] as? Bool) ?? false,
+                spoofIdentifierForVendor: (containerInfo["spoofIdentifierForVendor"] as? Bool) ?? false
             )
         }
+    }
+
+    // MARK: - 列表/切换器入口（带内存缓存，避免 SwiftUI 重绘时反复读盘）
+
+    private let cacheLock = NSLock()
+    private var profileRefsCache: [String: [(uuid: String, name: String)]] = [:]
+    private var profileNameCache: [String: String] = [:]
+
+    /// 仅读 LCAppInfo 的容器清单（uuid+name），供 App 列表展开与切换器标注。
+    public func profileRefs(for app: ContainerAppItem) -> [(uuid: String, name: String)] {
+        cacheLock.lock()
+        if let cached = profileRefsCache[app.folderName] {
+            cacheLock.unlock()
+            return cached
+        }
+        cacheLock.unlock()
+
+        let info = readLCInfo(for: app)
+        let raw = info["GnoixDataContainers"] as? [[String: Any]] ?? []
+        let refs = raw.compactMap { entry -> (uuid: String, name: String)? in
+            guard let uuid = entry["uuid"] as? String, !uuid.isEmpty else { return nil }
+            let name = (entry["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (uuid, (name?.isEmpty == false) ? name! : "数据容器")
+        }
+
+        cacheLock.lock()
+        profileRefsCache[app.folderName] = refs
+        cacheLock.unlock()
+        return refs
+    }
+
+    /// App 列表展开：多容器应用除默认入口外，每个容器一个「App · 容器名」入口。
+    public func expandedDisplayApps(_ apps: [ContainerAppItem]) -> [ContainerAppItem] {
+        apps.flatMap { app -> [ContainerAppItem] in
+            let refs = profileRefs(for: app)
+            guard refs.count > 1 else { return [app] }
+            let extras = refs.filter { $0.uuid != app.dataUUID }.map { ref in
+                ContainerAppItem(
+                    id: "\(app.id)#\(ref.uuid)",
+                    name: "\(app.name) · \(ref.name)",
+                    bundleId: app.bundleId,
+                    version: app.version,
+                    folderName: app.folderName,
+                    dataUUID: ref.uuid,
+                    appURL: app.appURL,
+                    iconImage: app.iconImage,
+                    sizeString: app.sizeString,
+                    installedDate: app.installedDate,
+                    dataDirectoryError: nil,
+                    isJITEnabled: app.isJITEnabled
+                )
+            }
+            return [app] + extras
+        }
+    }
+
+    /// 多任务窗口标题：多容器时标容器名，单容器保持原名。
+    public func displayName(for app: ContainerAppItem, dataUUID: String) -> String {
+        if app.name.contains(" · ") { return app.name }
+        let key = "\(app.folderName)#\(dataUUID)"
+        cacheLock.lock()
+        if let cached = profileNameCache[key] {
+            cacheLock.unlock()
+            return cached
+        }
+        cacheLock.unlock()
+
+        let refs = profileRefs(for: app)
+        let result: String
+        if refs.count > 1, let ref = refs.first(where: { $0.uuid == dataUUID }) {
+            result = "\(app.name) · \(ref.name)"
+        } else {
+            result = app.name
+        }
+
+        cacheLock.lock()
+        profileNameCache[key] = result
+        cacheLock.unlock()
+        return result
+    }
+
+    public func invalidateProfileNameCache() {
+        cacheLock.lock()
+        profileNameCache.removeAll()
+        profileRefsCache.removeAll()
+        cacheLock.unlock()
     }
 
     @discardableResult
@@ -130,6 +249,8 @@ public final class ContainerDataProfileManager {
         ])
         info["GnoixDataContainers"] = rawList
         writeLCInfo(info, for: app)
+        invalidateProfileNameCache()
+        GnoixContainerService.shared.scanInstalledApps()
         NSLog("[DataProfile] ✅ 已为《%@》创建新数据容器: %@ (%@)", app.name, finalName, newUUID)
 
         return ContainerDataProfile(id: newUUID, name: finalName, createdAt: now, isActive: false, sizeBytes: 0)
@@ -145,6 +266,7 @@ public final class ContainerDataProfileManager {
         var info = readLCInfo(for: app)
         info["LCDataUUID"] = uuid
         writeLCInfo(info, for: app)
+        invalidateProfileNameCache()
         GnoixContainerService.shared.scanInstalledApps()
         NSLog("[DataProfile] 🔄 已切换《%@》默认数据容器为: %@", app.name, uuid)
     }
@@ -161,6 +283,8 @@ public final class ContainerDataProfileManager {
         }
         info["GnoixDataContainers"] = rawList
         writeLCInfo(info, for: app)
+        invalidateProfileNameCache()
+        GnoixContainerService.shared.scanInstalledApps()
     }
 
     public func deleteProfile(_ uuid: String, for app: ContainerAppItem) -> Bool {
@@ -180,6 +304,7 @@ public final class ContainerDataProfileManager {
             info["LCDataUUID"] = fallback
         }
         writeLCInfo(info, for: app)
+        invalidateProfileNameCache()
 
         clearIsolatedKeychain(for: uuid, app: app)
         try? FileManager.default.removeItem(at: dataFolderURL(for: uuid))
@@ -560,7 +685,7 @@ public struct ContainerDataProfilesSheetView: View {
                 } header: {
                     Text("数据容器列表（同一应用多开账号免重复占空间）")
                 } footer: {
-                    Text("不同数据容器共享同一份 App 本体，Documents、Preferences 与隔离 Keychain 完全独立；开启多任务时可直接同时双开多个账号。")
+                    Text("不同数据容器共享同一份 App 本体，Documents、Preferences 与隔离 Keychain 完全独立；开启多任务时可直接同时双开多个账号。新容器默认隔离 App Group 并伪装 IDFV，多开不串号。")
                 }
             }
             .navigationTitle("多数据容器与备份")

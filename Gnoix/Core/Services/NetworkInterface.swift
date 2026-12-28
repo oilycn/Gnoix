@@ -18,6 +18,7 @@ enum NetworkInterface {
         let isUp: Bool
         let isRunning: Bool
         let isPointToPoint: Bool
+        let prefixLength: Int
 
         var isActive: Bool { isUp && isRunning }
 
@@ -57,12 +58,20 @@ enum NetworkInterface {
             guard getnameinfo(addr, len, &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 else { continue }
 
             let flags = Int32(current.pointee.ifa_flags)
+            let prefixLength: Int = {
+                guard let maskPtr = current.pointee.ifa_netmask,
+                      maskPtr.pointee.sa_family == sa_family_t(AF_INET) else { return 0 }
+                return maskPtr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { sin in
+                    Int(UInt32(sin.pointee.sin_addr.s_addr).nonzeroBitCount)
+                }
+            }()
             result.append(Entry(
                 name: String(cString: current.pointee.ifa_name),
                 address: String(cString: host),
                 isUp: (flags & IFF_UP) != 0,
                 isRunning: (flags & IFF_RUNNING) != 0,
-                isPointToPoint: (flags & IFF_POINTOPOINT) != 0
+                isPointToPoint: (flags & IFF_POINTOPOINT) != 0,
+                prefixLength: prefixLength
             ))
         }
         return result

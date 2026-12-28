@@ -96,7 +96,9 @@ struct ClientOptions {
     std::function<std::int64_t()> clock;
     DevicePlatform device_platform = DevicePlatform::automatic;
     MacDevice mac_device{};
-    // Unset reuses the saved serial; omitted for new identities. Empty or "0" means absent.
+    // Unset reuses the saved serial, generates a random 10-character serial for new Mac/iPhone
+    // identities (Apple GrandSlam rejects Mac/iPhone init without X-Apple-I-SRL-NO with -29004),
+    // and omits it for new Windows/Android identities. Explicit empty or "0" always means absent.
     std::optional<std::string> serial_number{};
     IPhoneDevice iphone_device{};
     // Optional SAP entropy source; empty uses the SDK CSPRNG.

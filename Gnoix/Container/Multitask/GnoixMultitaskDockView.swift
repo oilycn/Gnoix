@@ -567,7 +567,7 @@ final class GnoixMultitaskDockView: UIView {
             for session in currentSessions {
                 let isFocused = (focusedSession?.id == session.id && !session.isMinimized)
                 let tile = createGlassAppTile(
-                    appName: session.app.name,
+                    appName: session.displayName,
                     iconImage: session.app.iconImage,
                     isFocused: isFocused,
                     isRunning: true,

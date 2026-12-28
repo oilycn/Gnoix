@@ -359,6 +359,10 @@ public final class AppleAuthService {
 
     /// 仅清理已失效或与当前设备指纹不匹配的 GrandSlam 长效票据与短效指纹缓存（保留已保存 Apple ID 邮箱）
     public func invalidateGrandSlamTicket() {
+        let targetEmail = (loadGrandSlamTicketFromDisk()?.appleID).flatMap { $0.isEmpty ? nil : $0 }
+            ?? SecureStore.value(for: appleIDKey)
+            ?? UserDefaults.standard.string(forKey: appleIDKey)
+            ?? ""
         SecureStore.removeValue(for: idmsTokenKey)
         SecureStore.removeValue(for: sessionKeyB64Key)
         SecureStore.removeValue(for: identityCookieB64Key)
@@ -366,6 +370,9 @@ public final class AppleAuthService {
         UserDefaults.standard.removeObject(forKey: sessionKeyB64Key)
         UserDefaults.standard.removeObject(forKey: identityCookieB64Key)
         removeGrandSlamTicketFromDisk()
+        if !targetEmail.isEmpty {
+            AppleAccountStore.shared.clearGrandSlamTicket(forEmail: targetEmail)
+        }
         Self.clearSessionCache()
     }
 
@@ -394,8 +401,17 @@ public final class AppleAuthService {
                   dsid.isEmpty ? 0 : 1, idmsToken.isEmpty ? 0 : 1, skB64.isEmpty ? 0 : 1, cB64.isEmpty ? 0 : 1, diskTicket != nil ? 1 : 0)
             return .missingTicket
         }
+        let targetScope = ((diskTicket?.appleID.isEmpty == false ? diskTicket?.appleID : nil)
+            ?? SecureStore.value(for: appleIDKey)
+            ?? UserDefaults.standard.string(forKey: appleIDKey)
+            ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
         do {
-            let freshAni = try await fetchResolvedAnisetteData(serverURLString: anisetteServerURL)
+            let freshAni = try await fetchResolvedAnisetteData(
+                serverURLString: anisetteServerURL,
+                accountScope: targetScope.isEmpty ? nil : targetScope
+            )
             if let expectedMID = diskTicket?.boundMachineID,
                !expectedMID.isEmpty,
                !freshAni.machineID.isEmpty,
@@ -438,9 +454,16 @@ public final class AppleAuthService {
                 boundAnisetteMode: currentMode.rawValue
             )
             Self.sessionCacheLock.withLock {
-                Self.sessionAnisetteCache = CachedSessionAnisette(data: freshAni.copy() as! ALTAnisetteData, mode: currentMode, serverURL: anisetteServerURL, timestamp: Date())
+                Self.sessionAnisetteCache = CachedSessionAnisette(
+                    data: freshAni.copy() as! ALTAnisetteData,
+                    mode: currentMode,
+                    serverURL: anisetteServerURL,
+                    accountScope: appleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                    timestamp: Date()
+                )
             }
             SigningBackendRegistry.shared.current.saveDeveloperSession(token: newToken, dsid: dsid, appleID: appleID)
+            AppleAccountStore.shared.upsertFromActiveSession(email: appleID)
             NSLog("[AppleAuthService] 🎫 已通过长效 GsIdmsToken 免密无感换取全新开发者 App Token（0 密码 / 0 2FA / 0 风控）！")
             return .refreshed
         } catch {
@@ -455,8 +478,8 @@ public final class AppleAuthService {
         }
     }
 
-    /// 统一处理 1100 会话过期恢复：优先免密 apptokens 换票；若 MID 失配或 -22411 拒收则立即止损提示重登；仅在本地缺票时才降级密码重登
-    private func recoverExpiredSession(anisetteServerURL: String) async throws {
+    /// 统一处理 1100 会话过期恢复：优先免密 apptokens 换票；若 MID 失配或 -22411 拒收则立即止损提示重登；仅在本地缺票且允许时才降级密码重登
+    private func recoverExpiredSession(anisetteServerURL: String, allowSilentPasswordRelogin: Bool = true) async throws {
         Self.clearSessionCache()
         switch await refreshAppTokenSilentlyDetailed(anisetteServerURL: anisetteServerURL) {
         case .refreshed:
@@ -466,6 +489,9 @@ public final class AppleAuthService {
         case .transientError(let msg):
             throw AuthError.apiError("长效票据临时刷新失败，请稍后重试：\(msg)")
         case .missingTicket:
+            if !allowSilentPasswordRelogin {
+                throw AuthError.apiError("当前账号登录会话已过期且缺少长效票据，请在「签名与证书」中重新登录一次。")
+            }
             break
         }
         var password = SecureStore.value(for: "gnoix_apple_password") ?? SecureStore.value(for: "wftv_apple_password") ?? ""
@@ -571,9 +597,47 @@ public final class AppleAuthService {
         }
     }
     
+    // MARK: - 合成 Mac 序列号辅助（对齐 apple-auth v0.1.6 规则）
+
+    private static let syntheticSerialAlphabet = Array("ABCDEFGHJKLMNPQRSTUVWXYZ23456789")
+    private static let legacyHardcodedSerials: Set<String> = ["FVFF70E1Q6LR", "C02Z1234MD6R"]
+
+    public static func generateSyntheticMacSerial() -> String {
+        var rng = SystemRandomNumberGenerator()
+        return String((0..<10).map { _ in
+            syntheticSerialAlphabet[Int.random(in: 0..<syntheticSerialAlphabet.count, using: &rng)]
+        })
+    }
+
+    private static func isValidMacSerial(_ value: String?) -> Bool {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              trimmed != "0",
+              !legacyHardcodedSerials.contains(trimmed) else {
+            return false
+        }
+        return true
+    }
+
+    private static func resolveOrGenerateMacSerial(accountScope: String?) -> String {
+        let normalizedScope = accountScope?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() ?? ""
+        let defaultsKey = normalizedScope.isEmpty
+            ? "custom_mac_serial_no"
+            : "custom_mac_serial_no.\(normalizedScope)"
+        let defaults = UserDefaults.standard
+        if let saved = defaults.string(forKey: defaultsKey), isValidMacSerial(saved) {
+            return saved
+        }
+        let generated = generateSyntheticMacSerial()
+        defaults.set(generated, forKey: defaultsKey)
+        return generated
+    }
+
     // MARK: - 构建 ALTAnisetteData
     
-    private func makeAnisetteData(from headers: [String: String]) -> ALTAnisetteData {
+    private func makeAnisetteData(from headers: [String: String], accountScope: String? = nil) -> ALTAnisetteData {
         func getHeader(_ keys: [String]) -> String? {
             for key in keys {
                 if let val = headers[key] { return val }
@@ -593,9 +657,7 @@ public final class AppleAuthService {
             ?? UserDefaults.standard.string(forKey: "custom_mac_unique_id") 
             ?? UUID().uuidString
             
-        var deviceSerial = getHeader(["X-Apple-I-SRL-NO", "deviceSerialNumber"])
-            ?? UserDefaults.standard.string(forKey: "custom_mac_serial_no")
-            ?? "FVFF70E1Q6LR"
+        var deviceSerial = getHeader(["X-Apple-I-SRL-NO", "deviceSerialNumber"]) ?? "0"
         let currentConfig = AutoSignConfig.loadCurrent()
         var finalClientInfo = currentConfig.clientInfo
         var finalUserAgent = currentConfig.userAgent
@@ -646,11 +708,10 @@ public final class AppleAuthService {
                     localUserID = "2050460D19BCE48ED80858A84CAAD0D3AA6ADD1D50AD5AF26C32B119F76DAA29"
                 }
             }
-            if let returnedSerial = getHeader(["X-Apple-I-SRL-NO", "deviceSerialNumber"]), !returnedSerial.isEmpty, returnedSerial != "0" {
+            if let returnedSerial = getHeader(["X-Apple-I-SRL-NO", "deviceSerialNumber"]), Self.isValidMacSerial(returnedSerial) {
                 deviceSerial = returnedSerial
-            } else if deviceSerial.isEmpty || deviceSerial == "0" {
-                let saved = UserDefaults.standard.string(forKey: "custom_mac_serial_no")
-                deviceSerial = (saved != nil && !saved!.isEmpty && saved != "0") ? saved! : "FVFF70E1Q6LR"
+            } else if !Self.isValidMacSerial(deviceSerial) {
+                deviceSerial = Self.resolveOrGenerateMacSerial(accountScope: accountScope)
             }
         } else {
             // Android / Windows PC 原生特征：标准 localUserID 与 0 序列号，严禁伪造 Mac 格式导致 -80045/-80046
@@ -671,7 +732,7 @@ public final class AppleAuthService {
                 anisetteDate = parsed
             }
         }
-        let locale = Locale(identifier: getHeader(["X-Apple-Locale", "locale"]) ?? "en_US")
+        let locale = Locale(identifier: getHeader(["X-Apple-Locale", "X-Apple-I-Locale", "locale"]) ?? "en_US")
         let timeZone = TimeZone(abbreviation: getHeader(["X-Apple-I-TimeZone", "timeZone"]) ?? "CST") ?? .current
         
         return ALTAnisetteData(
@@ -690,7 +751,8 @@ public final class AppleAuthService {
     
     /// 统一获取解析后的 Anisette 数据（支持端内优先+远程兜底双轨）
     public func fetchResolvedAnisetteData(
-        serverURLString: String? = nil
+        serverURLString: String? = nil,
+        accountScope: String? = nil
     ) async throws -> ALTAnisetteData {
         var currentConfig = AutoSignConfig.loadCurrent()
         if let explicitURL = serverURLString, !explicitURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -699,7 +761,10 @@ public final class AppleAuthService {
 
         let attemptStart = Date()
         do {
-            let (headers, engineName, source) = try await anisetteClient.resolveAnisetteHeaders(config: currentConfig)
+            let (headers, engineName, source) = try await anisetteClient.resolveAnisetteHeaders(
+                config: currentConfig,
+                accountScope: accountScope
+            )
             // 仅在实际走了远程轨道时记录远程节点健康度，避免端内成功/延迟污染远程节点统计
             if case .remote(let usedURL) = source {
                 AnisetteServerListManager.recordAnisetteSuccess(
@@ -708,7 +773,7 @@ public final class AppleAuthService {
                 )
             }
             NSLog("[AppleAuthService] 🔑 已通过 [%@] 成功获取 Anisette 设备指纹", engineName)
-            return makeAnisetteData(from: headers)
+            return makeAnisetteData(from: headers, accountScope: accountScope)
         } catch {
             // 仅在远程轨道实际参与失败（remoteOnly 或 smartHybrid 回退远程也失败）时记录远程节点失败并附带切换建议
             let remoteParticipated = (currentConfig.anisetteMode != .onDevice)
@@ -752,6 +817,7 @@ public final class AppleAuthService {
         let data: ALTAnisetteData
         let mode: AnisetteMode
         let serverURL: String
+        let accountScope: String
         let timestamp: Date
     }
     private static var sessionAnisetteCache: CachedSessionAnisette?
@@ -769,19 +835,24 @@ public final class AppleAuthService {
         let currentConfig = AutoSignConfig.loadCurrent()
         let targetMode = currentConfig.anisetteMode
         let targetServerURL = fallbackServerURL ?? currentConfig.anisetteServerURL
+        let activeScope = (SecureStore.value(for: self.appleIDKey) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let effectiveScope: String? = activeScope.isEmpty ? nil : activeScope
         
         // 🌟 1. 对齐 SideStore / isideload (needs_refresh < 60s)：
-        // 在 50 秒有效窗口内且模式/节点未变更时，直接复用内存缓存的 Anisette 凭证
+        // 在 50 秒有效窗口内且模式/节点/账号未变更时，直接复用内存缓存的 Anisette 凭证
         if let cache = Self.sessionCacheLock.withLock({ Self.sessionAnisetteCache }),
            cache.mode == targetMode,
            cache.serverURL == targetServerURL,
+           cache.accountScope == activeScope,
            Date().timeIntervalSince(cache.timestamp) < 50.0 {
             NSLog("[AppleAuthService] ⚡️ 复用 50 秒有效窗口内的会话 Anisette 凭据 (MachineID: %@)", cache.data.machineID)
             return cache.data.copy() as! ALTAnisetteData
         }
         
         // 🌟 2. 超过 50 秒窗口后刷新最新 60s 动态 OTP（端内模式纯本地零延迟派生，远程模式走持久化 adi.pb）
-        let freshAni = try await fetchResolvedAnisetteData(serverURLString: fallbackServerURL)
+        let freshAni = try await fetchResolvedAnisetteData(serverURLString: fallbackServerURL, accountScope: effectiveScope)
         
         if let data = UserDefaults.standard.data(forKey: savedSessionAnisetteKey),
            let json = (try? JSONSerialization.jsonObject(with: data, options: [])) as? [String: String],
@@ -805,6 +876,7 @@ public final class AppleAuthService {
                 data: freshAni.copy() as! ALTAnisetteData,
                 mode: targetMode,
                 serverURL: targetServerURL,
+                accountScope: activeScope,
                 timestamp: Date()
             )
         }
@@ -882,6 +954,10 @@ public final class AppleAuthService {
 
         try Self.checkAndAcquireLoginGate(appleID: cleanAppleID, isSilentAutoRetry: isSilentAutoRetry)
         defer { Self.releaseLoginGate() }
+
+        // 切换或新增账号登录前清空短期会话缓存与 Cookie（切勿重置 Anisette 身份，以免破坏已有账号票据）
+        Self.clearSessionCache()
+        ALTAppleAPI.shared.clearAuthenticationCookies()
         
         let currentConfig = AutoSignConfig.loadCurrent()
         let effectiveServer = anisetteServerURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -894,22 +970,39 @@ public final class AppleAuthService {
         // 密码即为真实账户密码，绝不擅自截断末尾字符
         let actualPassword = password
         
-        // 1. 尝试认证（适配 2026-12-25 Apple 对新 Anisette 身份的高拒率 -29004：发生在账号校验之前，不计入锁号）
-        let maxMismatchRetries = isSilentAutoRetry ? 5 : 35
+        // 1. 尝试认证（真机实测 -29004 往往需 10~18 次激活尝试才成功，交互登录给足 25 次）
+        let maxMismatchRetries = isSilentAutoRetry ? 5 : 25
+        let maxIdentityRefusedRetries = isSilentAutoRetry ? 1 : 2
         let maxTransientProvisionRetries = 3
         var mismatchRetry = 0
+        var identityRefusedRetry = 0
         var transientProvisionRetries = 0
+        var forceRemoteAnisetteFallback = false
 
         while true {
-            if mismatchRetry == 0 && transientProvisionRetries == 0 {
+            try Task.checkCancellation()
+            if mismatchRetry == 0 && identityRefusedRetry == 0 && transientProvisionRetries == 0 {
                 onStatusUpdate?("正在准备设备验证身份…", 0.18)
             }
             let primaryData: ALTAnisetteData
             do {
-                primaryData = try await fetchResolvedAnisetteData(serverURLString: anisetteServerURL)
-                // 单轮激活成功即清零连续瞬断计数，避免 35 轮 -29004 重试期间累计 4 次瞬断直接中断
+                if forceRemoteAnisetteFallback && !effectiveServer.isEmpty {
+                    let remoteHeaders = try await AnisetteClient.shared.fetchAnisetteHeaders(serverURLString: effectiveServer)
+                    primaryData = makeAnisetteData(from: remoteHeaders, accountScope: cleanAppleID)
+                    NSLog("[AppleAuthService] 🌐 已临时切换至远程 Anisette 兜底节点 (%@) 完成身份获取", effectiveServer)
+                } else {
+                    primaryData = try await fetchResolvedAnisetteData(
+                        serverURLString: anisetteServerURL,
+                        accountScope: cleanAppleID
+                    )
+                }
+                try Task.checkCancellation()
+                // 单轮激活成功即清零连续瞬断计数
                 transientProvisionRetries = 0
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
+                if Task.isCancelled { throw CancellationError() }
                 let errDesc = error.localizedDescription.lowercased()
                 let isTransientTransport = errDesc.contains("code=4")
                     || errDesc.contains("http transport callback failed")
@@ -955,6 +1048,9 @@ public final class AppleAuthService {
                 NSLog("[AppleAuthService] 🎉 成功完成 Apple ID 认证与会话绑定！")
                 return
             } catch let primaryError {
+                if Task.isCancelled || primaryError is CancellationError {
+                    throw CancellationError()
+                }
                 // 如果是 2FA 正常验证码挑战，绝不拦截，直接向上抛给 UI 弹窗
                 if case .requiresTwoFactor = primaryError as? AuthError ?? .apiError("") {
                     let activeRemote = anisetteServerURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -968,18 +1064,50 @@ public final class AppleAuthService {
                 
                 let desc = primaryError.localizedDescription.lowercased()
                 if desc.contains("-29004") {
+                    if Task.isCancelled { throw CancellationError() }
+                    if mismatchRetry >= 18 && currentConfig.anisetteMode == .smartHybrid && !effectiveServer.isEmpty && !forceRemoteAnisetteFallback {
+                        forceRemoteAnisetteFallback = true
+                        mismatchRetry += 1
+                        onStatusUpdate?("端内身份被拒，切换远程节点重试…", 0.78)
+                        NSLog("[AppleAuthService] ⚠️ 端内连续返回 -29004，自动切换远程 Anisette 兜底节点重试: %@", effectiveServer)
+                        Self.clearSessionCache()
+                        try? await Task.sleep(nanoseconds: 250_000_000)
+                        continue
+                    }
                     if mismatchRetry < maxMismatchRetries && !Task.isCancelled {
                         mismatchRetry += 1
                         let pct = min(0.85, 0.22 + Double(mismatchRetry) / Double(maxMismatchRetries) * 0.60)
                         onStatusUpdate?("正在重新生成设备身份 (\(mismatchRetry)/\(maxMismatchRetries))…", pct)
-                        NSLog("[AppleAuthService] ⚠️ Apple 返回 -29004（新身份被拒），正在重置并重签 Anisette 身份 (%d/%d)...", mismatchRetry, maxMismatchRetries)
-                        AnisetteCredentialStore.shared.reset()
-                        await OnDeviceAnisetteProvider.shared.resetIdentity()
+                        NSLog("[AppleAuthService] ⚠️ Apple 返回 -29004（新身份被拒），正在重置并重签独立 Anisette 身份 (%@ %d/%d)...", cleanAppleID, mismatchRetry, maxMismatchRetries)
+                        if forceRemoteAnisetteFallback || currentConfig.anisetteMode != .onDevice {
+                            AnisetteCredentialStore.shared.reset()
+                        }
+                        if !forceRemoteAnisetteFallback {
+                            await OnDeviceAnisetteProvider.shared.resetIdentity(accountScope: cleanAppleID)
+                        }
                         Self.clearSessionCache()
-                        try? await Task.sleep(nanoseconds: 50_000_000)
+                        try? await Task.sleep(nanoseconds: 250_000_000)
                         continue
                     }
                     throw AuthError.apiError("Apple 连续拒绝了新生成的设备身份 (-29004)，请稍等片刻重试，或在自签设置中切换远程 Anisette 节点（如 https://ani.oily.cn:7443）。")
+                }
+
+                // -22410 常因旧 client_info 激活的 Anisette 身份与当前 client_info 不匹配；
+                // 按账号独立重建端内身份槽重试（不影响已登录的其他账号）。
+                if (desc.contains("-22410") || desc.contains("this action could not be completed"))
+                    && identityRefusedRetry < maxIdentityRefusedRetries
+                    && !Task.isCancelled {
+                    identityRefusedRetry += 1
+                    onStatusUpdate?("设备身份特征不匹配，正在重新签发 (\(identityRefusedRetry)/\(maxIdentityRefusedRetries))…", 0.3)
+                    NSLog("[AppleAuthService] ⚠️ Apple 返回 -22410（设备特征与旧身份不匹配），正在为 %@ 重建独立 Anisette 身份 (%d/%d)...", cleanAppleID, identityRefusedRetry, maxIdentityRefusedRetries)
+                    await OnDeviceAnisetteProvider.shared.resetIdentity(accountScope: cleanAppleID)
+                    if currentConfig.anisetteMode != .onDevice {
+                        AnisetteCredentialStore.shared.reset()
+                    }
+                    Self.clearSessionCache()
+                    ALTAppleAPI.shared.clearAuthenticationCookies()
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                    continue
                 }
 
                 let isTransientAuthTransport = desc.contains("网络连接已中断")
@@ -998,12 +1126,15 @@ public final class AppleAuthService {
                 
                 NSLog("[AppleAuthService] ⚠️ 认证未通过，已禁止多节点自动轮询重试以保护账号安全: %@", primaryError.localizedDescription)
                 
-                // 严格防风控策略：遇到明确风控/锁号错误立即熔断 60 秒并提示用户手动排查。
+                // 严格防风控策略：遇到明确风控/锁号/限流错误立即熔断 60 秒并提示用户手动排查。
                 // -29004 发生在账号/密码校验之前，不会锁号，不触发熔断冷却。
                 let isAccountLocked = desc.contains("-20209") || desc.contains("iforgot") || desc.contains("locked")
-                let isRiskControl = desc.contains("-20970") || desc.contains("-22406") || desc.contains("-22410") || desc.contains("-22421") || desc.contains("-80045") || desc.contains("-80046") || desc.contains("-45061") || desc.contains("-23782") || desc.contains("this action could not be completed")
+                let isRiskControl = desc.contains("-20970") || desc.contains("-22406") || desc.contains("-22410") || desc.contains("-22421") || desc.contains("-332000") || desc.contains("-80045") || desc.contains("-80046") || desc.contains("-45061") || desc.contains("-23782") || desc.contains("this action could not be completed")
                 if isAccountLocked || isRiskControl {
                     Self.tripRiskCircuitBreaker(for: cleanAppleID, seconds: isAccountLocked ? 120 : 60)
+                }
+                if desc.contains("-332000") {
+                    throw AuthError.apiError("Apple 认证服务临时限流 (-332000)，请等待 1~2 分钟后再试，或在「Anisette 引擎」切换远程节点（如 https://ani.oily.cn:7443）。")
                 }
                 if desc.contains("-22410") || desc.contains("this action could not be completed") {
                     throw AuthError.apiError("苹果认证服务器临时拒绝了本次登录 (-22410)，通常因当前 Anisette 节点或网络触发风控。\n💡 建议：1. 稍等 1 分钟再试（已开启防风控冷却保护）；2. 切换网络或手动更换独享/稳定 Anisette 节点。")
@@ -1051,7 +1182,7 @@ public final class AppleAuthService {
                 guard let self = self else { callback(nil); return }
                 Task {
                     do {
-                        let fresh = try await self.fetchResolvedAnisetteData()
+                        let fresh = try await self.fetchResolvedAnisetteData(accountScope: cleanAppleID)
                         callback(fresh)
                     } catch {
                         NSLog("[AppleAuthService] ⚠️ 2FA 二次握手刷新指纹失败: %@", error.localizedDescription)
@@ -1150,7 +1281,13 @@ public final class AppleAuthService {
                         NSLog("[AppleAuthService] 💾 成功持久化保存登录时绑定的硬件会话指纹 (MachineID: %@)", aniData.machineID)
                     }
                     Self.sessionCacheLock.lock()
-                    Self.sessionAnisetteCache = CachedSessionAnisette(data: aniData.copy() as! ALTAnisetteData, mode: currentCfg.anisetteMode, serverURL: currentCfg.anisetteServerURL, timestamp: Date())
+                    Self.sessionAnisetteCache = CachedSessionAnisette(
+                        data: aniData.copy() as! ALTAnisetteData,
+                        mode: currentCfg.anisetteMode,
+                        serverURL: currentCfg.anisetteServerURL,
+                        accountScope: (account?.appleID ?? cleanAppleID).trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                        timestamp: Date()
+                    )
                     Self.sessionCacheLock.unlock()
                     
                     // 🌟 同步保存至 SideSigner 开发者会话目录，让二进制签名器无缝使用
@@ -1159,6 +1296,7 @@ public final class AppleAuthService {
                         dsid: session.dsid,
                         appleID: cleanAppleID
                     )
+                    AppleAccountStore.shared.upsertFromActiveSession(email: account?.appleID ?? cleanAppleID)
                     
                     resumeAuth(.success(()))
                 }
@@ -1304,13 +1442,17 @@ public final class AppleAuthService {
     }
     
     /// Team 选择的统一决策点：从 fetchTeams 的结果中选出本次操作应使用的 Team。
-    /// 顺序：单 Team 直达（并记入记忆）→ 用户记忆 → 上次实际使用的 Team（槽，命中且无有效记忆时追认为正式记忆）→ 兜底首个（打 warn 日志）。
+    /// 顺序：显式指定 preferredTeamID（多 Team 精准续签）→ 单 Team 直达（并记入记忆）→ 用户记忆 → 上次实际使用的 Team（槽，命中且无有效记忆时追认为正式记忆）→ 兜底首个（打 warn 日志）。
     /// 解析成功后统一写回槽。前台询问由 Manager 层 pre-flight 负责；后台收紧由 renewAllManagedAppsInBackground 的前置检查负责，本函数只做选择。
-    private func resolveTeam(from teams: [ALTTeam]) -> ALTTeam? {
+    private func resolveTeam(from teams: [ALTTeam], preferredTeamID: String? = nil) -> ALTTeam? {
         guard let first = teams.first else { return nil }
         
         let resolved: ALTTeam
-        if teams.count == 1 {
+        if let preferred = preferredTeamID?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !preferred.isEmpty,
+           let matched = teams.first(where: { $0.identifier.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(preferred) == .orderedSame }) {
+            resolved = matched
+        } else if teams.count == 1 {
             resolved = first
             // 单 Team 时把选择记入记忆：将来该账号新增 Team 时已有明确选择，不必重新决策
             updateRememberedTeamID(first.identifier)
@@ -1529,7 +1671,9 @@ public final class AppleAuthService {
         requestedAppGroups: [String] = [],
         originalEntitlements: [String: Any]? = nil,
         retryOnExpired: Bool = true,
-        forceCanonicalHostID: Bool = false
+        forceCanonicalHostID: Bool = false,
+        expectedTeamID: String? = nil,
+        rejectCrossTeamBundleID: Bool = false
     ) async throws -> (profileData: Data, actualBundleID: String) {
         let (token, validDSID, appleID) = try await ensureValidSessionAndCredentials(anisetteServerURL: anisetteServerURL)
         let accountID = SecureStore.value(for: accountIDKey) ?? UserDefaults.standard.string(forKey: accountIDKey) ?? ""
@@ -1556,12 +1700,36 @@ public final class AppleAuthService {
             }
         }
         
-        guard let team = resolveTeam(from: teams) else {
+        guard let team = resolveTeam(from: teams, preferredTeamID: expectedTeamID) else {
             throw AuthError.noActiveTeams
         }
         
         // Team 的选择与 gnoix_apple_team_id 槽位同步已收敛到 resolveTeam，此处只取规范化后的 Team ID 供后续链路使用
         let realTeamID = team.identifier.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // 实时回写当前账号的真实 Team ID，确保多账号库与防跨账号拦截始终准确
+        AppleAccountStore.shared.updateQuotaSnapshot(
+            forEmail: appleID,
+            used: nil,
+            max: nil,
+            teamID: realTeamID,
+            teamName: team.name
+        )
+
+        // 🛑 终极防误占配额拦截：在注册设备/拉取 App ID/新建 App ID 之前，强校验目标应用的归属 Team 与当前账号 Team 一致
+        if let expected = expectedTeamID?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !expected.isEmpty,
+           expected.caseInsensitiveCompare(realTeamID) != .orderedSame {
+            NSLog("[AppleAuthService] 🛑 跨账号防误占拦截: 目标应用归属 Team=%@, 当前账号(%@) Team=%@", expected, appleID, realTeamID)
+            throw AuthError.apiError("跨账号保护拦截：该应用属于 Team \(expected)，与当前账号（\(appleID) / \(realTeamID)）不一致，已中止续签以防浪费 App ID 配额。")
+        }
+        if rejectCrossTeamBundleID && !preserveExactBundleID,
+           !IPAParserService.isHostApplication(bundleID: bundleID, appName: appName, specificTeamID: realTeamID),
+           let embeddedTeam = IPAParserService.extractEmbeddedTeamID(from: bundleID),
+           embeddedTeam.caseInsensitiveCompare(realTeamID) != .orderedSame {
+            NSLog("[AppleAuthService] 🛑 BundleID 内嵌 Team 防误占拦截: bundleID=%@, embeddedTeam=%@, 当前账号(%@) Team=%@", bundleID, embeddedTeam, appleID, realTeamID)
+            throw AuthError.apiError("跨账号保护拦截：目标 Bundle ID（\(bundleID)）属于 Team \(embeddedTeam)，与当前账号（\(appleID) / \(realTeamID)）不一致，已中止续签以防浪费 App ID 配额。")
+        }
         
         // 🌟 核心对齐 SideStore DeviceRegistrationFlow：自动检测并向开发者中心注册当前真机设备
         let memoryUDID = await MainActor.run { AutoSignManager.shared.pairingFile?.udid }
@@ -2558,7 +2726,9 @@ public final class AppleAuthService {
                     requestedAppGroups: requestedAppGroups,
                     originalEntitlements: originalEntitlements,
                     retryOnExpired: false,
-                    forceCanonicalHostID: forceCanonicalHostID
+                    forceCanonicalHostID: forceCanonicalHostID,
+                    expectedTeamID: expectedTeamID,
+                    rejectCrossTeamBundleID: rejectCrossTeamBundleID
                 )
             }
             throw error
@@ -2635,7 +2805,7 @@ public final class AppleAuthService {
         } catch {
             if retryOnExpired && isSessionExpiredError(error) {
                 NSLog("[AppleAuthService] ⚠️ App ID 查询提示过期 (1100)，尝试长效票据免密刷新后重试...")
-                try await recoverExpiredSession(anisetteServerURL: anisetteServerURL)
+                try await recoverExpiredSession(anisetteServerURL: anisetteServerURL, allowSilentPasswordRelogin: false)
                 return try await fetchRegisteredAppIDsWithQuota(anisetteServerURL: anisetteServerURL, retryOnExpired: false)
             }
             throw error
@@ -2768,26 +2938,135 @@ public final class AppleAuthService {
                 }
             }
         }
+        func normalizeSerial(_ raw: String) -> String {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            guard !trimmed.isEmpty else { return "" }
+            var chars = Array(trimmed)
+            while chars.count > 1 && chars.first == "0" {
+                chars.removeFirst()
+            }
+            return String(chars)
+        }
+
+        let targetNorm = normalizeSerial(serialNumber)
         guard let target = certs.first(where: {
             $0.serialNumber.caseInsensitiveCompare(serialNumber) == .orderedSame ||
+            (!targetNorm.isEmpty && normalizeSerial($0.serialNumber) == targetNorm) ||
             ($0.identifier ?? "").caseInsensitiveCompare(serialNumber) == .orderedSame
         }) else {
             throw AuthError.apiError("未在云端找到序列号为 \(serialNumber) 的证书")
         }
 
-        guard !target.serialNumber.isEmpty else {
-            throw AuthError.apiError("云端证书缺少门户序列号，无法安全撤销")
-        }
+        let rawSerial = target.serialNumber.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedSerial = normalizeSerial(rawSerial)
+        let v1ID = target.identifier?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetSHA1 = target.data.map { Insecure.SHA1.hash(data: $0).map { String(format: "%02x", $0) }.joined().lowercased() }
 
-        return try await withCheckedThrowingContinuation { continuation in
-            ALTAppleAPI.shared.revokeCertificate(serialNumber: target.serialNumber, for: team, session: session) { success, err in
-                if success {
-                    continuation.resume(returning: true)
-                } else {
-                    continuation.resume(throwing: AuthError.apiError("撤销证书失败: \(err?.localizedDescription ?? "未知错误")"))
+        func fetchCertsNow() async -> [ALTCertificate]? {
+            try? await withCheckedThrowingContinuation { continuation in
+                ALTAppleAPI.shared.fetchCertificates(for: team, session: session) { list, error in
+                    if let error = error {
+                        continuation.resume(throwing: error)
+                    } else {
+                        continuation.resume(returning: list ?? [])
+                    }
                 }
             }
         }
+
+        func isStillActive(in list: [ALTCertificate]) -> Bool {
+            list.contains { cert in
+                let isRevoked = (cert.status ?? "").caseInsensitiveCompare("REVOKED") == .orderedSame
+                guard !isRevoked else { return false }
+                if let targetSHA1, let data = cert.data {
+                    let sha = Insecure.SHA1.hash(data: data).map { String(format: "%02x", $0) }.joined().lowercased()
+                    if sha == targetSHA1 { return true }
+                }
+                if !trimmedSerial.isEmpty && normalizeSerial(cert.serialNumber) == trimmedSerial {
+                    return true
+                }
+                if let v1ID, !v1ID.isEmpty, (cert.identifier ?? "").caseInsensitiveCompare(v1ID) == .orderedSame {
+                    return true
+                }
+                return false
+            }
+        }
+
+        var attemptLogs: [String] = []
+
+        func verifyRevokedAfter(strategy label: String) async -> Bool {
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            guard let refreshed = await fetchCertsNow() else {
+                // 二次查询失败时保守视为未知，继续记日志不误判成功
+                attemptLogs.append("\(label): 接口返回成功但二次核验拉取失败")
+                return false
+            }
+            if !isStillActive(in: refreshed) {
+                NSLog("[AppleAuthService] ✅ 云端证书已核验撤销成功 (%@: serial=%@, v1ID=%@)", label, rawSerial, v1ID ?? "-")
+                return true
+            }
+            attemptLogs.append("\(label): 返回成功但云端仍为活跃状态")
+            return false
+        }
+
+        // 策略 1：传统门户 ios/revokeDevelopmentCert.action（原始序列号）
+        if !rawSerial.isEmpty {
+            let res: Result<Bool, Error> = await withCheckedContinuation { continuation in
+                ALTAppleAPI.shared.revokeCertificate(serialNumber: rawSerial, for: team, session: session) { success, err in
+                    if success {
+                        continuation.resume(returning: .success(true))
+                    } else {
+                        continuation.resume(returning: .failure(err ?? AuthError.apiError("未知错误")))
+                    }
+                }
+            }
+            switch res {
+            case .success:
+                if await verifyRevokedAfter(strategy: "portal(raw)") { return true }
+            case .failure(let err):
+                attemptLogs.append("portal(raw): \(err.localizedDescription)")
+            }
+        }
+
+        // 策略 2：传统门户（去前导 0 序列号）
+        if !trimmedSerial.isEmpty && trimmedSerial != rawSerial {
+            let res: Result<Bool, Error> = await withCheckedContinuation { continuation in
+                ALTAppleAPI.shared.revokeCertificate(serialNumber: trimmedSerial, for: team, session: session) { success, err in
+                    if success {
+                        continuation.resume(returning: .success(true))
+                    } else {
+                        continuation.resume(returning: .failure(err ?? AuthError.apiError("未知错误")))
+                    }
+                }
+            }
+            switch res {
+            case .success:
+                if await verifyRevokedAfter(strategy: "portal(trimmed)") { return true }
+            case .failure(let err):
+                attemptLogs.append("portal(trimmed): \(err.localizedDescription)")
+            }
+        }
+
+        // 策略 3：Apple Portal v1 DELETE services/v1/certificates/<id>
+        if let v1ID, !v1ID.isEmpty {
+            let res: Result<Bool, Error> = await withCheckedContinuation { continuation in
+                ALTAppleAPI.shared.revokeCertificate(v1Identifier: v1ID, for: team, session: session) { success, err in
+                    if success {
+                        continuation.resume(returning: .success(true))
+                    } else {
+                        continuation.resume(returning: .failure(err ?? AuthError.apiError("未知错误")))
+                    }
+                }
+            }
+            switch res {
+            case .success:
+                if await verifyRevokedAfter(strategy: "v1-DELETE(\(v1ID))") { return true }
+            case .failure(let err):
+                attemptLogs.append("v1-DELETE(\(v1ID)): \(err.localizedDescription)")
+            }
+        }
+
+        throw AuthError.apiError("云端证书撤销未生效（Apple 仍返回该证书处于活跃状态）。详情：\(attemptLogs.joined(separator: "；"))")
     }
 
     // MARK: - 撤销云端所有现有开发证书 (解决 7460: Maximum number of certificates reached)
@@ -2907,6 +3186,7 @@ public final class AppleAuthService {
             list.append(CloudCertItem(
                 id: cert.identifier ?? cert.serialNumber,
                 name: cert.name,
+                machineName: cert.machineName,
                 serialNumber: cert.serialNumber,
                 status: rawStatus,
                 expirationDate: expDate,
@@ -2999,6 +3279,17 @@ public final class AppleAuthService {
     private func precheckCloudCertificateReuse(defaultPassword: String, anisetteServerURL: String) async throws -> (p12Data: Data, password: String, p12URL: URL)? {
         // 1. 收集本地候选 P12 副本并算 SHA1（密码口径与 GnoixContainerManager 同步流一致）
         var candidates: [(source: String, p12Data: Data, password: String, sha1: String)] = []
+        let activeEmail = (SecureStore.value(for: appleIDKey) ?? UserDefaults.standard.string(forKey: appleIDKey) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !activeEmail.isEmpty,
+           let acctP12 = AppleAccountStore.shared.cachedP12(forEmail: activeEmail),
+           let sha1 = GnoixContainerManager.getP12CertificateInfo(p12Data: acctP12.p12Data, password: acctP12.password).certSHA1, !sha1.isEmpty {
+            candidates.append((source: "当前账号 Vault 缓存", p12Data: acctP12.p12Data, password: acctP12.password, sha1: sha1.lowercased()))
+        }
+        for other in AppleAccountStore.shared.allCachedP12Candidates() {
+            if !candidates.contains(where: { $0.sha1 == other.sha1 }) {
+                candidates.append((source: "多账号 Vault (\(other.email))", p12Data: other.p12Data, password: other.password, sha1: other.sha1))
+            }
+        }
         if let mainStored = UserDefaults.standard.data(forKey: "LCCertificateData"),
            mainStored.count >= 500 && mainStored.first == 0x30 {
             let kcPass = GnoixContainerManager.loadJITLessCertificatePassword()
@@ -3056,14 +3347,35 @@ public final class AppleAuthService {
             let tempDir = FileManager.default.temporaryDirectory
             let p12URL = tempDir.appendingPathComponent("ALTCertificate.p12")
             try matched.p12Data.write(to: p12URL, options: .atomic)
-            // 覆写主存储前先把旧证书转存 .prev 备份槽（证书专题第 2 步安全网）
-            GnoixContainerManager.backupCurrentCertificateToPrevSlot()
-            UserDefaults.standard.set(matched.p12Data, forKey: "LCCertificateData")
-            UserDefaults.standard.set(matched.password, forKey: "LCCertificatePassword")
-            // 同步刷新 Keychain 密码与 P12 镜像，防止 Keychain 旧密码与新复用 P12 失步导致自愈误判
-            GnoixContainerManager.syncJITLessCertificatePasswordToKeychain(matched.password)
-            GnoixContainerManager.updateJITLessCertificateKeychainMirror(p12Data: matched.p12Data)
-            UserDefaults.standard.synchronize()
+            let matchedInfo = GnoixContainerManager.getP12CertificateInfo(p12Data: matched.p12Data, password: matched.password)
+            let activeEmailForSave = (SecureStore.value(for: appleIDKey) ?? UserDefaults.standard.string(forKey: appleIDKey) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !activeEmailForSave.isEmpty {
+                AppleAccountStore.shared.updateCachedP12(
+                    forEmail: activeEmailForSave,
+                    p12Data: matched.p12Data,
+                    password: matched.password,
+                    teamID: matchedInfo.teamId,
+                    sha1: matchedInfo.certSHA1 ?? matched.sha1
+                )
+            }
+            // 仅当证书 Team 与宿主描述文件 Team 一致（或主槽为空）时才更新宿主免 JIT 主槽，避免多账号切小号破坏宿主免 JIT
+            let hostTeamID = GnoixContainerManager.getHostProvisioningProfileDetails().teamId?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let mainSlotEmpty = (UserDefaults.standard.data(forKey: "LCCertificateData")?.count ?? 0) < 500
+            let matchesHostTeam = (hostTeamID?.isEmpty == false && matchedInfo.teamId?.isEmpty == false)
+                ? (hostTeamID!.caseInsensitiveCompare(matchedInfo.teamId!) == .orderedSame)
+                : false
+            if mainSlotEmpty || matchesHostTeam {
+                // 覆写主存储前先把旧证书转存 .prev 备份槽（证书专题第 2 步安全网）
+                GnoixContainerManager.backupCurrentCertificateToPrevSlot()
+                UserDefaults.standard.set(matched.p12Data, forKey: "LCCertificateData")
+                UserDefaults.standard.set(matched.password, forKey: "LCCertificatePassword")
+                // 同步刷新 Keychain 密码与 P12 镜像，防止 Keychain 旧密码与新复用 P12 失步导致自愈误判
+                GnoixContainerManager.syncJITLessCertificatePasswordToKeychain(matched.password)
+                GnoixContainerManager.updateJITLessCertificateKeychainMirror(p12Data: matched.p12Data)
+                UserDefaults.standard.synchronize()
+            } else {
+                NSLog("[AppleAuthService] 🛡️ 复用证书属于非宿主 Team (%@ != %@)，仅写入账号 Vault，保留宿主免 JIT 主槽", matchedInfo.teamId ?? "未知", hostTeamID ?? "未知")
+            }
             NSLog("[AppleAuthService] ♻️ 云端预检命中已有证书 (SHA1: %@，来源: %@)，复用本地副本，未新申请", matched.sha1, matched.source)
             return (p12Data: matched.p12Data, password: matched.password, p12URL: p12URL)
         }
@@ -3082,7 +3394,8 @@ public final class AppleAuthService {
         password: String? = nil,
         anisetteServerURL: String,
         forceRefresh: Bool = false,
-        retryOnExpired: Bool = true
+        retryOnExpired: Bool = true,
+        expectedTeamID: String? = nil
     ) async throws -> (p12Data: Data, password: String, p12URL: URL) {
         // 第 3 批 hotd0g：证书密码强制随机高熵生成，不再使用硬编码 "123456"/"password"。
         let requestPassword: String = {
@@ -3094,6 +3407,27 @@ public final class AppleAuthService {
         // 0. 取证前先自愈主存储（证书专题第 4 步）：UD 被清但 Keychain 镜像还在时先恢复当前证，
         // 避免下方缓存段误判未命中、白白走预检 / 新申请。UD 权威方向见 CM 的 ensureMainCertificateStoreHealed。
         GnoixContainerManager.ensureMainCertificateStoreHealed()
+
+        // 0.5 多账号快路径：优先检查当前活跃账号专属 Vault 缓存，避免切换小号时烧证书 / 触发 7460
+        let activeEmailForCache = (SecureStore.value(for: appleIDKey) ?? UserDefaults.standard.string(forKey: appleIDKey) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !forceRefresh,
+           !activeEmailForCache.isEmpty,
+           let acctCached = AppleAccountStore.shared.cachedP12(forEmail: activeEmailForCache) {
+            let (acctTeamId, _, _) = GnoixContainerManager.getP12CertificateInfo(p12Data: acctCached.p12Data, password: acctCached.password)
+            let expectedTeamId = rememberedTeamID() ?? lastUsedTeamID()
+            let isTeamMatch = (expectedTeamId == nil || expectedTeamId!.isEmpty || expectedTeamId == acctTeamId)
+            if acctTeamId != nil && isTeamMatch {
+                if let expDate = ZSignBridge.getCertExpirationDate(fromP12Data: acctCached.p12Data, password: acctCached.password), expDate < Date() {
+                    NSLog("[AppleAuthService] ⚠️ 当前账号 (%@) 缓存证书已过期，继续走云端预检流程", activeEmailForCache)
+                } else {
+                    let tempDir = FileManager.default.temporaryDirectory
+                    let p12URL = tempDir.appendingPathComponent("ALTCertificate.p12")
+                    try? acctCached.p12Data.write(to: p12URL, options: .atomic)
+                    NSLog("[AppleAuthService] 💡 命中账号专属 Vault 缓存证书 (账号: %@, Team: %@)，秒级复用", activeEmailForCache, acctTeamId ?? "未知")
+                    return (p12Data: acctCached.p12Data, password: acctCached.password, p12URL: p12URL)
+                }
+            }
+        }
         
         // 1. 若本地沙盒已持久化有合规的免 JIT 证书，且未要求强制刷新，优先校验后秒级复用。
         // 校验判据（证书专题第 1 步）：与「预期 Team」比对——预期 = 当前账号记忆的签名 Team，
@@ -3154,8 +3488,13 @@ public final class AppleAuthService {
                 }
             }
             
-            guard let team = resolveTeam(from: teams) else {
+            guard let team = resolveTeam(from: teams, preferredTeamID: expectedTeamID) else {
                 throw AuthError.noActiveTeams
+            }
+            if let expected = expectedTeamID?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !expected.isEmpty,
+               expected.caseInsensitiveCompare(team.identifier.trimmingCharacters(in: .whitespacesAndNewlines)) != .orderedSame {
+                throw AuthError.apiError("跨账号保护拦截：期望 Team \(expected)，与当前账号（\(appleID) / \(team.identifier)）不一致，已中止证书操作。")
             }
             
             // 申请前云端预检：本地任一 P12 副本若能与选定 Team 的云端证书按 SHA1 对上，直接复用、绝不新申请；
@@ -3228,14 +3567,34 @@ public final class AppleAuthService {
             let p12URL = tempDir.appendingPathComponent("ALTCertificate.p12")
             try p12Data.write(to: p12URL, options: .atomic)
             
-            // 同步写入持久化存储供沙盒容器随时使用（覆写前先把旧证书转存 .prev 备份槽，证书专题第 2 步安全网）
-            GnoixContainerManager.backupCurrentCertificateToPrevSlot()
-            UserDefaults.standard.set(p12Data, forKey: "LCCertificateData")
-            UserDefaults.standard.set(requestPassword, forKey: "LCCertificatePassword")
-            // 第 3 批 hotd0g 修复：同步刷新 Keychain 密码与 P12 镜像，避免 UD/Keychain 密码失步
-            GnoixContainerManager.syncJITLessCertificatePasswordToKeychain(requestPassword)
-            GnoixContainerManager.updateJITLessCertificateKeychainMirror(p12Data: p12Data)
-            UserDefaults.standard.synchronize()
+            let newCertInfo = GnoixContainerManager.getP12CertificateInfo(p12Data: p12Data, password: requestPassword)
+            if !appleID.isEmpty {
+                AppleAccountStore.shared.updateCachedP12(
+                    forEmail: appleID,
+                    p12Data: p12Data,
+                    password: requestPassword,
+                    teamID: newCertInfo.teamId,
+                    sha1: newCertInfo.certSHA1
+                )
+            }
+            // 仅当新证书 Team 与宿主描述文件 Team 一致（或主槽为空）时才更新宿主免 JIT 主槽，避免切小号破坏宿主免 JIT
+            let hostTeamID = GnoixContainerManager.getHostProvisioningProfileDetails().teamId?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let mainSlotEmpty = (UserDefaults.standard.data(forKey: "LCCertificateData")?.count ?? 0) < 500
+            let matchesHostTeam = (hostTeamID?.isEmpty == false && newCertInfo.teamId?.isEmpty == false)
+                ? (hostTeamID!.caseInsensitiveCompare(newCertInfo.teamId!) == .orderedSame)
+                : false
+            if mainSlotEmpty || matchesHostTeam {
+                // 同步写入持久化存储供沙盒容器随时使用（覆写前先把旧证书转存 .prev 备份槽，证书专题第 2 步安全网）
+                GnoixContainerManager.backupCurrentCertificateToPrevSlot()
+                UserDefaults.standard.set(p12Data, forKey: "LCCertificateData")
+                UserDefaults.standard.set(requestPassword, forKey: "LCCertificatePassword")
+                // 第 3 批 hotd0g 修复：同步刷新 Keychain 密码与 P12 镜像，避免 UD/Keychain 密码失步
+                GnoixContainerManager.syncJITLessCertificatePasswordToKeychain(requestPassword)
+                GnoixContainerManager.updateJITLessCertificateKeychainMirror(p12Data: p12Data)
+                UserDefaults.standard.synchronize()
+            } else {
+                NSLog("[AppleAuthService] 🛡️ 新签发证书属于非宿主 Team (%@ != %@)，仅写入账号 Vault，保留宿主免 JIT 主槽", newCertInfo.teamId ?? "未知", hostTeamID ?? "未知")
+            }
             
             NSLog("[AppleAuthService] 🎉 成功通过官方 REST 通道生成并持久化免 JIT 证书 (大小: %d 字节)", p12Data.count)
             return (p12Data: p12Data, password: requestPassword, p12URL: p12URL)
@@ -3246,7 +3605,9 @@ public final class AppleAuthService {
                 return try await fetchOrCreateDevelopmentCertificateP12(
                     password: requestPassword,
                     anisetteServerURL: anisetteServerURL,
-                    retryOnExpired: false
+                    forceRefresh: forceRefresh,
+                    retryOnExpired: false,
+                    expectedTeamID: expectedTeamID
                 )
             }
             throw error

@@ -24,6 +24,17 @@ NSString *const ALTClientID = @"XABBG36SBA";
 
 NS_ASSUME_NONNULL_END
 
+static void ALTSetPlatformLocaleHeader(NSMutableDictionary<NSString *, id> *headers, NSString * _Nullable clientDesc, NSString * _Nullable localeIdentifier)
+{
+    NSString *effectiveLocale = (localeIdentifier.length > 0) ? localeIdentifier : @"en_US";
+    BOOL isIOS = (clientDesc.length > 0) && ([clientDesc containsString:@"<iPhone"] || [clientDesc containsString:@"<iPad"] || [clientDesc containsString:@"<iOS;"]);
+    if (isIOS) {
+        headers[@"X-Apple-I-Locale"] = effectiveLocale;
+    } else {
+        headers[@"X-Apple-Locale"] = effectiveLocale;
+    }
+}
+
 @implementation ALTAppleAPI
 
 @synthesize customClientInfo = _customClientInfo;
@@ -54,6 +65,14 @@ NS_ASSUME_NONNULL_END
     }
     
     return self;
+}
+
+- (void)clearAuthenticationCookies
+{
+    NSHTTPCookieStorage *storage = self.session.configuration.HTTPCookieStorage;
+    if (storage != nil) {
+        [storage removeCookiesSinceDate:[NSDate distantPast]];
+    }
 }
 
 #pragma mark - Teams -
@@ -185,41 +204,116 @@ NS_ASSUME_NONNULL_END
 
 #pragma mark - Certificates -
 
+static NSString *GnoixNormalizeCertSerial(NSString * _Nullable serial)
+{
+    if (serial.length == 0) return @"";
+    NSString *upper = [[serial stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] uppercaseString];
+    NSUInteger idx = 0;
+    while (idx + 1 < upper.length && [upper characterAtIndex:idx] == '0') {
+        idx++;
+    }
+    return idx > 0 ? [upper substringFromIndex:idx] : upper;
+}
+
 - (void)fetchCertificatesForTeam:(ALTTeam *)team session:(ALTAppleAPISession *)session completionHandler:(void (^)(NSArray<ALTCertificate *> * _Nullable, NSError * _Nullable))completionHandler
 {
-    NSURL *URL = [NSURL URLWithString:@"certificates" relativeToURL:self.servicesBaseURL];
-    NSURLRequest *request = [NSURLRequest requestWithURL:URL];
-    
-    [self sendServicesRequest:request additionalParameters:@{@"filter[certificateType]": @"IOS_DEVELOPMENT"} session:session team:team completionHandler:^(NSDictionary *responseDictionary, NSError *requestError) {
-        if (responseDictionary == nil)
-        {
-            completionHandler(nil, requestError);
+    // 双接口合并查询：
+    // A) 传统门户 ios/listAllDevelopmentCerts.action（返回权威 serialNumber、machineName、statusString）
+    // B) Portal v1 services/v1/certificates（返回 10 位 v1 identifier 供 DELETE 撤销与兜底）
+    NSURL *legacyURL = [NSURL URLWithString:@"ios/listAllDevelopmentCerts.action" relativeToURL:self.baseURL];
+    NSURL *v1URL = [NSURL URLWithString:@"certificates" relativeToURL:self.servicesBaseURL];
+    NSURLRequest *v1Request = [NSURLRequest requestWithURL:v1URL];
+
+    __weak typeof(self) weakSelf = self;
+    [self sendRequestWithURL:legacyURL additionalParameters:nil session:session team:team completionHandler:^(NSDictionary *legacyDict, NSError *legacyError) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) {
+            completionHandler(nil, legacyError);
             return;
         }
-        
-        NSError *error = nil;
-        NSArray *certificates = [self processResponse:responseDictionary parseHandler:^id {
-            NSArray *array = responseDictionary[@"data"];
-            if (array == nil)
-            {
-                return nil;
-            }
-            
-            NSMutableArray *certificates = [NSMutableArray array];
-            for (NSDictionary *dictionary in array)
-            {
+
+        NSMutableArray<ALTCertificate *> *legacyCerts = [NSMutableArray array];
+        if (legacyDict != nil) {
+            NSArray *rawCerts = [legacyDict[@"certificates"] isKindOfClass:[NSArray class]] ? legacyDict[@"certificates"] : @[];
+            for (NSDictionary *dictionary in rawCerts) {
+                if (![dictionary isKindOfClass:[NSDictionary class]]) continue;
                 ALTCertificate *certificate = [[ALTCertificate alloc] initWithResponseDictionary:dictionary];
-                if (certificate == nil)
-                {
-                    return nil;
+                if (certificate != nil) {
+                    [legacyCerts addObject:certificate];
                 }
-                
-                [certificates addObject:certificate];
             }
-            return certificates;
-        } resultCodeHandler:nil error:&error];
-        
-        completionHandler(certificates, error);
+        }
+
+        [strongSelf sendServicesRequest:v1Request additionalParameters:@{@"filter[certificateType]": @"IOS_DEVELOPMENT"} session:session team:team completionHandler:^(NSDictionary *v1Dict, NSError *v1Error) {
+            NSMutableArray<ALTCertificate *> *v1Certs = [NSMutableArray array];
+            if (v1Dict != nil) {
+                NSArray *array = [v1Dict[@"data"] isKindOfClass:[NSArray class]] ? v1Dict[@"data"] : @[];
+                for (NSDictionary *dictionary in array) {
+                    if (![dictionary isKindOfClass:[NSDictionary class]]) continue;
+                    ALTCertificate *certificate = [[ALTCertificate alloc] initWithResponseDictionary:dictionary];
+                    if (certificate != nil) {
+                        [v1Certs addObject:certificate];
+                    }
+                }
+            }
+
+            if (legacyCerts.count == 0 && v1Certs.count == 0) {
+                if (legacyDict == nil && v1Dict == nil) {
+                    completionHandler(nil, legacyError ?: v1Error);
+                } else {
+                    completionHandler(@[], nil);
+                }
+                return;
+            }
+
+            NSMutableArray<ALTCertificate *> *merged = [NSMutableArray array];
+            NSMutableSet<NSNumber *> *matchedV1Indices = [NSMutableSet set];
+
+            if (legacyCerts.count > 0) {
+                for (ALTCertificate *legacyCert in legacyCerts) {
+                    NSString *legacyNormSerial = GnoixNormalizeCertSerial(legacyCert.serialNumber);
+                    ALTCertificate *matchedV1 = nil;
+                    NSUInteger matchedIdx = NSNotFound;
+                    for (NSUInteger i = 0; i < v1Certs.count; i++) {
+                        if ([matchedV1Indices containsObject:@(i)]) continue;
+                        ALTCertificate *cand = v1Certs[i];
+                        BOOL dataMatch = (legacyCert.data.length > 0 && cand.data.length > 0 && [legacyCert.data isEqualToData:cand.data]);
+                        BOOL serialMatch = (legacyNormSerial.length > 0 && [legacyNormSerial isEqualToString:GnoixNormalizeCertSerial(cand.serialNumber)]);
+                        if (dataMatch || serialMatch) {
+                            matchedV1 = cand;
+                            matchedIdx = i;
+                            break;
+                        }
+                    }
+                    if (matchedV1 != nil) {
+                        [matchedV1Indices addObject:@(matchedIdx)];
+                        // 保留传统门户的 machineName/status/权威 serialNumber，同时补齐 v1 10 位 identifier 供 DELETE 使用
+                        if (matchedV1.identifier.length > 0 && (legacyCert.identifier.length == 0 || ![legacyCert.identifier isEqualToString:matchedV1.identifier])) {
+                            legacyCert.identifier = matchedV1.identifier;
+                        }
+                        if (legacyCert.data.length == 0 && matchedV1.data.length > 0) {
+                            legacyCert.data = matchedV1.data;
+                        }
+                    }
+                    [merged addObject:legacyCert];
+                }
+                // 追加仅存在于 v1 的记录
+                for (NSUInteger i = 0; i < v1Certs.count; i++) {
+                    if (![matchedV1Indices containsObject:@(i)]) {
+                        [merged addObject:v1Certs[i]];
+                    }
+                }
+            } else {
+                [merged addObjectsFromArray:v1Certs];
+            }
+
+            for (NSUInteger i = 0; i < merged.count; i++) {
+                ALTCertificate *c = merged[i];
+                NSLog(@"[ALTAppleAPI] 云端证书[%lu]: name=%@, machine=%@, id=%@, serial=%@, status=%@",
+                      (unsigned long)i, c.name ?: @"-", c.machineName ?: @"-", c.identifier ?: @"-", c.serialNumber ?: @"-", c.status ?: @"-");
+            }
+            completionHandler(merged, nil);
+        }];
     }];
 }
 
@@ -320,27 +414,121 @@ NS_ASSUME_NONNULL_END
         completionHandler(NO, missingErr);
         return;
     }
-    // 对齐 BariStore：与传统门户保持同一协议（plist + resultCode），避免 services/v1 DELETE 空响应被误判为成功
     NSURL *URL = [NSURL URLWithString:@"ios/revokeDevelopmentCert.action" relativeToURL:self.baseURL];
     [self sendRequestWithURL:URL additionalParameters:@{@"serialNumber": serialNumber}
                      session:session team:team completionHandler:^(NSDictionary *responseDictionary, NSError *requestError) {
         if (responseDictionary == nil) {
+            NSLog(@"[ALTAppleAPI] revokeDevelopmentCert(serial=%@) 请求失败: %@", serialNumber, requestError.localizedDescription);
             completionHandler(NO, requestError);
             return;
         }
         id codeObj = responseDictionary[@"resultCode"];
-        NSInteger resultCode = [codeObj respondsToSelector:@selector(integerValue)] ? [codeObj integerValue] : 0;
-        if (resultCode == 0) {
+        NSInteger resultCode = [codeObj respondsToSelector:@selector(integerValue)] ? [codeObj integerValue] : -1;
+        NSLog(@"[ALTAppleAPI] revokeDevelopmentCert(serial=%@) resultCode=%ld userString=%@ resultString=%@ keys=%@",
+              serialNumber, (long)resultCode, responseDictionary[@"userString"] ?: @"-", responseDictionary[@"resultString"] ?: @"-", responseDictionary.allKeys);
+        if (codeObj != nil && resultCode == 0) {
             completionHandler(YES, nil);
             return;
         }
         NSString *message = responseDictionary[@"userString"] ?: responseDictionary[@"resultString"];
         if (![message isKindOfClass:[NSString class]] || message.length == 0) {
-            message = [NSString stringWithFormat:@"撤销证书失败 (%ld)", (long)resultCode];
+            message = codeObj == nil
+                ? @"撤销接口未返回 resultCode"
+                : [NSString stringWithFormat:@"撤销证书失败 (%ld)", (long)resultCode];
         }
         NSError *error = [NSError errorWithDomain:ALTAppleAPIErrorDomain code:resultCode userInfo:@{NSLocalizedDescriptionKey: message}];
         completionHandler(NO, error);
     }];
+}
+
+- (void)revokeCertificateWithV1Identifier:(NSString *)certificateID forTeam:(ALTTeam *)team session:(ALTAppleAPISession *)session completionHandler:(void (^)(BOOL, NSError * _Nullable))completionHandler
+{
+    if (certificateID.length == 0) {
+        NSError *missingErr = [NSError errorWithDomain:ALTAppleAPIErrorDomain code:ALTAppleAPIErrorCertificateDoesNotExist userInfo:@{NSLocalizedDescriptionKey: @"待撤销证书缺少 v1 证书 ID"}];
+        completionHandler(NO, missingErr);
+        return;
+    }
+
+    NSURL *URL = [NSURL URLWithString:[NSString stringWithFormat:@"certificates/%@", certificateID] relativeToURL:self.servicesBaseURL];
+    NSURLComponents *components = [[NSURLComponents alloc] init];
+    components.queryItems = @[[NSURLQueryItem queryItemWithName:@"teamId" value:team.identifier ?: @""]];
+    NSString *queryString = components.query ?: @"";
+
+    NSError *jsonErr = nil;
+    NSData *bodyData = [NSJSONSerialization dataWithJSONObject:@{@"urlEncodedQueryParams": queryString} options:0 error:&jsonErr];
+    if (bodyData == nil) {
+        completionHandler(NO, jsonErr);
+        return;
+    }
+
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:URL];
+    request.HTTPMethod = @"POST";
+    request.HTTPBody = bodyData;
+
+    NSInteger routingInfo = (session.anisetteData.routingInfo != 0) ? session.anisetteData.routingInfo : 17106176;
+    NSString *serial = (session.anisetteData.deviceSerialNumber.length > 0) ? session.anisetteData.deviceSerialNumber : @"0";
+    NSMutableDictionary<NSString *, NSString *> *httpHeaders = [@{
+        @"Content-Type": @"application/vnd.api+json",
+        @"User-Agent": (self.customUserAgent.length > 0 ? self.customUserAgent : @"Xcode"),
+        @"Accept": @"application/vnd.api+json",
+        @"Accept-Language": @"en-us",
+        @"X-Apple-App-Info": @"com.apple.gs.xcode.auth",
+        @"X-Xcode-Version": @"14.2 (14C18)",
+        @"X-HTTP-Method-Override": @"DELETE",
+        @"X-Apple-I-Identity-Id": (session.dsid ? [NSString stringWithFormat:@"%@", session.dsid] : @""),
+        @"X-Apple-GS-Token": (session.authToken ? [NSString stringWithFormat:@"%@", session.authToken] : @""),
+        @"X-Apple-I-MD-M": (session.anisetteData.machineID ?: @""),
+        @"X-Apple-I-MD": (session.anisetteData.oneTimePassword ?: @""),
+        @"X-Apple-I-MD-LU": (session.anisetteData.localUserID ?: @""),
+        @"X-Apple-I-MD-RINFO": [@(routingInfo) description],
+        @"X-Mme-Device-Id": (session.anisetteData.deviceUniqueIdentifier ?: @""),
+        @"X-MMe-Client-Info": (self.customClientInfo ?: session.anisetteData.deviceDescription),
+        @"X-Apple-I-SRL-NO": serial,
+        @"X-Apple-I-Client-Time": [self.dateFormatter stringFromDate:[NSDate date]],
+        @"X-Apple-I-TimeZone": (session.anisetteData.timeZone.abbreviation ?: @"CST")
+    } mutableCopy];
+    ALTSetPlatformLocaleHeader(httpHeaders, (self.customClientInfo ?: session.anisetteData.deviceDescription), session.anisetteData.locale.localeIdentifier);
+    [httpHeaders enumerateKeysAndObjectsUsingBlock:^(NSString *key, NSString *value, BOOL *stop) {
+        [request setValue:value forHTTPHeaderField:key];
+    }];
+
+    NSURLSessionDataTask *dataTask = [self.session dataTaskWithRequest:request completionHandler:^(NSData * _Nullable data, NSURLResponse * _Nullable response, NSError * _Nullable error) {
+        if (error != nil) {
+            NSLog(@"[ALTAppleAPI] v1-DELETE-certificates(%@) 网络错误: %@", certificateID, error.localizedDescription);
+            completionHandler(NO, error);
+            return;
+        }
+        NSInteger statusCode = [response isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)response).statusCode : 0;
+        NSString *rawText = data.length > 0 ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : @"";
+        NSString *flatText = [[rawText stringByReplacingOccurrencesOfString:@"\r" withString:@" "] stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
+        NSString *shortResp = flatText.length > 360 ? [flatText substringToIndex:360] : flatText;
+        NSLog(@"[ALTAppleAPI] v1-DELETE-certificates(%@) HTTP=%ld resp=%@", certificateID, (long)statusCode, shortResp);
+
+        BOOL hasErrors = NO;
+        NSString *detailMsg = nil;
+        if (data.length > 0) {
+            id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+            if ([json isKindOfClass:[NSDictionary class]] && [json[@"errors"] isKindOfClass:[NSArray class]]) {
+                NSArray *errs = json[@"errors"];
+                if (errs.count > 0) {
+                    hasErrors = YES;
+                    NSDictionary *first = [errs.firstObject isKindOfClass:[NSDictionary class]] ? errs.firstObject : nil;
+                    detailMsg = first[@"detail"] ?: first[@"title"] ?: shortResp;
+                }
+            }
+        }
+
+        if ((statusCode == 200 || statusCode == 204) && !hasErrors) {
+            completionHandler(YES, nil);
+            return;
+        }
+        NSString *msg = detailMsg.length > 0
+            ? [NSString stringWithFormat:@"v1 撤销失败 (HTTP %ld): %@", (long)statusCode, detailMsg]
+            : [NSString stringWithFormat:@"v1 撤销失败 (HTTP %ld)", (long)statusCode];
+        NSError *apiErr = [NSError errorWithDomain:ALTAppleAPIErrorDomain code:statusCode userInfo:@{NSLocalizedDescriptionKey: msg}];
+        completionHandler(NO, apiErr);
+    }];
+    [dataTask resume];
 }
 
 #pragma mark - App IDs -
@@ -524,7 +712,7 @@ NS_ASSUME_NONNULL_END
     // 1. 请求地址: PATCH https://developerservices2.apple.com/services/v1/bundleIds/<appID.identifier> (不带 ?clientId= 与 ?teamId=)
     // 2. 必须使用原生 HTTP PATCH 方法，绝不能用 POST + X-HTTP-Method-Override（否则报 405 Does not support 'POST'）
     // 3. teamId 与 seedId 放在 data.attributes 中，不能放顶层 urlEncodedQueryParams（否则报 422 Unrecognized field）
-    NSDictionary<NSString *, NSString *> *httpHeaders = @{
+    NSMutableDictionary<NSString *, NSString *> *httpHeaders = [@{
         @"Content-Type": @"application/vnd.api+json",
         @"User-Agent": (self.customUserAgent.length > 0 ? self.customUserAgent : @"Xcode"),
         @"Accept": @"application/json, text/plain, */*",
@@ -541,10 +729,9 @@ NS_ASSUME_NONNULL_END
         @"X-MMe-Client-Info": (self.customClientInfo ?: session.anisetteData.deviceDescription),
         @"X-Apple-I-SRL-NO": serial,
         @"X-Apple-I-Client-Time": [self.dateFormatter stringFromDate:[NSDate date]],
-        @"X-Apple-Locale": (session.anisetteData.locale.localeIdentifier ?: @"en_US"),
-        @"X-Apple-I-Locale": (session.anisetteData.locale.localeIdentifier ?: @"en_US"),
         @"X-Apple-I-TimeZone": (session.anisetteData.timeZone.abbreviation ?: @"GMT")
-    };
+    } mutableCopy];
+    ALTSetPlatformLocaleHeader(httpHeaders, (self.customClientInfo ?: session.anisetteData.deviceDescription), session.anisetteData.locale.localeIdentifier);
 
     NSString *rawName = appID.name.length > 0 ? appID.name : @"App";
     NSString *sanitizedName = [rawName stringByFoldingWithOptions:NSDiacriticInsensitiveSearch locale:nil];
@@ -908,7 +1095,7 @@ NS_ASSUME_NONNULL_END
     NSInteger routingInfo = (session.anisetteData.routingInfo != 0) ? session.anisetteData.routingInfo : 17106176;
     NSString *serial = (session.anisetteData.deviceSerialNumber.length > 0) ? session.anisetteData.deviceSerialNumber : @"0";
     
-    NSDictionary<NSString *, NSString *> *httpHeaders = @{
+    NSMutableDictionary<NSString *, NSString *> *httpHeaders = [@{
         @"Content-Type": @"text/x-xml-plist",
         @"User-Agent": (self.customUserAgent.length > 0 ? self.customUserAgent : @"Xcode"),
         @"Accept": @"text/x-xml-plist",
@@ -925,10 +1112,9 @@ NS_ASSUME_NONNULL_END
         @"X-MMe-Client-Info": (self.customClientInfo ?: session.anisetteData.deviceDescription),
         @"X-Apple-I-SRL-NO": serial,
         @"X-Apple-I-Client-Time": [self.dateFormatter stringFromDate:[NSDate date]],
-        @"X-Apple-Locale": (session.anisetteData.locale.localeIdentifier ?: @"en_US"),
-        @"X-Apple-I-Locale": (session.anisetteData.locale.localeIdentifier ?: @"en_US"),
         @"X-Apple-I-TimeZone": (session.anisetteData.timeZone.abbreviation ?: @"CST")
-    };
+    } mutableCopy];
+    ALTSetPlatformLocaleHeader(httpHeaders, (self.customClientInfo ?: session.anisetteData.deviceDescription), session.anisetteData.locale.localeIdentifier);
     
     [httpHeaders enumerateKeysAndObjectsUsingBlock:^(NSString *key, NSString *value, BOOL *stop) {
         [request setValue:value forHTTPHeaderField:key];
@@ -998,7 +1184,7 @@ NS_ASSUME_NONNULL_END
     NSInteger routingInfo = (session.anisetteData.routingInfo != 0) ? session.anisetteData.routingInfo : 17106176;
     NSString *serial = (session.anisetteData.deviceSerialNumber.length > 0) ? session.anisetteData.deviceSerialNumber : @"0";
     
-    NSDictionary<NSString *, NSString *> *httpHeaders = @{
+    NSMutableDictionary<NSString *, NSString *> *httpHeaders = [@{
         @"Content-Type": @"application/vnd.api+json",
         @"User-Agent": (self.customUserAgent.length > 0 ? self.customUserAgent : @"Xcode"),
         @"Accept": @"application/vnd.api+json",
@@ -1016,10 +1202,9 @@ NS_ASSUME_NONNULL_END
         @"X-MMe-Client-Info": (self.customClientInfo ?: session.anisetteData.deviceDescription),
         @"X-Apple-I-SRL-NO": serial,
         @"X-Apple-I-Client-Time": [self.dateFormatter stringFromDate:[NSDate date]],
-        @"X-Apple-Locale": (session.anisetteData.locale.localeIdentifier ?: @"en_US"),
-        @"X-Apple-I-Locale": (session.anisetteData.locale.localeIdentifier ?: @"en_US"),
         @"X-Apple-I-TimeZone": (session.anisetteData.timeZone.abbreviation ?: @"CST")
-    };
+    } mutableCopy];
+    ALTSetPlatformLocaleHeader(httpHeaders, (self.customClientInfo ?: session.anisetteData.deviceDescription), session.anisetteData.locale.localeIdentifier);
     
     [httpHeaders enumerateKeysAndObjectsUsingBlock:^(NSString *key, NSString *value, BOOL *stop) {
         [request setValue:value forHTTPHeaderField:key];

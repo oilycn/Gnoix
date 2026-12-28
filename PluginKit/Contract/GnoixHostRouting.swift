@@ -40,6 +40,20 @@ public protocol GnoixNowPlayingProviding: AnyObject {
     func makeFullPlayerPresenter() -> AnyView
 }
 
+public extension GnoixNowPlayingProviding {
+    /// 提供该正在播放能力的模块 ID（供宿主跳回对应 Tab）
+    var ownerModuleID: String { GnoixBuiltinModuleID.music }
+
+    /// 宿主更新前按需暂停播放（避免宿主强转具体插件协议）
+    func pauseForHostUpdateIfNeeded() {
+        if let widgetProvider = self as? GnoixMusicWidgetProviding,
+           let state = widgetProvider.widgetMusicState,
+           state.isPlaying {
+            widgetProvider.widgetTogglePlayPause()
+        }
+    }
+}
+
 public extension GnoixHostRouting {
     func requestSettings() {}
 }

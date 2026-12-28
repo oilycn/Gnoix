@@ -30,6 +30,42 @@ static const char ALTHexCharacters[] = "0123456789abcdef";
 static NSString * const kGnoixGSAClientAppName = @"Gnoix";
 static NSString * const kGnoixGSAClientBundleID = @"cn.oily.gnoix";
 
+static BOOL ALTIsValidMacSerial(NSString * _Nullable value)
+{
+    if (value.length == 0 || [value isEqualToString:@"0"]) { return NO; }
+    if ([value isEqualToString:@"C02Z1234MD6R"] || [value isEqualToString:@"FVFF70E1Q6LR"]) { return NO; }
+    return YES;
+}
+
+static NSString *ALTFallbackMacSerialNumber(void)
+{
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    NSString *saved = [defaults stringForKey:@"custom_mac_serial_no"];
+    if (ALTIsValidMacSerial(saved)) {
+        return saved;
+    }
+    static const char kAlphabet[] = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    char buf[11];
+    for (int i = 0; i < 10; i++) {
+        buf[i] = kAlphabet[arc4random_uniform(32)];
+    }
+    buf[10] = '\0';
+    NSString *generated = [NSString stringWithUTF8String:buf];
+    [defaults setObject:generated forKey:@"custom_mac_serial_no"];
+    return generated;
+}
+
+static void ALTSetPlatformLocaleHeader(NSMutableDictionary<NSString *, id> *headers, NSString * _Nullable clientDesc, NSString * _Nullable localeIdentifier)
+{
+    NSString *effectiveLocale = (localeIdentifier.length > 0) ? localeIdentifier : @"en_US";
+    BOOL isIOS = (clientDesc.length > 0) && ([clientDesc containsString:@"<iPhone"] || [clientDesc containsString:@"<iPad"] || [clientDesc containsString:@"<iOS;"]);
+    if (isIOS) {
+        headers[@"X-Apple-I-Locale"] = effectiveLocale;
+    } else {
+        headers[@"X-Apple-Locale"] = effectiveLocale;
+    }
+}
+
 static void ALTWipeBuffer(void *buf, size_t len)
 {
     if (buf != NULL && len > 0) {
@@ -268,13 +304,8 @@ static NSString * const kNativeUserAgent = @"AuthKit/1 (Macintosh; Mac OS X 15.3
     }
     
     NSString *deviceSerial = (anisetteData.deviceSerialNumber.length > 0) ? anisetteData.deviceSerialNumber : @"0";
-    if ((deviceSerial == nil || [deviceSerial isEqualToString:@"0"] || deviceSerial.length == 0) && [clientDesc containsString:@"Mac"]) {
-        NSString *saved = [[NSUserDefaults standardUserDefaults] stringForKey:@"custom_mac_serial_no"];
-        if (saved.length > 0 && ![saved isEqualToString:@"0"]) {
-            deviceSerial = saved;
-        } else {
-            deviceSerial = @"C02Z1234MD6R";
-        }
+    if (!ALTIsValidMacSerial(deviceSerial) && [clientDesc containsString:@"Mac"]) {
+        deviceSerial = ALTFallbackMacSerialNumber();
     }
     
     NSString *clientTime = [self.dateFormatter stringFromDate:[NSDate date]];
@@ -297,10 +328,9 @@ static NSString * const kNativeUserAgent = @"AuthKit/1 (Macintosh; Mac OS X 15.3
         @"X-Apple-I-SRL-NO": (deviceSerial ?: @"0"),
         @"X-MMe-Client-Info": clientDesc,
         @"X-Apple-I-Client-Time": clientTime,
-        @"X-Apple-Locale": @"en_US",
-        @"X-Apple-I-Locale": @"en_US",
         @"X-Apple-I-TimeZone": (anisetteData.timeZone.abbreviation ?: @"CST")
     } mutableCopy];
+    ALTSetPlatformLocaleHeader(clientDictionary, clientDesc, anisetteData.locale.localeIdentifier);
     
     /* Begin CoreCrypto Logic */
     ccsrp_const_gp_t gp = ccsrp_gp_rfc5054_2048();
@@ -567,9 +597,11 @@ static NSString * const kNativeUserAgent = @"AuthKit/1 (Macintosh; Mac OS X 15.3
                             //    App 端提示“已发送新验证码”却既无弹窗也无法再提交 —— 这就是之前修重复弹窗时引入的回归。
                             // 🌟 同时必须换一份全新的 Anisette 指纹：苹果会拒绝已经用过的一次性口令 (OTP)，
                             //    复用旧指纹会让二次握手反复被判为 2FA，从而陷入“验证码永远输不完”的循环。
-                            [self refreshAnisetteDataIfNeeded:anisetteData completionHandler:^(ALTAnisetteData * _Nonnull refreshedData) {
-                                [self authenticateWithAppleID:appleID password:password anisetteData:refreshedData verificationHandler:verificationHandler completionHandler:completionHandler];
-                            }];
+                            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                                [self refreshAnisetteDataIfNeeded:anisetteData completionHandler:^(ALTAnisetteData * _Nonnull refreshedData) {
+                                    [self authenticateWithAppleID:appleID password:password anisetteData:refreshedData verificationHandler:verificationHandler completionHandler:completionHandler];
+                                }];
+                            });
                         }
                         else
                         {
@@ -659,7 +691,7 @@ static NSString * const kNativeUserAgent = @"AuthKit/1 (Macintosh; Mac OS X 15.3
     NSString *clientTime = [self.dateFormatter stringFromDate:[NSDate date]];
     NSInteger routingInfo = (anisetteData.routingInfo != 0) ? anisetteData.routingInfo : 17106176;
 
-    NSDictionary *clientDictionary = @{
+    NSMutableDictionary *clientDictionary = [@{
         @"bootstrap": @YES,
         @"capp": kGnoixGSAClientAppName,
         @"cbid": kGnoixGSAClientBundleID,
@@ -676,10 +708,9 @@ static NSString * const kNativeUserAgent = @"AuthKit/1 (Macintosh; Mac OS X 15.3
         @"X-Apple-I-SRL-NO": (deviceSerial ?: @"0"),
         @"X-MMe-Client-Info": clientDesc,
         @"X-Apple-I-Client-Time": clientTime,
-        @"X-Apple-Locale": @"en_US",
-        @"X-Apple-I-Locale": @"en_US",
         @"X-Apple-I-TimeZone": (anisetteData.timeZone.abbreviation ?: @"CST")
-    };
+    } mutableCopy];
+    ALTSetPlatformLocaleHeader(clientDictionary, clientDesc, anisetteData.locale.localeIdentifier);
 
     NSArray *apps = @[@"com.apple.gs.xcode.auth"];
     NSData *checksum = ALTCreateAppTokensChecksum(sessionKey, adsid, apps);
@@ -787,18 +818,13 @@ static NSString * const kNativeUserAgent = @"AuthKit/1 (Macintosh; Mac OS X 15.3
     NSString *ua = self.customUserAgent.length > 0 ? self.customUserAgent : kNativeUserAgent;
     
     NSString *serial = (anisetteData.deviceSerialNumber.length > 0) ? anisetteData.deviceSerialNumber : @"0";
-    if ((serial == nil || [serial isEqualToString:@"0"] || serial.length == 0) && [desc containsString:@"Mac"]) {
-        NSString *saved = [[NSUserDefaults standardUserDefaults] stringForKey:@"custom_mac_serial_no"];
-        if (saved.length > 0 && ![saved isEqualToString:@"0"]) {
-            serial = saved;
-        } else {
-            serial = @"C02Z1234MD6R";
-        }
+    if (!ALTIsValidMacSerial(serial) && [desc containsString:@"Mac"]) {
+        serial = ALTFallbackMacSerialNumber();
     }
     
     NSInteger routingInfo = (anisetteData.routingInfo != 0) ? anisetteData.routingInfo : 17106176;
     
-    return [@{
+    NSMutableDictionary<NSString *, NSString *> *headers = [@{
         @"Content-Type": @"text/x-xml-plist",
         @"User-Agent": ua,
         @"Accept": @"text/x-xml-plist",
@@ -817,10 +843,10 @@ static NSString * const kNativeUserAgent = @"AuthKit/1 (Macintosh; Mac OS X 15.3
         @"X-MMe-Client-Info": desc,
         @"X-Apple-I-SRL-NO": serial,
         @"X-Apple-I-Client-Time": [self.dateFormatter stringFromDate:[NSDate date]],
-        @"X-Apple-Locale": @"en_US",
-        @"X-Apple-I-Locale": @"en_US",
         @"X-Apple-I-TimeZone": (anisetteData.timeZone.abbreviation ?: @"CST")
     } mutableCopy];
+    ALTSetPlatformLocaleHeader(headers, desc, anisetteData.locale.localeIdentifier);
+    return headers;
 }
 
 // 活跃 2FA 上下文（支持在受信任设备弹窗与短信验证之间实时切换）
@@ -1349,10 +1375,9 @@ static void ALTClearActive2FAContext(void)
         @"User-Agent": ua,
         @"X-MMe-Client-Info": clientDesc,
         @"X-Apple-I-Client-Time": [self.dateFormatter stringFromDate:[NSDate date]],
-        @"X-Apple-Locale": @"en_US",
-        @"X-Apple-I-Locale": @"en_US",
         @"X-Apple-I-TimeZone": (anisetteData.timeZone.abbreviation ?: @"CST")
     } mutableCopy];
+    ALTSetPlatformLocaleHeader(httpHeaders, clientDesc, anisetteData.locale.localeIdentifier);
     
     if (anisetteData.oneTimePassword) {
         httpHeaders[@"X-Apple-I-MD"] = anisetteData.oneTimePassword;
@@ -1369,13 +1394,8 @@ static void ALTClearActive2FAContext(void)
         httpHeaders[@"X-Mme-Device-Id"] = anisetteData.deviceUniqueIdentifier;
     }
     NSString *serial = (anisetteData.deviceSerialNumber.length > 0) ? anisetteData.deviceSerialNumber : @"0";
-    if ((serial == nil || [serial isEqualToString:@"0"] || serial.length == 0) && [clientDesc containsString:@"Mac"]) {
-        NSString *saved = [[NSUserDefaults standardUserDefaults] stringForKey:@"custom_mac_serial_no"];
-        if (saved.length > 0 && ![saved isEqualToString:@"0"]) {
-            serial = saved;
-        } else {
-            serial = @"C02Z1234MD6R";
-        }
+    if (!ALTIsValidMacSerial(serial) && [clientDesc containsString:@"Mac"]) {
+        serial = ALTFallbackMacSerialNumber();
     }
     httpHeaders[@"X-Apple-I-SRL-NO"] = serial;
     

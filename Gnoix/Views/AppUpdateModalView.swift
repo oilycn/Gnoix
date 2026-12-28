@@ -246,7 +246,7 @@ public struct AppUpdateModalView: View {
                         .padding(.vertical, 8)
                     } else {
                         Button {
-                            if GnoixHostIdentity.isNonStandardIDForNewInstall {
+                            if GnoixHostIdentity.isNonStandardIDForNewInstall && !GnoixHostIdentity.isCurrentBundleCanonicalForSavedAccount {
                                 withAnimation(.spring(response: 0.35, dampingFraction: 0.82)) {
                                     showingNonStandardConfirmModal = true
                                 }

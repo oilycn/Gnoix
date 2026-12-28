@@ -204,7 +204,7 @@ private struct AutoSignVPNToolbarButton: View {
         case needsLoopback
     }
 
-    @ObservedObject private var proxyVPN = ProxyVPNManager.shared
+    @ObservedObject private var proxyVPN = GnoixProxyVPNRegistry.shared
     @ObservedObject private var proxyEligibility = ProxyVPNEligibility.shared
     @ObservedObject private var loopbackVPN = LoopbackVPNManager.shared
     @ObservedObject private var autoSign = AutoSignManager.shared
@@ -241,7 +241,7 @@ private struct AutoSignVPNToolbarButton: View {
             if loopbackVPN.pairingShieldReady {
                 return loopbackVPN.pairingShieldLabel.hasPrefix("免 VPN") ? .directConnected : .loopbackConnected
             }
-            if isRemoteOnlyPairing {
+            if isRemoteOnlyPairing || loopbackVPN.pairingRequiresLoopback {
                 return .needsLoopback
             }
             return .standby
@@ -253,10 +253,10 @@ private struct AutoSignVPNToolbarButton: View {
         case .connecting, .reasserting, .disconnecting:
             return .transitioning
         case .connected:
-            return proxyVPN.settings.mode == .loopback ? .loopbackConnected : .proxyConnected
+            return proxyVPN.isLoopbackMode ? .loopbackConnected : .proxyConnected
         case .disconnected, .invalid:
             if proxyVPN.isEnabled {
-                return proxyVPN.settings.mode == .loopback ? .loopbackConnected : .proxyConnected
+                return proxyVPN.isLoopbackMode ? .loopbackConnected : .proxyConnected
             }
             return .standby
         @unknown default:
@@ -309,7 +309,10 @@ private struct AutoSignVPNToolbarButton: View {
         if loopbackVPN.pairingShieldReady {
             return "本机通道已就绪，\(loopbackVPN.pairingShieldLabel)"
         }
-        if isRemoteOnlyPairing {
+        if isRemoteOnlyPairing || loopbackVPN.pairingRequiresLoopback {
+            if loopbackVPN.pairingShieldLabel.contains("已检测") {
+                return "\(loopbackVPN.pairingShieldLabel)，点击检测"
+            }
             return "RemotePairing 配对模式需要开启本地回环 VPN（Clash Mi / WireGuard / 内置回环等），当前未就绪，点击检测"
         }
         return "本机通道未就绪（\(loopbackVPN.pairingShieldLabel)），点击检测"
@@ -491,10 +494,10 @@ struct AutoSignView: View {
     @State private var targetOverwriteContainerApp: ContainerAppItem? = nil
     @State private var selectedContainerAppForDetail: ContainerAppItem? = nil
     @State private var containerAppToDelete: ContainerAppItem? = nil
+    @State private var containerProfileToDelete: ContainerAppItem? = nil
     @State private var cachedCertDiagnosis: ContainerCertDiagnosis? = nil
     @State private var showingBootLogSheet: Bool = false
     @State private var showingReorderSheet: Bool = false
-    @State private var showingMCPControlSheet: Bool = false
     @State private var bootLogContent: String = ""
     @State private var bootLogTitle: String = "沙盒启动诊断日志"
     @State private var currentLogFilename: String = "container_boot.log"
@@ -633,13 +636,23 @@ struct AutoSignView: View {
     }
 
     private var currentHostProfileSkipKey: String {
+        // 使用「宿主 Team + 宿主签名证书指纹」作为稳定标识：
+        // 宿主 7 天续签只更换描述文件 UUID，证书/Team 不变，不应让用户已跳过的外部证书向导周期性重现。
+        if let info = SigningEngine.shared.inspectHostEmbeddedCertificate() {
+            let team = info.teamID.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            let fingerprint = info.fingerprint?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() ?? ""
+            if !team.isEmpty {
+                return fingerprint.isEmpty ? team : "\(team)|\(fingerprint)"
+            }
+        }
+        // 兼容回退：无法读取宿主证书时退回描述文件 UUID|Team。
         guard let provData = SigningEngine.shared.loadHostEmbeddedProvisionData(),
               let plistData = SigningEngine.shared.extractPlistFromMobileProvision(provData),
               let plist = (try? PropertyListSerialization.propertyList(from: plistData, options: [], format: nil)) as? [String: Any] else {
             return ""
         }
         let uuid = (plist["UUID"] as? String) ?? ""
-        let team = (plist["TeamIdentifier"] as? [String])?.first ?? ""
+        let team = ((plist["TeamIdentifier"] as? [String])?.first ?? "").uppercased()
         return "\(uuid)|\(team)"
     }
 
@@ -694,7 +707,9 @@ struct AutoSignView: View {
         if selectedCat == "ID签名" {
             return []
         }
-        var apps = categoryManager.filterApps(containerManager.installedApps)
+        var apps = ContainerDataProfileManager.shared.expandedDisplayApps(
+            categoryManager.filterApps(containerManager.installedApps)
+        )
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if !q.isEmpty {
             apps = apps.filter { app in
@@ -891,10 +906,12 @@ struct AutoSignView: View {
             handleShowingCertReuseDecisionChange(show)
         }
         .onChange(of: manager.certReuseRetryPresentationToken) { _ in
-            // 撤销证书后自动继续原安装流程：恢复签名控制台，避免界面只剩进度条像流程中断
+            // 撤销证书后等待决策 Sheet 收起动画完成再恢复签名控制台，避免转场冲突
             let name = manager.certReuseRetryConsoleAppName
-            withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
-                activeModal = .signingConsole(appName: name.isEmpty ? (manager.currentSigningAppName.isEmpty ? "重新签名" : manager.currentSigningAppName) : name)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
+                    activeModal = .signingConsole(appName: name.isEmpty ? (manager.currentSigningAppName.isEmpty ? "重新签名" : manager.currentSigningAppName) : name)
+                }
             }
         }
         .onChange(of: manager.showingAlert) { show in
@@ -1114,12 +1131,13 @@ struct AutoSignView: View {
                                     }
                                     return
                                 }
-                                if !LoopbackVPNManager.shared.is10_7_LoopbackActive {
+                                let channel = LoopbackVPNManager.shared.assessInstallChannel(for: manager.pairingFile)
+                                if !channel.ready {
                                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
                                         withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
                                             activeModal = .alert(
                                                 title: "本机通道未就绪",
-                                                message: "本机通道未就绪：连接 Wi-Fi 或开个人热点可免 VPN 直连，纯蜂窝请开启 10.7.0.1 回环 VPN。",
+                                                message: channel.message,
                                                 isSuccess: false
                                             )
                                         }
@@ -1217,6 +1235,13 @@ struct AutoSignView: View {
         .onAppear {
             handleOnAppear()
         }
+        .onChange(of: requiresForcedOnboarding) { needed in
+            // 条件在页面已显示后由外部变化触发（例如移除宿主签名账号）时也立即弹出向导，
+            // 避免只把内容替换成空白背景却不出引导页。
+            if needed && !showingFullScreenOnboarding {
+                showingFullScreenOnboarding = true
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("GnoixOpenImportIPA"))) { _ in
             if !requiresForcedOnboarding {
                 pickLocalIPAForInstall()
@@ -1235,9 +1260,7 @@ struct AutoSignView: View {
             IPAMarketView()
         }
         .sheet(isPresented: $showingProxyVPN) {
-            NavigationStack {
-                ProxyHomeView(showsCloseButton: true)
-            }
+            ProxyVPNHostSheetContainer()
         }
         .sheet(isPresented: $showingDownloadCenter) {
             DownloadCenterSheet()
@@ -1379,9 +1402,6 @@ struct AutoSignView: View {
         .sheet(isPresented: $showingReorderSheet) {
             ContainerAppReorderSheetView()
         }
-        .sheet(isPresented: $showingMCPControlSheet) {
-            GnoixMCPControlView()
-        }
         .background {
             ZStack {
                 Color.clear
@@ -1449,6 +1469,27 @@ struct AutoSignView: View {
                         }
                     } message: { _ in
                         Text("请选择是否同时清除该应用的沙盒数据（存档、登录状态与本地缓存）。保留数据后，后续重新安装同款应用将自动继承原数据。")
+                    }
+
+                Color.clear
+                    .frame(width: 0, height: 0)
+                    .alert(
+                        "删除数据容器《\(containerProfileToDelete?.name ?? "")》",
+                        isPresented: Binding(
+                            get: { containerProfileToDelete != nil },
+                            set: { if !$0 { containerProfileToDelete = nil } }
+                        ),
+                        presenting: containerProfileToDelete
+                    ) { app in
+                        Button("删除此数据容器", role: .destructive) {
+                            containerProfileToDelete = nil
+                            _ = ContainerDataProfileManager.shared.deleteProfile(app.dataUUID, for: app)
+                        }
+                        Button("取消", role: .cancel) {
+                            containerProfileToDelete = nil
+                        }
+                    } message: { _ in
+                        Text("仅删除该数据容器及其独立 Keychain 数据，不会影响应用本体和其他数据容器。")
                     }
 
                 Color.clear
@@ -2463,7 +2504,13 @@ struct AutoSignView: View {
     }
 
     @ViewBuilder
+    private func isExpandedDataProfileEntry(_ app: ContainerAppItem) -> Bool {
+        app.id.contains("#")
+    }
+
+    @ViewBuilder
     private func containerAppContextMenu(app: ContainerAppItem, hasUpdate: Bool = false) -> some View {
+        let isProfileSubEntry = isExpandedDataProfileEntry(app)
         if let session = multitaskManager.activeSession(for: app) {
             Button {
                 multitaskManager.restoreAndFocus(sessionID: session.id)
@@ -2477,7 +2524,7 @@ struct AutoSignView: View {
             }
             Divider()
         }
-        if hasUpdate {
+        if hasUpdate && !isProfileSubEntry {
             Button {
                 showingIPAMarket = true
             } label: {
@@ -2498,81 +2545,91 @@ struct AutoSignView: View {
                 Label("内置 JIT 单启动", systemImage: "bolt.fill")
             }
         }
-        Button {
-            pickLocalIPAForSandbox(overwriteTarget: app)
-        } label: {
-            Label("更新", systemImage: "arrow.triangle.2.circlepath.circle")
-        }
-        Button {
-            Task {
-                let res = await GnoixContainerService.shared.resignApp(app)
-                containerManager.alertMessage = res.message
-                containerManager.showingAlert = true
+        if !isProfileSubEntry {
+            Button {
+                pickLocalIPAForSandbox(overwriteTarget: app)
+            } label: {
+                Label("更新", systemImage: "arrow.triangle.2.circlepath.circle")
             }
-        } label: {
-            Label("重签", systemImage: "signature")
-        }
-        // 🏷️ 快速设置分类
-        Menu {
-            ForEach(ContainerCategoryManager.shared.categories, id: \.self) { cat in
-                Button {
-                    ContainerCategoryManager.shared.setCategory(cat, for: app.id)
-                    containerManager.objectWillChange.send()
-                } label: {
-                    if app.category == cat {
-                        Label(cat, systemImage: "checkmark")
-                    } else {
-                        Text(cat)
+            Button {
+                Task {
+                    let res = await GnoixContainerService.shared.resignApp(app)
+                    containerManager.alertMessage = res.message
+                    containerManager.showingAlert = true
+                }
+            } label: {
+                Label("重签", systemImage: "signature")
+            }
+            // 🏷️ 快速设置分类
+            Menu {
+                ForEach(ContainerCategoryManager.shared.categories, id: \.self) { cat in
+                    Button {
+                        ContainerCategoryManager.shared.setCategory(cat, for: app.id)
+                        containerManager.objectWillChange.send()
+                    } label: {
+                        if app.category == cat {
+                            Label(cat, systemImage: "checkmark")
+                        } else {
+                            Text(cat)
+                        }
                     }
                 }
+                if app.category != nil {
+                    Divider()
+                    Button(role: .destructive) {
+                        ContainerCategoryManager.shared.setCategory(nil, for: app.id)
+                        containerManager.objectWillChange.send()
+                    } label: {
+                        Label("清除分类", systemImage: "xmark.circle")
+                    }
+                }
+            } label: {
+                Label(app.category != nil ? "分类: \(app.category!)" : "分类", systemImage: "tag")
             }
-            if app.category != nil {
-                Divider()
-                Button(role: .destructive) {
-                    ContainerCategoryManager.shared.setCategory(nil, for: app.id)
-                    containerManager.objectWillChange.send()
+            
+            // 排序调整
+            Menu {
+                Button {
+                    withAnimation {
+                        containerManager.moveAppUp(id: app.id)
+                    }
                 } label: {
-                    Label("清除分类", systemImage: "xmark.circle")
+                    Label("上移", systemImage: "arrow.up")
                 }
-            }
-        } label: {
-            Label(app.category != nil ? "分类: \(app.category!)" : "分类", systemImage: "tag")
-        }
-        
-        // 排序调整
-        Menu {
-            Button {
-                withAnimation {
-                    containerManager.moveAppUp(id: app.id)
+                
+                Button {
+                    withAnimation {
+                        containerManager.moveAppDown(id: app.id)
+                    }
+                } label: {
+                    Label("下移", systemImage: "arrow.down")
                 }
-            } label: {
-                Label("上移", systemImage: "arrow.up")
-            }
-            
-            Button {
-                withAnimation {
-                    containerManager.moveAppDown(id: app.id)
+                
+                Divider()
+                
+                Button {
+                    showingReorderSheet = true
+                } label: {
+                    Label("拖拽排序", systemImage: "arrow.up.and.down.and.arrow.left.and.right")
                 }
             } label: {
-                Label("下移", systemImage: "arrow.down")
+                Label("排序", systemImage: "arrow.up.arrow.down")
             }
-            
-            Divider()
-            
-            Button {
-                showingReorderSheet = true
-            } label: {
-                Label("拖拽排序", systemImage: "arrow.up.and.down.and.arrow.left.and.right")
-            }
-        } label: {
-            Label("排序", systemImage: "arrow.up.arrow.down")
         }
         
         Divider()
-        Button(role: .destructive) {
-            containerAppToDelete = app
-        } label: {
-            Label("删除", systemImage: "trash")
+        if isProfileSubEntry {
+            Button(role: .destructive) {
+                containerProfileToDelete = app
+            } label: {
+                Label("删除此数据容器", systemImage: "trash")
+            }
+        } else {
+            Button(role: .destructive) {
+                containerAppToDelete = app
+            } label: {
+                Label("删除", systemImage: "trash")
+            }
         }
     }
 
@@ -2722,6 +2779,10 @@ struct AutoSignView: View {
     
     private func handleShowingTwoFactorChange(_ show: Bool) {
         if show {
+            if manager.isAppleLoginSheetActive {
+                // 任意入口打开的 AppleLoginSheetView 均在页内直接处理 2FA，不拆掉父 Sheet 或重复弹窗
+                return
+            }
             if case .appleLogin = activeSheet {
                 // 当前正处于 Apple 登录弹窗中，由登录弹窗直接内嵌展示 2FA 输入框，不强制关闭
                 return
@@ -3077,6 +3138,19 @@ struct AppRowCard: View {
     private var isCustomCertificateRoute: Bool {
         manager.signingRoute(for: app) == .customCertificate
     }
+
+    private var ownerAccountTag: String? {
+        guard !isCustomCertificateRoute, manager.savedAppleAccounts.count >= 2 else { return nil }
+        if let email = (manager.resolveOwningAccountEmail(for: app) ?? app.signedAppleID)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !email.isEmpty {
+            return email.split(separator: "@").first.map(String.init) ?? email
+        }
+        if let teamID = manager.authoritativeTeamID(for: app), !teamID.isEmpty {
+            return String(teamID.suffix(4))
+        }
+        return nil
+    }
     
     var body: some View {
         HStack(spacing: 14) {
@@ -3132,6 +3206,17 @@ struct AppRowCard: View {
                             .padding(.horizontal, 5.5)
                             .padding(.vertical, 1.5)
                             .background(Color.blue.opacity(0.12))
+                            .clipShape(Capsule())
+                    }
+
+                    if let ownerTag = ownerAccountTag {
+                        Text(ownerTag)
+                            .font(.system(size: 9.5, weight: .medium))
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                            .padding(.horizontal, 5.5)
+                            .padding(.vertical, 1.5)
+                            .background(Color.secondary.opacity(0.12))
                             .clipShape(Capsule())
                     }
 
@@ -3365,6 +3450,26 @@ private struct MinimalSideloadedIconTile: View {
     let app: SideloadedApp
     var hasUpdate: Bool = false
     let onTap: () -> Void
+    @ObservedObject private var manager = AutoSignManager.shared
+
+    private var displayTitle: String {
+        let hasDuplicateName = manager.sideloadedApps.contains {
+            $0.appName == app.appName && $0.bundleID.caseInsensitiveCompare(app.bundleID) != .orderedSame
+        }
+        guard hasDuplicateName, manager.signingRoute(for: app) == .appleID else {
+            return app.appName
+        }
+        if let email = (manager.resolveOwningAccountEmail(for: app) ?? app.signedAppleID)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !email.isEmpty {
+            let short = email.split(separator: "@").first.map(String.init) ?? email
+            return "\(app.appName)·\(short)"
+        }
+        if let teamID = manager.authoritativeTeamID(for: app), !teamID.isEmpty {
+            return "\(app.appName)·\(String(teamID.suffix(4)))"
+        }
+        return app.appName
+    }
     
     var body: some View {
         VStack(spacing: 6) {
@@ -3408,7 +3513,7 @@ private struct MinimalSideloadedIconTile: View {
             }
             .frame(width: 70, height: 70)
             
-            Text(app.appName)
+            Text(displayTitle)
                 .font(.system(size: 11.5, weight: .medium))
                 .foregroundColor(app.isInactive ? .secondary : .primary)
                 .lineLimit(1)
@@ -3420,6 +3525,6 @@ private struct MinimalSideloadedIconTile: View {
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
             onTap()
         }
-        .accessibilityLabel(app.appName)
+        .accessibilityLabel(displayTitle)
     }
 }

@@ -121,7 +121,7 @@ public final class GnoixMultitaskBridge: NSObject {
     /// 轻点应用图标：前台应用最小化、后台运行应用置顶、未运行应用以多任务启动
     @objc public func launchOrToggleApp(folderName: String, dataUUID: String) {
         let mgr = GnoixMultitaskManager.shared
-        if let existing = mgr.sessions.first(where: { $0.id == dataUUID || $0.app.folderName == folderName }) {
+        if let existing = mgr.sessions.first(where: { $0.id == dataUUID }) {
             if existing.isTerminatedInBackground || !existing.isRunning {
                 mgr.restoreAndFocus(sessionID: existing.id)
             } else if existing.isInPiP {
@@ -135,8 +135,14 @@ public final class GnoixMultitaskBridge: NSObject {
         }
 
         let containerMgr = GnoixContainerManager.shared
-        if let app = containerMgr.installedApps.first(where: { $0.dataUUID == dataUUID || $0.folderName == folderName }) {
-            GnoixContainerService.shared.launchAppInMultitask(app)
+        // dataUUID 精确匹配优先；installedApps 每 .app 只有一个条目（当前默认容器），
+        // 非默认容器走 launchOrFocus 直接指定 dataUUID，不能用默认容器条目冒充。
+        if let app = containerMgr.installedApps.first(where: { $0.folderName == folderName }) {
+            if app.dataUUID == dataUUID || dataUUID.isEmpty {
+                GnoixContainerService.shared.launchAppInMultitask(app)
+            } else {
+                mgr.launchOrFocus(app: app, dataUUID: dataUUID)
+            }
         }
     }
 

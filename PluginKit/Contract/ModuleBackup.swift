@@ -79,3 +79,73 @@ public final class ModuleBackupRegistry {
         return messages
     }
 }
+
+// MARK: - 宿主迁移清单注册表（插件自报需迁移的目录 / 文件 / UserDefaults 前缀）
+
+public struct GnoixModuleMigrationSpec: Sendable, Equatable {
+    public let documentsFolders: [String]
+    public let documentsRootFiles: [String]
+    public let defaultsPrefixes: [String]
+
+    public init(
+        documentsFolders: [String] = [],
+        documentsRootFiles: [String] = [],
+        defaultsPrefixes: [String] = []
+    ) {
+        self.documentsFolders = documentsFolders
+        self.documentsRootFiles = documentsRootFiles
+        self.defaultsPrefixes = defaultsPrefixes
+    }
+}
+
+/// 线程安全的迁移清单注册表：插件可在主线程注册，宿主迁移服务可在后台线程汇总读取。
+public final class ModuleMigrationRegistry: @unchecked Sendable {
+    public static let shared = ModuleMigrationRegistry()
+
+    private let lock = NSLock()
+    private var specs: [String: GnoixModuleMigrationSpec] = [:]
+
+    private init() {}
+
+    public func register(_ spec: GnoixModuleMigrationSpec, for moduleID: String) {
+        lock.lock()
+        specs[moduleID] = spec
+        lock.unlock()
+    }
+
+    public func unregister(for moduleID: String) {
+        lock.lock()
+        specs.removeValue(forKey: moduleID)
+        lock.unlock()
+    }
+
+    public func aggregatedSpec() -> GnoixModuleMigrationSpec {
+        lock.lock()
+        let values = specs.keys.sorted().compactMap { specs[$0] }
+        lock.unlock()
+
+        var folders: [String] = []
+        var rootFiles: [String] = []
+        var prefixes: [String] = []
+        var seenFolders = Set<String>()
+        var seenFiles = Set<String>()
+        var seenPrefixes = Set<String>()
+
+        for spec in values {
+            for f in spec.documentsFolders where seenFolders.insert(f).inserted {
+                folders.append(f)
+            }
+            for f in spec.documentsRootFiles where seenFiles.insert(f).inserted {
+                rootFiles.append(f)
+            }
+            for p in spec.defaultsPrefixes where seenPrefixes.insert(p).inserted {
+                prefixes.append(p)
+            }
+        }
+        return GnoixModuleMigrationSpec(
+            documentsFolders: folders,
+            documentsRootFiles: rootFiles,
+            defaultsPrefixes: prefixes
+        )
+    }
+}

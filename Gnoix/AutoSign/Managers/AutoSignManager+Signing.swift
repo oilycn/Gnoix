@@ -9,6 +9,7 @@ extension AutoSignManager {
     /// 一键续签：为通过本软件安装的所有在管应用（宿主《Gnoix》+ 本软件已安装应用）全部执行 7 天续签
     /// 一键续签：为通过本软件安装的所有在管应用（宿主《Gnoix》+ 本软件已安装应用）全部执行 7 天续签
     public func runManualRenew() {
+        ensureAccountsHydratedForBackgroundUse()
         guard !isProcessing else {
             certReuseRetrySuppressed = false
             alertMessage = "任务正在执行中，请稍候..."
@@ -23,29 +24,25 @@ extension AutoSignManager {
         isProcessing = true
         Task {
             defer { self.certReuseRetrySuppressed = false }
+            let accountSnapshot = self.captureScopedAccountSnapshot()
+            defer {
+                self.restoreScopedAccountSnapshot(accountSnapshot)
+            }
             let operationStart = Date()
             statusMessage = "正在开始已安装应用全部续签..."
             
-            // 恰时 Team 选择：仅当存在 Apple ID 7 天签名通道应用时才需要，多 Team 且无记忆/无历史时先引导选择
-            if self.hasAnyAppleIDRoutedApp {
-                guard await self.ensureTeamSelectionForInteractiveUse() else {
-                    self.isProcessing = false
-                    self.progress = 0.0
-                    let cancelMsg = "已取消签名 Team 选择，未执行续签"
-                    self.statusMessage = cancelMsg
-                    self.alertMessage = cancelMsg
-                    self.showingAlert = true
-                    return
-                }
-            }
-            
             var renewErrors: [String] = []
             var renewedCount = 0
+            var renewedAccounts = Set<String>()
             
             // 1. 优先为本软件管理的所有活跃 Apple ID 7 天签名第三方应用依次执行续签（跳过休眠与独立 P12 通道应用）
-            // （关键时序：宿主应用放在最后，防止覆盖安装宿主或系统触发刷新中断后续应用队列）
+            // 严格按归属账号分组排序以减少来回切号；（关键时序：宿主应用放在最后，防止覆盖安装宿主或系统触发刷新中断后续应用队列）
             let appsToRenew = sideloadedApps.filter {
                 !$0.isHostApp && !$0.isInactive && signingRoute(for: $0) == .appleID
+            }.sorted {
+                let lhsOwner = (self.resolveRenewalOwner(for: $0).email ?? "\u{FFFF}").lowercased()
+                let rhsOwner = (self.resolveRenewalOwner(for: $1).email ?? "\u{FFFF}").lowercased()
+                return lhsOwner < rhsOwner
             }
             let hostApp = sideloadedApps.first(where: { $0.isHostApp })
             let shouldRenewHost = !SigningEngine.shared.isHostDistributionSigned
@@ -58,24 +55,47 @@ extension AutoSignManager {
                 return
             }
 
+            // 若当前仅单账号且该账号存在无明确归属 Team 的应用，保留恰时 Team 选择交互
+            let activeHasAmbiguousTeam = appsToRenew.contains { $0.teamID == nil && authoritativeTeamID(for: $0) == nil }
+                || (shouldRenewHost && hostApp.map { authoritativeTeamID(for: $0) == nil } ?? false)
+            if self.savedAppleAccounts.count <= 1 && activeHasAmbiguousTeam && self.hasAnyAppleIDRoutedApp {
+                guard await self.ensureTeamSelectionForInteractiveUse() else {
+                    self.isProcessing = false
+                    self.progress = 0.0
+                    let cancelMsg = "已取消签名 Team 选择，未执行续签"
+                    self.statusMessage = cancelMsg
+                    self.alertMessage = cancelMsg
+                    self.showingAlert = true
+                    return
+                }
+            }
+
             for app in appsToRenew {
+                let ownerEmail = self.resolveRenewalOwner(for: app).email?.lowercased()
                 self.statusMessage = "正在为《\(app.appName)》执行续签..."
                 let subRes = await self.renewSingleAppInternal(app)
                 if !subRes.success {
                     renewErrors.append("《\(app.appName)》: \(subRes.message)")
                 } else {
                     renewedCount += 1
+                    if let ownerEmail, !ownerEmail.isEmpty {
+                        renewedAccounts.insert(ownerEmail)
+                    }
                 }
             }
             
             // 2. 最终收尾：仅当宿主使用 Apple ID 7 天通道安装时为其执行续签
             if shouldRenewHost {
+                let hostOwnerEmail = hostApp.flatMap { self.resolveRenewalOwner(for: $0).email?.lowercased() }
                 self.statusMessage = "正在为宿主应用《Gnoix》执行最终续签..."
                 let hostRes = await performRenewInternal(force: true)
                 if !hostRes.success {
                     renewErrors.append("宿主应用《Gnoix》: \(hostRes.message)")
                 } else {
                     renewedCount += 1
+                    if let hostOwnerEmail, !hostOwnerEmail.isEmpty {
+                        renewedAccounts.insert(hostOwnerEmail)
+                    }
                 }
             }
             
@@ -93,8 +113,9 @@ extension AutoSignManager {
                 return
             }
             
+            let multiAcctSuffix = renewedAccounts.count >= 2 ? "（覆盖 \(renewedAccounts.count) 个账号）" : ""
             if renewErrors.isEmpty {
-                let msg = renewedCount > 1 ? "全部续签成功，共 \(renewedCount) 个应用已延长 7 天有效期。" : "《Gnoix》续签成功，有效期已延长 7 天。"
+                let msg = renewedCount > 1 ? "全部续签成功，共 \(renewedCount) 个应用已延长 7 天有效期\(multiAcctSuffix)。" : "《Gnoix》续签成功，有效期已延长 7 天。"
                 self.statusMessage = msg
                 // 全部续签成功静默完成，不弹窗打扰用户
                 if self.config.sendNotificationOnComplete {
@@ -104,7 +125,7 @@ extension AutoSignManager {
                     )
                 }
             } else {
-                let msg = "已续签 \(renewedCount) 个应用，部分应用未完成:\n" + renewErrors.joined(separator: "\n")
+                let msg = "已续签 \(renewedCount) 个应用\(multiAcctSuffix)，部分应用未完成:\n" + renewErrors.joined(separator: "\n")
                 self.statusMessage = msg
                 self.alertMessage = msg
                 self.showingAlert = true
@@ -118,11 +139,12 @@ extension AutoSignManager {
         }
     }
     
-    /// 后台一键续签全部在管应用 (专供原生快捷指令 AppIntents / 自动化调用，静默刷新不跳转 App)
+    /// 后台一键续签全部在管应用 (专供原生快捷指令 AppIntents / 自动化调用，静默刷新不跳转 App，完整支持多账号分组续签防串号)
     /// - Parameter manualForce: 手动强制（小组件一键续签等用户显式点击）：绕过续签阈值门禁，
     ///   未进入续签窗口的应用也全量续签；配对文件/VPN/Team 等前置门禁不绕过。
     ///   isManual 仅影响文案口径，不改变门禁行为，勿混用。
     public func renewAllManagedAppsInBackground(phase: RenewExecutionPhase = .full, isManual: Bool = false, manualForce: Bool = false) async -> (success: Bool, message: String, renewedCount: Int) {
+        ensureAccountsHydratedForBackgroundUse()
         if isProcessing {
             try? await Task.sleep(nanoseconds: 1_200_000_000)
             if isProcessing {
@@ -139,32 +161,12 @@ extension AutoSignManager {
             if !channel.ready {
                 return (false, isManual ? channel.message : "后台续签未执行：\(channel.message)", 0)
             }
-        }
-        
-        // Team 前置检查（后台收紧）：后台无法弹窗选 Team，多 Team 且既无记忆又无历史时绝不静默用列表首个——
-        // 整轮中止，形态与上方配对/VPN 门禁一致（直接返回失败结果，由 AutoRenewAppsIntent 把 message 展示给用户）。
-        // 放行条件（任一成立）：已有记忆 / 自定义证书模式 / 列表拉取失败（不因检查本身制造新失败，交 resolver 兜底）/
-        // 列表不足 2 个 / 槽中上次实际使用的 Team 仍在列表中（resolver 命中槽时还会把它追认为正式记忆）。
-        // 位置说明：本函数入口没有统一的会话确保点（会话在单应用路径下游才确保），fetchAvailableTeams 直读已存 Token，
-        // 故紧贴入口门禁之后、逐应用循环之前检查；injectOnly 等离线阶段拉取失败会走「拉取失败放行」，不会被误拦。
-        if hasAnyAppleIDRoutedApp, rememberedTeamIDForCurrentAccount == nil {
-            let teamFetch: Result<[ALTTeam], Error> = await withCheckedContinuation { continuation in
-                AppleAuthService.shared.fetchAvailableTeams { result in
-                    continuation.resume(returning: result)
+            if !isManual && channel.isCellularGlitch {
+                if phase == .injectOnly {
+                    return (false, "蜂窝数据仍处于开启状态，无法完成离线注入：请在快捷指令中先「关闭蜂窝数据」并「等待 1 秒」后再执行第二步。", 0)
                 }
-            }
-            switch teamFetch {
-            case .failure(let error):
-                NSLog("[AutoSignManager] ⚠️ 后台续签 Team 前置检查拉取 Team 列表失败 (%@)，不阻断本轮，交由 resolver 兜底", error.localizedDescription)
-            case .success(let teams):
-                if teams.count > 1 {
-                    let slotTeamID = lastUsedTeamIDFromSlot
-                    let slotHit = slotTeamID.map { slot in
-                        teams.contains(where: { $0.identifier.trimmingCharacters(in: .whitespacesAndNewlines) == slot })
-                    } ?? false
-                    if !slotHit {
-                        return (false, "账号下有多个开发者 Team 且尚未选定，本次自动续签已跳过。请打开 Gnoix，在「容器 → 设置 → 签名 Team」中选择后重试。", 0)
-                    }
+                if phase == .full {
+                    return (false, "当前为纯蜂窝网络（5G），后台无法直接回环握手：请改用快捷指令「免 Wi‑Fi 两段续签」（第一步预下载 → 关闭蜂窝 → 第二步注入 → 打开蜂窝），或连接 Wi‑Fi/热点自动续签。", 0)
                 }
             }
         }
@@ -176,103 +178,202 @@ extension AutoSignManager {
         case .injectOnly: phaseTitle = "第二步·离线卡点注入描述文件"
         }
         
-        await MainActor.run {
-            self.isProcessing = true
-            self.statusMessage = "快捷指令正在后台执行[\(phaseTitle)]..."
-        }
+        let accountSnapshot = captureScopedAccountSnapshot()
+        isProcessing = true
+        statusMessage = "快捷指令正在后台执行[\(phaseTitle)]..."
         defer {
-            Task { @MainActor in
-                self.isProcessing = false
-            }
+            restoreScopedAccountSnapshot(accountSnapshot)
+            isProcessing = false
         }
         
         var renewedCount = 0
+        var renewedAccounts = Set<String>()
         var renewErrors: [String] = []
         // 未进入续签窗口而跳过的应用说明（不计入失败，也不计入 renewedCount）
         var skippedNotes: [String] = []
         
-        // 1. 优先依次为本软件管理的所有活跃 Apple ID 7 天签名第三方应用执行续签（跳过休眠与独立 P12 应用）
-        let (appsToRenew, shouldRenewHost) = await MainActor.run {
-            let apps = self.sideloadedApps.filter {
-                !$0.isHostApp && !$0.isInactive && self.signingRoute(for: $0) == .appleID
-            }
-            let hostApp = self.sideloadedApps.first(where: { $0.isHostApp })
-            let renewHost = !SigningEngine.shared.isHostDistributionSigned
-                && (hostApp.map { self.signingRoute(for: $0) == .appleID } ?? true)
-            return (apps, renewHost)
+        // 1. 优先依次为本软件管理的所有活跃 Apple ID 7 天签名第三方应用执行续签（按归属账号分组，跳过休眠与独立 P12 应用）
+        let appsToRenew = sideloadedApps.filter {
+            !$0.isHostApp && !$0.isInactive && self.signingRoute(for: $0) == .appleID
         }
+        let hostApp = sideloadedApps.first(where: { $0.isHostApp })
+        let shouldRenewHost = !SigningEngine.shared.isHostDistributionSigned
+            && (hostApp.map { self.signingRoute(for: $0) == .appleID } ?? true)
 
         if appsToRenew.isEmpty && !shouldRenewHost {
-            await MainActor.run {
-                self.progress = 1.0
-                self.statusMessage = "当前均为独立/分发证书应用，无需执行 7 天续签。"
-            }
+            progress = 1.0
+            statusMessage = "当前均为独立/分发证书应用，无需执行 7 天续签。"
             return (true, "当前均为独立/分发证书应用，无需执行 7 天续签。", 0)
         }
         
+        // 按归属账号严格分组；无法确定归属的应用直接记入失败并跳过，绝不借用其它账号续签浪费配额
+        var groupedApps: [String: [(app: SideloadedApp, expectedTeamID: String?)]] = [:]
+        var accountOrder: [String] = []
+        var accountDisplayEmail: [String: String] = [:]
+        var ambiguousTeamBlockedAccounts = Set<String>()
+        var teamCheckDoneAccounts = Set<String>()
+        
         for app in appsToRenew {
-            // 阈值门禁（仅完整续签阶段）：未进入续签窗口的第三方应用直接跳过，
-            // 避免每次快捷指令自动化触发都对全部应用全量拉 profile + 注入（增加苹果接口频次与风控暴露）。
-            // preFetchOnly / injectOnly 是分段自动化步骤，与 performRenewInternal 既有策略一致，不做门禁；
-            // 已标记 needsReinstall 的应用需要覆盖安装，不受门禁阻拦；手动单应用续签走 renewSingleApp，不经过此处、永远执行。
+            // 阈值门禁（仅完整续签阶段）
             if phase == .full && !manualForce && config.renewThresholdDays > 0 && !app.needsReinstall && app.daysRemaining > config.renewThresholdDays {
                 skippedNotes.append("《\(app.appName)》未到期跳过（剩余 \(app.daysRemaining) 天 > 阈值 \(config.renewThresholdDays) 天）")
                 continue
             }
-            await MainActor.run {
-                self.statusMessage = "快捷指令正在后台为《\(app.appName)》执行[\(phaseTitle)]..."
+            if phase == .injectOnly {
+                let key = "__offline__"
+                if !accountOrder.contains(key) { accountOrder.append(key) }
+                groupedApps[key, default: []].append((app: app, expectedTeamID: authoritativeTeamID(for: app)))
+                continue
             }
-            let subRes = await renewSingleAppInternal(app, phase: phase)
-            if subRes.success {
-                renewedCount += 1
-            } else {
-                renewErrors.append("《\(app.appName)》: \(subRes.message)")
+            let owner = resolveRenewalOwner(for: app)
+            if let block = owner.blockReason {
+                renewErrors.append("《\(app.appName)》: \(block)")
+                continue
+            }
+            guard let email = owner.email, !email.isEmpty else {
+                renewErrors.append("《\(app.appName)》: 无法确定归属 Apple ID，已跳过以防浪费配额。")
+                continue
+            }
+            let key = email.lowercased()
+            if !accountOrder.contains(key) {
+                accountOrder.append(key)
+                accountDisplayEmail[key] = email
+            }
+            groupedApps[key, default: []].append((app: app, expectedTeamID: owner.expectedTeamID))
+        }
+        
+        for acctKey in accountOrder {
+            let items = groupedApps[acctKey] ?? []
+            if phase != .injectOnly, let acctEmail = accountDisplayEmail[acctKey] {
+                if config.appleID.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(acctEmail) != .orderedSame {
+                    guard switchActiveAppleAccount(email: acctEmail, silent: true, persistConfig: false) else {
+                        for entry in items {
+                            renewErrors.append("《\(entry.app.appName)》: 无法切换至归属账号 \(acctEmail)，已跳过。")
+                        }
+                        continue
+                    }
+                }
+                // 仅当该账号下存在 expectedTeamID == nil 的应用且尚未选定记忆 Team 时，按账号独立执行多 Team 检查
+                let needsTeamCheck = items.contains { $0.expectedTeamID == nil }
+                if needsTeamCheck && !teamCheckDoneAccounts.contains(acctKey) && rememberedTeamIDForCurrentAccount == nil {
+                    teamCheckDoneAccounts.insert(acctKey)
+                    let teamFetch: Result<[ALTTeam], Error> = await withCheckedContinuation { continuation in
+                        AppleAuthService.shared.fetchAvailableTeams { result in
+                            continuation.resume(returning: result)
+                        }
+                    }
+                    if case .success(let teams) = teamFetch, teams.count > 1 {
+                        let slotTeamID = lastUsedTeamIDFromSlot
+                        let slotHit = slotTeamID.map { slot in
+                            teams.contains(where: { $0.identifier.trimmingCharacters(in: .whitespacesAndNewlines) == slot })
+                        } ?? false
+                        if !slotHit {
+                            ambiguousTeamBlockedAccounts.insert(acctKey)
+                        }
+                    }
+                }
+            }
+            for entry in items {
+                if entry.expectedTeamID == nil && ambiguousTeamBlockedAccounts.contains(acctKey) {
+                    let acctLabel = accountDisplayEmail[acctKey] ?? acctKey
+                    renewErrors.append("《\(entry.app.appName)》: 账号 \(acctLabel) 下有多个开发者 Team 且尚未选定，已跳过。")
+                    continue
+                }
+                statusMessage = "快捷指令正在后台为《\(entry.app.appName)》执行[\(phaseTitle)]..."
+                let subRes = await renewSingleAppInternal(entry.app, phase: phase)
+                if subRes.success {
+                    renewedCount += 1
+                    if let email = accountDisplayEmail[acctKey] {
+                        renewedAccounts.insert(email.lowercased())
+                    }
+                } else {
+                    renewErrors.append("《\(entry.app.appName)》: \(subRes.message)")
+                }
             }
         }
         
         // 2. 关键时序优化：宿主应用《Gnoix》放在队列最后执行（分发证书/独立 P12 宿主无需 7 天续签）
         if shouldRenewHost {
-            await MainActor.run {
-                self.statusMessage = "快捷指令正在后台为宿主应用《Gnoix》执行[\(phaseTitle)]..."
-            }
-            // 宿主不再写死 force：完整阶段复用 performRenewInternal 内部的阈值门禁（未到期直接跳过）；
-            // 分段阶段（preFetchOnly / injectOnly）保持强制，与该函数既有的「分段不阻断」策略一致。
-            // 手动入口 runManualRenew 的 force: true 是用户显式点击触发，不在此列、保持不变；
-            // manualForce（小组件一键续签）同属用户显式点击，完整阶段亦强制。
-            let hostRes = await performRenewInternal(force: phase != .full || manualForce, phase: phase)
-            if hostRes.success {
-                if hostRes.message.contains("跳过续签") {
-                    // 阈值门禁的跳过返回 success=true 但并未真正续签，不能计入 renewedCount
-                    skippedNotes.append("宿主应用《Gnoix》: \(hostRes.message)")
-                } else {
-                    renewedCount += 1
+            let effectiveHostApp = hostApp ?? SideloadedApp(
+                bundleID: Bundle.main.bundleIdentifier ?? config.targetBundleID,
+                appName: "Gnoix",
+                version: (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0.0",
+                isHostApp: true,
+                installedDate: Date(),
+                expirationDate: Date().addingTimeInterval(7 * 86400)
+            )
+            let hostOwner = (phase == .injectOnly) ? (email: nil, expectedTeamID: authoritativeTeamID(for: effectiveHostApp), blockReason: nil) : resolveRenewalOwner(for: effectiveHostApp)
+            var skipHostForAmbiguousTeam = false
+            if phase != .injectOnly, let block = hostOwner.blockReason {
+                renewErrors.append("宿主应用《Gnoix》: \(block)")
+                skipHostForAmbiguousTeam = true
+            } else if phase != .injectOnly, let hostEmail = hostOwner.email, !hostEmail.isEmpty, hostOwner.expectedTeamID == nil {
+                let hKey = hostEmail.lowercased()
+                if config.appleID.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(hostEmail) != .orderedSame {
+                    if !switchActiveAppleAccount(email: hostEmail, silent: true, persistConfig: false) {
+                        renewErrors.append("宿主应用《Gnoix》: 无法切换至归属账号 \(hostEmail)，已跳过。")
+                        skipHostForAmbiguousTeam = true
+                    }
                 }
-            } else {
-                renewErrors.append("宿主应用《Gnoix》: \(hostRes.message)")
+                if !skipHostForAmbiguousTeam && !teamCheckDoneAccounts.contains(hKey) && rememberedTeamIDForCurrentAccount == nil {
+                    teamCheckDoneAccounts.insert(hKey)
+                    let teamFetch: Result<[ALTTeam], Error> = await withCheckedContinuation { continuation in
+                        AppleAuthService.shared.fetchAvailableTeams { result in
+                            continuation.resume(returning: result)
+                        }
+                    }
+                    if case .success(let teams) = teamFetch, teams.count > 1 {
+                        let slotTeamID = lastUsedTeamIDFromSlot
+                        let slotHit = slotTeamID.map { slot in
+                            teams.contains(where: { $0.identifier.trimmingCharacters(in: .whitespacesAndNewlines) == slot })
+                        } ?? false
+                        if !slotHit {
+                            ambiguousTeamBlockedAccounts.insert(hKey)
+                        }
+                    }
+                }
+                if ambiguousTeamBlockedAccounts.contains(hKey) {
+                    renewErrors.append("宿主应用《Gnoix》: 账号 \(hostEmail) 下有多个开发者 Team 且尚未选定，已跳过。")
+                    skipHostForAmbiguousTeam = true
+                }
+            }
+            if !skipHostForAmbiguousTeam {
+                statusMessage = "快捷指令正在后台为宿主应用《Gnoix》执行[\(phaseTitle)]..."
+                let hostRes = await performRenewInternal(force: phase != .full || manualForce, phase: phase)
+                if hostRes.success {
+                    if hostRes.message.contains("跳过续签") {
+                        skippedNotes.append("宿主应用《Gnoix》: \(hostRes.message)")
+                    } else {
+                        renewedCount += 1
+                        if let hostEmail = hostOwner.email, !hostEmail.isEmpty {
+                            renewedAccounts.insert(hostEmail.lowercased())
+                        }
+                    }
+                } else {
+                    renewErrors.append("宿主应用《Gnoix》: \(hostRes.message)")
+                }
             }
         }
         
-        await MainActor.run {
-            self.progress = 1.0
-        }
+        progress = 1.0
+        let multiAcctSuffix = renewedAccounts.count >= 2 ? "（覆盖 \(renewedAccounts.count) 个账号）" : ""
         
         if renewErrors.isEmpty {
             let okMsg: String
             switch phase {
             case .full:
                 if renewedCount == 0 && !skippedNotes.isEmpty {
-                    // 全部应用都被阈值门禁跳过时，不能再宣称「已延长 7 天」
                     okMsg = isManual
                         ? "检查完成：所有在管应用均未进入续签窗口（阈值 \(config.renewThresholdDays) 天），本次无需续签。"
                         : "后台检查完成：所有在管应用均未进入续签窗口（阈值 \(config.renewThresholdDays) 天），本次无需续签。"
                 } else if renewedCount > 1 {
                     okMsg = isManual
-                        ? "全部续签成功，共 \(renewedCount) 个应用已延长 7 天有效期。"
-                        : "后台全部续签成功，共 \(renewedCount) 个应用已延长 7 天有效期。"
+                        ? "全部续签成功，共 \(renewedCount) 个应用已延长 7 天有效期\(multiAcctSuffix)。"
+                        : "后台全部续签成功，共 \(renewedCount) 个应用已延长 7 天有效期\(multiAcctSuffix)。"
                 } else if !shouldRenewHost {
                     okMsg = isManual
-                        ? "续签完成，共 \(renewedCount) 个应用已延长 7 天有效期。"
-                        : "后台续签完成，共 \(renewedCount) 个应用已延长 7 天有效期。"
+                        ? "续签完成，共 \(renewedCount) 个应用已延长 7 天有效期\(multiAcctSuffix)。"
+                        : "后台续签完成，共 \(renewedCount) 个应用已延长 7 天有效期\(multiAcctSuffix)。"
                 } else {
                     okMsg = isManual
                         ? "《Gnoix》续签成功，有效期已延长 7 天。"
@@ -280,16 +381,15 @@ extension AutoSignManager {
                 }
             case .preFetchOnly:
                 okMsg = isManual
-                    ? "已预下载 \(renewedCount) 个应用的 7 天描述文件，请关闭蜂窝数据后执行第二步。"
-                    : "快捷指令已预下载 \(renewedCount) 个应用的 7 天描述文件，请关闭蜂窝数据后继续执行第二步。"
+                    ? "已预下载 \(renewedCount) 个应用的 7 天描述文件\(multiAcctSuffix)，请关闭蜂窝数据后执行第二步。"
+                    : "快捷指令已预下载 \(renewedCount) 个应用的 7 天描述文件\(multiAcctSuffix)，请关闭蜂窝数据后继续执行第二步。"
             case .injectOnly:
                 okMsg = isManual
-                    ? "已将 7 天描述文件注入 \(renewedCount) 个应用。"
-                    : "快捷指令已将 7 天描述文件注入 \(renewedCount) 个应用。"
+                    ? "已将 7 天描述文件注入 \(renewedCount) 个应用\(multiAcctSuffix)。"
+                    : "快捷指令已将 7 天描述文件注入 \(renewedCount) 个应用\(multiAcctSuffix)。"
             }
-            // 有被门禁跳过的应用时，把跳过明细附在结果里（用户需能区分「已续」与「未到期跳过」）
             let finalOkMsg = skippedNotes.isEmpty ? okMsg : okMsg + "\n未到期跳过 \(skippedNotes.count) 个应用：\n" + skippedNotes.joined(separator: "\n")
-            await MainActor.run { self.statusMessage = finalOkMsg }
+            statusMessage = finalOkMsg
             if config.sendNotificationOnComplete {
                 ShortcutsRouteHandler.shared.sendLocalNotification(
                     title: phase == .preFetchOnly ? "预下载描述文件完成" : (phase == .injectOnly ? "趁隙注入完成" : "后台续签完成"),
@@ -298,9 +398,9 @@ extension AutoSignManager {
             }
             return (true, finalOkMsg, renewedCount)
         } else {
-            let partialMsg = "[\(phaseTitle)] 已处理 \(renewedCount) 个应用，部分应用失败:\n" + renewErrors.joined(separator: "\n")
+            let partialMsg = "[\(phaseTitle)] 已处理 \(renewedCount) 个应用\(multiAcctSuffix)，部分应用失败:\n" + renewErrors.joined(separator: "\n")
                 + (skippedNotes.isEmpty ? "" : "\n未到期跳过 \(skippedNotes.count) 个应用：\n" + skippedNotes.joined(separator: "\n"))
-            await MainActor.run { self.statusMessage = partialMsg }
+            statusMessage = partialMsg
             if config.sendNotificationOnComplete {
                 ShortcutsRouteHandler.shared.sendLocalNotification(
                     title: "后台续签提示",
@@ -540,10 +640,149 @@ extension AutoSignManager {
             let pass = stored.isEmpty ? (UserDefaults.standard.string(forKey: "LCCertificatePassword") ?? "") : stored
             let (_, _, sha1) = GnoixContainerManager.getP12CertificateInfo(p12Data: data, password: pass)
             if let sha1, !sha1.isEmpty {
-                return sha1.uppercased().replacingOccurrences(of: ":", with: "")
+                return sha1.uppercased().replacingOccurrences(of: ":", with: "").replacingOccurrences(of: " ", with: "")
             }
         }
-        return (certInfo.fingerprint ?? "").uppercased().replacingOccurrences(of: ":", with: "")
+        return (certInfo.fingerprint ?? "").uppercased().replacingOccurrences(of: ":", with: "").replacingOccurrences(of: " ", with: "")
+    }
+
+    private func normalizedSHA1(_ raw: String?) -> String {
+        (raw ?? "").uppercased().replacingOccurrences(of: ":", with: "").replacingOccurrences(of: " ", with: "")
+    }
+
+    /// 按账号 / Team 获取对应的签名证书 SHA1，避免多账号下把宿主的 LCCertificateData 误算到第二个账号头上
+    public func effectiveSigningCertSHA1(forEmail email: String?, teamID: String?) -> String {
+        let trimmedEmail = email?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !trimmedEmail.isEmpty,
+           let cached = AppleAccountStore.shared.cachedP12(forEmail: trimmedEmail),
+           let sha1 = cached.sha1, !sha1.isEmpty {
+            return normalizedSHA1(sha1)
+        }
+        let trimmedTeam = teamID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !trimmedTeam.isEmpty,
+           let sha1 = AppleAccountStore.shared.record(forTeamID: trimmedTeam)?.cachedP12SHA1,
+           !sha1.isEmpty {
+            return normalizedSHA1(sha1)
+        }
+        // 仅在单账号/无明确 Team 或 LCCertificateData 的 Team 确实匹配目标 Team 时才回落主存储 P12
+        if let data = UserDefaults.standard.data(forKey: "LCCertificateData"), data.count > 500 {
+            let stored = GnoixContainerManager.loadJITLessCertificatePassword()
+            let pass = stored.isEmpty ? (UserDefaults.standard.string(forKey: "LCCertificatePassword") ?? "") : stored
+            let info = GnoixContainerManager.getP12CertificateInfo(p12Data: data, password: pass)
+            let p12Team = info.teamId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let teamMatches: Bool = {
+                if trimmedTeam.isEmpty { return savedAppleAccounts.count <= 1 }
+                return !p12Team.isEmpty && p12Team.caseInsensitiveCompare(trimmedTeam) == .orderedSame
+            }()
+            if teamMatches, let sha1 = info.certSHA1, !sha1.isEmpty {
+                return normalizedSHA1(sha1)
+            }
+        }
+        if trimmedTeam.isEmpty && savedAppleAccounts.count <= 1 {
+            return normalizedSHA1(certInfo.fingerprint)
+        }
+        return ""
+    }
+
+    public func effectiveSigningCertSHA1(for app: SideloadedApp) -> String {
+        if signingRoute(for: app) == .customCertificate {
+            return normalizedSHA1(SigningEngine.shared.getCustomCertificateInfo()?.fingerprint ?? certInfo.fingerprint)
+        }
+        let authTeam = authoritativeTeamID(for: app)
+        let ownerEmail = resolveOwningAccountEmail(for: app) ?? app.signedAppleID
+        return effectiveSigningCertSHA1(forEmail: ownerEmail, teamID: authTeam)
+    }
+
+    /// 解析每张云端证书 SHA-1 在本机关联的应用列表（参考 BariStore）：
+    /// 结合宿主描述文件、已管应用记录与真机 misagent 描述文件（2s 超时保护，不卡弹窗）。
+    public func resolveRelatedAppsByCertSHA1(forTeamID targetTeamID: String? = nil) async -> [String: [String]] {
+        let normalizedTeam = targetTeamID?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() ?? ""
+        var map: [String: [String]] = [:]
+
+        func appendApp(_ name: String, toSHA1 rawSHA1: String) {
+            let key = rawSHA1.trimmingCharacters(in: .whitespacesAndNewlines)
+                .replacingOccurrences(of: ":", with: "")
+                .replacingOccurrences(of: " ", with: "")
+                .lowercased()
+            let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !key.isEmpty, !cleanName.isEmpty else { return }
+            if map[key]?.contains(cleanName) != true {
+                map[key, default: []].append(cleanName)
+            }
+        }
+
+        // 1. 宿主自身内置描述文件（瞬时本地读取）
+        let (hostTeam, _, hostSHA1s) = GnoixContainerManager.getHostProvisioningProfileInfo()
+        let hostTeamNorm = (hostTeam ?? "").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if normalizedTeam.isEmpty || hostTeamNorm.isEmpty || hostTeamNorm == normalizedTeam {
+            for sha in hostSHA1s {
+                appendApp("Gnoix (本机宿主)", toSHA1: sha)
+            }
+        }
+
+        // 2. Gnoix 已管理的应用记录
+        for app in sideloadedApps {
+            guard signingRoute(for: app) == .appleID,
+                  let sha = app.signedCertSHA1, !sha.isEmpty else { continue }
+            if !normalizedTeam.isEmpty, let appTeam = authoritativeTeamID(for: app),
+               appTeam.caseInsensitiveCompare(normalizedTeam) != .orderedSame {
+                continue
+            }
+            appendApp(app.isHostApp ? "Gnoix (本机宿主)" : app.appName, toSHA1: sha)
+        }
+
+        // 3. 真机 misagent 已安装描述文件（可识别 iloader / SideStore / 其它工具签的 App）
+        if let pairing = pairingFile, pairing.hasValidCredentials,
+           LoopbackVPNManager.shared.assessInstallChannel(for: pairing).ready {
+            let profiles: [Data] = await withTaskGroup(of: [Data]?.self) { group in
+                group.addTask {
+                    try? await SideRemoteInstallerService.shared.fetchInstalledProfiles(pairing: pairing)
+                }
+                group.addTask {
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    return nil
+                }
+                for await res in group {
+                    group.cancelAll()
+                    if let res { return res }
+                    break
+                }
+                return []
+            }
+
+            let now = Date()
+            let ignoredExtSuffixes = [".widget", ".share", ".liveprocess", ".gnoixprocess", ".launchappextension", ".shareextension"]
+            for data in profiles {
+                guard let meta = SigningEngine.parseProvisionMetadata(from: data) else { continue }
+                if let exp = meta.expirationDate, exp < now { continue }
+                if !normalizedTeam.isEmpty && !meta.teamID.isEmpty && meta.teamID.caseInsensitiveCompare(normalizedTeam) != .orderedSame {
+                    continue
+                }
+                let lowerID = meta.bundleIDPattern.lowercased()
+                if ignoredExtSuffixes.contains(where: { lowerID.hasSuffix($0) }) { continue }
+
+                let label: String = {
+                    if let matched = sideloadedApps.first(where: { $0.bundleID.caseInsensitiveCompare(meta.bundleIDPattern) == .orderedSame }) {
+                        return matched.isHostApp ? "Gnoix (本机宿主)" : matched.appName
+                    }
+                    if lowerID.contains("livecontainer") { return "LiveContainer" }
+                    if lowerID.contains("stikdebug") { return "StikDebug" }
+                    if lowerID.contains("calk1.lara") || lowerID.hasSuffix(".lara") || lowerID.contains(".lara.") { return "lara" }
+                    if lowerID.contains("cn.oily.gnoix") { return "Gnoix" }
+                    let cleaned = IPAParserService.stripAllTeamIDSuffixes(from: meta.bundleIDPattern, specificTeamID: meta.teamID)
+                    if let last = cleaned.components(separatedBy: ".").last, !last.isEmpty {
+                        return last
+                    }
+                    return meta.appDisplayName
+                }()
+
+                for sha in meta.certSHA1s {
+                    appendApp(label, toSHA1: sha)
+                }
+            }
+        }
+
+        return map
     }
 
     /// 判定目标应用是仅需通过 misagent 秒级注入描述文件，还是需要全量 ZSign 重签并覆盖安装
@@ -559,8 +798,8 @@ extension AutoSignManager {
             return .fullReinstall(reason: "应用已标记需覆盖安装")
         }
         
-        // 2. 检查证书指纹一致性 (若有保存签名指纹且与当前证书不同)
-        let currentSHA1 = effectiveSigningCertSHA1.replacingOccurrences(of: " ", with: "")
+        // 2. 检查证书指纹一致性 (按应用归属账号/Team 取对应指纹，避免第二个账号被宿主证书误判为需覆盖)
+        let currentSHA1 = effectiveSigningCertSHA1(for: app)
 
         // 2.1 宿主特判：判定依据必须是「当前安装包描述文件里到底有哪几张证书」，
         //     而不是历史上记录过的指纹。重签宿主后描述文件已经换成新证书，
@@ -597,6 +836,7 @@ extension AutoSignManager {
     // MARK: - 单个应用独立续签 (SideStore 官方标准：仅更新 7 天描述文件，免重装/秒级生效)
     
     public func renewSingleApp(_ app: SideloadedApp) async -> (success: Bool, message: String) {
+        ensureAccountsHydratedForBackgroundUse()
         guard !isProcessing else { return (false, "任务正在执行中，请稍候...") }
         let appRoute = signingRoute(for: app)
         if appRoute == .appleID && shouldPromptReLoginForGrandSlamTicket {
@@ -604,6 +844,10 @@ extension AutoSignManager {
                 self.showingMissingGrandSlamTicketPrompt = true
             }
             return (false, "请重新登录 Apple ID 以保存长效续签票据")
+        }
+        let accountSnapshot = captureScopedAccountSnapshot()
+        defer {
+            restoreScopedAccountSnapshot(accountSnapshot)
         }
         // 恰时 Team 选择：仅 Apple ID 7 天签名通道且已登录时检查；P12 通道应用不走 Team
         if appRoute == .appleID && isLoggedInApple {
@@ -629,9 +873,177 @@ extension AutoSignManager {
         }
         return res
     }
+
+    /// 提取应用最权威的归属 Team ID（防伪造、防跨账号误续签）：
+    /// - 宿主：宿主描述文件 Team ID → 宿主 Bundle ID 内嵌 Team ID → 记录的 teamID；
+    /// - 第三方 Apple ID 应用：Bundle ID 内嵌的 10 位 Team ID → 记录的 teamID；
+    /// - P12 自定义证书应用：返回 nil。
+    public func authoritativeTeamID(for app: SideloadedApp) -> String? {
+        if signingRoute(for: app) == .customCertificate {
+            return nil
+        }
+        if app.isHostApp {
+            if let hostTeam = GnoixContainerManager.getHostProvisioningProfileDetails().teamId?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !hostTeam.isEmpty {
+                return hostTeam.uppercased()
+            }
+            if let embedded = IPAParserService.extractEmbeddedTeamID(from: Bundle.main.bundleIdentifier ?? app.bundleID) {
+                return embedded
+            }
+            if let recorded = app.teamID?.trimmingCharacters(in: .whitespacesAndNewlines), !recorded.isEmpty {
+                return recorded.uppercased()
+            }
+            return nil
+        }
+        if let embedded = IPAParserService.extractEmbeddedTeamID(from: app.bundleID) {
+            return embedded
+        }
+        if let recorded = app.teamID?.trimmingCharacters(in: .whitespacesAndNewlines), !recorded.isEmpty {
+            return recorded.uppercased()
+        }
+        return nil
+    }
     
+    /// 解析应用归属的 Apple ID 邮箱（多账号自动续签切号用）：
+    /// 1) 优先用 authoritativeTeamID 匹配多账号库（防止旧误续签覆盖的 signedAppleID 误导）；
+    /// 2) 无 authoritativeTeamID 时再按 signedAppleID / app.teamID 匹配。
+    func resolveOwningAccountEmail(for app: SideloadedApp) -> String? {
+        if let authTeam = authoritativeTeamID(for: app), !authTeam.isEmpty {
+            if let matched = AppleAccountStore.shared.record(forTeamID: authTeam) {
+                return matched.email
+            }
+            if let signedEmail = app.signedAppleID?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !signedEmail.isEmpty,
+               let rec = AppleAccountStore.shared.record(forEmail: signedEmail) {
+                let recTeam = rec.lastTeamID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if recTeam.isEmpty || recTeam.caseInsensitiveCompare(authTeam) == .orderedSame {
+                    return rec.email
+                }
+            }
+            return nil
+        }
+        if let signedEmail = app.signedAppleID?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !signedEmail.isEmpty,
+           AppleAccountStore.shared.record(forEmail: signedEmail) != nil {
+            return signedEmail
+        }
+        if let teamID = app.teamID?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !teamID.isEmpty,
+           let matched = AppleAccountStore.shared.record(forTeamID: teamID) {
+            return matched.email
+        }
+        return nil
+    }
+
+    /// 确定性解析续签归属账号与期望 Team ID，杜绝多账号续签时回落串号浪费 App ID 配额
+    public func resolveRenewalOwner(for app: SideloadedApp) -> (email: String?, expectedTeamID: String?, blockReason: String?) {
+        let authTeam = authoritativeTeamID(for: app)
+        let savedAccounts = AppleAccountStore.shared.allSummaries()
+        let activeEmail = config.appleID.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if let authTeam, !authTeam.isEmpty {
+            if let matched = AppleAccountStore.shared.record(forTeamID: authTeam) {
+                return (email: matched.email, expectedTeamID: authTeam, blockReason: nil)
+            }
+            if let signedEmail = app.signedAppleID?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !signedEmail.isEmpty,
+               let rec = AppleAccountStore.shared.record(forEmail: signedEmail) {
+                let recTeam = rec.lastTeamID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if recTeam.isEmpty || recTeam.caseInsensitiveCompare(authTeam) == .orderedSame {
+                    return (email: rec.email, expectedTeamID: authTeam, blockReason: nil)
+                }
+            }
+            if savedAccounts.count == 1,
+               let only = savedAccounts.first,
+               (only.teamID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) {
+                return (email: only.email, expectedTeamID: authTeam, blockReason: nil)
+            }
+            if savedAccounts.isEmpty && !activeEmail.isEmpty {
+                let recTeam = AppleAccountStore.shared.record(forEmail: activeEmail)?.lastTeamID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if recTeam.isEmpty || recTeam.caseInsensitiveCompare(authTeam) == .orderedSame {
+                    return (email: activeEmail, expectedTeamID: authTeam, blockReason: nil)
+                }
+            }
+            return (
+                email: nil,
+                expectedTeamID: authTeam,
+                blockReason: "归属 Team \(authTeam) 未匹配到已登录 Apple ID，已跳过续签以避免跨账号占用配额。"
+            )
+        }
+
+        if let signedEmail = app.signedAppleID?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !signedEmail.isEmpty {
+            if let rec = AppleAccountStore.shared.record(forEmail: signedEmail) {
+                return (email: rec.email, expectedTeamID: rec.lastTeamID, blockReason: nil)
+            }
+            return (
+                email: nil,
+                expectedTeamID: nil,
+                blockReason: "归属账号 \(signedEmail) 当前未登录，已跳过续签以避免跨账号占用配额。"
+            )
+        }
+
+        if savedAccounts.count == 1, let only = savedAccounts.first {
+            return (email: only.email, expectedTeamID: only.teamID, blockReason: nil)
+        }
+        if savedAccounts.isEmpty && !activeEmail.isEmpty {
+            return (email: activeEmail, expectedTeamID: nil, blockReason: nil)
+        }
+        return (
+            email: nil,
+            expectedTeamID: nil,
+            blockReason: "缺少归属账号与 Team 信息（多账号模式下禁止猜测），已跳过续签以避免浪费配额。"
+        )
+    }
+
     public func renewSingleAppInternal(_ app: SideloadedApp, phase: RenewExecutionPhase = .full) async -> (success: Bool, message: String) {
         let appRoute = signingRoute(for: app)
+        var expectedTeam = (appRoute == .appleID) ? authoritativeTeamID(for: app) : nil
+        // 多账号确定性切号 + 强一致性防跨账号误占配额拦截
+        if appRoute == .appleID && phase != .injectOnly {
+            let owner = resolveRenewalOwner(for: app)
+            if let block = owner.blockReason {
+                NSLog("[AutoSignManager] 🛑 《%@》%@", app.appName, block)
+                self.statusMessage = block
+                self.progress = 0.0
+                return (false, block)
+            }
+            if expectedTeam == nil {
+                expectedTeam = owner.expectedTeamID
+            }
+            guard let owningEmail = owner.email, !owningEmail.isEmpty else {
+                let err = "《\(app.appName)》无法确定归属 Apple ID，已跳过续签以避免浪费 App ID 配额。"
+                NSLog("[AutoSignManager] 🛑 %@", err)
+                self.statusMessage = err
+                self.progress = 0.0
+                return (false, err)
+            }
+            if config.appleID.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(owningEmail) != .orderedSame {
+                NSLog("[AutoSignManager] 🔄 续签《%@》临时切换至归属 Apple ID: %@", app.appName, owningEmail)
+                guard switchActiveAppleAccount(email: owningEmail, silent: true, persistConfig: false) else {
+                    let err = "无法切换至《\(app.appName)》的归属账号 \(owningEmail)，已跳过续签以避免跨账号占用配额。"
+                    self.statusMessage = err
+                    self.progress = 0.0
+                    return (false, err)
+                }
+            }
+            guard config.appleID.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(owningEmail) == .orderedSame else {
+                let err = "《\(app.appName)》目标账号 \(owningEmail) 与当前会话账号 \(config.appleID) 不一致，已中止续签。"
+                NSLog("[AutoSignManager] 🛑 %@", err)
+                self.statusMessage = err
+                self.progress = 0.0
+                return (false, err)
+            }
+            if let expectedTeam, !expectedTeam.isEmpty,
+               let activeTeam = currentEffectiveTeamID,
+               activeTeam.caseInsensitiveCompare(expectedTeam) != .orderedSame {
+                let err = "《\(app.appName)》归属 Team \(expectedTeam)，当前登录账号（\(config.appleID) / \(activeTeam)）不匹配，已跳过续签以避免浪费 App ID 配额。"
+                NSLog("[AutoSignManager] 🛑 %@", err)
+                self.statusMessage = err
+                self.progress = 0.0
+                return (false, err)
+            }
+        }
         // 核心前置门禁：仅 Apple ID 7 天签名通道应用需要配对文件与活跃回环 VPN；P12 通道不强制
         if phase != .preFetchOnly && appRoute == .appleID {
             guard let pairing = pairingFile, pairing.hasValidCredentials else {
@@ -711,8 +1123,9 @@ extension AutoSignManager {
             return (false, err)
         }
         
-        if config.anisetteMode == .remoteOnly,
-           config.anisetteServerURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if phase != .injectOnly
+            && config.anisetteMode == .remoteOnly
+            && config.anisetteServerURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let err = "请先前往「容器 → 设置 → Anisette 引擎」配置服务器地址。"
             self.statusMessage = err
             return (false, err)
@@ -728,8 +1141,8 @@ extension AutoSignManager {
         let currentHostBundleID = Bundle.main.bundleIdentifier ?? config.targetBundleID
         let targetBundleID = app.isHostApp ? currentHostBundleID : app.bundleID
         
-        // 严格配额安全检查：若苹果真实剩余可新建配额为 0（周配额已满），且该 App 不在已注册列表中，严禁盲目向苹果注册新 App ID 造成额度浪费
-        if effectiveRemainingAppIDQuota == 0 || effectiveUsedAppIDQuota >= effectiveMaxAppIDQuota {
+        // 严格配额安全检查（仅联网阶段且本地已有 App ID 缓存时）：防止切号后缓存为空误杀已有 App 续签
+        if phase != .injectOnly && !registeredAppIDs.isEmpty && (effectiveRemainingAppIDQuota == 0 || effectiveUsedAppIDQuota >= effectiveMaxAppIDQuota) {
             let baseTarget = IPAParserService.stripAllTeamIDSuffixes(from: targetBundleID, specificTeamID: currentEffectiveTeamID)
             let isAlreadyRegistered = registeredAppIDs.contains(where: {
                 let baseReg = IPAParserService.stripAllTeamIDSuffixes(from: $0.bundleIdentifier, specificTeamID: currentEffectiveTeamID)
@@ -758,12 +1171,15 @@ extension AutoSignManager {
         let docsDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
         let profilesDir = docsDir.appendingPathComponent("ProvisioningProfiles", isDirectory: true)
         try? FileManager.default.createDirectory(at: profilesDir, withIntermediateDirectories: true)
-        let savedProfileURL = profilesDir.appendingPathComponent("\(app.appName)_latest.mobileprovision")
+        let safeBundleKey = targetBundleID.replacingOccurrences(of: "/", with: "_")
+        let savedProfileURL = profilesDir.appendingPathComponent("\(safeBundleKey)_latest.mobileprovision")
+        let legacyProfileURL = profilesDir.appendingPathComponent("\(app.appName)_latest.mobileprovision")
         
         do {
             let profileData: Data
             if phase == .injectOnly {
-                guard let cachedData = try? Data(contentsOf: savedProfileURL), !cachedData.isEmpty else {
+                let candidateData = (try? Data(contentsOf: savedProfileURL)) ?? (try? Data(contentsOf: legacyProfileURL))
+                guard let cachedData = candidateData, !cachedData.isEmpty else {
                     let err = "《\(app.appName)》未找到本地预存的 7 天描述文件，请先在联网状态下运行第一步预下载。"
                     self.statusMessage = err
                     return (false, err)
@@ -776,7 +1192,9 @@ extension AutoSignManager {
                 profileData = try await fetchLatestProfileWithFallback(
                     bundleID: targetBundleID,
                     appName: app.appName,
-                    pairingFile: pairing
+                    pairingFile: pairing,
+                    expectedTeamID: expectedTeam,
+                    rejectCrossTeamBundleID: true
                 )
                 try? profileData.write(to: savedProfileURL)
                 NSLog("[AutoSignManager] 7 天官方描述文件已自动持久化备份至: %@", savedProfileURL.path)
@@ -788,8 +1206,8 @@ extension AutoSignManager {
             // 关键：此时新描述文件仅被下载到沙盒预备目录，软件并未完成注入与重载，切勿提前篡改界面上的软件实际生效过期时间！
             if phase == .preFetchOnly {
                 // 同步预下载内置扩展（多任务进程 + 分享扩展）描述文件，确保两阶段离线注入完整覆盖扩展
-                await self.syncMultitaskProcessProfileIfNeeded(for: app, pairing: pairing, phase: .preFetchOnly)
-                await self.syncShareExtensionProfileIfNeeded(for: app, pairing: pairing, phase: .preFetchOnly)
+                await self.syncMultitaskProcessProfileIfNeeded(for: app, pairing: pairing, phase: .preFetchOnly, expectedTeamID: expectedTeam)
+                await self.syncShareExtensionProfileIfNeeded(for: app, pairing: pairing, phase: .preFetchOnly, expectedTeamID: expectedTeam)
                 progress = 1.0
                 let okMsg = "✅ 《\(app.appName)》7 天描述文件（含扩展）已成功预下载至沙盒，等待第二步断网注入"
                 statusMessage = okMsg
@@ -880,18 +1298,30 @@ extension AutoSignManager {
             }
             
             if misagentSuccess {
-                if let idx = sideloadedApps.firstIndex(where: { $0.bundleID == app.bundleID || (app.isHostApp && $0.isHostApp) }) {
+                if let idx = sideloadedApps.firstIndex(where: { app.isHostApp ? $0.isHostApp : ($0.bundleID.caseInsensitiveCompare(app.bundleID) == .orderedSame) }) {
                     sideloadedApps[idx].expirationDate = parsedCert.expirationDate ?? Date().addingTimeInterval(7 * 86400)
-                    // 顺带记录本次续签实际使用的 Team（老记录借此补填，供后续换 Team 续签时明示）
-                    if let effectiveTeamID = currentEffectiveTeamID, sideloadedApps[idx].teamID != effectiveTeamID {
-                        sideloadedApps[idx].teamID = effectiveTeamID
+                    if phase == .injectOnly {
+                        // 离线注入阶段绝不能用当前页面活跃账号覆写其它账号的应用归属，仅在为空时由描述文件自身 Team 补齐
+                        if (sideloadedApps[idx].teamID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true),
+                           !parsedCert.teamID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            sideloadedApps[idx].teamID = parsedCert.teamID
+                        }
+                    } else {
+                        // 仅联网阶段且与实际归属账号一致时记录 Team 与账号
+                        if let effectiveTeamID = currentEffectiveTeamID, sideloadedApps[idx].teamID != effectiveTeamID {
+                            sideloadedApps[idx].teamID = effectiveTeamID
+                        }
+                        let currentEmail = config.appleID.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !currentEmail.isEmpty && sideloadedApps[idx].signedAppleID != currentEmail {
+                            sideloadedApps[idx].signedAppleID = currentEmail
+                        }
                     }
                     saveSideloadedApps()
                 }
                 recordSigningRoute(.appleID, forBundleID: app.bundleID)
                 
-                await self.syncMultitaskProcessProfileIfNeeded(for: app, pairing: pairing, phase: phase)
-                await self.syncShareExtensionProfileIfNeeded(for: app, pairing: pairing, phase: phase)
+                await self.syncMultitaskProcessProfileIfNeeded(for: app, pairing: pairing, phase: phase, expectedTeamID: expectedTeam)
+                await self.syncShareExtensionProfileIfNeeded(for: app, pairing: pairing, phase: phase, expectedTeamID: expectedTeam)
                 if app.isHostApp {
                     // 同步备份至 SigningEngine 可感知的续签凭据槽
                     let outputDir = SigningEngine.shared.getOutputIPADirectory()
@@ -911,6 +1341,15 @@ extension AutoSignManager {
                 NSLog("[AutoSignManager] %@", successMsg + teamMismatchNote)
                 return (true, successMsg + teamMismatchNote)
             } else {
+                // 离线第二步 injectOnly 禁止进入需要联网的 Phase 2 全量重签兜底
+                if phase == .injectOnly {
+                    progress = 0.0
+                    let reason = errorLogs.last ?? "离线通道未建立"
+                    let failMsg = "离线注入《\(app.appName)》失败：\(reason)"
+                    statusMessage = failMsg
+                    return (false, failMsg)
+                }
+
                 // 若已明确是配对凭证失效（InvalidHostID）且无可用回环通道，不再白跑打包与全量重签
                 let stoppedByInvalidHostID = pairingCredentialRejected
                     || errorLogs.contains { $0.localizedCaseInsensitiveContains("InvalidHostID") }
@@ -939,7 +1378,7 @@ extension AutoSignManager {
                 if hasAvailablePackage {
                     statusMessage = "正在为《\(app.appName)》执行全量重签与覆盖安装 (自愈保底)..."
                     let fallbackStart = Date()
-                    let (installSuccess, installMsg) = await performInstallAppToSpringboard(app: app, pairing: pairing, showAlertOnFailure: false)
+                    let (installSuccess, installMsg) = await performInstallAppToSpringboard(app: app, pairing: pairing, showAlertOnFailure: false, expectedTeamID: expectedTeam)
                     if installSuccess {
                         let successMsg: String
                         if app.isHostApp {
@@ -972,7 +1411,7 @@ extension AutoSignManager {
                 }
                 
                 // 第三方外部工具安装的应用若无本地 IPA
-                if let idx = sideloadedApps.firstIndex(where: { $0.bundleID == app.bundleID || (app.isHostApp && $0.isHostApp) }) {
+                if let idx = sideloadedApps.firstIndex(where: { app.isHostApp ? $0.isHostApp : ($0.bundleID.caseInsensitiveCompare(app.bundleID) == .orderedSame) }) {
                     sideloadedApps[idx].expirationDate = parsedCert.expirationDate ?? Date().addingTimeInterval(7 * 86400)
                     // 同上：顺带记录本次续签实际使用的 Team
                     if let effectiveTeamID = currentEffectiveTeamID, sideloadedApps[idx].teamID != effectiveTeamID {
@@ -981,8 +1420,8 @@ extension AutoSignManager {
                     saveSideloadedApps()
                 }
                 
-                await self.syncMultitaskProcessProfileIfNeeded(for: app, pairing: pairing, phase: phase)
-                await self.syncShareExtensionProfileIfNeeded(for: app, pairing: pairing, phase: phase)
+                await self.syncMultitaskProcessProfileIfNeeded(for: app, pairing: pairing, phase: phase, expectedTeamID: expectedTeam)
+                await self.syncShareExtensionProfileIfNeeded(for: app, pairing: pairing, phase: phase, expectedTeamID: expectedTeam)
                 progress = 1.0
                 let successMsg = "已拉取《\(app.appName)》的 7 天描述文件，但本地注入未完成且未找到源 IPA。\n\n如需在端内完成重签覆盖，请点击右上角「+」导入该应用的 IPA 重新安装一次。"
                 statusMessage = successMsg + teamMismatchNote
@@ -1000,7 +1439,8 @@ extension AutoSignManager {
     private func syncMultitaskProcessProfileIfNeeded(
         for app: SideloadedApp,
         pairing: PairingFile?,
-        phase: RenewExecutionPhase = .full
+        phase: RenewExecutionPhase = .full,
+        expectedTeamID: String? = nil
     ) async {
         let lowerBundleID = app.bundleID.lowercased()
         let isGnoixHost = app.isHostApp
@@ -1075,7 +1515,9 @@ extension AutoSignManager {
                 extProfile = try await self.fetchLatestProfileWithFallback(
                     bundleID: extBundleID,
                     appName: extDisplayName,
-                    pairingFile: pairing
+                    pairingFile: pairing,
+                    expectedTeamID: expectedTeamID,
+                    rejectCrossTeamBundleID: true
                 )
                 try? extProfile.write(to: cacheURL)
                 if phase == .preFetchOnly {
@@ -1101,7 +1543,8 @@ extension AutoSignManager {
     private func syncShareExtensionProfileIfNeeded(
         for app: SideloadedApp,
         pairing: PairingFile?,
-        phase: RenewExecutionPhase = .full
+        phase: RenewExecutionPhase = .full,
+        expectedTeamID: String? = nil
     ) async {
         let lowerBundleID = app.bundleID.lowercased()
         let isGnoixHost = app.isHostApp
@@ -1132,7 +1575,9 @@ extension AutoSignManager {
                     bundleID: extBundleID,
                     appName: "Gnoix Share",
                     pairingFile: pairing,
-                    preserveExactBundleID: true
+                    preserveExactBundleID: true,
+                    expectedTeamID: expectedTeamID,
+                    rejectCrossTeamBundleID: true
                 )
                 try? extProfile.write(to: cacheURL)
                 if phase == .preFetchOnly {
@@ -1251,7 +1696,9 @@ extension AutoSignManager {
         bundleID: String,
         appName: String,
         pairingFile: PairingFile?,
-        preserveExactBundleID: Bool = false
+        preserveExactBundleID: Bool = false,
+        expectedTeamID: String? = nil,
+        rejectCrossTeamBundleID: Bool = false
     ) async throws -> Data {
         // 🛡️ Widget 与宿主共享主 App ID：任何续签/预取调用都不允许用 *.widget 去 Apple 注册独立 App ID。
         let lowerWidgetCheck = bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -1263,22 +1710,17 @@ extension AutoSignManager {
         }
         var errors: [String] = []
         let hostRealID = Bundle.main.bundleIdentifier ?? "cn.oily.Gnoix"
-        let isHostApp = IPAParserService.isHostApplication(bundleID: bundleID, appName: appName, specificTeamID: currentEffectiveTeamID)
+        let isHostApp = IPAParserService.isHostApplication(bundleID: bundleID, appName: appName, specificTeamID: expectedTeamID ?? currentEffectiveTeamID)
         let targetBundleIDToFetch = isHostApp ? hostRealID : bundleID
-        let cleanBundleID = IPAParserService.stripAllTeamIDSuffixes(from: targetBundleIDToFetch, specificTeamID: currentEffectiveTeamID).lowercased()
+        let cleanBundleID = IPAParserService.stripAllTeamIDSuffixes(from: targetBundleIDToFetch, specificTeamID: expectedTeamID ?? currentEffectiveTeamID).lowercased()
         
         // 智能通道选择：若拥有有效开发者 Token，优先走秒级的 AppleAuthService
         let hasStoredToken = AppleAuthService.shared.getStoredSessionToken() != nil
         if hasStoredToken {
             do {
                 NSLog("[AutoSignManager] 正在通过 AppleAuthService 通道拉取《%@》描述文件 (Target ID: %@)...", appName, targetBundleIDToFetch)
-                var targetSHA1: String? = nil
-                if let cachedP12 = UserDefaults.standard.data(forKey: "LCCertificateData") {
-                    let stored = GnoixContainerManager.loadJITLessCertificatePassword()
-                    let pass = stored.isEmpty ? (UserDefaults.standard.string(forKey: "LCCertificatePassword") ?? "") : stored
-                    let (_, _, sha1) = GnoixContainerManager.getP12CertificateInfo(p12Data: cachedP12, password: pass)
-                    targetSHA1 = sha1
-                }
+                let resolvedSHA1 = effectiveSigningCertSHA1(forEmail: config.appleID, teamID: expectedTeamID ?? currentEffectiveTeamID)
+                let targetSHA1: String? = resolvedSHA1.isEmpty ? nil : resolvedSHA1
                 // 快捷续签仅刷新已有应用的 7 天描述文件，绝不覆写云端已绑定的 App Groups，避免与已安装二进制 entitlements 冲突导致「不再可用」
                 let (profileData, _) = try await AppleAuthService.shared.fetchLatestProfileWithStoredToken(
                     bundleID: targetBundleIDToFetch,
@@ -1286,7 +1728,9 @@ extension AutoSignManager {
                     targetCertificateSHA1: targetSHA1,
                     targetDeviceUDID: pairingFile?.udid,
                     preserveExactBundleID: preserveExactBundleID,
-                    enableAppGroups: false
+                    enableAppGroups: false,
+                    expectedTeamID: expectedTeamID,
+                    rejectCrossTeamBundleID: rejectCrossTeamBundleID
                 )
                 if !profileData.isEmpty {
                     NSLog("[AutoSignManager] 🎉 成功通过 AppleAuthService 获取官方 7 天描述文件！(大小: %d 字节)", profileData.count)
@@ -1717,7 +2161,33 @@ extension AutoSignManager {
         
         // 2. 调用全套签名与安装引擎 (沿用该应用原本的签名通道，避免双通道模式下互相覆盖)
         let appSigningRoute = signingRoute(for: app)
-        let resignTargetOverride: String? = (app.isHostApp && appSigningRoute == .appleID && GnoixHostIdentity.isNonStandardIDForNewInstall)
+        let ownerResolution = (appSigningRoute == .appleID)
+            ? resolveRenewalOwner(for: app)
+            : (email: nil, expectedTeamID: nil, blockReason: nil)
+        let scopedSnapshot: ScopedAppleAccountSnapshot?
+        if appSigningRoute == .appleID {
+            if let block = ownerResolution.blockReason {
+                return (false, block)
+            }
+            if let ownerEmail = ownerResolution.email,
+               ownerEmail.caseInsensitiveCompare(config.appleID.trimmingCharacters(in: .whitespacesAndNewlines)) != .orderedSame {
+                scopedSnapshot = beginScopedAppleAccount(email: ownerEmail)
+                if scopedSnapshot == nil {
+                    return (false, "无法切换至《\(app.appName)》归属账号 \(ownerEmail)，已中止重签以避免跨账号占用配额。")
+                }
+                logSigning(">>> 👤 已临时切换至《\(app.appName)》归属账号: \(ownerEmail)（不改变当前页面选中账号）")
+            } else {
+                scopedSnapshot = nil
+            }
+        } else {
+            scopedSnapshot = nil
+        }
+        defer {
+            if let scopedSnapshot {
+                restoreScopedAccountSnapshot(scopedSnapshot)
+            }
+        }
+        let resignTargetOverride: String? = (app.isHostApp && appSigningRoute == .appleID && GnoixHostIdentity.isNonStandardIDForNewInstall && !GnoixHostIdentity.isCurrentBundleCanonicalForSavedAccount)
             ? GnoixHostIdentity.canonicalBundleID
             : (app.isHostApp ? nil : app.bundleID)
         let (success, _, rawMessage) = await installExternalIPA(
@@ -1725,6 +2195,7 @@ extension AutoSignManager {
             targetBundleIDOverride: resignTargetOverride,
             keepExtensionsOverride: app.isHostApp ? self.config.keepLiveContainerExtensions : nil,
             signingRouteOverride: appSigningRoute,
+            appleIDOverride: ownerResolution.email,
             certReuseContextOverride: .resignAndInstallApp(app)
         )
         
@@ -1740,7 +2211,10 @@ extension AutoSignManager {
                         sideloadedApps[idx].signedCertSHA1 = fp
                     }
                 } else {
-                    sideloadedApps[idx].signedCertSHA1 = self.effectiveSigningCertSHA1
+                    let sha = self.effectiveSigningCertSHA1(for: sideloadedApps[idx])
+                    if !sha.isEmpty {
+                        sideloadedApps[idx].signedCertSHA1 = sha
+                    }
                 }
                 sideloadedApps[idx].needsReinstall = false
                 sideloadedApps[idx].isInactive = false
@@ -1751,7 +2225,7 @@ extension AutoSignManager {
                 saveSideloadedApps()
             }
             
-            if (app.isHostApp || appSigningRoute == .appleID),
+            if app.isHostApp,
                let p12Data = UserDefaults.standard.data(forKey: "LCCertificateData") {
                 let stored = GnoixContainerManager.loadJITLessCertificatePassword()
                 let pass = stored.isEmpty ? (UserDefaults.standard.string(forKey: "LCCertificatePassword") ?? "") : stored
@@ -1806,16 +2280,39 @@ extension AutoSignManager {
             return true
         }
         let hostTeamID = (plist["TeamIdentifier"] as? [String])?.first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !hostTeamID.isEmpty else { return false }
         if isLoggedInApple,
            let userTeamID = currentEffectiveTeamID?.trimmingCharacters(in: .whitespacesAndNewlines),
            !userTeamID.isEmpty,
-           !hostTeamID.isEmpty,
            hostTeamID.caseInsensitiveCompare(userTeamID) != .orderedSame {
+            // 多账号场景：当前活跃账号可以在多个已保存 Apple ID 之间自由切换，
+            // 但宿主 App 本身只归属于其中一个签名 Team。只要宿主 Team 仍属于任一已保存账号
+            // （含账号缓存 P12 的 Team 与手动记忆的签名 Team），就说明它是正常个人自签宿主，
+            // 绝不能因为切到另一个活跃账号就误判为外部跳板证书并强制安装独立个人版。
+            let normalizedHostTeam = hostTeamID.uppercased()
+            // 规范宿主 ID 本身携带当前签名 Team（cn.oily.gnoix.<TeamID>）时，也证明是个人自签宿主而非外部跳板包。
+            let currentBundleID = (Bundle.main.bundleIdentifier ?? "").lowercased()
+            if currentBundleID.hasPrefix("cn.oily.gnoix"), currentBundleID.contains(hostTeamID.lowercased()) {
+                return false
+            }
+            if savedAppleAccounts.contains(where: {
+                ($0.teamID ?? "").trimmingCharacters(in: .whitespacesAndNewlines).uppercased() == normalizedHostTeam
+            }) {
+                return false
+            }
+            if config.selectedTeamIDByAppleID.values.contains(where: {
+                $0.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() == normalizedHostTeam
+            }) {
+                return false
+            }
+            if AppleAccountStore.shared.record(forTeamID: hostTeamID) != nil {
+                return false
+            }
             return true
         }
         // 注意：不再仅凭描述文件剩余天数 > 30 天就判定为「外部跳板证书」。
         // 用户曾用个人 P12/长期开发证书更新过宿主后，即使之后移除了 P12，已安装宿主自身仍是合法的个人签名版本，
-        // 不应反复弹窗要求转为个人签名版；仅 ProvisionsAllDevices（企业分发）或 Team 与当前 Apple ID 不一致才判定为外部跳板。
+        // 不应反复弹窗要求转为个人签名版；仅 ProvisionsAllDevices（企业分发）或宿主 Team 不属于任何已保存账号才判定为外部跳板。
         return false
     }
 
@@ -2246,7 +2743,7 @@ extension AutoSignManager {
             }
 
             let stoppedLoopback = await BuiltInLoopbackVPNManager.shared.stopAndWaitUntilDisconnected()
-            let stoppedProxy = await ProxyVPNManager.shared.stopAndWaitUntilDisconnected()
+            let stoppedProxy = await GnoixProxyVPNRegistry.shared.stopAndWaitUntilDisconnected()
             if stoppedLoopback || stoppedProxy {
                 await progressHandler?("正在自动断开内置 VPN，准备覆盖安装...", 0.88)
                 SystemLogManager.shared.log("覆盖安装前已自动断开内置 VPN 扩展，避免扩展占用导致安装挂起", level: .info, tag: "EmbedResign")
@@ -2340,6 +2837,20 @@ extension AutoSignManager {
         }.value
     }
 
+    /// 仅当证书属于当前宿主 Team 时才写入沙盒免 JIT 主槽，防止多账号签名误覆写宿主证书与清空容器缓存
+    private func syncJITLessCertIfHostTeam(p12Data: Data, password: String, invalidateContainers: Bool) {
+        let hostTeam = SigningEngine.shared.getCurrentAppTeamIdentifier()?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let certTeam = GnoixContainerManager.getP12CertificateInfo(p12Data: p12Data, password: password).teamId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !hostTeam.isEmpty && !certTeam.isEmpty && hostTeam.caseInsensitiveCompare(certTeam) != .orderedSame {
+            NSLog("[AutoSignManager] ℹ️ 本次签名证书属于非宿主 Team (%@ != %@)，跳过写入宿主沙盒免 JIT 主槽", certTeam, hostTeam)
+            return
+        }
+        GnoixContainerManager.shared.saveJITLessCertificate(p12Data: p12Data, password: password)
+        if invalidateContainers {
+            GnoixContainerManager.shared.invalidateAllContainerSignatures()
+        }
+    }
+
     public func signIPAWithOfficialChannel(
         ipaURL: URL,
         appName: String,
@@ -2347,7 +2858,8 @@ extension AutoSignManager {
         targetBundleIDOverride: String? = nil,
         keepExtensions: Bool? = nil,
         allowedExtensionNames: Set<String>? = nil,
-        displayNameOverride: String? = nil
+        displayNameOverride: String? = nil,
+        expectedTeamID: String? = nil
     ) async throws -> (signedAppURL: URL, signedIPAURL: URL) {
         self.cleanupTemporarySigningArtifacts()
         URLCache.shared.removeAllCachedResponses()
@@ -2359,7 +2871,8 @@ extension AutoSignManager {
         let initialCertPassword = GnoixContainerManager.getOrCreateRandomJITLessPassword()
         var (p12Data, p12Password, tempP12URL) = try await AppleAuthService.shared.fetchOrCreateDevelopmentCertificateP12(
             password: initialCertPassword,
-            anisetteServerURL: anisetteURL
+            anisetteServerURL: anisetteURL,
+            expectedTeamID: expectedTeamID
         )
         self.logSigning(">>> [官方通道] ✅ 成功获取开发者证书 P12 (大小: \(p12Data.count) 字节)")
         
@@ -2368,10 +2881,9 @@ extension AutoSignManager {
             self.logSigning(">>> [官方通道] 签名私钥证书 SHA1 指纹: \(sha1)")
         }
         
-        // 关键核心：将用于本次签名的同源开发证书及密码即时同步保存至沙盒，确保沙盒免 JIT 切片签名与宿主 100% 同源！
+        // 关键核心：仅当证书属于当前宿主 Team 时，才同步至沙盒免 JIT 主槽，避免多账号签名覆写宿主证书与清空容器缓存！
         await MainActor.run {
-            GnoixContainerManager.shared.saveJITLessCertificate(p12Data: p12Data, password: p12Password)
-            GnoixContainerManager.shared.invalidateAllContainerSignatures()
+            self.syncJITLessCertIfHostTeam(p12Data: p12Data, password: p12Password, invalidateContainers: true)
         }
         
         self.progress = 0.52
@@ -2418,7 +2930,7 @@ extension AutoSignManager {
         if isHostApp && !isHostCanonicalMigration,
            let reused = AppleAuthService.shared.tryReuseHostEmbeddedProfile(
                expectedBundleID: effectiveBundleIDToFetch,
-               expectedTeamID: currentEffectiveTeamID,
+               expectedTeamID: expectedTeamID ?? currentEffectiveTeamID,
                targetCertificateSHA1: targetCertSHA1,
                targetDeviceUDID: pairingFile?.udid,
                enableAppGroups: enableAppGroups,
@@ -2440,7 +2952,8 @@ extension AutoSignManager {
                 enableAppGroups: enableAppGroups,
                 requestedAppGroups: extractedAppGroups,
                 originalEntitlements: extractedOriginalEntitlements,
-                forceCanonicalHostID: isHostCanonicalMigration
+                forceCanonicalHostID: isHostCanonicalMigration,
+                expectedTeamID: expectedTeamID
             )
         } catch {
             let errMsg = error.localizedDescription
@@ -2450,13 +2963,13 @@ extension AutoSignManager {
                 (p12Data, p12Password, tempP12URL) = try await AppleAuthService.shared.fetchOrCreateDevelopmentCertificateP12(
                     password: refreshedPass,
                     anisetteServerURL: anisetteURL,
-                    forceRefresh: true
+                    forceRefresh: true,
+                    expectedTeamID: expectedTeamID
                 )
                 let (_, _, newSHA1) = GnoixContainerManager.getP12CertificateInfo(p12Data: p12Data, password: p12Password)
                 targetCertSHA1 = newSHA1
                 await MainActor.run {
-                    GnoixContainerManager.shared.saveJITLessCertificate(p12Data: p12Data, password: p12Password)
-                    GnoixContainerManager.shared.invalidateAllContainerSignatures()
+                    self.syncJITLessCertIfHostTeam(p12Data: p12Data, password: p12Password, invalidateContainers: true)
                 }
                 (profileData, actualBundleID) = try await AppleAuthService.shared.fetchLatestProfileWithStoredToken(
                     bundleID: effectiveBundleIDToFetch,
@@ -2468,7 +2981,8 @@ extension AutoSignManager {
                     enableAppGroups: enableAppGroups,
                     requestedAppGroups: extractedAppGroups,
                     originalEntitlements: extractedOriginalEntitlements,
-                    forceCanonicalHostID: isHostCanonicalMigration
+                    forceCanonicalHostID: isHostCanonicalMigration,
+                    expectedTeamID: expectedTeamID
                 )
                 self.logSigning(">>> [官方通道] ✅ 全新开发者证书申请成功，已生成有效描述文件！")
             } else if isHostApp && !isHostCanonicalMigration, let fallbackData = SigningEngine.shared.loadHostEmbeddedProvisionData() {
@@ -2495,12 +3009,12 @@ extension AutoSignManager {
                 (p12Data, p12Password, tempP12URL) = try await AppleAuthService.shared.fetchOrCreateDevelopmentCertificateP12(
                     password: GnoixContainerManager.getOrCreateRandomJITLessPassword(),
                     anisetteServerURL: anisetteURL,
-                    forceRefresh: !hasCert
+                    forceRefresh: !hasCert,
+                    expectedTeamID: expectedTeamID
                 )
                 let (_, _, newTargetSHA1) = GnoixContainerManager.getP12CertificateInfo(p12Data: p12Data, password: p12Password)
                 await MainActor.run {
-                    GnoixContainerManager.shared.saveJITLessCertificate(p12Data: p12Data, password: p12Password)
-                    GnoixContainerManager.shared.invalidateAllContainerSignatures()
+                    self.syncJITLessCertIfHostTeam(p12Data: p12Data, password: p12Password, invalidateContainers: true)
                 }
                 (profileData, actualBundleID) = try await AppleAuthService.shared.fetchLatestProfileWithStoredToken(
                     bundleID: effectiveBundleIDToFetch,
@@ -2512,7 +3026,8 @@ extension AutoSignManager {
                     enableAppGroups: enableAppGroups,
                     requestedAppGroups: extractedAppGroups,
                     originalEntitlements: extractedOriginalEntitlements,
-                    forceCanonicalHostID: isHostCanonicalMigration
+                    forceCanonicalHostID: isHostCanonicalMigration,
+                    expectedTeamID: expectedTeamID
                 )
             }
         }
@@ -2527,9 +3042,9 @@ extension AutoSignManager {
                !hostProfile.bundleIdentifier.contains("*"),
                !hostProfile.bundleIdentifier.isEmpty {
                 // iOS installd 严格区分 Bundle ID 大小写（如 cn.oily.Gnoix.TEAM != cn.oily.gnoix.TEAM）
+                // 切勿在主线程签名途中同步调用 exportBackup()（4GB+ 容器拷贝压缩会卡死主线程并触发 Jetsam OOM 强杀）
                 if hostProfile.bundleIdentifier != hostRealID {
-                    self.logSigning(">>> 🧭 宿主 Bundle ID 变更为 \(hostProfile.bundleIdentifier)（当前运行 ID: \(hostRealID)），正在自动将当前数据备份至共享 App Group 以便新实例无缝继承...")
-                    _ = try? HostMigrationService.shared.exportBackup()
+                    self.logSigning(">>> 🧭 目标宿主 Bundle ID 为 \(hostProfile.bundleIdentifier)（当前运行 ID: \(hostRealID)），将作为独立新实例安装（如需迁移旧数据请先在规范化页面手动导出备份）")
                 }
                 actualBundleID = hostProfile.bundleIdentifier
             } else {

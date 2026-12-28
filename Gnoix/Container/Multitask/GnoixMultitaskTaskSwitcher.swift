@@ -861,7 +861,7 @@ final class GnoixTaskSwitcherView: UIView, UIScrollViewDelegate, UIGestureRecogn
             header.addSubview(icon)
 
             let label = UILabel(frame: .zero)
-            label.text = card.session.app.name
+            label.text = card.session.displayName
             label.font = .systemFont(ofSize: 14, weight: .semibold)
             label.textColor = UIColor.white.withAlphaComponent(0.94)
             label.lineBreakMode = .byTruncatingTail
