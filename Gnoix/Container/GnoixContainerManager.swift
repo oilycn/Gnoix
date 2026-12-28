@@ -4511,14 +4511,14 @@ public final class GnoixContainerManager: ObservableObject {
 
         let lcAppInfoURL = appBundleURL.appendingPathComponent("LCAppInfo.plist")
         guard let lcInfo = GnoixContainerService.shared.readAppInfo(folderName: app.folderName),
-              let diskUUID = lcInfo["LCDataUUID"] as? String,
-              !diskUUID.isEmpty else {
+              let defaultUUID = lcInfo["LCDataUUID"] as? String,
+              !defaultUUID.isEmpty else {
             reportLaunchValidationFailure("LCAppInfo.plist 缺失或 LCDataUUID 无效", appPath: lcAppInfoURL.path)
             return
         }
         // 多数据容器入口：app.dataUUID 可以是非默认容器，只要在容器清单内即合法
         let knownUUIDs = ((lcInfo["GnoixDataContainers"] as? [[String: Any]]) ?? []).compactMap { $0["uuid"] as? String }
-        guard diskUUID == app.dataUUID || knownUUIDs.contains(app.dataUUID) else {
+        guard defaultUUID == app.dataUUID || knownUUIDs.contains(app.dataUUID) else {
             reportLaunchValidationFailure("列表中的容器 UUID 与 LCAppInfo.plist 不一致，请重新扫描", appPath: app.folderName)
             return
         }
