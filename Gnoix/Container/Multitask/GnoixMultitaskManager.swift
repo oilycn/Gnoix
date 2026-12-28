@@ -727,7 +727,14 @@ public final class GnoixMultitaskManager: NSObject, ObservableObject {
     }
 
     public func activeSession(for app: ContainerAppItem) -> GnoixMultitaskSession? {
-        sessions.first { $0.id == app.dataUUID || $0.app.folderName == app.folderName }
+        // 只按 dataUUID 判重：同一 .app 的不同数据容器是不同账号实例，
+        // 按 folderName 判重会让第二个容器启动时聚焦第一个窗口，看起来像没隔离。
+        sessions.first { $0.id == app.dataUUID }
+    }
+
+    /// 同一 .app 文件夹下的全部会话（覆盖安装/删除时需要全部结束）
+    public func allSessions(forFolderName folderName: String) -> [GnoixMultitaskSession] {
+        sessions.filter { $0.app.folderName == folderName }
     }
 
     private func makeSceneViewController(app: ContainerAppItem, dataUUID: String) -> LCMultitaskSceneViewController {
@@ -751,7 +758,7 @@ public final class GnoixMultitaskManager: NSObject, ObservableObject {
         GnoixSwitcherPluginManager.shared.loadHostSwitcherPluginIfNeeded()
         GnoixMultitaskOverlayController.shared.ensureWindowAttached()
 
-        if let existing = sessions.first(where: { $0.id == dataUUID || $0.app.folderName == app.folderName }) {
+        if let existing = sessions.first(where: { $0.id == dataUUID }) {
             if let explicitMax = overrideMaximized, existing.isMaximized != explicitMax {
                 existing.isMaximized = explicitMax
                 existing.sceneVC.isNativeWindow = explicitMax
@@ -798,7 +805,7 @@ public final class GnoixMultitaskManager: NSObject, ObservableObject {
     }
 
     private func launchInNativeWindowMode(app: ContainerAppItem, dataUUID: String) {
-        if let existing = sessions.first(where: { $0.id == dataUUID || $0.app.folderName == app.folderName }) {
+        if let existing = sessions.first(where: { $0.id == dataUUID }) {
             openInNativeWindow(sessionID: existing.id)
             return
         }

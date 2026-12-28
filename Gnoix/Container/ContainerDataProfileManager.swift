@@ -19,6 +19,8 @@ public struct ContainerDataProfile: Identifiable, Equatable {
     public let createdAt: TimeInterval
     public let isActive: Bool
     public let sizeBytes: Int64
+    public var isolateAppGroup: Bool = false
+    public var spoofIdentifierForVendor: Bool = false
 
     public var formattedSize: String {
         ByteCountFormatter.string(fromByteCount: sizeBytes, countStyle: .file)
@@ -39,6 +41,34 @@ public final class ContainerDataProfileManager {
             .appendingPathComponent("Data", isDirectory: true)
             .appendingPathComponent("Application", isDirectory: true)
             .appendingPathComponent(uuid, isDirectory: true)
+    }
+
+    private func readContainerInfo(for uuid: String) -> [String: Any] {
+        let url = dataFolderURL(for: uuid).appendingPathComponent("LCContainerInfo.plist")
+        guard let data = try? Data(contentsOf: url),
+              let dict = (try? PropertyListSerialization.propertyList(from: data, options: [], format: nil)) as? [String: Any] else {
+            return [:]
+        }
+        return dict
+    }
+
+    /// 逐容器隔离开关（写 LCContainerInfo.plist，LC 核心下次启动读取）。
+    /// 开启 App Group 隔离后客态读的是容器内独立目录，旧共享目录里的登录态不会带过来，需重新登录。
+    public func setIsolation(for uuid: String, isolateAppGroup: Bool? = nil, spoofIdentifierForVendor: Bool? = nil) {
+        var info = readContainerInfo(for: uuid)
+        if let isolateAppGroup { info["isolateAppGroup"] = isolateAppGroup }
+        if let spoofIdentifierForVendor {
+            info["spoofIdentifierForVendor"] = spoofIdentifierForVendor
+            if spoofIdentifierForVendor && ((info["spoofedIdentifierForVendor"] as? String) ?? "").isEmpty {
+                info["spoofedIdentifierForVendor"] = UUID().uuidString
+            }
+        }
+        let url = dataFolderURL(for: uuid).appendingPathComponent("LCContainerInfo.plist")
+        if let data = try? PropertyListSerialization.data(fromPropertyList: info, format: .binary, options: 0) {
+            try? data.write(to: url, options: .atomic)
+        }
+        NSLog("[DataProfile] 🔒 容器 %@ 隔离设置 isolateAppGroup=%@ spoofIDFV=%@", uuid,
+              String(describing: info["isolateAppGroup"]), String(describing: info["spoofIdentifierForVendor"]))
     }
 
     private func readLCInfo(for app: ContainerAppItem) -> [String: Any] {
@@ -95,12 +125,15 @@ public final class ContainerDataProfileManager {
             let name = (entry["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let createdAt = (entry["createdAt"] as? Double) ?? 0
             let size = directorySize(at: dataFolderURL(for: uuid))
+            let containerInfo = readContainerInfo(for: uuid)
             return ContainerDataProfile(
                 id: uuid,
                 name: (name?.isEmpty == false) ? name! : "数据容器",
                 createdAt: createdAt,
                 isActive: uuid == activeUUID,
-                sizeBytes: size
+                sizeBytes: size,
+                isolateAppGroup: (containerInfo["isolateAppGroup"] as? Bool) ?? false,
+                spoofIdentifierForVendor: (containerInfo["spoofIdentifierForVendor"] as? Bool) ?? false
             )
         }
     }
@@ -554,13 +587,14 @@ public struct ContainerDataProfilesSheetView: View {
                                         .padding(.horizontal, 4)
                                 }
                             }
+
                         }
                         .padding(.vertical, 4)
                     }
                 } header: {
                     Text("数据容器列表（同一应用多开账号免重复占空间）")
                 } footer: {
-                    Text("不同数据容器共享同一份 App 本体，Documents、Preferences 与隔离 Keychain 完全独立；开启多任务时可直接同时双开多个账号。")
+                    Text("不同数据容器共享同一份 App 本体，Documents、Preferences 与隔离 Keychain 完全独立；开启多任务时可直接同时双开多个账号。新容器默认隔离 App Group 并伪装 IDFV，多开不串号。")
                 }
             }
             .navigationTitle("多数据容器与备份")
