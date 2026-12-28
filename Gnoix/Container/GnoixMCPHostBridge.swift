@@ -410,8 +410,12 @@ final class GnoixMCPHostBridge: GnoixMCPHostBridging {
                     "keepAlive": session.keepAliveInBackground,
                     "scale": Double(session.scaleRatio),
                     "frame": {
-                        let v = session.sceneVC.view
-                        let f = v.window.map { v.convert(v.bounds, to: $0) } ?? v.frame
+                        let f: CGRect
+                        if let v = session.sceneVC.view, let w = v.window {
+                            f = v.convert(v.bounds, to: w)
+                        } else {
+                            f = session.sceneVC.view?.frame ?? .zero
+                        }
                         return ["x": Double(f.origin.x), "y": Double(f.origin.y),
                                 "width": Double(f.width), "height": Double(f.height)]
                     }()
