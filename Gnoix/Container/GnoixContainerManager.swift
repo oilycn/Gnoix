@@ -2577,7 +2577,40 @@ public final class GnoixContainerManager: ObservableObject {
 
     private var lastScannedAppsFingerprint: String = ""
 
+    /// Keychain 组撞号修复：两个容器同组会共享登录态（多开串号）。
+    /// 保留先到者，其余重新分配空闲组（下次启动生效，需重新登录）。
+    public func repairDuplicateKeychainGroups() {
+        let fm = FileManager.default
+        let base = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("Data/Application", isDirectory: true)
+        guard let dirs = try? fm.contentsOfDirectory(at: base, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else { return }
+        var owner: [Int: String] = [:]
+        var used = Set<Int>()
+        var duplicates: [(URL, [String: Any])] = []
+        for dir in dirs.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+            let url = dir.appendingPathComponent("LCContainerInfo.plist")
+            guard let data = try? Data(contentsOf: url),
+                  var info = (try? PropertyListSerialization.propertyList(from: data, options: [], format: nil)) as? [String: Any] else { continue }
+            let group = (info["keychainGroupId"] as? NSNumber)?.intValue ?? 0
+            if owner[group] == nil {
+                owner[group] = dir.lastPathComponent
+                used.insert(group)
+            } else {
+                duplicates.append((url, info))
+            }
+        }
+        for (url, var info) in duplicates {
+            guard let free = (0..<128).first(where: { !used.contains($0) }) else { break }
+            used.insert(free)
+            info["keychainGroupId"] = NSNumber(value: free)
+            if let data = try? PropertyListSerialization.data(fromPropertyList: info, format: .binary, options: 0) {
+                try? data.write(to: url, options: .atomic)
+            }
+            NSLog("[Container] 🔑 Keychain 组撞号修复 %@ -> 组 %d", url.deletingLastPathComponent().lastPathComponent, free)
+        }
+    }
+
     public func scanInstalledApps(force: Bool = true) {
+        repairDuplicateKeychainGroups()
         let fm = FileManager.default
         let appsDir = applicationsDirectory
 
