@@ -3,12 +3,13 @@
 //  Gnoix / Container
 //
 //  宿主侧 MCP 桥接实现与动态弹窗容器：
-//  - 向 `GnoixMCPRegistry` 提供容器状态指标、局域网 IP、插件导入与 10 项容器调试工具；
+//  - 向 `GnoixMCPRegistry` 提供容器状态指标、局域网 IP、插件导入与容器调试工具（含多容器/会话扩展）；
 //  - 未安装 `MCPPlugin` 时展示一键安装/本地导入引导页，热加载后自动无缝切换为完整控制台。
 //
 
 import Foundation
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 import GnoixPluginKit
 
@@ -253,8 +254,31 @@ final class GnoixMCPHostBridge: GnoixMCPHostBridging {
 
         case "launch_app":
             guard let appId = arguments["app_id"] as? String,
-                  let app = cm.installedApps.first(where: { $0.id == appId || $0.name == appId }) else {
+                  let baseApp = cm.installedApps.first(where: { $0.id == appId || $0.name == appId }) else {
                 throw NSError(domain: "GnoixMCP", code: 404, userInfo: [NSLocalizedDescriptionKey: "应用不存在: \(arguments["app_id"] ?? "")"])
+            }
+            // data_uuid 指定数据容器（多开账号）；缺省为默认容器
+            let app: ContainerAppItem
+            if let dataUUID = arguments["data_uuid"] as? String, !dataUUID.isEmpty, dataUUID != baseApp.dataUUID {
+                guard ContainerDataProfileManager.shared.profileRefs(for: baseApp).contains(where: { $0.uuid == dataUUID }) else {
+                    throw NSError(domain: "GnoixMCP", code: 404, userInfo: [NSLocalizedDescriptionKey: "数据容器不存在: \(dataUUID)"])
+                }
+                app = ContainerAppItem(
+                    id: "\(baseApp.id)#\(dataUUID)",
+                    name: ContainerDataProfileManager.shared.displayName(for: baseApp, dataUUID: dataUUID),
+                    bundleId: baseApp.bundleId,
+                    version: baseApp.version,
+                    folderName: baseApp.folderName,
+                    dataUUID: dataUUID,
+                    appURL: baseApp.appURL,
+                    iconImage: baseApp.iconImage,
+                    sizeString: baseApp.sizeString,
+                    installedDate: baseApp.installedDate,
+                    dataDirectoryError: nil,
+                    isJITEnabled: baseApp.isJITEnabled
+                )
+            } else {
+                app = baseApp
             }
             let mode = arguments["mode"] as? String ?? "follow_config"
             if mode == "jit" {
@@ -274,8 +298,130 @@ final class GnoixMCPHostBridge: GnoixMCPHostBridging {
             }
 
         case "terminate_app":
+            // data_uuid 指定单个会话；缺省关闭全部（兼容旧行为）
+            if let dataUUID = arguments["data_uuid"] as? String, !dataUUID.isEmpty {
+                guard GnoixMultitaskManager.shared.sessions.contains(where: { $0.id == dataUUID }) else {
+                    throw NSError(domain: "GnoixMCP", code: 404, userInfo: [NSLocalizedDescriptionKey: "会话不存在: \(dataUUID)"])
+                }
+                GnoixMultitaskManager.shared.terminateSession(dataUUID)
+                return "已关闭会话: \(dataUUID)"
+            }
             GnoixMultitaskManager.shared.terminateAllSessions()
             return "已关闭全部多任务客态进程"
+
+        case "list_sessions":
+            let manager = GnoixMultitaskManager.shared
+            let sessions = manager.sessions.map { session -> [String: Any] in
+                [
+                    "id": session.id,
+                    "dataUUID": session.id,
+                    "folderName": session.app.folderName,
+                    "bundleId": session.app.bundleId,
+                    "appName": session.app.name,
+                    "displayName": session.displayName,
+                    "pid": Int(session.sceneVC.pid),
+                    "running": session.isRunning,
+                    "minimized": session.isMinimized,
+                    "maximized": session.isMaximized,
+                    "focused": manager.focusedSessionID == session.id,
+                    "keepAlive": session.keepAliveInBackground
+                ]
+            }
+            let data = try JSONSerialization.data(withJSONObject: sessions, options: [.prettyPrinted])
+            return String(data: data, encoding: .utf8) ?? "[]"
+
+        case "focus_session":
+            guard let dataUUID = arguments["data_uuid"] as? String, !dataUUID.isEmpty else {
+                throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "缺少 data_uuid 参数"])
+            }
+            guard GnoixMultitaskManager.shared.sessions.contains(where: { $0.id == dataUUID }) else {
+                throw NSError(domain: "GnoixMCP", code: 404, userInfo: [NSLocalizedDescriptionKey: "会话不存在: \(dataUUID)"])
+            }
+            GnoixMultitaskManager.shared.restoreAndFocus(sessionID: dataUUID)
+            return "已聚焦会话: \(dataUUID)"
+
+        case "host_screenshot":
+            // 可选 data_uuid 指定会话窗口；缺省截宿主 key window。返回 JPEG 文件路径（与客态截图工具一致）
+            let view: UIView
+            if let dataUUID = arguments["data_uuid"] as? String, !dataUUID.isEmpty {
+                guard let session = GnoixMultitaskManager.shared.sessions.first(where: { $0.id == dataUUID }) else {
+                    throw NSError(domain: "GnoixMCP", code: 404, userInfo: [NSLocalizedDescriptionKey: "会话不存在: \(dataUUID)"])
+                }
+                view = session.sceneVC.view
+            } else if let key = UIApplication.shared.connectedScenes
+                .compactMap({ $0 as? UIWindowScene })
+                .flatMap({ $0.windows })
+                .first(where: { $0.isKeyWindow }) {
+                view = key
+            } else {
+                throw NSError(domain: "GnoixMCP", code: 500, userInfo: [NSLocalizedDescriptionKey: "没有可截图的窗口"])
+            }
+            let bounds = view.bounds
+            guard bounds.width > 1 else {
+                throw NSError(domain: "GnoixMCP", code: 500, userInfo: [NSLocalizedDescriptionKey: "窗口尺寸为 0，无法截图"])
+            }
+            let renderer = UIGraphicsImageRenderer(bounds: bounds)
+            var image = renderer.image { ctx in
+                if !view.drawHierarchy(in: bounds, afterScreenUpdates: false) {
+                    view.layer.render(in: ctx.cgContext)
+                }
+            }
+            let maxWidth = CGFloat(arguments["max_width"] as? Int ?? 600)
+            let pixelWidth = image.size.width * image.scale
+            if maxWidth > 0, pixelWidth > maxWidth {
+                let ratio = maxWidth / pixelWidth
+                let size = CGSize(width: floor(image.size.width * ratio), height: floor(image.size.height * ratio))
+                let format = UIGraphicsImageRendererFormat.default()
+                format.scale = image.scale
+                let base = image
+                image = UIGraphicsImageRenderer(size: size, format: format).image { _ in
+                    base.draw(in: CGRect(origin: .zero, size: size))
+                }
+            }
+            let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            let dir = docs.appendingPathComponent("GnoixRemoteControl", isDirectory: true)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let target = dir.appendingPathComponent("host-\(Int(Date().timeIntervalSince1970)).jpg")
+            try image.jpegData(compressionQuality: 0.8)?.write(to: target)
+            return "截图已保存: \(target.path)"
+
+        case "container_isolation":
+            // 多开隔离诊断：每个应用/数据容器的 LCContainerInfo 实际值
+            let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            var rows: [[String: Any]] = []
+            for app in cm.installedApps {
+                for profile in ContainerDataProfileManager.shared.listProfiles(for: app) {
+                    let infoURL = docs.appendingPathComponent("Data/Application/\(profile.id)/LCContainerInfo.plist")
+                    let info = (try? Data(contentsOf: infoURL)).flatMap {
+                        (try? PropertyListSerialization.propertyList(from: $0, options: [], format: nil)) as? [String: Any]
+                    } ?? [:]
+                    rows.append([
+                        "app": app.name, "folderName": app.folderName, "bundleId": app.bundleId,
+                        "profile": profile.name, "dataUUID": profile.id, "isActive": profile.isActive,
+                        "keychainGroupId": info["keychainGroupId"] ?? NSNull(),
+                        "isolateAppGroup": info["isolateAppGroup"] ?? NSNull(),
+                        "spoofIdentifierForVendor": info["spoofIdentifierForVendor"] ?? NSNull(),
+                        "spoofedIdentifierForVendor": info["spoofedIdentifierForVendor"] ?? NSNull()
+                    ])
+                }
+            }
+            let data = try JSONSerialization.data(withJSONObject: rows, options: [.prettyPrinted])
+            return String(data: data, encoding: .utf8) ?? "[]"
+
+        case "signing_status":
+            let sign = AutoSignManager.shared
+            let cert = sign.certInfo
+            let status: [String: Any] = [
+                "hasPairingFile": sign.pairingFile != nil,
+                "pairingCredentialRejected": sign.pairingCredentialRejected,
+                "certificateName": cert.certificateName,
+                "teamID": cert.teamID,
+                "teamName": cert.teamName ?? NSNull(),
+                "expirationDate": cert.expirationDate.map { ISO8601DateFormatter().string(from: $0) } ?? NSNull(),
+                "isJITEnabled": LCMachOHelper.isJITEnabled()
+            ]
+            let data = try JSONSerialization.data(withJSONObject: status, options: [.prettyPrinted])
+            return String(data: data, encoding: .utf8) ?? "{}"
 
         default:
             throw NSError(domain: "GnoixMCP", code: 404, userInfo: [NSLocalizedDescriptionKey: "未实现的调试工具: \(toolName)"])
