@@ -571,6 +571,61 @@ final class GnoixMCPHostBridge: GnoixMCPHostBridging {
             }
             return "window_action \(action) 已执行: \(dataUUID)"
 
+        case "list_containers", "create_container", "rename_container", "delete_container", "clone_app", "set_container_isolation":
+            // 多开容器管理：app_id 按 id/name/folderName/bundleId 解析
+            guard let appId = arguments["app_id"] as? String,
+                  let app = cm.installedApps.first(where: { $0.id == appId || $0.name == appId || $0.folderName == appId || $0.bundleId == appId }) else {
+                throw NSError(domain: "GnoixMCP", code: 404, userInfo: [NSLocalizedDescriptionKey: "应用不存在: \(arguments["app_id"] ?? "")"])
+            }
+            let pm = ContainerDataProfileManager.shared
+            func profileJSON(_ p: ContainerDataProfile) -> [String: Any] {
+                ["uuid": p.id, "name": p.name, "isActive": p.isActive, "sizeBytes": p.sizeBytes,
+                 "isolateAppGroup": p.isolateAppGroup, "spoofIdentifierForVendor": p.spoofIdentifierForVendor]
+            }
+            switch toolName {
+            case "list_containers":
+                let rows = pm.listProfiles(for: app).map(profileJSON)
+                let data = try JSONSerialization.data(withJSONObject: rows, options: [.prettyPrinted])
+                return String(data: data, encoding: .utf8) ?? "[]"
+            case "create_container":
+                let profile = pm.createProfile(for: app, name: (arguments["name"] as? String) ?? "")
+                // 新容器默认隔离：createContainerDataDirectory 已写 isolate/spoof 默认值时以实际值为准回读
+                let created = pm.listProfiles(for: app).first(where: { $0.id == profile.id }) ?? profile
+                let data = try JSONSerialization.data(withJSONObject: profileJSON(created), options: [.prettyPrinted])
+                return String(data: data, encoding: .utf8) ?? "{}"
+            case "rename_container":
+                guard let uuid = arguments["data_uuid"] as? String, let name = arguments["name"] as? String else {
+                    throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "rename_container 需要 data_uuid 与 name"])
+                }
+                pm.renameProfile(uuid, to: name, for: app)
+                return "容器 \(uuid) 已改名为 \(name)"
+            case "delete_container":
+                guard let uuid = arguments["data_uuid"] as? String else {
+                    throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "delete_container 需要 data_uuid"])
+                }
+                if GnoixMultitaskManager.shared.sessions.contains(where: { $0.id == uuid && $0.isRunning }) {
+                    throw NSError(domain: "GnoixMCP", code: 409, userInfo: [NSLocalizedDescriptionKey: "容器 \(uuid) 正在运行，请先 terminate_app(data_uuid) 再删除"])
+                }
+                guard pm.deleteProfile(uuid, for: app) else {
+                    throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "删除失败：容器不存在或为唯一容器"])
+                }
+                return "容器 \(uuid) 已删除"
+            case "clone_app":
+                let result = await cm.cloneInstalledApp(app)
+                if !result.success {
+                    throw NSError(domain: "GnoixMCP", code: 500, userInfo: [NSLocalizedDescriptionKey: result.message])
+                }
+                return result.message
+            default: // set_container_isolation
+                guard let uuid = arguments["data_uuid"] as? String else {
+                    throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "set_container_isolation 需要 data_uuid"])
+                }
+                pm.setIsolation(for: uuid,
+                                isolateAppGroup: arguments["isolate_app_group"] as? Bool,
+                                spoofIdentifierForVendor: arguments["spoof_idfv"] as? Bool)
+                return "容器 \(uuid) 隔离设置已更新（下次启动生效）"
+            }
+
         default:
             throw NSError(domain: "GnoixMCP", code: 404, userInfo: [NSLocalizedDescriptionKey: "未实现的调试工具: \(toolName)"])
         }
