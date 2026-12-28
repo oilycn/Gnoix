@@ -1576,7 +1576,7 @@ final class GnoixMCPHostBridge: GnoixMCPHostBridging {
         let text = UIPasteboard.general.string
         return try bridgeJSON([
             "hasStrings": UIPasteboard.general.hasStrings,
-            "text": text ?? NSNull(),
+            "text": text as Any? ?? NSNull(),
             "note": "宿主剪贴板；iOS 可能弹出粘贴授权提示"
         ])
     }
