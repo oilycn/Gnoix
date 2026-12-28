@@ -222,6 +222,7 @@ public final class ContainerDataProfileManager {
         info["GnoixDataContainers"] = rawList
         writeLCInfo(info, for: app)
         invalidateProfileNameCache()
+        GnoixContainerService.shared.scanInstalledApps()
         NSLog("[DataProfile] ✅ 已为《%@》创建新数据容器: %@ (%@)", app.name, finalName, newUUID)
 
         return ContainerDataProfile(id: newUUID, name: finalName, createdAt: now, isActive: false, sizeBytes: 0)
@@ -253,6 +254,8 @@ public final class ContainerDataProfileManager {
         }
         info["GnoixDataContainers"] = rawList
         writeLCInfo(info, for: app)
+        invalidateProfileNameCache()
+        GnoixContainerService.shared.scanInstalledApps()
     }
 
     public func deleteProfile(_ uuid: String, for app: ContainerAppItem) -> Bool {

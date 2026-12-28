@@ -2586,7 +2586,37 @@ public final class GnoixContainerManager: ObservableObject {
 
     private var lastScannedAppsFingerprint: String = ""
 
+    /// 存量清理：独立分身曾继承源应用的数据容器清单（正交性污染）。
+    /// 移除指向其他应用默认容器的条目，只保留本应用自己的。
+    public func repairInheritedContainerLists() {
+        let fm = FileManager.default
+        guard let subdirs = try? fm.contentsOfDirectory(at: applicationsDirectory, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else { return }
+        var ownerByUUID: [String: String] = [:]
+        var infos: [(folder: String, info: [String: Any])] = []
+        for dir in subdirs where dir.pathExtension == "app" {
+            guard let info = GnoixContainerService.shared.readAppInfo(folderName: dir.lastPathComponent) else { continue }
+            infos.append((dir.lastPathComponent, info))
+            if let uuid = info["LCDataUUID"] as? String { ownerByUUID[uuid] = dir.lastPathComponent }
+        }
+        for (folder, var info) in infos {
+            guard var list = info["GnoixDataContainers"] as? [[String: Any]] else { continue }
+            let own = info["LCDataUUID"] as? String
+            let before = list.count
+            list.removeAll { entry in
+                guard let uuid = entry["uuid"] as? String, uuid != own,
+                      let owner = ownerByUUID[uuid], owner != folder else { return false }
+                return true
+            }
+            if list.count != before {
+                info["GnoixDataContainers"] = list
+                _ = GnoixContainerService.shared.writeAppInfo(folderName: folder, info: info)
+                NSLog("[Container] 🧹 清理分身继承的容器清单 %@ (%d->%d)", folder, before, list.count)
+            }
+        }
+    }
+
     public func scanInstalledApps(force: Bool = true) {
+        repairInheritedContainerLists()
         let fm = FileManager.default
         let appsDir = applicationsDirectory
 
@@ -3555,6 +3585,8 @@ public final class GnoixContainerManager: ObservableObject {
                 lcDict[UDKey.Container.selectedContainer] = newUUID
                 lcDict["bundlePath"] = candidateFolder
                 lcDict["LCContainers"] = [["folderName": newUUID, "name": "Default"]]
+                // 独立分身与数据容器正交：不继承源应用的数据容器清单
+                lcDict["GnoixDataContainers"] = [["uuid": newUUID, "name": "默认容器", "createdAt": Date().timeIntervalSince1970]]
 
                 guard GnoixContainerService.shared.writeAppInfo(folderName: candidateFolder, info: lcDict) else {
                     throw NSError(domain: "GnoixContainer", code: 3, userInfo: [NSLocalizedDescriptionKey: "多开分身元数据写入失败"])
