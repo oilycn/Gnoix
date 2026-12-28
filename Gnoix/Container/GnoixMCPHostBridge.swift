@@ -492,10 +492,10 @@ final class GnoixMCPHostBridge: GnoixMCPHostBridging {
                     rows.append([
                         "app": app.name, "folderName": app.folderName, "bundleId": app.bundleId,
                         "profile": profile.name, "dataUUID": profile.id, "isActive": profile.isActive,
-                        "keychainGroupId": info["keychainGroupId"] ?? NSNull(),
-                        "isolateAppGroup": info["isolateAppGroup"] ?? NSNull(),
-                        "spoofIdentifierForVendor": info["spoofIdentifierForVendor"] ?? NSNull(),
-                        "spoofedIdentifierForVendor": info["spoofedIdentifierForVendor"] ?? NSNull()
+                        "keychainGroupId": (info["keychainGroupId"] as Any?) ?? NSNull(),
+                        "isolateAppGroup": (info["isolateAppGroup"] as Any?) ?? NSNull(),
+                        "spoofIdentifierForVendor": (info["spoofIdentifierForVendor"] as Any?) ?? NSNull(),
+                        "spoofedIdentifierForVendor": (info["spoofedIdentifierForVendor"] as Any?) ?? NSNull()
                     ])
                 }
             }
@@ -510,8 +510,8 @@ final class GnoixMCPHostBridge: GnoixMCPHostBridging {
                 "pairingCredentialRejected": sign.pairingCredentialRejected,
                 "certificateName": cert.certificateName,
                 "teamID": cert.teamID,
-                "teamName": cert.teamName ?? NSNull(),
-                "expirationDate": cert.expirationDate.map { ISO8601DateFormatter().string(from: $0) } ?? NSNull(),
+                "teamName": (cert.teamName as Any?) ?? NSNull(),
+                "expirationDate": (cert.expirationDate.map { ISO8601DateFormatter().string(from: $0) } as Any?) ?? NSNull(),
                 "isJITEnabled": LCMachOHelper.isJITEnabled()
             ]
             let data = try JSONSerialization.data(withJSONObject: status, options: [.prettyPrinted])
@@ -741,7 +741,7 @@ final class GnoixMCPHostBridge: GnoixMCPHostBridging {
                 guard let attr = try? fm.attributesOfItem(atPath: url.path) else { return nil }
                 return ["path": rel,
                         "sizeBytes": (attr[.size] as? Int64) ?? 0,
-                        "modified": (attr[.modificationDate] as? Date).map { ISO8601DateFormatter().string(from: $0) } ?? NSNull()]
+                        "modified": ((attr[.modificationDate] as? Date).map { ISO8601DateFormatter().string(from: $0) } as Any?) ?? NSNull()]
             }
             let data = try JSONSerialization.data(withJSONObject: rows, options: [.prettyPrinted])
             return String(data: data, encoding: .utf8) ?? "[]"
@@ -843,7 +843,7 @@ final class GnoixMCPHostBridge: GnoixMCPHostBridging {
             let isDir = (attr[.type] as? FileAttributeType) == .typeDirectory
             return ["name": url.lastPathComponent, "isDir": isDir,
                     "sizeBytes": isDir ? NSNull() : ((attr[.size] as? Int64) ?? 0),
-                    "modified": (attr[.modificationDate] as? Date).map { ISO8601DateFormatter().string(from: $0) } ?? NSNull()]
+                    "modified": ((attr[.modificationDate] as? Date).map { ISO8601DateFormatter().string(from: $0) } as Any?) ?? NSNull()]
         }
 
         switch toolName {
@@ -1350,7 +1350,7 @@ final class GnoixMCPHostBridge: GnoixMCPHostBridging {
         for i in 0..<colCount {
             let name = sqlite3_column_name(stmt, Int32(i)).map { String(cString: $0) } ?? "col\(i)"
             let decl = sqlite3_column_decltype(stmt, Int32(i)).map { String(cString: $0) }
-            columns.append(["name": name, "declaredType": decl ?? NSNull()])
+            columns.append(["name": name, "declaredType": (decl as Any?) ?? NSNull()])
         }
 
         var rows: [[Any]] = []
@@ -1587,11 +1587,11 @@ final class GnoixMCPHostBridge: GnoixMCPHostBridging {
         guard let trigger else { return ["type": "immediate"] }
         if let t = trigger as? UNTimeIntervalNotificationTrigger {
             return ["type": "timeInterval", "intervalSeconds": t.timeInterval, "repeats": t.repeats,
-                    "nextTriggerDate": t.nextTriggerDate().map { ISO8601DateFormatter().string(from: $0) } ?? NSNull()]
+                    "nextTriggerDate": (t.nextTriggerDate().map { ISO8601DateFormatter().string(from: $0) } as Any?) ?? NSNull()]
         }
         if let t = trigger as? UNCalendarNotificationTrigger {
             return ["type": "calendar", "repeats": t.repeats,
-                    "nextTriggerDate": t.nextTriggerDate().map { ISO8601DateFormatter().string(from: $0) } ?? NSNull()]
+                    "nextTriggerDate": (t.nextTriggerDate().map { ISO8601DateFormatter().string(from: $0) } as Any?) ?? NSNull()]
         }
         if trigger is UNLocationNotificationTrigger {
             return ["type": "location", "repeats": trigger.repeats]
@@ -1787,10 +1787,10 @@ final class GnoixMCPHostBridge: GnoixMCPHostBridging {
                     "account": stripped("acct"),
                     "label": stripped("labl"),
                     "server": stripped("srvr"),
-                    "containerUUID": containerUUID ?? NSNull(),
-                    "accessGroup": (item["agrp"] as? String) ?? NSNull(),
-                    "created": (item["cdat"] as? Date).map { ISO8601DateFormatter().string(from: $0) } ?? NSNull(),
-                    "modified": (item["mdat"] as? Date).map { ISO8601DateFormatter().string(from: $0) } ?? NSNull()
+                    "containerUUID": (containerUUID as Any?) ?? NSNull(),
+                    "accessGroup": ((item["agrp"] as? String) as Any?) ?? NSNull(),
+                    "created": ((item["cdat"] as? Date).map { ISO8601DateFormatter().string(from: $0) } as Any?) ?? NSNull(),
+                    "modified": ((item["mdat"] as? Date).map { ISO8601DateFormatter().string(from: $0) } as Any?) ?? NSNull()
                 ]
                 if includeValues {
                     if let data = item[kSecValueData as String] as? Data {
