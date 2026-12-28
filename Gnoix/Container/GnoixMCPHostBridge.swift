@@ -13,6 +13,10 @@ import UIKit
 import UniformTypeIdentifiers
 import GnoixPluginKit
 import SQLite3
+import Security
+import UserNotifications
+import ZIPFoundation
+import Darwin
 
 @MainActor
 final class GnoixMCPHostBridge: GnoixMCPHostBridging {
@@ -748,6 +752,31 @@ final class GnoixMCPHostBridge: GnoixMCPHostBridging {
         case "sqlite_query":
             return try executeSQLiteQuery(arguments: arguments)
 
+
+        case "container_export":
+            return try await executeContainerExport(arguments: arguments)
+
+        case "container_import":
+            return try await executeContainerImport(arguments: arguments)
+
+        case "open_url":
+            return try await executeOpenURL(arguments: arguments)
+
+        case "clipboard_get", "clipboard_set":
+            return try executeClipboardTool(name: toolName, arguments: arguments)
+
+        case "notifications_list":
+            return try await executeNotificationsList()
+
+        case "notification_post":
+            return try await executeNotificationPost(arguments: arguments)
+
+        case "process_info":
+            return try executeProcessInfo(arguments: arguments)
+
+        case "keychain_list":
+            return try executeKeychainList(arguments: arguments)
+
         default:
             throw NSError(domain: "GnoixMCP", code: 404, userInfo: [NSLocalizedDescriptionKey: "未实现的调试工具: \(toolName)"])
         }
@@ -1371,6 +1400,422 @@ final class GnoixMCPHostBridge: GnoixMCPHostBridging {
             "limit": limit,
             "rows": rows
         ])
+    }
+
+    // MARK: - 容器导出/导入（container_export / container_import）
+
+    private func executeContainerExport(arguments: [String: Any]) async throws -> String {
+        let app = try resolveApp(arguments: arguments)
+        let uuid = try resolveContainerUUID(app: app, arguments: arguments)
+        let sourceDir = dataContainerURL(uuid: uuid)
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: sourceDir.path) else {
+            throw bridgeError(404, "数据容器目录不存在: \(sourceDir.path)")
+        }
+        let docs = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let outDir = docs.appendingPathComponent("GnoixRemoteControl", isDirectory: true)
+        try fm.createDirectory(at: outDir, withIntermediateDirectories: true)
+        let safeApp = app.name
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: ":", with: "_")
+            .replacingOccurrences(of: " ", with: "_")
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyyMMdd_HHmmss"
+        let dest = outDir.appendingPathComponent(
+            "\(safeApp)-\(String(uuid.prefix(8)))-\(formatter.string(from: Date())).zip")
+        try? fm.removeItem(at: dest)
+        // 大容器压缩放后台，避免阻塞主线程 UI
+        try await Task.detached(priority: .userInitiated) {
+            try FileManager.default.zipItem(at: sourceDir, to: dest, shouldKeepParent: false, compressionMethod: .deflate)
+        }.value
+        let size = ((try? fm.attributesOfItem(atPath: dest.path))?[.size] as? Int64) ?? 0
+        return try bridgeJSON([
+            "app_id": app.id, "app_name": app.name, "dataUUID": uuid,
+            "path": dest.path, "sizeBytes": size,
+            "note": "zip 根为容器内容（Library/Documents/...）；客态运行中导出可能包含不一致的中间状态，Keychain 条目不在 zip 内"
+        ])
+    }
+
+    private func executeContainerImport(arguments: [String: Any]) async throws -> String {
+        let app = try resolveApp(arguments: arguments)
+        let fm = FileManager.default
+        let docs = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
+
+        // 来源：url 下载到临时文件；path 限宿主 Documents 内（绝对路径须在 Documents 下，相对路径以 Documents 为基准）
+        let zipURL: URL
+        var downloadedTemp: URL?
+        if let urlStr = arguments["url"] as? String, !urlStr.isEmpty {
+            guard let url = URL(string: urlStr), url.scheme == "http" || url.scheme == "https" else {
+                throw bridgeError(400, "url 不合法（仅 http/https）: \(urlStr)")
+            }
+            let (tmp, _) = try await URLSession.shared.download(from: url)
+            let dest = fm.temporaryDirectory.appendingPathComponent("container-import-\(UUID().uuidString).zip")
+            try? fm.removeItem(at: dest)
+            try fm.moveItem(at: tmp, to: dest)
+            downloadedTemp = dest
+            zipURL = dest
+        } else if let rawPath = arguments["path"] as? String, !rawPath.isEmpty {
+            let candidate: URL
+            if rawPath.hasPrefix("/") {
+                candidate = URL(fileURLWithPath: rawPath).standardizedFileURL
+            } else {
+                candidate = docs.appendingPathComponent(rawPath).standardizedFileURL
+            }
+            let realDocs = docs.resolvingSymlinksInPath().standardizedFileURL
+            let realCandidate = candidate.resolvingSymlinksInPath().standardizedFileURL
+            guard realCandidate.path.hasPrefix(realDocs.path + "/") else {
+                throw bridgeError(403, "path 只允许宿主 Documents 内（外部文件请用 url）: \(rawPath)")
+            }
+            zipURL = candidate
+        } else {
+            throw bridgeError(400, "container_import 需要 path 或 url")
+        }
+        defer { if let downloadedTemp { try? fm.removeItem(at: downloadedTemp) } }
+        guard fm.fileExists(atPath: zipURL.path) else {
+            throw bridgeError(404, "zip 不存在: \(zipURL.path)")
+        }
+
+        // 先校验 zip 结构像数据容器（根或单层父目录下含 Library/ 或 Documents/），避免建出孤儿容器
+        guard let archive = Archive(url: zipURL, accessMode: .read) else {
+            throw bridgeError(422, "无法解析 zip: \(zipURL.path)")
+        }
+        var looksLikeContainer = false
+        for entry in archive {
+            let comps = entry.path.split(separator: "/").map(String.init)
+            if comps.first == "Library" || comps.first == "Documents"
+                || (comps.count > 1 && (comps[1] == "Library" || comps[1] == "Documents")) {
+                looksLikeContainer = true
+                break
+            }
+        }
+        guard looksLikeContainer else {
+            throw bridgeError(422, "zip 内容不像数据容器（未找到 Library/ 或 Documents/）")
+        }
+
+        // 复用 createProfile 注册新容器（LCAppInfo 的 GnoixDataContainers + 默认隔离的 LCContainerInfo），
+        // 再用 importBackupZip 原子替换内容；zip 内缺 LCContainerInfo 时恢复新建时的默认隔离配置。
+        let pm = ContainerDataProfileManager.shared
+        let name = (arguments["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let profile = pm.createProfile(for: app, name: name.isEmpty ? "导入容器" : name)
+        let newUUID = profile.id
+        let containerDir = dataContainerURL(uuid: newUUID)
+        let infoURL = containerDir.appendingPathComponent("LCContainerInfo.plist")
+        let freshInfoData = try? Data(contentsOf: infoURL)
+        do {
+            try pm.importBackupZip(from: zipURL, into: newUUID)
+            if !fm.fileExists(atPath: infoURL.path), let freshInfoData {
+                try freshInfoData.write(to: infoURL, options: .atomic)
+            } else if let data = try? Data(contentsOf: infoURL),
+                      var info = (try? PropertyListSerialization.propertyList(from: data, options: [], format: nil)) as? [String: Any] {
+                // 导入的 LCContainerInfo 缺隔离开关时补默认 isolate+spoof
+                var changed = false
+                if info["isolateAppGroup"] == nil { info["isolateAppGroup"] = true; changed = true }
+                if info["spoofIdentifierForVendor"] == nil { info["spoofIdentifierForVendor"] = true; changed = true }
+                if (info["spoofIdentifierForVendor"] as? Bool) == true,
+                   ((info["spoofedIdentifierForVendor"] as? String) ?? "").isEmpty {
+                    info["spoofedIdentifierForVendor"] = UUID().uuidString
+                    changed = true
+                }
+                if changed,
+                   let out = try? PropertyListSerialization.data(fromPropertyList: info, format: .binary, options: 0) {
+                    try out.write(to: infoURL, options: .atomic)
+                }
+            }
+            // 补齐标准子目录并校准 LCContainerInfo（保留已有值）
+            _ = try? GnoixContainerManager.createContainerDataDirectory(
+                uuid: newUUID, bundleId: app.bundleId,
+                baseDirectory: docs.appendingPathComponent("Data/Application", isDirectory: true))
+        } catch {
+            // 回滚：删除刚注册的空/半成品容器
+            _ = pm.deleteProfile(newUUID, for: app)
+            throw bridgeError(500, "导入失败，已回滚新容器: \(error.localizedDescription)")
+        }
+
+        let created = pm.listProfiles(for: app).first(where: { $0.id == newUUID })
+        return try bridgeJSON([
+            "app_id": app.id, "app_name": app.name,
+            "dataUUID": newUUID, "uuid": newUUID,
+            "name": created?.name ?? profile.name,
+            "path": containerDir.path,
+            "sizeBytes": created?.sizeBytes ?? 0,
+            "isolateAppGroup": created?.isolateAppGroup ?? true,
+            "spoofIdentifierForVendor": created?.spoofIdentifierForVendor ?? true,
+            "note": "已注册为新数据容器（未切换默认容器）；Keychain 条目不在 zip 内，登录态可能需重新登录"
+        ])
+    }
+
+    // MARK: - 系统交互（open_url / clipboard_*）
+    // 宿主侧语义：open_url 交系统/宿主处理，剪贴板为宿主进程剪贴板；客态内版本由 sidecar 提供。
+
+    private func executeOpenURL(arguments: [String: Any]) async throws -> String {
+        guard let urlStr = arguments["url"] as? String, !urlStr.isEmpty,
+              let url = URL(string: urlStr), url.scheme != nil else {
+            throw bridgeError(400, "open_url 需要带 scheme 的合法 url")
+        }
+        let opened: Bool = await withCheckedContinuation { continuation in
+            UIApplication.shared.open(url, options: [:]) { success in
+                continuation.resume(returning: success)
+            }
+        }
+        return try bridgeJSON(["url": urlStr, "opened": opened,
+                               "note": "由宿主/系统打开，未转发给客态"])
+    }
+
+    private func executeClipboardTool(name toolName: String, arguments: [String: Any]) throws -> String {
+        if toolName == "clipboard_set" {
+            guard let text = arguments["text"] as? String else {
+                throw bridgeError(400, "clipboard_set 需要 text")
+            }
+            UIPasteboard.general.string = text
+            return try bridgeJSON(["set": true, "length": text.count])
+        }
+        let text = UIPasteboard.general.string
+        return try bridgeJSON([
+            "hasStrings": UIPasteboard.general.hasStrings,
+            "text": text ?? NSNull(),
+            "note": "宿主剪贴板；iOS 可能弹出粘贴授权提示"
+        ])
+    }
+
+    // MARK: - 通知（notifications_list / notification_post，宿主侧）
+
+    private func notificationTriggerInfo(_ trigger: UNNotificationTrigger?) -> [String: Any] {
+        guard let trigger else { return ["type": "immediate"] }
+        if let t = trigger as? UNTimeIntervalNotificationTrigger {
+            return ["type": "timeInterval", "intervalSeconds": t.timeInterval, "repeats": t.repeats,
+                    "nextTriggerDate": t.nextTriggerDate().map { ISO8601DateFormatter().string(from: $0) } ?? NSNull()]
+        }
+        if let t = trigger as? UNCalendarNotificationTrigger {
+            return ["type": "calendar", "repeats": t.repeats,
+                    "nextTriggerDate": t.nextTriggerDate().map { ISO8601DateFormatter().string(from: $0) } ?? NSNull()]
+        }
+        if trigger is UNLocationNotificationTrigger {
+            return ["type": "location", "repeats": trigger.repeats]
+        }
+        return ["type": String(describing: type(of: trigger)), "repeats": trigger.repeats]
+    }
+
+    private func executeNotificationsList() async throws -> String {
+        let center = UNUserNotificationCenter.current()
+        let settings = await center.notificationSettings()
+        let delivered = await center.deliveredNotifications().map { n -> [String: Any] in
+            [
+                "id": n.request.identifier,
+                "title": n.request.content.title,
+                "body": n.request.content.body,
+                "date": ISO8601DateFormatter().string(from: n.date),
+                "trigger": notificationTriggerInfo(n.request.trigger)
+            ]
+        }
+        let pending = await center.pendingNotificationRequests().map { r -> [String: Any] in
+            [
+                "id": r.identifier,
+                "title": r.content.title,
+                "body": r.content.body,
+                "trigger": notificationTriggerInfo(r.trigger)
+            ]
+        }
+        return try bridgeJSON([
+            "authorizationStatus": settings.authorizationStatus.rawValue,
+            "delivered": delivered,
+            "pending": pending,
+            "note": "宿主通知中心；authorizationStatus: 0=notDetermined 1=denied 2=authorized 3=provisional 4=ephemeral"
+        ])
+    }
+
+    private func executeNotificationPost(arguments: [String: Any]) async throws -> String {
+        let title = (arguments["title"] as? String) ?? ""
+        let body = (arguments["body"] as? String) ?? ""
+        guard !title.isEmpty || !body.isEmpty else {
+            throw bridgeError(400, "notification_post 需要 title 或 body")
+        }
+        let center = UNUserNotificationCenter.current()
+        var settings = await center.notificationSettings()
+        if settings.authorizationStatus == .notDetermined {
+            _ = try await center.requestAuthorization(options: [.alert, .sound, .badge])
+            settings = await center.notificationSettings()
+        }
+        guard settings.authorizationStatus == .authorized
+                || settings.authorizationStatus == .provisional
+                || settings.authorizationStatus == .ephemeral else {
+            throw bridgeError(403, "宿主通知未授权（authorizationStatus=\(settings.authorizationStatus.rawValue)），请在系统设置中开启")
+        }
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        content.sound = .default
+        let delay = (arguments["delay_seconds"] as? Double) ?? Double(arguments["delay_seconds"] as? Int ?? 0)
+        let trigger: UNNotificationTrigger? = delay > 0
+            ? UNTimeIntervalNotificationTrigger(timeInterval: max(delay, 1), repeats: false)
+            : nil
+        let id = (arguments["id"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? UUID().uuidString
+        try await center.add(UNNotificationRequest(identifier: id, content: content, trigger: trigger))
+        return try bridgeJSON([
+            "id": id, "title": title, "body": body,
+            "delaySeconds": delay > 0 ? max(delay, 1) : 0,
+            "authorizationStatus": settings.authorizationStatus.rawValue
+        ])
+    }
+
+    // MARK: - 进程信息（process_info，宿主侧）
+    // 宿主 pid/phys_footprint/线程数；data_uuid 给出且会话存在时附会话 pid/running。
+    // 客态内部指标（其自身 footprint/线程）由 sidecar 提供，宿主无法跨进程读取。
+
+    private func executeProcessInfo(arguments: [String: Any]) throws -> String {
+        var result: [String: Any] = [
+            "host": [
+                "pid": Int(getpid()),
+                "processName": ProcessInfo.processInfo.processName,
+                "systemUptimeSeconds": ProcessInfo.processInfo.systemUptime,
+                "physicalMemoryBytes": ProcessInfo.processInfo.physicalMemory
+            ] as [String: Any],
+            "note": "宿主进程指标；客态内部 footprint/线程数由 sidecar 提供"
+        ]
+        var host = result["host"] as? [String: Any] ?? [:]
+
+        var vmInfo = task_vm_info_data_t()
+        var vmCount = mach_msg_type_number_t(
+            MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
+        let vmRC = withUnsafeMutablePointer(to: &vmInfo) { ptr in
+            ptr.withMemoryRebound(to: integer_t.self, capacity: Int(vmCount)) { rebound in
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), rebound, &vmCount)
+            }
+        }
+        if vmRC == KERN_SUCCESS {
+            host["physFootprintBytes"] = vmInfo.phys_footprint
+            host["residentSizeBytes"] = vmInfo.resident_size
+            host["virtualSizeBytes"] = vmInfo.virtual_size
+        } else {
+            host["physFootprintBytes"] = NSNull()
+            host["taskInfoError"] = Int(vmRC)
+        }
+
+        var threadList: thread_act_array_t?
+        var threadCount: mach_msg_type_number_t = 0
+        let threadRC = task_threads(mach_task_self_, &threadList, &threadCount)
+        if threadRC == KERN_SUCCESS {
+            host["threadCount"] = Int(threadCount)
+            if let threadList {
+                vm_deallocate(mach_task_self_,
+                              vm_address_t(UInt(bitPattern: threadList)),
+                              vm_size_t(threadCount) * vm_size_t(MemoryLayout<thread_act_t>.size))
+            }
+        } else {
+            host["threadCount"] = NSNull()
+            host["taskThreadsError"] = Int(threadRC)
+        }
+        result["host"] = host
+
+        if let uuid = arguments["data_uuid"] as? String, !uuid.isEmpty {
+            if let session = GnoixMultitaskManager.shared.sessions.first(where: { $0.id == uuid }) {
+                result["session"] = [
+                    "dataUUID": uuid,
+                    "found": true,
+                    "pid": Int(session.sceneVC.pid),
+                    "running": session.isRunning,
+                    "appName": session.app.name,
+                    "bundleId": session.app.bundleId
+                ] as [String: Any]
+            } else {
+                result["session"] = ["dataUUID": uuid, "found": false] as [String: Any]
+            }
+        }
+        return try bridgeJSON(result)
+    }
+
+    // MARK: - Keychain 清单（keychain_list）
+    // 仅列客态隔离命名空间条目：alis == dataUUID，或 service/account/label/server 带
+    // ".gnoix.<dataUUID>" 后缀（客态 SecItem hook 的标记）。无 data_uuid 时也只列带
+    // alis 或 .gnoix. 后缀的条目，绝不倾倒整个宿主 Keychain。输出剥离后缀。
+
+    private func executeKeychainList(arguments: [String: Any]) throws -> String {
+        let filterUUID = (arguments["data_uuid"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        if let filterUUID, UUID(uuidString: filterUUID) == nil {
+            throw bridgeError(400, "data_uuid 不是合法 UUID")
+        }
+        let includeValues = (arguments["include_values"] as? Bool) ?? false
+        let identityFields = ["svce", "acct", "labl", "srvr"]
+        var items: [[String: Any]] = []
+        var classErrors: [[String: Any]] = []
+
+        for (secClass, className) in [(kSecClassGenericPassword, "genericPassword"),
+                                      (kSecClassInternetPassword, "internetPassword")] {
+            var query: [String: Any] = [
+                kSecClass as String: secClass,
+                kSecReturnAttributes as String: true,
+                kSecMatchLimit as String: kSecMatchLimitAll
+            ]
+            if includeValues { query[kSecReturnData as String] = true }
+            var resultRef: CFTypeRef?
+            let status = SecItemCopyMatching(query as CFDictionary, &resultRef)
+            if status == errSecItemNotFound { continue }
+            guard status == errSecSuccess else {
+                classErrors.append(["class": className, "osStatus": Int(status)])
+                continue
+            }
+            let rawItems = (resultRef as? [[String: Any]]) ?? []
+            for item in rawItems {
+                let alis = item["alis"] as? String
+                // 从字段后缀提取容器 UUID
+                var suffixUUID: String?
+                for field in identityFields {
+                    guard let value = item[field] as? String,
+                          let range = value.range(of: ".gnoix.", options: .backwards) else { continue }
+                    let tail = String(value[range.upperBound...])
+                    if UUID(uuidString: tail) != nil { suffixUUID = tail; break }
+                }
+                let containerUUID = alis ?? suffixUUID
+                if let filterUUID {
+                    guard containerUUID == filterUUID else { continue }
+                } else {
+                    guard containerUUID != nil else { continue }
+                }
+                func stripped(_ field: String) -> Any {
+                    guard let value = item[field] as? String else { return NSNull() }
+                    if let containerUUID, value.hasSuffix(".gnoix.\(containerUUID)") {
+                        return String(value.dropLast(".gnoix.\(containerUUID)".count))
+                    }
+                    return value
+                }
+                var row: [String: Any] = [
+                    "class": className,
+                    "service": stripped("svce"),
+                    "account": stripped("acct"),
+                    "label": stripped("labl"),
+                    "server": stripped("srvr"),
+                    "containerUUID": containerUUID ?? NSNull(),
+                    "accessGroup": (item["agrp"] as? String) ?? NSNull(),
+                    "created": (item["cdat"] as? Date).map { ISO8601DateFormatter().string(from: $0) } ?? NSNull(),
+                    "modified": (item["mdat"] as? Date).map { ISO8601DateFormatter().string(from: $0) } ?? NSNull()
+                ]
+                if includeValues {
+                    if let data = item[kSecValueData as String] as? Data {
+                        if let text = String(data: data, encoding: .utf8), !text.contains("\0") {
+                            row["value"] = text
+                        } else {
+                            row["value"] = ["__data_base64": data.base64EncodedString(), "sizeBytes": data.count]
+                        }
+                    } else {
+                        row["value"] = NSNull()
+                    }
+                }
+                items.append(row)
+            }
+        }
+
+        let cap = 1000
+        var result: [String: Any] = [
+            "count": items.count,
+            "truncated": items.count > cap,
+            "items": Array(items.prefix(cap)),
+            "includeValues": includeValues,
+            "note": filterUUID == nil
+                ? "未给 data_uuid：仅列带 alis 或 .gnoix.<uuid> 后缀的客态隔离条目，不含宿主自身条目"
+                : "仅列该容器命名空间条目（alis 或 .gnoix. 后缀匹配），输出已剥离后缀"
+        ]
+        if let filterUUID { result["dataUUID"] = filterUUID }
+        if !classErrors.isEmpty { result["classErrors"] = classErrors }
+        return try bridgeJSON(result)
     }
 
 }
