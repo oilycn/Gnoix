@@ -63,7 +63,7 @@ public struct GnoixMCPControlView: View {
                             Divider()
                             
                             VStack(alignment: .leading, spacing: 8) {
-                                Text("端点接入地址 (LAN & 本地)")
+                                Text("端点接入地址 (LAN / Tailscale / 本地)")
                                     .font(.system(size: 11.5, weight: .semibold))
                                     .foregroundColor(.secondary)
                                 
@@ -87,6 +87,36 @@ public struct GnoixMCPControlView: View {
                                 .background(Color(UIColor.tertiarySystemFill))
                                 .cornerRadius(8)
                                 
+                                if mcpServer.bindIPs.count > 1 {
+                                    Text("选择端点 IP（监听全部地址，选择只影响展示/复制）")
+                                        .font(.system(size: 11))
+                                        .foregroundColor(.secondary)
+                                    ScrollView(.horizontal, showsIndicators: false) {
+                                        HStack(spacing: 8) {
+                                            ForEach(mcpServer.bindIPs, id: \.self) { ip in
+                                                Button {
+                                                    mcpServer.selectIP(ip)
+                                                } label: {
+                                                    Text(ip)
+                                                        .font(.system(size: 12, design: .monospaced))
+                                                        .padding(.horizontal, 10)
+                                                        .padding(.vertical, 6)
+                                                        .background(ip == mcpServer.localIP ? Color.accentColor : Color(UIColor.tertiarySystemFill))
+                                                        .foregroundColor(ip == mcpServer.localIP ? .white : .primary)
+                                                        .cornerRadius(14)
+                                                }
+                                                .buttonStyle(.plain)
+                                            }
+                                        }
+                                    }
+                                }
+
+                                ForEach(mcpServer.interfaceDump, id: \.self) { line in
+                                    Text(line)
+                                        .font(.system(size: 10, design: .monospaced))
+                                        .foregroundColor(.secondary)
+                                }
+
                                 Text("需在请求头携带 Authorization: Bearer 令牌，否则返回 401")
                                     .font(.system(size: 11))
                                     .foregroundColor(.secondary)

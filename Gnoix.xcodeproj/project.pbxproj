@@ -25,7 +25,12 @@
 		B5D0A0000000000000000021 /* Libbox.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = B5D0A0000000000000000020 /* Libbox.xcframework */; };
 		C2025A85402C90C89CC32E78 /* LCContainerModule.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 03D7626A6433AF0B388E01F7 /* LCContainerModule.framework */; };
 		C9B100062F80000100A1B2C3 /* main.m in Sources */ = {isa = PBXBuildFile; fileRef = C9B100022F80000100A1B2C3 /* main.m */; };
+		FA11E0002F80000100A1B2C3 /* GnoixGuestSidecar.m in Sources */ = {isa = PBXBuildFile; fileRef = FA11E0012F80000100A1B2C3 /* GnoixGuestSidecar.m */; };
 		C9B100072F80000100A1B2C3 /* LiveContainerShared.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = C9B100052F80000100A1B2C3 /* LiveContainerShared.framework */; };
+		FA11E1112F80000100A1B2C3 /* UIKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = FA11E1012F80000100A1B2C3 /* UIKit.framework */; };
+		FA11E1122F80000100A1B2C3 /* CoreGraphics.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = FA11E1022F80000100A1B2C3 /* CoreGraphics.framework */; };
+		FA11E1132F80000100A1B2C3 /* Vision.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = FA11E1032F80000100A1B2C3 /* Vision.framework */; };
+		FA11E1142F80000100A1B2C3 /* Foundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = FA11E1042F80000100A1B2C3 /* Foundation.framework */; };
 		C9B100142F80000100A1B2C3 /* LiveProcess.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = C9B100012F80000100A1B2C3 /* LiveProcess.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		D9C200022F90000100B2C3D4 /* GnoixHostMain.m in Sources */ = {isa = PBXBuildFile; fileRef = D9C200032F90000100B2C3D4 /* GnoixHostMain.m */; };
 		D9C200042F90000100B2C3D4 /* GnoixHostUI.h in Headers */ = {isa = PBXBuildFile; fileRef = D9C200052F90000100B2C3D4 /* GnoixHostUI.h */; settings = {ATTRIBUTES = (Public, ); }; };
@@ -171,6 +176,10 @@
 		5FB65B0FA6DB7A093F1C6A67 /* GnoixWidgetShared.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = GnoixWidgetShared.swift; path = Gnoix/WidgetSupport/GnoixWidgetShared.swift; sourceTree = "<group>"; };
 		81E554E0691C0E4AFA420E77 /* SwiftUI.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = SwiftUI.framework; path = Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.0.sdk/System/Library/Frameworks/SwiftUI.framework; sourceTree = DEVELOPER_DIR; };
 		86B7D4C16564E262A34D4681 /* Security.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Security.framework; path = System/Library/Frameworks/Security.framework; sourceTree = SDKROOT; };
+		FA11E1012F80000100A1B2C3 /* UIKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = UIKit.framework; path = System/Library/Frameworks/UIKit.framework; sourceTree = SDKROOT; };
+		FA11E1022F80000100A1B2C3 /* CoreGraphics.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CoreGraphics.framework; path = System/Library/Frameworks/CoreGraphics.framework; sourceTree = SDKROOT; };
+		FA11E1032F80000100A1B2C3 /* Vision.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Vision.framework; path = System/Library/Frameworks/Vision.framework; sourceTree = SDKROOT; };
+		FA11E1042F80000100A1B2C3 /* Foundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Foundation.framework; path = System/Library/Frameworks/Foundation.framework; sourceTree = SDKROOT; };
 		89CF5EDC3784C8661FFA497B /* WidgetKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = WidgetKit.framework; path = Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.0.sdk/System/Library/Frameworks/WidgetKit.framework; sourceTree = DEVELOPER_DIR; };
 		99BC2EED24E6B0E1349CAB64 /* GnoixWidget.entitlements */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.plist.entitlements; path = GnoixWidget.entitlements; sourceTree = "<group>"; };
 		9A0F37726DEA8318A17B78F9 /* Info.plist */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
@@ -194,6 +203,7 @@
 		C495C9F4B87F4E8C86D05393 /* Pods_Gnoix.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = Pods_Gnoix.framework; sourceTree = BUILT_PRODUCTS_DIR; };
 		C9B100012F80000100A1B2C3 /* LiveProcess.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = LiveProcess.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		C9B100022F80000100A1B2C3 /* main.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = main.m; sourceTree = "<group>"; };
+		FA11E0012F80000100A1B2C3 /* GnoixGuestSidecar.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = GnoixGuestSidecar.m; sourceTree = "<group>"; };
 		C9B100032F80000100A1B2C3 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		C9B100042F80000100A1B2C3 /* LiveProcess.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = LiveProcess.entitlements; sourceTree = "<group>"; };
 		C9B100052F80000100A1B2C3 /* LiveContainerShared.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = LiveContainerShared.framework; path = Frameworks/LiveContainerShared.framework; sourceTree = "<group>"; };
@@ -358,6 +368,10 @@
 			buildActionMask = 2147483647;
 			files = (
 				C9B100072F80000100A1B2C3 /* LiveContainerShared.framework in Frameworks */,
+				FA11E1112F80000100A1B2C3 /* UIKit.framework in Frameworks */,
+				FA11E1122F80000100A1B2C3 /* CoreGraphics.framework in Frameworks */,
+				FA11E1132F80000100A1B2C3 /* Vision.framework in Frameworks */,
+				FA11E1142F80000100A1B2C3 /* Foundation.framework in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -513,6 +527,7 @@
 			isa = PBXGroup;
 			children = (
 				C9B100022F80000100A1B2C3 /* main.m */,
+				FA11E0012F80000100A1B2C3 /* GnoixGuestSidecar.m */,
 				C9B100032F80000100A1B2C3 /* Info.plist */,
 				C9B100042F80000100A1B2C3 /* LiveProcess.entitlements */,
 			);
@@ -1120,6 +1135,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				C9B100062F80000100A1B2C3 /* main.m in Sources */,
+				FA11E0002F80000100A1B2C3 /* GnoixGuestSidecar.m in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

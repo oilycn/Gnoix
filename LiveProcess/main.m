@@ -164,6 +164,7 @@ static void GnoixGuestBootLog(NSString *format, ...) {
 }
 
 extern int LiveContainerMain(int argc, char *argv[]);
+extern void GnoixGuestStartSidecar(void);   // loopback HTTP sidecar: tree / taps / screenshot / OCR
 extern void performHookDyldApi(const char *functionName, uint32_t adrpCount, void **origFunction, void *hookFunction);
 
 static void hook_do_nothing(void) {}
@@ -1467,6 +1468,9 @@ int LiveProcessMain(int argc, char *argv[]) {
 
     // 2.2 多任务客态插件加载（官方 TweakLoader 在 dontInjectTweakLoader=YES 时会跳过）
     GnoixGuestInstallTweakLoader(appInfo);
+
+    // 2.3 远程控制侧车：在客态里开 127.0.0.1:8850，宿主 MCP 通过它读取控件树、点击、截图、OCR
+    GnoixGuestStartSidecar();
 
     // 3. 写入官方标准启动凭据至宿主域 defaults，并把 lcSharedDefaults / certificatePassword 固定到该对象。
     //    原因：NUDGuestHooksInit 会替换 [NSUserDefaults standardUserDefaults] 为客态域；
