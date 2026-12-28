@@ -12,6 +12,7 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 import GnoixPluginKit
+import SQLite3
 
 @MainActor
 final class GnoixMCPHostBridge: GnoixMCPHostBridging {
@@ -737,6 +738,16 @@ final class GnoixMCPHostBridge: GnoixMCPHostBridging {
             let data = try JSONSerialization.data(withJSONObject: rows, options: [.prettyPrinted])
             return String(data: data, encoding: .utf8) ?? "[]"
 
+
+        case "prefs_list", "prefs_get", "prefs_set", "prefs_delete":
+            return try executePrefsTool(name: toolName, arguments: arguments)
+
+        case "plist_read", "plist_write":
+            return try executePlistTool(name: toolName, arguments: arguments)
+
+        case "sqlite_query":
+            return try executeSQLiteQuery(arguments: arguments)
+
         default:
             throw NSError(domain: "GnoixMCP", code: 404, userInfo: [NSLocalizedDescriptionKey: "未实现的调试工具: \(toolName)"])
         }
@@ -925,6 +936,441 @@ final class GnoixMCPHostBridge: GnoixMCPHostBridging {
         default:
             throw NSError(domain: "GnoixMCP", code: 404, userInfo: [NSLocalizedDescriptionKey: "未实现的调试工具: \(toolName)"])
         }
+    }
+
+    // MARK: - 通用辅助（JSON 安全转换 / 应用与容器解析）
+
+    private func bridgeJSON(_ obj: Any) throws -> String {
+        let data = try JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys])
+        return String(data: data, encoding: .utf8) ?? "{}"
+    }
+
+    private func bridgeError(_ code: Int, _ message: String) -> NSError {
+        NSError(domain: "GnoixMCP", code: code, userInfo: [NSLocalizedDescriptionKey: message])
+    }
+
+    /// plist 值 -> JSON 安全值：Data/Date 用标记字典，超限截断并标注。
+    private func jsonSafeValue(_ value: Any, depth: Int = 0) -> Any {
+        if depth > 32 { return ["__truncated": "depth>32"] }
+        switch value {
+        case is NSNull:
+            return NSNull()
+        case let s as String:
+            return s.count > 100_000 ? String(s.prefix(100_000)) + "…[truncated]" : s
+        case let n as NSNumber:
+            // Bool 以 __NSCFBoolean 形式出现，JSONSerialization 会正确输出 true/false
+            return n.doubleValue.isFinite ? n : String(describing: n)
+        case let d as Date:
+            return ["__date": ISO8601DateFormatter().string(from: d)]
+        case let data as Data:
+            let cap = 256 * 1024
+            var out: [String: Any] = [
+                "__data_base64": data.prefix(cap).base64EncodedString(),
+                "sizeBytes": data.count
+            ]
+            if data.count > cap { out["truncated"] = true }
+            return out
+        case let arr as [Any]:
+            let cap = 2000
+            var out = arr.prefix(cap).map { jsonSafeValue($0, depth: depth + 1) }
+            if arr.count > cap { out.append(["__truncated_total": arr.count]) }
+            return out
+        case let dict as [String: Any]:
+            let cap = 2000
+            var out: [String: Any] = [:]
+            for key in dict.keys.sorted().prefix(cap) {
+                out[key] = jsonSafeValue(dict[key] ?? NSNull(), depth: depth + 1)
+            }
+            if dict.count > cap { out["__gnoix_truncated_total"] = dict.count }
+            return out
+        default:
+            return String(describing: value)
+        }
+    }
+
+    /// JSON 值 -> plist 可写值（仅 String/Number/Bool/Array/Dict；null 由调用方处理为删除）。
+    private func plistValue(fromJSON value: Any) throws -> Any {
+        switch value {
+        case let s as String:
+            return s
+        case let n as NSNumber:
+            guard n.doubleValue.isFinite else { throw bridgeError(400, "数值不是有限数，无法写入 plist") }
+            return n
+        case let arr as [Any]:
+            return try arr.map { try plistValue(fromJSON: $0) }
+        case let dict as [String: Any]:
+            var out: [String: Any] = [:]
+            for (k, v) in dict { out[k] = try plistValue(fromJSON: v) }
+            return out
+        default:
+            throw bridgeError(400, "value 类型不支持（仅 JSON 的 string/number/bool/array/object/null）")
+        }
+    }
+
+    private func resolveApp(arguments: [String: Any]) throws -> ContainerAppItem {
+        guard let appId = arguments["app_id"] as? String, !appId.isEmpty,
+              let app = GnoixContainerManager.shared.installedApps.first(where: {
+                  $0.id == appId || $0.name == appId || $0.folderName == appId || $0.bundleId == appId
+              }) else {
+            throw bridgeError(404, "应用不存在: \(arguments["app_id"] ?? "")")
+        }
+        return app
+    }
+
+    /// data_uuid 缺省为应用默认容器；显式给出时校验格式与归属。
+    private func resolveContainerUUID(app: ContainerAppItem, arguments: [String: Any]) throws -> String {
+        guard let uuid = arguments["data_uuid"] as? String, !uuid.isEmpty else {
+            guard !app.dataUUID.isEmpty else { throw bridgeError(404, "应用「\(app.name)」没有默认数据容器") }
+            return app.dataUUID
+        }
+        guard UUID(uuidString: uuid) != nil else { throw bridgeError(400, "data_uuid 不是合法 UUID") }
+        guard uuid == app.dataUUID
+                || ContainerDataProfileManager.shared.profileRefs(for: app).contains(where: { $0.uuid == uuid }) else {
+            throw bridgeError(404, "数据容器不存在或不属于该应用: \(uuid)")
+        }
+        return uuid
+    }
+
+    private func dataContainerURL(uuid: String) -> URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Data/Application/\(uuid)", isDirectory: true)
+    }
+
+    // MARK: - 客态偏好（prefs_*）
+    // 直接读写客态数据容器 Library/Preferences/<domain>.plist（二进制 plist，原子写）。
+    // 注意：客态运行中其偏好缓存可能在退出时覆盖外部修改，建议先停客态再写。
+
+    private func prefsFileURL(app: ContainerAppItem, uuid: String, arguments: [String: Any]) throws -> (domain: String, url: URL) {
+        let domain = (arguments["domain"] as? String)?.trimmingCharacters(in: .whitespaces) ?? ""
+        let resolved = domain.isEmpty ? app.bundleId : domain
+        guard !resolved.contains("/"), !resolved.contains("\0"), resolved != ".", resolved != ".." else {
+            throw bridgeError(400, "domain 不合法: \(resolved)")
+        }
+        let url = dataContainerURL(uuid: uuid)
+            .appendingPathComponent("Library/Preferences", isDirectory: true)
+            .appendingPathComponent("\(resolved).plist")
+        return (resolved, url)
+    }
+
+    private func readPrefsDict(at url: URL) throws -> (dict: [String: Any], exists: Bool) {
+        guard FileManager.default.fileExists(atPath: url.path) else { return ([:], false) }
+        let data = try Data(contentsOf: url)
+        guard let dict = (try? PropertyListSerialization.propertyList(from: data, options: [], format: nil)) as? [String: Any] else {
+            throw bridgeError(422, "偏好文件不是字典 plist: \(url.path)")
+        }
+        return (dict, true)
+    }
+
+    private func writePrefsDict(_ dict: [String: Any], to url: URL) throws {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let data = try PropertyListSerialization.data(fromPropertyList: dict, format: .binary, options: 0)
+        try data.write(to: url, options: .atomic)
+    }
+
+    private func executePrefsTool(name toolName: String, arguments: [String: Any]) throws -> String {
+        let app = try resolveApp(arguments: arguments)
+        let uuid = try resolveContainerUUID(app: app, arguments: arguments)
+        let (domain, url) = try prefsFileURL(app: app, uuid: uuid, arguments: arguments)
+        var (dict, exists) = try readPrefsDict(at: url)
+        var result: [String: Any] = [
+            "app_id": app.id, "app_name": app.name, "dataUUID": uuid,
+            "domain": domain, "path": url.path, "fileExists": exists
+        ]
+        if !exists { result["note"] = "偏好文件不存在，按空字典处理（prefs_set 时创建）" }
+
+        switch toolName {
+        case "prefs_list":
+            result["count"] = dict.count
+            result["prefs"] = jsonSafeValue(dict)
+        case "prefs_get":
+            guard let key = arguments["key"] as? String, !key.isEmpty else {
+                throw bridgeError(400, "prefs_get 需要 key")
+            }
+            result["key"] = key
+            result["exists"] = dict[key] != nil
+            result["value"] = dict[key].map { jsonSafeValue($0) } ?? NSNull()
+        case "prefs_set":
+            guard let key = arguments["key"] as? String, !key.isEmpty else {
+                throw bridgeError(400, "prefs_set 需要 key")
+            }
+            guard let raw = arguments["value"] else {
+                throw bridgeError(400, "prefs_set 需要 value（null 表示删除该键）")
+            }
+            if raw is NSNull {
+                result["existed"] = dict.removeValue(forKey: key) != nil
+                result["deleted"] = true
+            } else {
+                dict[key] = try plistValue(fromJSON: raw)
+                result["value"] = jsonSafeValue(dict[key] ?? NSNull())
+            }
+            try writePrefsDict(dict, to: url)
+            result["key"] = key
+            result["fileExists"] = true
+            result["note"] = "已原子写回二进制 plist；客态运行中可能被其偏好缓存覆盖，建议停客态后修改"
+        case "prefs_delete":
+            guard let key = arguments["key"] as? String, !key.isEmpty else {
+                throw bridgeError(400, "prefs_delete 需要 key")
+            }
+            result["key"] = key
+            result["existed"] = dict.removeValue(forKey: key) != nil
+            if exists { try writePrefsDict(dict, to: url) }
+            result["note"] = "客态运行中可能被其偏好缓存覆盖，建议停客态后修改"
+        default:
+            throw bridgeError(404, "未实现的调试工具: \(toolName)")
+        }
+        return try bridgeJSON(result)
+    }
+
+    // MARK: - plist 读写（plist_read / plist_write）
+    // 路径经 fsResolve 约束在基准目录内；keypath 点分隔，数字分量索引数组（键名含点不支持）。
+
+    private func plistKeypathComponents(_ arguments: [String: Any]) -> [String] {
+        guard let kp = arguments["keypath"] as? String, !kp.isEmpty else { return [] }
+        return kp.split(separator: ".", omittingEmptySubsequences: false).map(String.init)
+    }
+
+    private func plistValueAtKeypath(_ root: Any, components: [String]) throws -> Any {
+        var current: Any = root
+        for comp in components {
+            if let dict = current as? [String: Any] {
+                guard let next = dict[comp] else { throw bridgeError(404, "keypath 不存在，分量: \(comp)") }
+                current = next
+            } else if let arr = current as? [Any] {
+                guard let idx = Int(comp), idx >= 0, idx < arr.count else {
+                    throw bridgeError(404, "keypath 数组索引越界或非数字: \(comp)（长度 \(arr.count)）")
+                }
+                current = arr[idx]
+            } else {
+                throw bridgeError(422, "keypath 途经标量值，无法继续下钻，分量: \(comp)")
+            }
+        }
+        return current
+    }
+
+    /// 递归设值：newValue 为 nil 表示删除；中间层缺失时创建字典；途经标量抛 422。
+    private func plistSetting(_ current: Any?, components: ArraySlice<String>, newValue: Any?) throws -> Any? {
+        guard let head = components.first else { return newValue }
+        let rest = components.dropFirst()
+        if let arr = current as? [Any] {
+            guard let idx = Int(head), idx >= 0 else {
+                throw bridgeError(400, "keypath 对数组需要数字索引，分量: \(head)")
+            }
+            var copy = arr
+            if idx < copy.count {
+                if let updated = try plistSetting(copy[idx], components: rest, newValue: newValue) {
+                    copy[idx] = updated
+                } else {
+                    copy.remove(at: idx)
+                }
+            } else if idx == copy.count, newValue != nil {
+                guard let updated = try plistSetting(nil, components: rest, newValue: newValue) else {
+                    throw bridgeError(400, "无法在数组末尾追加空值")
+                }
+                copy.append(updated)
+            } else {
+                throw bridgeError(404, "keypath 数组索引越界: \(head)（长度 \(arr.count)）")
+            }
+            return copy
+        }
+        if current == nil || current is [String: Any] {
+            var dict = (current as? [String: Any]) ?? [:]
+            if let updated = try plistSetting(dict[head], components: rest, newValue: newValue) {
+                dict[head] = updated
+            } else {
+                dict.removeValue(forKey: head)
+            }
+            return dict
+        }
+        throw bridgeError(422, "keypath 途经标量值，无法继续下钻，分量: \(head)")
+    }
+
+    private func executePlistTool(name toolName: String, arguments: [String: Any]) throws -> String {
+        guard let rawPath = arguments["path"] as? String, !rawPath.isEmpty else {
+            throw bridgeError(400, "\(toolName) 需要 path")
+        }
+        let (_, target) = try fsResolve(arguments: arguments)
+        let components = plistKeypathComponents(arguments)
+        if components.contains(where: { $0.isEmpty }) {
+            throw bridgeError(400, "keypath 分量不能为空")
+        }
+        let fm = FileManager.default
+
+        if toolName == "plist_read" {
+            guard fm.fileExists(atPath: target.path) else {
+                throw bridgeError(404, "文件不存在: \(target.path)")
+            }
+            let data = try Data(contentsOf: target)
+            let root: Any
+            do {
+                root = try PropertyListSerialization.propertyList(from: data, options: [], format: nil)
+            } catch {
+                throw bridgeError(422, "不是合法 plist: \(target.path)（\(error.localizedDescription)）")
+            }
+            let value = components.isEmpty ? root : try plistValueAtKeypath(root, components: components)
+            var result: [String: Any] = ["path": target.path, "value": jsonSafeValue(value)]
+            if !components.isEmpty { result["keypath"] = components.joined(separator: ".") }
+            return try bridgeJSON(result)
+        }
+
+        // plist_write
+        guard !components.isEmpty else { throw bridgeError(400, "plist_write 需要 keypath") }
+        guard arguments["value"] != nil else {
+            throw bridgeError(400, "plist_write 需要 value（null 表示删除该键/元素）")
+        }
+        let rawValue = arguments["value"] ?? NSNull()
+        let newValue: Any? = rawValue is NSNull ? nil : try plistValue(fromJSON: rawValue)
+
+        let fileExists = fm.fileExists(atPath: target.path)
+        var root: Any = [String: Any]()
+        if fileExists {
+            let data = try Data(contentsOf: target)
+            do {
+                root = try PropertyListSerialization.propertyList(from: data, options: [], format: nil)
+            } catch {
+                throw bridgeError(422, "现有文件不是合法 plist，拒绝覆盖: \(target.path)")
+            }
+            guard root is [String: Any] || root is [Any] else {
+                throw bridgeError(422, "plist 根不是字典/数组，无法按 keypath 写入: \(target.path)")
+            }
+        }
+        let existed = (try? plistValueAtKeypath(root, components: components)) != nil
+        guard let updatedRoot = try plistSetting(root, components: ArraySlice(components), newValue: newValue) else {
+            throw bridgeError(500, "写入后根为空，拒绝落盘")
+        }
+        try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let out = try PropertyListSerialization.data(fromPropertyList: updatedRoot, format: .binary, options: 0)
+        try out.write(to: target, options: .atomic)
+        return try bridgeJSON([
+            "path": target.path,
+            "keypath": components.joined(separator: "."),
+            "createdFile": !fileExists,
+            "existed": existed,
+            "deleted": newValue == nil,
+            "format": "binary"
+        ])
+    }
+
+    // MARK: - SQLite 只读查询（sqlite_query）
+    // SQLITE_OPEN_READONLY 直开（WAL 库需 -wal 可读，否则打开/查询会报错并透传 sqlite 错误）。
+    // 仅允许单条 SELECT / PRAGMA（无赋值）/ WITH...SELECT；分号（尾随除外）一律拒绝，
+    // 因此字符串字面量内含分号的查询也会被拒（严格优先）。
+
+    private func executeSQLiteQuery(arguments: [String: Any]) throws -> String {
+        guard let rawPath = arguments["path"] as? String, !rawPath.isEmpty else {
+            throw bridgeError(400, "sqlite_query 需要 path")
+        }
+        guard let sqlRaw = arguments["sql"] as? String else {
+            throw bridgeError(400, "sqlite_query 需要 sql")
+        }
+        var sql = sqlRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+        while sql.hasSuffix(";") { sql = String(sql.dropLast()).trimmingCharacters(in: .whitespacesAndNewlines) }
+        guard !sql.isEmpty else { throw bridgeError(400, "sql 为空") }
+        guard !sql.contains(";") else {
+            throw bridgeError(400, "只允许单条语句（检测到分号；字面量内分号同样拒绝）")
+        }
+        let tokens = sql.uppercased()
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+        guard let first = tokens.first else { throw bridgeError(400, "sql 为空") }
+        switch first {
+        case "SELECT":
+            break
+        case "PRAGMA":
+            guard !sql.contains("=") else { throw bridgeError(400, "PRAGMA 赋值形式不允许（只读）") }
+        case "WITH":
+            let forbidden: Set<String> = ["INSERT", "UPDATE", "DELETE", "REPLACE", "DROP", "ALTER", "CREATE", "ATTACH", "DETACH", "VACUUM", "REINDEX"]
+            guard tokens.contains("SELECT"), forbidden.isDisjoint(with: tokens) else {
+                throw bridgeError(400, "WITH 只允许以 SELECT 结尾的只读查询")
+            }
+        default:
+            throw bridgeError(400, "只允许 SELECT / PRAGMA / WITH...SELECT，收到: \(first)")
+        }
+
+        let (_, target) = try fsResolve(arguments: arguments)
+        guard FileManager.default.fileExists(atPath: target.path) else {
+            throw bridgeError(404, "数据库文件不存在: \(target.path)")
+        }
+        let limit = min(max(arguments["limit"] as? Int ?? 500, 1), 5000)
+
+        var db: OpaquePointer?
+        let openRC = sqlite3_open_v2(target.path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nil)
+        guard openRC == SQLITE_OK, let db else {
+            let msg = db.map { String(cString: sqlite3_errmsg($0)) } ?? "open rc=\(openRC)"
+            if let db { sqlite3_close(db) }
+            throw bridgeError(422, "打开数据库失败（只读）: \(msg)")
+        }
+        defer { sqlite3_close(db) }
+
+        var stmt: OpaquePointer?
+        var tail: UnsafePointer<CChar>?
+        let prepRC = sqlite3_prepare_v2(db, sql, -1, &stmt, &tail)
+        guard prepRC == SQLITE_OK, let stmt else {
+            throw bridgeError(422, "SQL 预编译失败: \(String(cString: sqlite3_errmsg(db)))")
+        }
+        defer { sqlite3_finalize(stmt) }
+        if let tail, !String(cString: tail).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            throw bridgeError(400, "只允许单条语句")
+        }
+
+        let colCount = Int(sqlite3_column_count(stmt))
+        var columns: [[String: Any]] = []
+        for i in 0..<colCount {
+            let name = sqlite3_column_name(stmt, Int32(i)).map { String(cString: $0) } ?? "col\(i)"
+            let decl = sqlite3_column_decltype(stmt, Int32(i)).map { String(cString: $0) }
+            columns.append(["name": name, "declaredType": decl ?? NSNull()])
+        }
+
+        var rows: [[Any]] = []
+        var truncated = false
+        while true {
+            let rc = sqlite3_step(stmt)
+            if rc == SQLITE_DONE { break }
+            guard rc == SQLITE_ROW else {
+                throw bridgeError(422, "SQL 执行失败: \(String(cString: sqlite3_errmsg(db)))")
+            }
+            if rows.count >= limit { truncated = true; break }
+            var row: [Any] = []
+            for i in 0..<colCount {
+                let idx = Int32(i)
+                switch sqlite3_column_type(stmt, idx) {
+                case SQLITE_INTEGER:
+                    row.append(sqlite3_column_int64(stmt, idx))
+                case SQLITE_FLOAT:
+                    let v = sqlite3_column_double(stmt, idx)
+                    row.append(v.isFinite ? v : NSNull())
+                case SQLITE_TEXT:
+                    let count = Int(sqlite3_column_bytes(stmt, idx))
+                    if let ptr = sqlite3_column_text(stmt, idx), count > 0 {
+                        row.append(String(decoding: UnsafeBufferPointer(start: ptr, count: count), as: UTF8.self))
+                    } else {
+                        row.append("")
+                    }
+                case SQLITE_BLOB:
+                    let count = Int(sqlite3_column_bytes(stmt, idx))
+                    let cap = 256 * 1024
+                    var blob: [String: Any] = ["sizeBytes": count]
+                    if let ptr = sqlite3_column_blob(stmt, idx), count > 0 {
+                        blob["__blob_base64"] = Data(bytes: ptr, count: min(count, cap)).base64EncodedString()
+                    } else {
+                        blob["__blob_base64"] = ""
+                    }
+                    if count > cap { blob["truncated"] = true }
+                    row.append(blob)
+                default: // SQLITE_NULL
+                    row.append(NSNull())
+                }
+            }
+            rows.append(row)
+        }
+
+        return try bridgeJSON([
+            "path": target.path,
+            "columns": columns,
+            "rowCount": rows.count,
+            "truncated": truncated,
+            "limit": limit,
+            "rows": rows
+        ])
     }
 
 }
