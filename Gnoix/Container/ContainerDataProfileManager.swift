@@ -138,6 +138,64 @@ public final class ContainerDataProfileManager {
         }
     }
 
+    // MARK: - 列表/切换器入口（轻量读取，不算目录大小）
+
+    private var profileNameCache: [String: String] = [:]
+
+    /// 仅读 LCAppInfo 的容器清单（uuid+name），供 App 列表展开与切换器标注。
+    public func profileRefs(for app: ContainerAppItem) -> [(uuid: String, name: String)] {
+        let info = readLCInfo(for: app)
+        let raw = info["GnoixDataContainers"] as? [[String: Any]] ?? []
+        return raw.compactMap { entry in
+            guard let uuid = entry["uuid"] as? String, !uuid.isEmpty else { return nil }
+            let name = (entry["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (uuid, (name?.isEmpty == false) ? name! : "数据容器")
+        }
+    }
+
+    /// App 列表展开：多容器应用除默认入口外，每个容器一个「App · 容器名」入口。
+    public func expandedDisplayApps(_ apps: [ContainerAppItem]) -> [ContainerAppItem] {
+        apps.flatMap { app -> [ContainerAppItem] in
+            let refs = profileRefs(for: app)
+            guard refs.count > 1 else { return [app] }
+            let extras = refs.filter { $0.uuid != app.dataUUID }.map { ref in
+                ContainerAppItem(
+                    id: "\(app.id)#\(ref.uuid)",
+                    name: "\(app.name) · \(ref.name)",
+                    bundleId: app.bundleId,
+                    version: app.version,
+                    folderName: app.folderName,
+                    dataUUID: ref.uuid,
+                    appURL: app.appURL,
+                    iconImage: app.iconImage,
+                    sizeString: app.sizeString,
+                    installedDate: app.installedDate,
+                    dataDirectoryError: nil,
+                    isJITEnabled: app.isJITEnabled
+                )
+            }
+            return [app] + extras
+        }
+    }
+
+    /// 多任务窗口标题：多容器时标容器名，单容器保持原名。
+    public func displayName(for app: ContainerAppItem, dataUUID: String) -> String {
+        if app.name.contains(" · ") { return app.name }
+        let key = "\(app.folderName)#\(dataUUID)"
+        if let cached = profileNameCache[key] { return cached }
+        let refs = profileRefs(for: app)
+        let result: String
+        if refs.count > 1, let ref = refs.first(where: { $0.uuid == dataUUID }) {
+            result = "\(app.name) · \(ref.name)"
+        } else {
+            result = app.name
+        }
+        profileNameCache[key] = result
+        return result
+    }
+
+    public func invalidateProfileNameCache() { profileNameCache.removeAll() }
+
     @discardableResult
     public func createProfile(for app: ContainerAppItem, name: String) -> ContainerDataProfile {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -163,6 +221,7 @@ public final class ContainerDataProfileManager {
         ])
         info["GnoixDataContainers"] = rawList
         writeLCInfo(info, for: app)
+        invalidateProfileNameCache()
         NSLog("[DataProfile] ✅ 已为《%@》创建新数据容器: %@ (%@)", app.name, finalName, newUUID)
 
         return ContainerDataProfile(id: newUUID, name: finalName, createdAt: now, isActive: false, sizeBytes: 0)

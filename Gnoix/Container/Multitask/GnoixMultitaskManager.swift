@@ -16,6 +16,10 @@ import Kingfisher
 public final class GnoixMultitaskSession: ObservableObject, Identifiable {
     public let id: String // container dataUUID
     public let app: ContainerAppItem
+    /// 窗口标题：多数据容器时带容器名（如「Muse · 大壮」）
+    @MainActor public var displayName: String {
+        ContainerDataProfileManager.shared.displayName(for: app, dataUUID: id)
+    }
     /// 后台退出重开时需要替换为新的 Scene VC，因此不能是 let
     public var sceneVC: LCMultitaskSceneViewController
     public let launchTimestamp: Date = Date()

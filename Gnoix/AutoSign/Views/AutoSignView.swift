@@ -694,7 +694,8 @@ struct AutoSignView: View {
         if selectedCat == "ID签名" {
             return []
         }
-        var apps = categoryManager.filterApps(containerManager.installedApps)
+        var apps = ContainerDataProfileManager.shared.expandedDisplayApps(
+            categoryManager.filterApps(containerManager.installedApps))
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if !q.isEmpty {
             apps = apps.filter { app in

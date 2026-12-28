@@ -4182,6 +4182,14 @@ public final class GnoixContainerManager: ObservableObject {
         guard inFlightLaunchAppId == nil else { return }
         inFlightLaunchAppId = app.id
 
+        // 经典单开读 LCDataUUID：从容器入口启动时先切默认容器
+        if !useMultitask {
+            let diskUUID = GnoixContainerService.shared.readAppInfo(folderName: app.folderName)?["LCDataUUID"] as? String
+            if let diskUUID, !diskUUID.isEmpty, diskUUID != app.dataUUID {
+                ContainerDataProfileManager.shared.setActiveProfile(app.dataUUID, for: app)
+            }
+        }
+
         if targetJIT && !Self.isHostJITEnabled() && !useMultitask {
             if AutoSignManager.shared.pairingFile == nil || (requiresTXMDebugger && !canUseBuiltInSingleOpenTXM) {
                 Task { @MainActor in
