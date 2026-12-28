@@ -697,10 +697,236 @@ final class GnoixMCPHostBridge: GnoixMCPHostBridging {
                 return "容器 \(uuid) 隔离设置已更新（下次启动生效）"
             }
 
+        case "fs_list", "fs_read", "fs_write", "fs_delete", "fs_mkdir", "fs_stat", "fs_move":
+            return try executeFSTool(name: toolName, arguments: arguments)
+
+        case "host_logs":
+            // 宿主系统日志：内存环（SystemLogManager.logs）+ 落盘文件尾部，filter 子串过滤
+            let limit = min(max(arguments["limit"] as? Int ?? 200, 1), 2000)
+            let filter = (arguments["filter"] as? String)?.lowercased()
+            func matches(_ line: String) -> Bool {
+                guard let filter, !filter.isEmpty else { return true }
+                return line.lowercased().contains(filter)
+            }
+            var lines = SystemLogManager.shared.logs.map { $0.exportLine }.filter(matches)
+            if lines.isEmpty {
+                // 内存为空（刚启动/已清理）时回落读落盘日志尾部
+                let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                let logURL = docs.appendingPathComponent("SystemLogs/system_app.log")
+                if let data = try? Data(contentsOf: logURL), !data.isEmpty {
+                    let slice = data.count > 512 * 1024 ? data.suffix(512 * 1024) : data
+                    lines = String(decoding: slice, as: UTF8.self)
+                        .components(separatedBy: "\n").filter { !$0.isEmpty && matches($0) }
+                }
+            }
+            return lines.suffix(limit).joined(separator: "\n")
+
+        case "log_files":
+            // 沙盒内已知日志文件清单（存在才列）：boot/crash/system
+            let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            let candidates = ["container_boot.log", "GnoixGuestCrash.txt", "GnoixLiveProcessCrash.txt",
+                              "SystemLogs/system_app.log", "SystemLogs/last_fatal_crash.txt"]
+            let fm = FileManager.default
+            let rows: [[String: Any]] = candidates.compactMap { rel in
+                let url = docs.appendingPathComponent(rel)
+                guard let attr = try? fm.attributesOfItem(atPath: url.path) else { return nil }
+                return ["path": rel,
+                        "sizeBytes": (attr[.size] as? Int64) ?? 0,
+                        "modified": (attr[.modificationDate] as? Date).map { ISO8601DateFormatter().string(from: $0) } ?? NSNull()]
+            }
+            let data = try JSONSerialization.data(withJSONObject: rows, options: [.prettyPrinted])
+            return String(data: data, encoding: .utf8) ?? "[]"
+
         default:
             throw NSError(domain: "GnoixMCP", code: 404, userInfo: [NSLocalizedDescriptionKey: "未实现的调试工具: \(toolName)"])
         }
     }
+    // MARK: - 文件系统工具（fs_*）
+    // 安全边界：所有路径只能落在宿主沙盒 Documents 及其子目录内。
+    // 基准解析：无 app_id -> Documents；app_id -> 应用 bundle 目录；
+    // app_id+data_uuid -> 数据容器目录 Documents/Data/Application/<uuid>。
+    // path 相对基准，标准化后必须仍在基准内（拒绝 ../ 与绝对路径逃逸，含符号链接解析）。
+
+    private func fsBaseURL(arguments: [String: Any]) throws -> URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        guard let appId = arguments["app_id"] as? String, !appId.isEmpty else {
+            if let uuid = arguments["data_uuid"] as? String, !uuid.isEmpty {
+                // 只给 data_uuid：直接定位数据容器（uuid 必须是合法 UUID，防路径注入）
+                guard UUID(uuidString: uuid) != nil else {
+                    throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "data_uuid 不是合法 UUID"])
+                }
+                return docs.appendingPathComponent("Data/Application/\(uuid)", isDirectory: true)
+            }
+            return docs
+        }
+        let cm = GnoixContainerManager.shared
+        guard let app = cm.installedApps.first(where: { $0.id == appId || $0.name == appId || $0.folderName == appId || $0.bundleId == appId }) else {
+            throw NSError(domain: "GnoixMCP", code: 404, userInfo: [NSLocalizedDescriptionKey: "应用不存在: \(appId)"])
+        }
+        if let uuid = arguments["data_uuid"] as? String, !uuid.isEmpty {
+            guard UUID(uuidString: uuid) != nil,
+                  ContainerDataProfileManager.shared.profileRefs(for: app).contains(where: { $0.uuid == uuid }) else {
+                throw NSError(domain: "GnoixMCP", code: 404, userInfo: [NSLocalizedDescriptionKey: "数据容器不存在: \(uuid)"])
+            }
+            return docs.appendingPathComponent("Data/Application/\(uuid)", isDirectory: true)
+        }
+        return app.appURL
+    }
+
+    private func fsResolve(arguments: [String: Any], pathKey: String = "path") throws -> (base: URL, target: URL) {
+        let base = try fsBaseURL(arguments: arguments).standardizedFileURL
+        let raw = (arguments[pathKey] as? String) ?? ""
+        // 相对路径拼接；绝对路径也按相对处理（去掉前导 /），最终靠前缀校验兜底
+        let rel = raw.hasPrefix("/") ? String(raw.dropFirst()) : raw
+        let target = rel.isEmpty ? base : base.appendingPathComponent(rel).standardizedFileURL
+        // 符号链接逃逸：目标存在时解析真实路径再校验
+        let realBase = base.resolvingSymlinksInPath().standardizedFileURL
+        let realTarget = target.resolvingSymlinksInPath().standardizedFileURL
+        guard realTarget.path == realBase.path || realTarget.path.hasPrefix(realBase.path + "/") else {
+            throw NSError(domain: "GnoixMCP", code: 403, userInfo: [NSLocalizedDescriptionKey: "路径越界（只允许基准目录内）: \(raw)"])
+        }
+        return (base, target)
+    }
+
+    private func executeFSTool(name toolName: String, arguments: [String: Any]) throws -> String {
+        let fm = FileManager.default
+        func json(_ obj: Any) throws -> String {
+            let data = try JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys])
+            return String(data: data, encoding: .utf8) ?? "{}"
+        }
+        func entryJSON(_ url: URL) -> [String: Any] {
+            let attr = (try? fm.attributesOfItem(atPath: url.path)) ?? [:]
+            let isDir = (attr[.type] as? FileAttributeType) == .typeDirectory
+            return ["name": url.lastPathComponent, "isDir": isDir,
+                    "sizeBytes": isDir ? NSNull() : ((attr[.size] as? Int64) ?? 0),
+                    "modified": (attr[.modificationDate] as? Date).map { ISO8601DateFormatter().string(from: $0) } ?? NSNull()]
+        }
+
+        switch toolName {
+        case "fs_list":
+            let (base, target) = try fsResolve(arguments: arguments)
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: target.path, isDirectory: &isDir) else {
+                throw NSError(domain: "GnoixMCP", code: 404, userInfo: [NSLocalizedDescriptionKey: "目录不存在: \(target.path)"])
+            }
+            guard isDir.boolValue else {
+                throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "不是目录: \(target.path)（文件请用 fs_stat/fs_read）"])
+            }
+            let names = (try fm.contentsOfDirectory(atPath: target.path)).sorted()
+            let limit = min(max(arguments["limit"] as? Int ?? 500, 1), 5000)
+            return try json(["base": base.path, "path": target.path,
+                             "total": names.count, "truncated": names.count > limit,
+                             "entries": names.prefix(limit).map { entryJSON(target.appendingPathComponent($0)) }])
+
+        case "fs_stat":
+            let (_, target) = try fsResolve(arguments: arguments)
+            guard fm.fileExists(atPath: target.path) else {
+                throw NSError(domain: "GnoixMCP", code: 404, userInfo: [NSLocalizedDescriptionKey: "不存在: \(target.path)"])
+            }
+            var row = entryJSON(target)
+            row["path"] = target.path
+            return try json(row)
+
+        case "fs_read":
+            let (_, target) = try fsResolve(arguments: arguments)
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: target.path, isDirectory: &isDir), !isDir.boolValue else {
+                throw NSError(domain: "GnoixMCP", code: 404, userInfo: [NSLocalizedDescriptionKey: "文件不存在或为目录: \(target.path)"])
+            }
+            let size = ((try? fm.attributesOfItem(atPath: target.path))?[.size] as? Int64) ?? 0
+            let offset = max(arguments["offset"] as? Int ?? 0, 0)
+            let limit = min(max(arguments["limit"] as? Int ?? 256 * 1024, 1), 1024 * 1024)
+            guard offset <= size else {
+                throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "offset 超出文件大小 \(size)"])
+            }
+            let handle = try FileHandle(forReadingFrom: target)
+            defer { try? handle.close() }
+            try handle.seek(toOffset: UInt64(offset))
+            let chunk = handle.readData(ofLength: limit)
+            let truncated = offset + chunk.count < Int(size)
+            // UTF-8 可解且无 NUL 视为文本，否则 base64
+            let isText = !chunk.contains(0) && String(data: chunk, encoding: .utf8) != nil
+            return try json(["path": target.path, "sizeBytes": size, "offset": offset,
+                             "returnedBytes": chunk.count, "truncated": truncated,
+                             "encoding": isText ? "utf8" : "base64",
+                             "content": isText ? String(decoding: chunk, as: UTF8.self) : chunk.base64EncodedString()])
+
+        case "fs_write":
+            let (_, target) = try fsResolve(arguments: arguments)
+            guard target.lastPathComponent != "" else {
+                throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "fs_write 需要 path 指向文件"])
+            }
+            let data: Data
+            if let b64 = arguments["base64"] as? String {
+                guard let decoded = Data(base64Encoded: b64) else {
+                    throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "base64 解码失败"])
+                }
+                data = decoded
+            } else if let content = arguments["content"] as? String {
+                data = Data(content.utf8)
+            } else {
+                throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "需要 content 或 base64"])
+            }
+            guard data.count <= 8 * 1024 * 1024 else {
+                throw NSError(domain: "GnoixMCP", code: 413, userInfo: [NSLocalizedDescriptionKey: "单次写入上限 8MB"])
+            }
+            try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if (arguments["append"] as? Bool) == true, fm.fileExists(atPath: target.path) {
+                let handle = try FileHandle(forWritingTo: target)
+                defer { try? handle.close() }
+                try handle.seekToEnd()
+                try handle.write(contentsOf: data)
+            } else {
+                try data.write(to: target, options: .atomic)
+            }
+            let size = ((try? fm.attributesOfItem(atPath: target.path))?[.size] as? Int64) ?? 0
+            return try json(["path": target.path, "writtenBytes": data.count, "sizeBytes": size])
+
+        case "fs_delete":
+            let (base, target) = try fsResolve(arguments: arguments)
+            guard target.path != base.path else {
+                throw NSError(domain: "GnoixMCP", code: 403, userInfo: [NSLocalizedDescriptionKey: "拒绝删除基准目录本身"])
+            }
+            guard fm.fileExists(atPath: target.path) else {
+                throw NSError(domain: "GnoixMCP", code: 404, userInfo: [NSLocalizedDescriptionKey: "不存在: \(target.path)"])
+            }
+            try fm.removeItem(at: target)
+            return "已删除: \(target.path)"
+
+        case "fs_mkdir":
+            let (_, target) = try fsResolve(arguments: arguments)
+            try fm.createDirectory(at: target, withIntermediateDirectories: true)
+            return "目录已就绪: \(target.path)"
+
+        case "fs_move":
+            guard let fromRaw = arguments["from"] as? String, let toRaw = arguments["to"] as? String else {
+                throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "fs_move 需要 from 与 to"])
+            }
+            var fromArgs = arguments; fromArgs["path"] = fromRaw
+            var toArgs = arguments; toArgs["path"] = toRaw
+            let (base, from) = try fsResolve(arguments: fromArgs)
+            let (_, to) = try fsResolve(arguments: toArgs)
+            guard from.path != base.path, to.path != base.path else {
+                throw NSError(domain: "GnoixMCP", code: 403, userInfo: [NSLocalizedDescriptionKey: "拒绝移动基准目录本身"])
+            }
+            guard fm.fileExists(atPath: from.path) else {
+                throw NSError(domain: "GnoixMCP", code: 404, userInfo: [NSLocalizedDescriptionKey: "源不存在: \(from.path)"])
+            }
+            if fm.fileExists(atPath: to.path) {
+                guard (arguments["overwrite"] as? Bool) == true else {
+                    throw NSError(domain: "GnoixMCP", code: 409, userInfo: [NSLocalizedDescriptionKey: "目标已存在（overwrite=true 可覆盖）: \(to.path)"])
+                }
+                try fm.removeItem(at: to)
+            }
+            try fm.createDirectory(at: to.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try fm.moveItem(at: from, to: to)
+            return "已移动: \(from.path) -> \(to.path)"
+
+        default:
+            throw NSError(domain: "GnoixMCP", code: 404, userInfo: [NSLocalizedDescriptionKey: "未实现的调试工具: \(toolName)"])
+        }
+    }
+
 }
 
 // MARK: - MCP 控制面板动态弹窗容器
