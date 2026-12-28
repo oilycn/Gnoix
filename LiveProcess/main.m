@@ -1240,17 +1240,20 @@ static OSStatus (*gOrigSecItemCopyMatching)(CFDictionaryRef, CFTypeRef *) = NULL
 static OSStatus (*gOrigSecItemUpdate)(CFDictionaryRef, CFDictionaryRef) = NULL;
 static OSStatus (*gOrigSecItemDelete)(CFDictionaryRef) = NULL;
 
+// litehook exceptionFilter 语义：返回 true = 允许对该 image 重绑定，false = 跳过。
+// 宿主/LC 自身镜像必须跳过（否则宿主自己的 Keychain 也被命名空间化），
+// 客态及其框架返回 true 才会命中 SecItem* 钩子。
 static bool GnoixKCExceptionFilter(const void *header) {
-    if (!header) return false;
+    if (!header) return true;
     Dl_info info;
     if (dladdr(header, &info) && info.dli_fname) {
         if (strstr(info.dli_fname, "LiveContainerShared") != NULL ||
             strstr(info.dli_fname, "LiveProcess") != NULL ||
             strstr(info.dli_fname, "/Gnoix.app/Gnoix") != NULL) {
-            return true;
+            return false;
         }
     }
-    return false;
+    return true;
 }
 
 static NSString *GnoixKCSuffix(void) {
@@ -1347,7 +1350,8 @@ static OSStatus GnoixHookSecItemAdd(CFDictionaryRef attrs, CFTypeRef *result) {
 }
 
 static OSStatus GnoixHookSecItemCopyMatching(CFDictionaryRef query, CFTypeRef *result) {
-    NSMutableDictionary *mapped = GnoixKCNamespaceDict((__bridge NSDictionary *)query, YES);
+    // 查询不注入 alis：旧条目 alis 为空时注入会匹配不到，仅靠后缀命名空间区分
+    NSMutableDictionary *mapped = GnoixKCNamespaceDict((__bridge NSDictionary *)query, NO);
     OSStatus status = gOrigSecItemCopyMatching((__bridge CFDictionaryRef)mapped, result);
     if (status == errSecSuccess && result && *result) {
         id obj = CFBridgingRelease(*result);
@@ -1358,13 +1362,13 @@ static OSStatus GnoixHookSecItemCopyMatching(CFDictionaryRef query, CFTypeRef *r
 }
 
 static OSStatus GnoixHookSecItemUpdate(CFDictionaryRef query, CFDictionaryRef attrsToUpdate) {
-    NSMutableDictionary *mappedQuery = GnoixKCNamespaceDict((__bridge NSDictionary *)query, YES);
+    NSMutableDictionary *mappedQuery = GnoixKCNamespaceDict((__bridge NSDictionary *)query, NO);
     NSMutableDictionary *mappedAttrs = GnoixKCNamespaceDict((__bridge NSDictionary *)attrsToUpdate, NO);
     return gOrigSecItemUpdate((__bridge CFDictionaryRef)mappedQuery, (__bridge CFDictionaryRef)mappedAttrs);
 }
 
 static OSStatus GnoixHookSecItemDelete(CFDictionaryRef query) {
-    NSMutableDictionary *mapped = GnoixKCNamespaceDict((__bridge NSDictionary *)query, YES);
+    NSMutableDictionary *mapped = GnoixKCNamespaceDict((__bridge NSDictionary *)query, NO);
     return gOrigSecItemDelete((__bridge CFDictionaryRef)mapped);
 }
 
@@ -1372,6 +1376,7 @@ static BOOL GnoixInstallKeychainIsolation(GnoixLitehookRebindSymbolFn rebind, NS
     static BOOL sInstalled = NO;
     if (sInstalled) return YES;
     if (!rebind || ![containerUUID isKindOfClass:[NSString class]] || containerUUID.length == 0) {
+        GnoixGuestBootLog(@"⚠️ [Keychain] containerUUID 为空，跳过命名空间隔离安装（客态 Keychain 将不隔离）");
         return NO;
     }
     void *sec = dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_NOW);
