@@ -118,7 +118,7 @@ final class GnoixMCPHostBridge: GnoixMCPHostBridging {
                 }
                 let enabledShared = cm.enabledSharedTweakFileNames(for: app)
                 let sharedTweaks = cm.getSharedTweaks().map { t -> [String: Any] in
-                    return ["id": t.id, "name": t.name, "fileName": t.fileName, "size": t.fileSizeString, "isEnabledForApp": enabledShared.contains(t.fileName), "path": t.fileURL.path]
+                    return ["id": t.id, "name": t.name, "fileName": t.fileName, "size": t.fileSizeString, "isEnabledForApp": enabledShared.contains(t.fileName), "appliedToAllApps": cm.isSharedTweakAppliedToAllApps(t), "path": t.fileURL.path]
                 }
                 result["app_id"] = app.id
                 result["app_name"] = app.name
@@ -126,7 +126,7 @@ final class GnoixMCPHostBridge: GnoixMCPHostBridging {
                 result["shared_tweaks"] = sharedTweaks
             } else {
                 let globalShared = cm.getSharedTweaks().map { t -> [String: Any] in
-                    return ["id": t.id, "name": t.name, "fileName": t.fileName, "size": t.fileSizeString, "path": t.fileURL.path]
+                    return ["id": t.id, "name": t.name, "fileName": t.fileName, "size": t.fileSizeString, "appliedToAllApps": cm.isSharedTweakAppliedToAllApps(t), "path": t.fileURL.path]
                 }
                 result["global_shared_tweaks"] = globalShared
                 result["shared_tweaks_dir"] = cm.sharedTweaksDirectory.path
@@ -182,6 +182,77 @@ final class GnoixMCPHostBridge: GnoixMCPHostBridging {
                 try cm.deleteTweak(tweak, for: app)
                 return "已成功从应用「\(app.name)」中删除插件: \(tweak.name)"
             }
+
+        case "list_embedded_tweaks":
+            guard let appId = arguments["app_id"] as? String,
+                  let app = cm.installedApps.first(where: { $0.id == appId || $0.name == appId }) else {
+                throw NSError(domain: "GnoixMCP", code: 404, userInfo: [NSLocalizedDescriptionKey: "应用不存在: \(arguments["app_id"] ?? "")"])
+            }
+            let embedded = cm.getEmbeddedTweaks(for: app).map { t -> [String: Any] in
+                return ["id": t.id, "name": t.name, "fileName": t.fileName, "size": t.fileSizeString, "isEnabled": t.isEnabled, "path": t.fileURL.path]
+            }
+            let result: [String: Any] = ["app_id": app.id, "app_name": app.name, "embedded_tweaks": embedded]
+            let data = try JSONSerialization.data(withJSONObject: result, options: [.prettyPrinted])
+            return String(data: data, encoding: .utf8) ?? "{}"
+
+        case "toggle_embedded_tweak":
+            guard let appId = arguments["app_id"] as? String,
+                  let app = cm.installedApps.first(where: { $0.id == appId || $0.name == appId }) else {
+                throw NSError(domain: "GnoixMCP", code: 404, userInfo: [NSLocalizedDescriptionKey: "应用不存在: \(arguments["app_id"] ?? "")"])
+            }
+            guard let tweakId = arguments["tweak_id"] as? String else {
+                throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "缺少 tweak_id 参数"])
+            }
+            let enabled = arguments["enabled"] as? Bool ?? true
+            guard let tweak = cm.getEmbeddedTweaks(for: app).first(where: { $0.id == tweakId || $0.name == tweakId || $0.fileName == tweakId }) else {
+                throw NSError(domain: "GnoixMCP", code: 404, userInfo: [NSLocalizedDescriptionKey: "内嵌插件不存在: \(tweakId)"])
+            }
+            try cm.toggleEmbeddedTweak(tweak, isEnabled: enabled, for: app)
+            return "内嵌插件「\(tweak.name)」在应用「\(app.name)」中已设为: \(enabled ? "启用" : "停用")"
+
+        case "set_shared_tweak_all_apps":
+            guard let tweakId = arguments["tweak_id"] as? String else {
+                throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "缺少 tweak_id 参数"])
+            }
+            let enabled = arguments["enabled"] as? Bool ?? true
+            guard let tweak = cm.getSharedTweaks().first(where: { $0.id == tweakId || $0.name == tweakId || $0.fileName == tweakId }) else {
+                throw NSError(domain: "GnoixMCP", code: 404, userInfo: [NSLocalizedDescriptionKey: "公共插件不存在: \(tweakId)"])
+            }
+            cm.setSharedTweakAppliedToAllApps(tweak, enabled: enabled)
+            return "公共插件「\(tweak.name)」对全部应用已设为: \(enabled ? "启用" : "停用")"
+
+        case "clean_all_tweaks":
+            guard let appId = arguments["app_id"] as? String,
+                  let app = cm.installedApps.first(where: { $0.id == appId || $0.name == appId }) else {
+                throw NSError(domain: "GnoixMCP", code: 404, userInfo: [NSLocalizedDescriptionKey: "应用不存在: \(arguments["app_id"] ?? "")"])
+            }
+            try cm.cleanAllTweaks(for: app)
+            return "已清理应用「\(app.name)」的全部独立插件"
+
+        case "install_tweak":
+            // url 下载 / path 设备路径 / base64+file_name 落临时文件；shared=true 导入公共库，否则需 app_id
+            let isShared = arguments["shared"] as? Bool ?? arguments["is_shared"] as? Bool ?? false
+            let fileURL: URL
+            if let urlStr = arguments["url"] as? String, let url = URL(string: urlStr) {
+                let (tmp, _) = try await URLSession.shared.download(from: url)
+                let name = (arguments["file_name"] as? String) ?? url.lastPathComponent
+                fileURL = FileManager.default.temporaryDirectory.appendingPathComponent(name.isEmpty ? "tweak.dylib" : name)
+                try? FileManager.default.removeItem(at: fileURL)
+                try FileManager.default.moveItem(at: tmp, to: fileURL)
+            } else if let path = arguments["path"] as? String, !path.isEmpty {
+                fileURL = URL(fileURLWithPath: path)
+            } else if let b64 = arguments["base64"] as? String,
+                      let data = Data(base64Encoded: b64) {
+                let name = (arguments["file_name"] as? String) ?? "tweak.dylib"
+                fileURL = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+                try data.write(to: fileURL)
+            } else {
+                throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "需要 url / path / base64 之一"])
+            }
+            guard FileManager.default.fileExists(atPath: fileURL.path) else {
+                throw NSError(domain: "GnoixMCP", code: 404, userInfo: [NSLocalizedDescriptionKey: "插件文件不存在: \(fileURL.path)"])
+            }
+            return try await importTweakFile(at: fileURL, appId: arguments["app_id"] as? String, isShared: isShared)
 
         case "update_app_config":
             guard let appId = arguments["app_id"] as? String,
