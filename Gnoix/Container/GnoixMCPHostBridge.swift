@@ -534,7 +534,11 @@ final class GnoixMCPHostBridge: GnoixMCPHostBridging {
             guard FileManager.default.fileExists(atPath: ipaURL.path) else {
                 throw NSError(domain: "GnoixMCP", code: 404, userInfo: [NSLocalizedDescriptionKey: "IPA 不存在: \(ipaURL.path)"])
             }
-            let result = await cm.installIPAIntoContainer(ipaURL: ipaURL)
+            let settings = try parseInstallSettings(arguments["install_settings"], forSigning: false)
+            let result = await cm.installIPAIntoContainer(
+                ipaURL: ipaURL,
+                overrideDisplayName: settings?.trimmedDisplayName,
+                installSettings: settings)
             if !result.success {
                 throw NSError(domain: "GnoixMCP", code: 500, userInfo: [NSLocalizedDescriptionKey: result.message])
             }
@@ -544,6 +548,7 @@ final class GnoixMCPHostBridge: GnoixMCPHostBridging {
             guard let urlStr = arguments["url"] as? String, let url = URL(string: urlStr) else {
                 throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "缺少 url 参数"])
             }
+            let settings = try parseInstallSettings(arguments["install_settings"], forSigning: false)
             let jobID = UUID().uuidString
             installJobs[jobID] = ["job_id": jobID, "status": "running", "url": urlStr]
             Task { @MainActor in
@@ -554,7 +559,10 @@ final class GnoixMCPHostBridge: GnoixMCPHostBridging {
                         .appendingPathComponent(url.lastPathComponent.isEmpty ? "download.ipa" : url.lastPathComponent)
                     try? FileManager.default.removeItem(at: dest)
                     try FileManager.default.moveItem(at: tmp, to: dest)
-                    let result = await cm.installIPAIntoContainer(ipaURL: dest)
+                    let result = await cm.installIPAIntoContainer(
+                        ipaURL: dest,
+                        overrideDisplayName: settings?.trimmedDisplayName,
+                        installSettings: settings)
                     self.installJobs[jobID]?["status"] = result.success ? "done" : "failed"
                     self.installJobs[jobID]?["message"] = result.message
                 } catch {
@@ -966,6 +974,94 @@ final class GnoixMCPHostBridge: GnoixMCPHostBridging {
             try fm.moveItem(at: from, to: to)
             return "已移动: \(from.path) -> \(to.path)"
 
+        case "sign_ipa":
+            // 主屏幕签名通道：组装 PreInstallSettings 经 pendingInstallSettings 注入
+            // installExternalIPA（其内部消费并 cleanupStagedTweaks）。
+            // extension_mode 未指定时默认 remove_all，避免扩展选择弹窗阻塞 MCP 调用。
+            let ipaURL: URL
+            if let path = arguments["ipa_path"] as? String, !path.isEmpty {
+                ipaURL = URL(fileURLWithPath: path)
+            } else if let urlStr = arguments["url"] as? String, let url = URL(string: urlStr) {
+                let (tmp, _) = try await URLSession.shared.download(from: url)
+                let dest = FileManager.default.temporaryDirectory
+                    .appendingPathComponent(url.lastPathComponent.isEmpty ? "sign.ipa" : url.lastPathComponent)
+                try? FileManager.default.removeItem(at: dest)
+                try FileManager.default.moveItem(at: tmp, to: dest)
+                ipaURL = dest
+            } else if let b64 = arguments["ipa_base64"] as? String,
+                      let data = Data(base64Encoded: b64) {
+                let name = (arguments["file_name"] as? String) ?? "sign.ipa"
+                ipaURL = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+                try data.write(to: ipaURL)
+            } else {
+                throw bridgeError(400, "需要 ipa_path、url 或 ipa_base64")
+            }
+            guard FileManager.default.fileExists(atPath: ipaURL.path) else {
+                throw bridgeError(404, "IPA 不存在: \(ipaURL.path)")
+            }
+            var settings = try parseInstallSettings(arguments["install_settings"], forSigning: true)
+                ?? PreInstallSettings()
+            if settings.extensionMode == .automatic {
+                settings.extensionMode = .removeAll
+            }
+            let sign = AutoSignManager.shared
+            guard !sign.isProcessing else {
+                throw bridgeError(409, "签名任务进行中，请稍候")
+            }
+            sign.pendingInstallSettings = settings
+            let result = await sign.installExternalIPA(url: ipaURL)
+            if sign.pendingInstallSettings != nil {
+                // 提前失败未消费时回收，避免污染下一次 UI 安装
+                sign.pendingInstallSettings?.cleanupStagedTweaks()
+                sign.pendingInstallSettings = nil
+            }
+            return try bridgeJSON([
+                "success": result.success,
+                "signed_ipa_path": (result.signedURL?.path as Any?) ?? NSNull(),
+                "export_only": settings.exportOnlyWithoutInstall,
+                "message": result.message
+            ])
+
+        case "list_app_extensions":
+            // app_id: 已装容器应用 PlugIns/Extensions 目录扫描；
+            // ipa_path: IPAParserService 零解压扫描 IPA 内扩展。
+            if let ipaPath = arguments["ipa_path"] as? String, !ipaPath.isEmpty {
+                let url = URL(fileURLWithPath: ipaPath)
+                guard FileManager.default.fileExists(atPath: url.path) else {
+                    throw bridgeError(404, "IPA 不存在: \(ipaPath)")
+                }
+                let exts = IPAParserService.shared.inspectExtensionDetailsInIPA(at: url).map { e -> [String: Any] in
+                    ["name": e.name, "container": e.container,
+                     "extension_point": (e.extensionPoint as Any?) ?? NSNull()]
+                }
+                return try bridgeJSON(["source": "ipa", "extensions": exts])
+            }
+            guard let appId = arguments["app_id"] as? String,
+                  let app = cm.installedApps.first(where: {
+                      $0.id == appId || $0.name == appId || $0.folderName == appId || $0.bundleId == appId
+                  }) else {
+                throw bridgeError(400, "需要 app_id（已装应用）或 ipa_path")
+            }
+            var exts: [[String: Any]] = []
+            for container in ["PlugIns", "Extensions"] {
+                let dir = app.appURL.appendingPathComponent(container, isDirectory: true)
+                let items = (try? FileManager.default.contentsOfDirectory(
+                    at: dir, includingPropertiesForKeys: nil)) ?? []
+                for item in items where item.pathExtension == "appex" {
+                    var point: String? = nil
+                    var bundleID: String? = nil
+                    if let info = NSDictionary(contentsOf: item.appendingPathComponent("Info.plist")) {
+                        bundleID = info["CFBundleIdentifier"] as? String
+                        point = (info["NSExtension"] as? [String: Any])?["NSExtensionPointIdentifier"] as? String
+                    }
+                    exts.append(["name": item.lastPathComponent, "container": container,
+                                 "bundle_id": (bundleID as Any?) ?? NSNull(),
+                                 "extension_point": (point as Any?) ?? NSNull()])
+                }
+            }
+            return try bridgeJSON(["source": "installed", "app": app.name,
+                                   "folderName": app.folderName, "extensions": exts])
+
         default:
             throw NSError(domain: "GnoixMCP", code: 404, userInfo: [NSLocalizedDescriptionKey: "未实现的调试工具: \(toolName)"])
         }
@@ -980,6 +1076,129 @@ final class GnoixMCPHostBridge: GnoixMCPHostBridging {
 
     private func bridgeError(_ code: Int, _ message: String) -> NSError {
         NSError(domain: "GnoixMCP", code: code, userInfo: [NSLocalizedDescriptionKey: message])
+    }
+
+    /// install_settings 对象 -> PreInstallSettings。nil/缺省返回 nil（走默认安装）。
+    /// 未知字段与类型错误一律 400，避免静默忽略拼写错误。
+    /// forSigning=true 时额外接受 extension_mode/extensions/export_only（主屏幕签名通道）。
+    private func parseInstallSettings(_ raw: Any?, forSigning: Bool) throws -> PreInstallSettings? {
+        guard let raw, !(raw is NSNull) else { return nil }
+        guard let dict = raw as? [String: Any] else {
+            throw bridgeError(400, "install_settings 必须是对象")
+        }
+        var allowed: Set<String> = [
+            "display_name", "icon_png_base64", "bundle_id", "version",
+            "enable_file_sharing", "remove_device_restrictions",
+            "minimum_os_version", "remove_watch_app",
+            "shared_tweaks", "tweak_files",
+            "sandbox_mode", "launch_mode", "enable_jit", "strip_plugins"
+        ]
+        if forSigning {
+            allowed.formUnion(["extension_mode", "extensions", "export_only"])
+        }
+        let unknown = Set(dict.keys).subtracting(allowed)
+        guard unknown.isEmpty else {
+            throw bridgeError(400, "install_settings 未知字段: \(unknown.sorted().joined(separator: ", "))")
+        }
+        func str(_ key: String) throws -> String? {
+            guard let v = dict[key], !(v is NSNull) else { return nil }
+            guard let s = v as? String else { throw bridgeError(400, "install_settings.\(key) 必须是字符串") }
+            return s
+        }
+        func bool(_ key: String) throws -> Bool {
+            guard let v = dict[key], !(v is NSNull) else { return false }
+            guard let b = v as? Bool else { throw bridgeError(400, "install_settings.\(key) 必须是布尔") }
+            return b
+        }
+        var settings = PreInstallSettings()
+        settings.customDisplayName = try str("display_name")
+        settings.customBundleID = try str("bundle_id")
+        settings.customVersion = try str("version")
+        settings.minimumOSVersionOverride = try str("minimum_os_version")
+        if let iconB64 = try str("icon_png_base64") {
+            guard let data = Data(base64Encoded: iconB64), !data.isEmpty else {
+                throw bridgeError(400, "install_settings.icon_png_base64 不是有效 base64")
+            }
+            settings.customIconPNGData = data
+        }
+        settings.enableFileSharing = try bool("enable_file_sharing")
+        settings.removeDeviceRestrictions = try bool("remove_device_restrictions")
+        settings.removeWatchApp = try bool("remove_watch_app")
+        settings.sandboxEnableJIT = try bool("enable_jit")
+        settings.sandboxStripPlugIns = try bool("strip_plugins")
+        if let v = dict["shared_tweaks"], !(v is NSNull) {
+            guard let arr = v as? [String] else {
+                throw bridgeError(400, "install_settings.shared_tweaks 必须是字符串数组")
+            }
+            settings.selectedSharedTweakFileNames = Set(arr)
+        }
+        if let v = dict["tweak_files"], !(v is NSNull) {
+            guard let arr = v as? [[String: Any]] else {
+                throw bridgeError(400, "install_settings.tweak_files 必须是对象数组")
+            }
+            // base64 落临时 PreInstallTweaks 目录，安装后由 cleanupStagedTweaks 回收；
+            // path 直接引用设备已有文件（不拷贝、不回收）。
+            let stageDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("PreInstallTweaks", isDirectory: true)
+                .appendingPathComponent(UUID().uuidString, isDirectory: true)
+            for (i, item) in arr.enumerated() {
+                if let path = item["path"] as? String, !path.isEmpty {
+                    guard FileManager.default.fileExists(atPath: path) else {
+                        throw bridgeError(404, "install_settings.tweak_files[\(i)].path 不存在: \(path)")
+                    }
+                    settings.importedTweakFileURLs.append(URL(fileURLWithPath: path))
+                } else if let b64 = item["base64"] as? String,
+                          let data = Data(base64Encoded: b64) {
+                    let name = (item["file_name"] as? String) ?? "tweak-\(i).dylib"
+                    try FileManager.default.createDirectory(at: stageDir, withIntermediateDirectories: true)
+                    let dest = stageDir.appendingPathComponent((name as NSString).lastPathComponent)
+                    try data.write(to: dest)
+                    settings.importedTweakFileURLs.append(dest)
+                } else {
+                    throw bridgeError(400, "install_settings.tweak_files[\(i)] 需要 path 或 base64")
+                }
+            }
+        }
+        if let mode = try str("sandbox_mode") {
+            guard let m = PreInstallSandboxMode(rawValue: mode) else {
+                throw bridgeError(400, "install_settings.sandbox_mode 必须是 overwrite 或 clone")
+            }
+            settings.sandboxMode = m
+        }
+        if let v = dict["launch_mode"], !(v is NSNull) {
+            // 接受 "default"|"classic"|"multitask" 或 -1|0|1
+            if let name = v as? String {
+                switch name {
+                case "default": settings.sandboxLaunchMode = .globalDefault
+                case "classic": settings.sandboxLaunchMode = .classic
+                case "multitask": settings.sandboxLaunchMode = .multitask
+                default: throw bridgeError(400, "install_settings.launch_mode 必须是 default/classic/multitask")
+                }
+            } else if let n = v as? NSNumber,
+                      let m = PreInstallSandboxLaunchMode(rawValue: n.intValue) {
+                settings.sandboxLaunchMode = m
+            } else {
+                throw bridgeError(400, "install_settings.launch_mode 必须是字符串或 -1/0/1")
+            }
+        }
+        if forSigning {
+            settings.exportOnlyWithoutInstall = try bool("export_only")
+            if let mode = try str("extension_mode") {
+                switch mode {
+                case "automatic": settings.extensionMode = .automatic
+                case "keep_all": settings.extensionMode = .keepAllCompatible
+                case "remove_all": settings.extensionMode = .removeAll
+                case "custom":
+                    guard let names = dict["extensions"] as? [String] else {
+                        throw bridgeError(400, "extension_mode=custom 需要 extensions 字符串数组（.appex 文件名）")
+                    }
+                    settings.extensionMode = .custom(Set(names))
+                default:
+                    throw bridgeError(400, "install_settings.extension_mode 必须是 automatic/keep_all/remove_all/custom")
+                }
+            }
+        }
+        return settings
     }
 
     /// plist 值 -> JSON 安全值：Data/Date 用标记字典，超限截断并标注。
