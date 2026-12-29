@@ -715,7 +715,7 @@ final class GnoixMCPHostBridge: GnoixMCPHostBridging {
             }
 
         case "fs_list", "fs_read", "fs_write", "fs_delete", "fs_mkdir", "fs_stat", "fs_move":
-            return try executeFSTool(name: toolName, arguments: arguments)
+            return try await executeFSTool(name: toolName, arguments: arguments)
 
         case "host_logs":
             // 宿主系统日志：内存环（SystemLogManager.logs）+ 落盘文件尾部，filter 子串过滤
@@ -840,7 +840,8 @@ final class GnoixMCPHostBridge: GnoixMCPHostBridging {
         return (base, target)
     }
 
-    private func executeFSTool(name toolName: String, arguments: [String: Any]) throws -> String {
+    private func executeFSTool(name toolName: String, arguments: [String: Any]) async throws -> String {
+        let cm = GnoixContainerManager.shared
         let fm = FileManager.default
         func json(_ obj: Any) throws -> String {
             let data = try JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys])
@@ -1036,10 +1037,14 @@ final class GnoixMCPHostBridge: GnoixMCPHostBridging {
                 }
                 return try bridgeJSON(["source": "ipa", "extensions": exts])
             }
-            guard let appId = arguments["app_id"] as? String,
-                  let app = cm.installedApps.first(where: {
-                      $0.id == appId || $0.name == appId || $0.folderName == appId || $0.bundleId == appId
-                  }) else {
+            guard let appId = arguments["app_id"] as? String else {
+                throw bridgeError(400, "需要 app_id（已装应用）或 ipa_path")
+            }
+            let matchedApp = cm.installedApps.first { candidate in
+                candidate.id == appId || candidate.name == appId
+                    || candidate.folderName == appId || candidate.bundleId == appId
+            }
+            guard let app = matchedApp else {
                 throw bridgeError(400, "需要 app_id（已装应用）或 ipa_path")
             }
             var exts: [[String: Any]] = []
