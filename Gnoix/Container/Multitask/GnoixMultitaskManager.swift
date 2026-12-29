@@ -1065,6 +1065,13 @@ public final class GnoixMultitaskManager: NSObject, ObservableObject {
         GnoixMultitaskOverlayController.shared.toggleWindowAspectOrientation(for: session)
     }
 
+    /// 侧边栏插件调用：为当前焦点多任务窗口手动切换强制横屏/竖屏
+    public func toggleForcedLandscape(for sessionID: String) {
+        guard let session = sessions.first(where: { $0.id == sessionID }) else { return }
+        guard session.isRunning, !session.isTerminatedInBackground, !session.isMinimized, !session.isInPiP else { return }
+        GnoixMultitaskOverlayController.shared.toggleForcedLandscape(for: session)
+    }
+
     public func setScale(_ ratio: CGFloat, for sessionID: String) {
         guard let session = sessions.first(where: { $0.id == sessionID }) else { return }
         let clamped = min(max(ratio, 0.5), 2.0)

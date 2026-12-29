@@ -773,6 +773,8 @@ struct SandboxFolderBrowserView: View {
     @Environment(\.dismiss) private var dismiss
     
     @State private var items: [StorageItem] = []
+    @State private var isLoading: Bool = true
+    @State private var loadTask: Task<Void, Never>?
     @State private var previewURL: URL?
     @State private var shareURL: URL?
     @State private var showingDeleteProtectedAlert = false
@@ -788,7 +790,17 @@ struct SandboxFolderBrowserView: View {
     
     var body: some View {
         List {
-            if items.isEmpty {
+            if isLoading && items.isEmpty {
+                HStack {
+                    Spacer()
+                    ProgressView("正在读取目录...")
+                        .font(.system(size: 13.5))
+                        .foregroundColor(.secondary)
+                        .padding(.vertical, 40)
+                    Spacer()
+                }
+                .listRowBackground(Color.clear)
+            } else if items.isEmpty {
                 VStack(spacing: 8) {
                     Image(systemName: "folder")
                         .font(.system(size: 40))
@@ -836,6 +848,10 @@ struct SandboxFolderBrowserView: View {
         .onAppear {
             loadItems()
         }
+        .onDisappear {
+            loadTask?.cancel()
+            loadTask = nil
+        }
         .sheet(item: $previewURL) { url in
             QuickLookPreviewView(url: url)
         }
@@ -867,7 +883,17 @@ struct SandboxFolderBrowserView: View {
     }
     
     private func loadItems() {
-        items = storageManager.listContents(of: currentURL)
+        loadTask?.cancel()
+        isLoading = true
+        let targetURL = currentURL
+        loadTask = Task {
+            let loaded = await storageManager.listContentsAsync(of: targetURL)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                items = loaded
+                isLoading = false
+            }
+        }
     }
     
     private func requestDelete(at offsets: IndexSet) {

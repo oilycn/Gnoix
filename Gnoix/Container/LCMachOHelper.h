@@ -91,6 +91,12 @@ typedef NS_ENUM(NSInteger, LCContainerPreflightStatus) {
 /// 返回值: 0 = 失败, 1 = 已存在无需修改, 2 = 本次成功注入（需要重新签名）
 + (NSInteger)injectTweakLoaderLoadCommandIntoExecutable:(NSString *)executablePath;
 
+/// 向指定 Mach-O 主可执行文件注入动态库加载命令（LC_LOAD_DYLIB 或 LC_LOAD_WEAK_DYLIB）
+/// 返回值: 0 = 失败, 1 = 已存在无需修改, 2 = 本次成功注入（需要重新签名）
++ (NSInteger)injectDylibLoadCommand:(NSString *)dylibLoadPath
+                     intoExecutable:(NSString *)executablePath
+                               weak:(BOOL)isWeak;
+
 /// 将客态主可执行文件中已注入的 TweakLoader 强依赖降级为弱依赖 (LC_LOAD_WEAK_DYLIB)，
 /// 供无插件的单任务客态（如 YouTube/酷安）移除静态 TweakLoader 时避免 dyld 报库缺失。
 /// 返回 YES 表示本次实际修改了二进制（需要重新签名）。

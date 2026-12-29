@@ -1100,72 +1100,17 @@ struct AutoSignView: View {
                         let meta = manager.pendingInstallLocalMetadata
                         manager.pendingInstallLocalIPA = nil
                         manager.pendingInstallLocalMetadata = nil
-                        
                         let requestedDisplayName = manager.pendingInstallDisplayName
                         manager.pendingInstallDisplayName = nil
-
-                        switch target {
-                        case .sandbox:
-                            Task {
-                                let (success, message) = await GnoixContainerService.shared.installIPAIntoContainer(ipaURL: targetURL, overrideDisplayName: requestedDisplayName)
-                                await MainActor.run {
-                                    containerManager.alertMessage = message
-                                    containerManager.showingAlert = true
-                                    GnoixContainerService.shared.scanInstalledApps(force: true)
-                                }
-                            }
-                        case .springboard:
-                            manager.pendingInstallDisplayName = requestedDisplayName
-                            // 核心前置拦截：仅本次实际走 Apple ID 7 天签名通道时才要求设备配对文件与本地回环
-                            let preflightRoute = manager.resolveInstallSigningRoute(consumePending: false).route
-                            if preflightRoute == .appleID {
-                                if manager.pairingFile == nil || !manager.pairingFile!.hasValidCredentials {
-                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                                        withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
-                                            activeModal = .alert(
-                                                title: "缺少配对文件",
-                                                message: "未检测到设备配对文件，请前往「设置 → 设备配对凭证」导入后再使用 Apple ID 7 天签名安装。",
-                                                isSuccess: false
-                                            )
-                                        }
-                                    }
-                                    return
-                                }
-                                let channel = LoopbackVPNManager.shared.assessInstallChannel(for: manager.pairingFile)
-                                if !channel.ready {
-                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                                        withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
-                                            activeModal = .alert(
-                                                title: "本机通道未就绪",
-                                                message: channel.message,
-                                                isSuccess: false
-                                            )
-                                        }
-                                    }
-                                    return
-                                }
-                            }
-                            
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                                withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
-                                    activeModal = .signingConsole(appName: requestedDisplayName ?? meta?.appName ?? targetURL.lastPathComponent)
-                                }
-                                Task {
-                                    let res = await manager.installExternalIPA(url: targetURL)
-                                    if !res.success {
-                                        await MainActor.run {
-                                            // 已转入证书撤销决策时不要用失败弹窗盖住决策页/重试流程
-                                            if manager.showingCertReuseDecision || manager.pendingCertReuseContext != nil {
-                                                return
-                                            }
-                                            withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
-                                                activeModal = .alert(title: "安装未完成", message: res.message, isSuccess: false)
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                        let requestedSettings = manager.pendingInstallSettings
+                        manager.pendingInstallSettings = nil
+                        handleLocalIPATargetSelection(
+                            target: target,
+                            targetURL: targetURL,
+                            meta: meta,
+                            requestedDisplayName: requestedDisplayName,
+                            requestedSettings: requestedSettings
+                        )
                     }
                 )
                 .zIndex(995)
@@ -3012,7 +2957,91 @@ struct AutoSignView: View {
     }
     
     // MARK: - 原生文档选择器与沙盒目录零弹窗扫描
-    
+
+    private func handleLocalIPATargetSelection(
+        target: MarketInstallDestination,
+        targetURL: URL,
+        meta: IPAParserService.IPAMetadata?,
+        requestedDisplayName: String?,
+        requestedSettings: PreInstallSettings?
+    ) {
+        switch target {
+        case .sandbox:
+            Task {
+                let (_, message) = await GnoixContainerService.shared.installIPAIntoContainer(
+                    ipaURL: targetURL,
+                    overrideDisplayName: requestedDisplayName,
+                    installSettings: requestedSettings
+                )
+                await MainActor.run {
+                    containerManager.alertMessage = message
+                    containerManager.showingAlert = true
+                    GnoixContainerService.shared.scanInstalledApps(force: true)
+                }
+            }
+        case .springboard:
+            manager.pendingInstallDisplayName = requestedDisplayName
+            manager.pendingInstallSettings = requestedSettings
+            let isExportOnly = requestedSettings?.exportOnlyWithoutInstall == true
+            // 核心前置拦截：仅本次实际走 Apple ID 7 天签名安装（非仅导出）时才要求设备配对文件与本地回环
+            let preflightRoute = manager.resolveInstallSigningRoute(consumePending: false).route
+            if preflightRoute == .appleID && !isExportOnly {
+                if manager.pairingFile == nil || !manager.pairingFile!.hasValidCredentials {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                        withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
+                            activeModal = .alert(
+                                title: "缺少配对文件",
+                                message: "未检测到设备配对文件，请前往「设置 → 设备配对凭证」导入后再使用 Apple ID 7 天签名安装。",
+                                isSuccess: false
+                            )
+                        }
+                    }
+                    return
+                }
+                let channel = LoopbackVPNManager.shared.assessInstallChannel(for: manager.pairingFile)
+                if !channel.ready {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                        withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
+                            activeModal = .alert(
+                                title: "本机通道未就绪",
+                                message: channel.message,
+                                isSuccess: false
+                            )
+                        }
+                    }
+                    return
+                }
+            }
+
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
+                    activeModal = .signingConsole(appName: requestedDisplayName ?? meta?.appName ?? targetURL.lastPathComponent)
+                }
+                Task {
+                    let res = await manager.installExternalIPA(url: targetURL)
+                    await MainActor.run {
+                        if res.success, isExportOnly, let exportedURL = res.signedURL {
+                            activeModal = nil
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                                activeSheet = .shareSheet(url: exportedURL)
+                            }
+                            return
+                        }
+                        if !res.success {
+                            // 已转入证书撤销决策时不要用失败弹窗盖住决策页/重试流程
+                            if manager.showingCertReuseDecision || manager.pendingCertReuseContext != nil {
+                                return
+                            }
+                            withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
+                                activeModal = .alert(title: "安装未完成", message: res.message, isSuccess: false)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     private func pickLocalIPAForInstall() {
         DocumentPickerHelper.pickIPA { ipaURL in
             withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {

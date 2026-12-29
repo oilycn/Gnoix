@@ -203,6 +203,28 @@ public final class GnoixMultitaskBridge: NSObject {
         mgr.toggleOrientation(for: targetID)
     }
 
+    /// 当前焦点窗口是否处于横屏状态（供侧边栏插件刷新按钮高亮）
+    @objc public var isFocusedLandscape: Bool {
+        let mgr = GnoixMultitaskManager.shared
+        guard let targetID = focusedSessionUUID,
+              let session = mgr.sessions.first(where: {
+                  $0.id == targetID && $0.isRunning && !$0.isTerminatedInBackground && !$0.isMinimized && !$0.isInPiP
+              }) else {
+            return false
+        }
+        return GnoixMultitaskOverlayController.shared.isLandscapeActive(for: session)
+    }
+
+    /// 侧边栏插件调用：手动强制切换当前焦点窗口横屏/竖屏（不依赖客态自己上报转屏）
+    @objc public func toggleFocusedLandscape() {
+        let mgr = GnoixMultitaskManager.shared
+        guard let targetID = focusedSessionUUID ?? mgr.sessions.last(where: {
+            $0.isRunning && !$0.isTerminatedInBackground && !$0.isMinimized && !$0.isInPiP
+        })?.id else { return }
+        mgr.toggleForcedLandscape(for: targetID)
+        notifySessionsChanged()
+    }
+
     /// 广播多任务会话状态变化，通知侧边栏插件即时刷新 UI
     public func notifySessionsChanged() {
         NotificationCenter.default.post(name: .gnoixMultitaskSessionsDidChange, object: self)

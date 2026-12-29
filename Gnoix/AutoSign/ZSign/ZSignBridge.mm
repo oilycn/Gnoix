@@ -1,5 +1,6 @@
 #import "ZSignBridge.h"
 #import <CommonCrypto/CommonDigest.h>
+#import <Security/Security.h>
 #include "bundle.h"
 #include "macho.h"
 #include "openssl.h"
@@ -559,10 +560,71 @@ static NSArray<NSString *> *GnoixCollectMachOFilesForVerify(NSString *appFolderP
         p12Data = [defaults dataForKey:@"LCCertificateData"];
         usedDefaultCert = YES;
     }
-    // 仅在回退使用默认 LCCertificateData 且未提供密码时才补默认密码；
+    // 仅在回退使用默认 LCCertificateData 且未提供密码时才补默认密码（优先从 Keychain 读取）；
     // 外部显式传入企业/分发 P12（常见空密码 ""）时绝不覆盖调用方密码！
     if (password == nil || (usedDefaultCert && password.length == 0)) {
-        password = [defaults stringForKey:@"LCCertificatePassword"] ?: @"";
+        NSString *kcPass = nil;
+        NSString *service = [NSBundle mainBundle].bundleIdentifier ?: @"cn.oily.Gnoix";
+        NSString *account = @"gnoix_jitless_cert_password";
+        NSMutableArray<id> *groups = [NSMutableArray array];
+        NSMutableSet<NSString *> *seen = [NSMutableSet set];
+        void (^addGroup)(NSString *) = ^(NSString *g) {
+            if (g.length > 0 && ![g containsString:@"*"] && ![g isEqualToString:@"com.apple.token"] && ![seen containsObject:g]) {
+                [seen addObject:g];
+                [groups addObject:g];
+            }
+        };
+        NSURL *provURL = [[NSBundle mainBundle] URLForResource:@"embedded" withExtension:@"mobileprovision"]
+            ?: [[NSBundle mainBundle].bundleURL URLByAppendingPathComponent:@"embedded.mobileprovision"];
+        NSData *provFileData = provURL ? [NSData dataWithContentsOfURL:provURL] : nil;
+        if (provFileData.length > 0) {
+            NSData *xmlStart = [@"<?xml" dataUsingEncoding:NSUTF8StringEncoding];
+            NSData *xmlEnd = [@"</plist>" dataUsingEncoding:NSUTF8StringEncoding];
+            NSRange startR = [provFileData rangeOfData:xmlStart options:0 range:NSMakeRange(0, provFileData.length)];
+            NSRange endR = (startR.location != NSNotFound)
+                ? [provFileData rangeOfData:xmlEnd options:NSDataSearchBackwards range:NSMakeRange(startR.location, provFileData.length - startR.location)]
+                : NSMakeRange(NSNotFound, 0);
+            if (startR.location != NSNotFound && endR.location != NSNotFound) {
+                NSData *plistData = [provFileData subdataWithRange:NSMakeRange(startR.location, NSMaxRange(endR) - startR.location)];
+                NSDictionary *plist = [NSPropertyListSerialization propertyListWithData:plistData options:0 format:NULL error:NULL];
+                NSString *teamID = [(NSArray *)plist[@"TeamIdentifier"] firstObject];
+                if ([teamID isKindOfClass:[NSString class]] && teamID.length > 0) {
+                    addGroup([NSString stringWithFormat:@"%@.cn.oily.gnoix.private", teamID]);
+                }
+                NSDictionary *ent = [plist[@"Entitlements"] isKindOfClass:[NSDictionary class]] ? plist[@"Entitlements"] : nil;
+                NSString *appID = ent[@"application-identifier"];
+                if ([appID isKindOfClass:[NSString class]]) addGroup(appID);
+                NSArray *kcGroups = ent[@"keychain-access-groups"];
+                if ([kcGroups isKindOfClass:[NSArray class]]) {
+                    for (id g in kcGroups) {
+                        if ([g isKindOfClass:[NSString class]]) addGroup(g);
+                    }
+                }
+            }
+        }
+        [groups addObject:[NSNull null]];
+        for (id group in groups) {
+            NSMutableDictionary *query = [@{
+                (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+                (__bridge id)kSecAttrService: service,
+                (__bridge id)kSecAttrAccount: account,
+                (__bridge id)kSecReturnData: @YES,
+                (__bridge id)kSecMatchLimit: (__bridge id)kSecMatchLimitOne
+            } mutableCopy];
+            if ([group isKindOfClass:[NSString class]]) {
+                query[(__bridge id)kSecAttrAccessGroup] = group;
+            }
+            CFTypeRef result = NULL;
+            if (SecItemCopyMatching((__bridge CFDictionaryRef)query, &result) == errSecSuccess && result) {
+                NSData *data = (__bridge_transfer NSData *)result;
+                NSString *str = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+                if (str.length > 0) {
+                    kcPass = str;
+                    break;
+                }
+            }
+        }
+        password = kcPass ?: ([defaults stringForKey:@"LCCertificatePassword"] ?: @"");
     }
     
     NSData *provData = nil;

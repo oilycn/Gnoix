@@ -333,19 +333,36 @@ case "${1:-ipa}" in
         echo "🧩 已在签名用 entitlements 中注入内存扩展权限（已跳过 App Group 以 100% 兼容 iloader / AltStore / SideStore）"
 
         # 全组件 Ad-Hoc 递归深度签名 (从内到外逐一签名，生成合法 Mach-O CodeDirectory 与哈希，完美兼容 iOS 16.5 巨魔及自签)
+        # 严格 fail-fast：任意组件签名失败直接中止打包并非零退出，禁止静默降级或吞掉错误。
+        ad_hoc_sign() {
+            local target="$1"
+            local ent_file="${2:-}"
+            if [[ -n "$ent_file" ]]; then
+                if ! codesign --force -s - --entitlements "$ent_file" "$target"; then
+                    echo "❌ 签名失败（含 entitlements: $ent_file）: $target" >&2
+                    exit 1
+                fi
+            else
+                if ! codesign --force -s - "$target"; then
+                    echo "❌ 签名失败: $target" >&2
+                    exit 1
+                fi
+            fi
+        }
+
         echo "🔏 执行全组件 Ad-Hoc 递归深度签名 (兼容 iOS 16.5 巨魔与各类自签)..."
         sign_count=0
 
         # 1. 签名所有独立动态库及辅助二进制
         for dylib in "$OUTPUT_DIR/Payload/${FULL_PRODUCT_NAME}/Frameworks"/*.dylib; do
             if [[ -f "$dylib" ]]; then
-                codesign --force -s - "$dylib" 2>/dev/null || true
+                ad_hoc_sign "$dylib"
                 sign_count=$((sign_count + 1))
                 echo "  ✓ [dylib] $(basename "$dylib")"
             fi
         done
         if [[ -f "$OUTPUT_DIR/Payload/${FULL_PRODUCT_NAME}/DummyExecutable" ]]; then
-            codesign --force -s - "$OUTPUT_DIR/Payload/${FULL_PRODUCT_NAME}/DummyExecutable" 2>/dev/null || true
+            ad_hoc_sign "$OUTPUT_DIR/Payload/${FULL_PRODUCT_NAME}/DummyExecutable"
             sign_count=$((sign_count + 1))
             echo "  ✓ [bin] DummyExecutable"
         fi
@@ -353,7 +370,7 @@ case "${1:-ipa}" in
         # 2. 签名所有 Frameworks
         for fw in "$OUTPUT_DIR/Payload/${FULL_PRODUCT_NAME}/Frameworks"/*.framework; do
             if [[ -d "$fw" ]]; then
-                codesign --force -s - "$fw" 2>/dev/null || true
+                ad_hoc_sign "$fw"
                 sign_count=$((sign_count + 1))
                 echo "  ✓ [framework] $(basename "$fw")"
             fi
@@ -366,14 +383,14 @@ case "${1:-ipa}" in
                     if [[ -d "$ext/Frameworks" ]]; then
                         for ext_dylib in "$ext/Frameworks"/*.dylib; do
                             if [[ -f "$ext_dylib" ]]; then
-                                codesign --force -s - "$ext_dylib"
+                                ad_hoc_sign "$ext_dylib"
                                 sign_count=$((sign_count + 1))
                                 echo "  ✓ [appex-dylib] $(basename "$ext")/$(basename "$ext_dylib")"
                             fi
                         done
                         for ext_fw in "$ext/Frameworks"/*.framework; do
                             if [[ -d "$ext_fw" ]]; then
-                                codesign --force -s - "$ext_fw"
+                                ad_hoc_sign "$ext_fw"
                                 sign_count=$((sign_count + 1))
                                 echo "  ✓ [appex-framework] $(basename "$ext")/$(basename "$ext_fw")"
                             fi
@@ -394,11 +411,11 @@ case "${1:-ipa}" in
                         ext_ent_tmp="$PKG_ENT_DIR/${ext_base}.entitlements"
                         cp "$ext_ent_src" "$ext_ent_tmp"
                         sed -i '' 's/\$(AppIdentifierPrefix)/0000000000./g' "$ext_ent_tmp"
-                        codesign --force -s - --entitlements "$ext_ent_tmp" "$ext" 2>/dev/null || codesign --force -s - "$ext" 2>/dev/null || true
+                        ad_hoc_sign "$ext" "$ext_ent_tmp"
                     elif [[ -f "$EXT_SIGN_ENT" ]]; then
-                        codesign --force -s - --entitlements "$EXT_SIGN_ENT" "$ext" 2>/dev/null || codesign --force -s - "$ext" 2>/dev/null || true
+                        ad_hoc_sign "$ext" "$EXT_SIGN_ENT"
                     else
-                        codesign --force -s - "$ext" 2>/dev/null || true
+                        ad_hoc_sign "$ext"
                     fi
                     sign_count=$((sign_count + 1))
                     echo "  ✓ [appex] $(basename "$ext")"
@@ -409,9 +426,12 @@ case "${1:-ipa}" in
         # 3.5 单独签名待打包的 VPN 扩展组件（用户内嵌时会移除旧签名并用其 P12 重签）
         if [[ -d "$VPN_EXT_STAGE/GnoixProxyTunnel.appex" ]]; then
             if [[ -f "GnoixProxyTunnel/GnoixProxyTunnel.entitlements" ]]; then
-                codesign --force -s - --entitlements "GnoixProxyTunnel/GnoixProxyTunnel.entitlements" "$VPN_EXT_STAGE/GnoixProxyTunnel.appex" 2>/dev/null || codesign --force -s - "$VPN_EXT_STAGE/GnoixProxyTunnel.appex" 2>/dev/null || true
+                vpn_ext_ent_tmp="$PKG_ENT_DIR/GnoixProxyTunnel_stage.entitlements"
+                cp "GnoixProxyTunnel/GnoixProxyTunnel.entitlements" "$vpn_ext_ent_tmp"
+                sed -i '' 's/\$(AppIdentifierPrefix)/0000000000./g' "$vpn_ext_ent_tmp"
+                ad_hoc_sign "$VPN_EXT_STAGE/GnoixProxyTunnel.appex" "$vpn_ext_ent_tmp"
             else
-                codesign --force -s - "$VPN_EXT_STAGE/GnoixProxyTunnel.appex" 2>/dev/null || true
+                ad_hoc_sign "$VPN_EXT_STAGE/GnoixProxyTunnel.appex"
             fi
             sign_count=$((sign_count + 1))
             echo "  ✓ [appex-optional] GnoixProxyTunnel.appex"
@@ -419,9 +439,9 @@ case "${1:-ipa}" in
 
         # 4. 签名主 App
         if [[ -f "$HOST_SIGN_ENT" ]]; then
-            codesign --force -s - --entitlements "$HOST_SIGN_ENT" "$OUTPUT_DIR/Payload/${FULL_PRODUCT_NAME}" 2>/dev/null || codesign --force -s - "$OUTPUT_DIR/Payload/${FULL_PRODUCT_NAME}" 2>/dev/null || true
+            ad_hoc_sign "$OUTPUT_DIR/Payload/${FULL_PRODUCT_NAME}" "$HOST_SIGN_ENT"
         else
-            codesign --force -s - "$OUTPUT_DIR/Payload/${FULL_PRODUCT_NAME}" 2>/dev/null || true
+            ad_hoc_sign "$OUTPUT_DIR/Payload/${FULL_PRODUCT_NAME}"
         fi
         sign_count=$((sign_count + 1))
         echo "  ✓ [app] ${FULL_PRODUCT_NAME}"

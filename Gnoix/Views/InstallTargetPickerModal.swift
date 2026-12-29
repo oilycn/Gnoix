@@ -14,6 +14,8 @@ public struct InstallTargetPickerModal: View {
     @State private var selectedSigningRoute: SigningRoute = .automatic
     @State private var selectedAppleID: String = ""
     @State private var customDisplayName: String = ""
+    @State private var installSettings = PreInstallSettings()
+    @State private var showingPreInstallSettings: Bool = false
     @State private var showCustomSignOptions: Bool = false
     @State private var showingNonStandardConfirmModal: Bool = false
 
@@ -102,11 +104,19 @@ public struct InstallTargetPickerModal: View {
     }
 
     private func cancelAndDismiss() {
+        installSettings.cleanupStagedTweaks()
         autoSign.pendingTargetBundleIDOverride = nil
         autoSign.pendingInstallSigningRoute = nil
         autoSign.pendingInstallDisplayName = nil
         autoSign.pendingInstallAppleID = nil
+        autoSign.pendingInstallSettings = nil
         onDismiss()
+    }
+
+    private func finalizedInstallSettings() -> PreInstallSettings? {
+        var settings = installSettings
+        settings.customDisplayName = normalizedDisplayNameOverride
+        return settings.hasCustomizations ? settings : nil
     }
 
     private func selectSandbox() {
@@ -114,23 +124,29 @@ public struct InstallTargetPickerModal: View {
         autoSign.pendingInstallSigningRoute = nil
         autoSign.pendingInstallDisplayName = normalizedDisplayNameOverride
         autoSign.pendingInstallAppleID = nil
+        autoSign.pendingInstallSettings = finalizedInstallSettings()
         onSelectTarget(.sandbox)
     }
 
     private func selectSpringboard() {
         autoSign.pendingInstallDisplayName = normalizedDisplayNameOverride
+        let resolvedBundleIDOverride: String? = {
+            if !selectedOverrideBundleID.isEmpty { return selectedOverrideBundleID }
+            return installSettings.trimmedBundleID
+        }()
         let isHostTarget = IPAParserService.isHostApplication(
             bundleID: autoSign.pendingInstallLocalMetadata?.bundleID ?? title,
             appName: title
         )
-        if isHostTarget && GnoixHostIdentity.isNonStandardIDForNewInstall {
+        if isHostTarget && GnoixHostIdentity.isNonStandardIDForNewInstall && !installSettings.exportOnlyWithoutInstall {
             commitPendingSigningRoute()
             withAnimation(.spring(response: 0.35, dampingFraction: 0.82)) {
                 showingNonStandardConfirmModal = true
             }
         } else {
-            autoSign.pendingTargetBundleIDOverride = selectedOverrideBundleID.isEmpty ? nil : selectedOverrideBundleID
+            autoSign.pendingTargetBundleIDOverride = resolvedBundleIDOverride
             commitPendingSigningRoute()
+            autoSign.pendingInstallSettings = finalizedInstallSettings()
             onSelectTarget(.springboard)
         }
     }
@@ -185,9 +201,14 @@ public struct InstallTargetPickerModal: View {
                                     .font(.system(size: 14, weight: .medium))
                                     .textInputAutocapitalization(.never)
                                     .autocorrectionDisabled()
+                                    .onChange(of: customDisplayName) { newValue in
+                                        let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                                        installSettings.customDisplayName = (trimmed.isEmpty || trimmed == title) ? nil : trimmed
+                                    }
                                 if customDisplayName != title {
                                     Button("还原") {
                                         customDisplayName = title
+                                        installSettings.customDisplayName = nil
                                     }
                                     .font(.system(size: 11.5, weight: .semibold))
                                     .foregroundColor(accentBlue)
@@ -205,6 +226,9 @@ public struct InstallTargetPickerModal: View {
                             )
                         }
                         .padding(.top, 16)
+
+                        preInstallSettingsEntryRow
+                            .padding(.top, 10)
 
                         Text("选择安装方式")
                             .font(.system(size: 12, weight: .bold))
@@ -287,8 +311,10 @@ public struct InstallTargetPickerModal: View {
                             withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
                                 showingNonStandardConfirmModal = false
                             }
-                            autoSign.pendingTargetBundleIDOverride = selectedOverrideBundleID.isEmpty ? nil : selectedOverrideBundleID
+                            let resolvedOverride = !selectedOverrideBundleID.isEmpty ? selectedOverrideBundleID : installSettings.trimmedBundleID
+                            autoSign.pendingTargetBundleIDOverride = resolvedOverride
                             commitPendingSigningRoute()
+                            autoSign.pendingInstallSettings = finalizedInstallSettings()
                             onSelectTarget(.springboard)
                         },
                         onCancel: {
@@ -301,7 +327,68 @@ public struct InstallTargetPickerModal: View {
                     .transition(.opacity.combined(with: .scale(scale: 0.95)))
                 }
             }
+            .sheet(isPresented: $showingPreInstallSettings) {
+                PreInstallSettingsSheetView(
+                    settings: $installSettings,
+                    originalAppName: title,
+                    originalBundleID: autoSign.pendingInstallLocalMetadata?.bundleID,
+                    originalVersion: autoSign.pendingInstallLocalMetadata?.version,
+                    originalIcon: iconImage,
+                    localIPAURL: autoSign.pendingInstallLocalIPA,
+                    signingRoute: effectiveSelectedSigningRoute,
+                    isAdHocDirectSignMode: autoSign.isAdHocDirectSignMode
+                )
+            }
+            .onChange(of: installSettings.customDisplayName) { newName in
+                let target = (newName?.isEmpty == false) ? newName! : title
+                if customDisplayName != target {
+                    customDisplayName = target
+                }
+            }
         }
+    }
+
+    private var preInstallSettingsEntryRow: some View {
+        let badges = installSettings.summaryBadges(for: autoSign.isAdHocDirectSignMode)
+        return Button {
+            showingPreInstallSettings = true
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "wand.and.stars")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundColor(accentBlue)
+                Text("安装设置")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(.primary)
+                Spacer(minLength: 4)
+                if badges.isEmpty {
+                    Text("图标 · 插件 · 扩展 · 权限")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                } else {
+                    Text(badges.prefix(3).joined(separator: " · ") + (badges.count > 3 ? " +\(badges.count - 3)" : ""))
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(accentBlue)
+                        .lineLimit(1)
+                }
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundColor(Color(UIColor.tertiaryLabel))
+            }
+            .padding(.horizontal, 12)
+            .frame(minHeight: 40)
+            .background(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(optionSurface)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(badges.isEmpty ? optionBorder : accentBlue.opacity(0.35), lineWidth: 1)
+                    )
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(GnoixPressButtonStyle())
     }
 
     // MARK: - 头部
@@ -341,7 +428,17 @@ public struct InstallTargetPickerModal: View {
 
     @ViewBuilder
     private var appIconView: some View {
-        if let img = iconImage {
+        if let customData = installSettings.customIconPNGData, let customImg = UIImage(data: customData) {
+            Image(uiImage: customImg)
+                .resizable()
+                .aspectRatio(contentMode: .fill)
+                .frame(width: 48, height: 48)
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+                )
+        } else if let img = iconImage {
             Image(uiImage: img)
                 .resizable()
                 .aspectRatio(contentMode: .fill)
@@ -459,12 +556,16 @@ public struct InstallTargetPickerModal: View {
                     )
 
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("签名至主屏幕")
+                        Text(installSettings.exportOnlyWithoutInstall ? "修改签名并导出 IPA" : "签名至主屏幕")
                             .font(.system(size: 15.5, weight: .semibold))
                             .foregroundColor(.primary)
-                        Text(selectedOverrideBundleID.isEmpty ? compactSigningRouteSummary : "借壳安装 · 复用 ID: \(selectedOverrideBundleID)")
+                        Text(installSettings.exportOnlyWithoutInstall
+                             ? "仅按安装设置修改并签名导出 · 不写入桌面"
+                             : (selectedOverrideBundleID.isEmpty
+                                ? (installSettings.trimmedBundleID.map { "自定义 ID: \($0)" } ?? compactSigningRouteSummary)
+                                : "借壳安装 · 复用 ID: \(selectedOverrideBundleID)"))
                             .font(.system(size: 11.8))
-                            .foregroundColor(selectedOverrideBundleID.isEmpty ? .secondary : accentBlue)
+                            .foregroundColor((selectedOverrideBundleID.isEmpty && installSettings.trimmedBundleID == nil && !installSettings.exportOnlyWithoutInstall) ? .secondary : accentBlue)
                             .lineLimit(2)
                             .multilineTextAlignment(.leading)
                     }

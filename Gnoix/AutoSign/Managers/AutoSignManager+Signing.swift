@@ -2859,7 +2859,8 @@ extension AutoSignManager {
         keepExtensions: Bool? = nil,
         allowedExtensionNames: Set<String>? = nil,
         displayNameOverride: String? = nil,
-        expectedTeamID: String? = nil
+        expectedTeamID: String? = nil,
+        installSettings: PreInstallSettings? = nil
     ) async throws -> (signedAppURL: URL, signedIPAURL: URL) {
         self.cleanupTemporarySigningArtifacts()
         URLCache.shared.removeAllCachedResponses()
@@ -3136,6 +3137,25 @@ extension AutoSignManager {
         if let rawName = displayNameOverride?.trimmingCharacters(in: .whitespacesAndNewlines), !rawName.isEmpty {
             AppBundleDisplayName.applyOverride(rawName, toAppBundle: appURL)
             self.logSigning(">>> ✏️ 已将应用显示名称修改为《\(rawName)》")
+        }
+
+        // 安装前自定义配置：图标 / 版本 / 文件共享 / 机型限制 / 最低系统版本 / Watch 瘦身 / dylib/deb 注入
+        if let settings = installSettings {
+            let customLogs = AppBundleCustomizer.applyInfoPlistAndCleanup(settings, toAppBundle: appURL)
+            for line in customLogs {
+                self.logSigning(">>> 🎨 \(line)")
+            }
+            let tweakRes = AppBundleCustomizer.injectTweaksForSpringboard(
+                settings,
+                intoAppBundle: appURL,
+                sharedTweaksDir: GnoixContainerManager.shared.sharedTweaksDirectory
+            )
+            if !tweakRes.injected.isEmpty {
+                self.logSigning(">>> 🧩 已注入插件到 Frameworks: \(tweakRes.injected.joined(separator: ", "))")
+            }
+            for warn in tweakRes.warnings {
+                self.logSigning(">>> ⚠️ 插件注入提示: \(warn)")
+            }
         }
 
         // 写入 embedded.mobileprovision

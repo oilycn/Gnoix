@@ -7,7 +7,73 @@
 #import "../../Container/LCMachOHelper.h"
 #import <AVFoundation/AVFoundation.h>
 #import <MediaPlayer/MediaPlayer.h>
+#import <Security/Security.h>
 #import <mach/mach.h>
+
+static NSString *gnoix_multitask_readJITLessCertPasswordFromKeychain(void) {
+    NSString *service = [NSBundle mainBundle].bundleIdentifier ?: @"cn.oily.Gnoix";
+    NSString *account = @"gnoix_jitless_cert_password";
+    NSMutableArray<id> *groups = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    void (^addGroup)(NSString *) = ^(NSString *g) {
+        if (g.length > 0 && ![g containsString:@"*"] && ![g isEqualToString:@"com.apple.token"] && ![seen containsObject:g]) {
+            [seen addObject:g];
+            [groups addObject:g];
+        }
+    };
+    NSURL *provURL = [[NSBundle mainBundle] URLForResource:@"embedded" withExtension:@"mobileprovision"]
+        ?: [[NSBundle mainBundle].bundleURL URLByAppendingPathComponent:@"embedded.mobileprovision"];
+    NSData *provData = provURL ? [NSData dataWithContentsOfURL:provURL] : nil;
+    if (provData.length > 0) {
+        NSData *xmlStart = [@"<?xml" dataUsingEncoding:NSUTF8StringEncoding];
+        NSData *xmlEnd = [@"</plist>" dataUsingEncoding:NSUTF8StringEncoding];
+        NSRange startR = [provData rangeOfData:xmlStart options:0 range:NSMakeRange(0, provData.length)];
+        NSRange endR = (startR.location != NSNotFound)
+            ? [provData rangeOfData:xmlEnd options:NSDataSearchBackwards range:NSMakeRange(startR.location, provData.length - startR.location)]
+            : NSMakeRange(NSNotFound, 0);
+        if (startR.location != NSNotFound && endR.location != NSNotFound) {
+            NSData *plistData = [provData subdataWithRange:NSMakeRange(startR.location, NSMaxRange(endR) - startR.location)];
+            NSDictionary *plist = [NSPropertyListSerialization propertyListWithData:plistData options:0 format:NULL error:NULL];
+            NSString *teamID = [(NSArray *)plist[@"TeamIdentifier"] firstObject];
+            if ([teamID isKindOfClass:[NSString class]] && teamID.length > 0) {
+                addGroup([NSString stringWithFormat:@"%@.cn.oily.gnoix.private", teamID]);
+            }
+            NSDictionary *ent = [plist[@"Entitlements"] isKindOfClass:[NSDictionary class]] ? plist[@"Entitlements"] : nil;
+            NSString *appID = ent[@"application-identifier"];
+            if ([appID isKindOfClass:[NSString class]]) addGroup(appID);
+            NSArray *kcGroups = ent[@"keychain-access-groups"];
+            if ([kcGroups isKindOfClass:[NSArray class]]) {
+                for (id g in kcGroups) {
+                    if ([g isKindOfClass:[NSString class]]) addGroup(g);
+                }
+            }
+        }
+    }
+    [groups addObject:[NSNull null]];
+
+    for (id group in groups) {
+        NSMutableDictionary *query = [@{
+            (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+            (__bridge id)kSecAttrService: service,
+            (__bridge id)kSecAttrAccount: account,
+            (__bridge id)kSecReturnData: @YES,
+            (__bridge id)kSecMatchLimit: (__bridge id)kSecMatchLimitOne
+        } mutableCopy];
+        if ([group isKindOfClass:[NSString class]]) {
+            query[(__bridge id)kSecAttrAccessGroup] = group;
+        }
+        CFTypeRef result = NULL;
+        OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &result);
+        if (status == errSecSuccess && result) {
+            NSData *data = (__bridge_transfer NSData *)result;
+            NSString *str = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+            if (str.length > 0) {
+                return str;
+            }
+        }
+    }
+    return nil;
+}
 #import <notify.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
@@ -256,6 +322,7 @@
 @property (nonatomic, copy, nullable) NSString *pendingOpenURLString;
 @property (nonatomic, assign, readwrite) UIInterfaceOrientation guestPreferredOrientation;
 @property (nonatomic, assign, readwrite) BOOL isPeerOrientationLocked;
+@property (nonatomic, assign, readwrite) BOOL isManualLandscapeForced;
 @property (nonatomic, assign, readwrite) UIInterfaceOrientationMask guestSupportedInterfaceOrientations;
 @property (nonatomic, copy, readwrite, nullable) NSString *lastExitReason;
 /// RunningBoard 进程状态监控器（RBSProcessMonitor），实时捕获子进程存活与 Jetsam/崩溃退出原因
@@ -1365,8 +1432,11 @@ static BOOL LCMKeyboardArbiterUsesDeferringGraph(void) {
         NSLog(@"[Multitask] 📎 已通过 appInfo 传递 launchAppUrlScheme 给 LiveProcess: %@", launchAppUrlScheme);
     }
 
-    // 1. 第 3 批 hotd0g：证书密码/数据仅从 UD 短保留轨读取，不再读取或写入 Documents/pass.txt、cert.p12 明文文件，也不合成硬编码 "password"
-    NSString *certPassword = [defaults stringForKey:@"LCCertificatePassword"] ?: @"";
+    // 1. 证书密码优先从 Keychain 私有组读取，仅通过内存 XPC userInfo 传给 LiveProcess，不再依赖 UD 明文轨
+    NSString *certPassword = gnoix_multitask_readJITLessCertPasswordFromKeychain();
+    if (!certPassword || certPassword.length == 0) {
+        certPassword = [defaults stringForKey:@"LCCertificatePassword"] ?: @"";
+    }
     userInfo[@"LCCertificatePassword"] = certPassword;
     userInfo[@"LCIgnoreJITOnLaunch"] = needsJIT ? @NO : @YES;
     if (needsJIT) {
@@ -2057,7 +2127,7 @@ static BOOL LCMKeyboardArbiterUsesDeferringGraph(void) {
         // 2. iOS 17 传统 FBScene 路径同样在过渡开始时带上 transitionDuration 下发平滑过渡动画。
         // 宿主正在切回竖屏（size.height > size.width）时，若非纯横屏应用，立即释放客态横屏偏好，
         // 避免 iOS 17 传统路径的 effectiveSceneOrientation 仍返回旧的 Landscape 导致横了转不回竖屏。
-        if (!self.isPeerOrientationLocked && !self.isLandscapeOnlyApp && size.height > size.width &&
+        if (!self.isPeerOrientationLocked && !self.isManualLandscapeForced && !self.isLandscapeOnlyApp && size.height > size.width &&
             UIInterfaceOrientationIsLandscape(self.guestPreferredOrientation)) {
             self.guestPreferredOrientation = UIInterfaceOrientationUnknown;
         }
@@ -2073,7 +2143,7 @@ static BOOL LCMKeyboardArbiterUsesDeferringGraph(void) {
             }
         } completion:^(id<UIViewControllerTransitionCoordinatorContext> _Nonnull context) {
             (void)context;
-            if (!self.isPeerOrientationLocked && !self.isLandscapeOnlyApp &&
+            if (!self.isPeerOrientationLocked && !self.isManualLandscapeForced && !self.isLandscapeOnlyApp &&
                 (self.guestPreferredOrientation == UIInterfaceOrientationPortrait || size.height > size.width)) {
                 self.guestPreferredOrientation = UIInterfaceOrientationUnknown;
             }
@@ -2310,6 +2380,9 @@ static BOOL LCMKeyboardArbiterUsesDeferringGraph(void) {
 }
 
 - (UIInterfaceOrientation)effectiveSceneOrientation {
+    if (self.isManualLandscapeForced && self.guestPreferredOrientation != UIInterfaceOrientationUnknown) {
+        return self.guestPreferredOrientation;
+    }
     if ([[NSUserDefaults standardUserDefaults] boolForKey:@"GnoixMultitask_FollowSystemOrientation"]) {
         return [self currentHostInterfaceOrientation];
     }
@@ -2373,8 +2446,9 @@ static BOOL LCMKeyboardArbiterUsesDeferringGraph(void) {
 
         NSTimeInterval now = CACurrentMediaTime();
         BOOL inCooldown = (now < self.ignoreInducedLandscapeUntil);
-        BOOL wantsLandscape = (!followSystemOrient && !inCooldown && !self.isPeerOrientationLocked && explicitLandscapeMask);
-        BOOL wantsPortrait = (!followSystemOrient && (explicitPortraitMask || releasedLandscapeLock));
+        BOOL manualLandscapeLocked = self.isManualLandscapeForced;
+        BOOL wantsLandscape = (!manualLandscapeLocked && !followSystemOrient && !inCooldown && !self.isPeerOrientationLocked && explicitLandscapeMask);
+        BOOL wantsPortrait = (!manualLandscapeLocked && !followSystemOrient && (explicitPortraitMask || releasedLandscapeLock));
 
         if (self.isPeerOrientationLocked && explicitLandscapeMask) {
             NSLog(@"[Multitask] 🚫 忽略 peer-locked 子进程的横屏上报: app=%@", self.bundleId);
@@ -2747,6 +2821,7 @@ static BOOL LCMKeyboardArbiterUsesDeferringGraph(void) {
 - (void)forceLockOrientationForPeerSession {
     if (self.isLandscapeOnlyApp) return;
     _isPeerOrientationLocked = YES;
+    _isManualLandscapeForced = NO;
     _ignoreInducedLandscapeUntil = 0;
     self.guestPreferredOrientation = UIInterfaceOrientationPortrait;
     [self updateSceneFrameWithDebounce:NO];
@@ -2778,8 +2853,29 @@ static BOOL LCMKeyboardArbiterUsesDeferringGraph(void) {
     });
 }
 
+- (void)beginManualLandscapeForced:(UIInterfaceOrientation)orientation {
+    if (!UIInterfaceOrientationIsLandscape(orientation)) {
+        orientation = UIInterfaceOrientationLandscapeRight;
+    }
+    _isManualLandscapeForced = YES;
+    _isPeerOrientationLocked = NO;
+    _ignoreInducedLandscapeUntil = 0;
+    self.guestPreferredOrientation = orientation;
+    [self updateSceneFrameWithDebounce:NO];
+    NSLog(@"[Multitask] 📐 手动强制横屏锁定: app=%@ orientation=%ld", self.bundleId, (long)orientation);
+}
+
+- (void)endManualLandscapeForced {
+    if (!_isManualLandscapeForced) return;
+    _isManualLandscapeForced = NO;
+    NSLog(@"[Multitask] 📐 已解除手动强制横屏: app=%@", self.bundleId);
+}
+
 - (void)resetGuestPreferredOrientation:(UIInterfaceOrientation)orientation {
     _isPeerOrientationLocked = NO;
+    if (!UIInterfaceOrientationIsLandscape(orientation)) {
+        _isManualLandscapeForced = NO;
+    }
     UIInterfaceOrientation previousOrientation = self.guestPreferredOrientation;
     if (orientation == UIInterfaceOrientationPortrait && UIInterfaceOrientationIsLandscape(previousOrientation)) {
         // 仅在真正从「横屏」退回「竖屏」时设立 0.6 秒防回弹宽限期；

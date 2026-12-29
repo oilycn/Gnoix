@@ -67,6 +67,11 @@ NS_ASSUME_NONNULL_BEGIN
 /// 强制重置客态目标期望方向，并同步更新跨进程多任务控制记录
 - (void)resetGuestPreferredOrientation:(UIInterfaceOrientation)orientation;
 
+/// 用户在多任务侧边栏手动强制横屏：锁住客态方向，避免其自身竖屏上报把画面弹回竖屏
+@property (nonatomic, assign, readonly) BOOL isManualLandscapeForced;
+- (void)beginManualLandscapeForced:(UIInterfaceOrientation)orientation;
+- (void)endManualLandscapeForced;
+
 /// 汇总所有正在前台运行的多任务实例常亮请求并同步到宿主 UIApplication.sharedApplication.idleTimerDisabled
 + (void)refreshHostIdleTimerState;
 

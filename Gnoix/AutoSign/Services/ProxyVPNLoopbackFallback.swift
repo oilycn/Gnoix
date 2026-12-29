@@ -42,6 +42,7 @@ public final class ProxyVPNLoopbackFallback: ObservableObject, GnoixProxyVPNProv
 
     private var manager: NETunnelProviderManager?
     private var statusObserver: NSObjectProtocol?
+    private var stateGeneration: UInt64 = 0
 
     private init() {
         statusObserver = NotificationCenter.default.addObserver(
@@ -64,9 +65,12 @@ public final class ProxyVPNLoopbackFallback: ObservableObject, GnoixProxyVPNProv
 
     public func refreshVPNStatus() {
         guard !isBusy else { return }
+        stateGeneration &+= 1
+        let gen = stateGeneration
         Task { [weak self] in
             guard let self else { return }
             guard let managers = try? await Self.loadAllManagers() else { return }
+            guard gen == self.stateGeneration, !self.isBusy else { return }
             let matched = self.matchManager(in: managers)
             self.manager = matched
             self.apply(status: matched?.connection.status ?? .disconnected)
@@ -82,13 +86,37 @@ public final class ProxyVPNLoopbackFallback: ObservableObject, GnoixProxyVPNProv
             return
         }
         if isEnabled || isBusy { return }
+        stateGeneration &+= 1
         isBusy = true
         lastError = nil
         defer { isBusy = false }
 
+        if manager?.connection.status == .disconnecting {
+            for _ in 0..<20 {
+                guard manager?.connection.status == .disconnecting else { break }
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
+            if manager?.connection.status == .disconnecting {
+                lastError = "回环 VPN 正在断开中，请稍后再试"
+                return
+            }
+        }
+
         do {
             let managers = try await Self.loadAllManagers()
             let target = matchManager(in: managers) ?? NETunnelProviderManager()
+            if target.connection.status == .disconnecting {
+                for _ in 0..<20 {
+                    guard target.connection.status == .disconnecting else { break }
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                }
+                if target.connection.status == .disconnecting {
+                    self.manager = target
+                    lastError = "回环 VPN 正在断开中，请稍后再试"
+                    apply(status: target.connection.status)
+                    return
+                }
+            }
             let proto = (target.protocolConfiguration as? NETunnelProviderProtocol) ?? NETunnelProviderProtocol()
             let extBundleID = eligibility.extensionBundleIdentifier
             proto.providerBundleIdentifier = extBundleID
@@ -129,6 +157,7 @@ public final class ProxyVPNLoopbackFallback: ObservableObject, GnoixProxyVPNProv
 
     public func stop() async {
         guard !isBusy else { return }
+        stateGeneration &+= 1
         isBusy = true
         lastError = nil
         defer { isBusy = false }
@@ -157,12 +186,18 @@ public final class ProxyVPNLoopbackFallback: ObservableObject, GnoixProxyVPNProv
             return false
         }
         let status = target.connection.status
-        let shouldStop = isEnabled || status == .connected || status == .connecting || status == .reasserting
+        let shouldStop = isEnabled
+            || status == .connected
+            || status == .connecting
+            || status == .reasserting
+            || status == .disconnecting
         guard shouldStop else {
             apply(status: status)
             return false
         }
-        target.connection.stopVPNTunnel()
+        if status != .disconnecting {
+            target.connection.stopVPNTunnel()
+        }
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
             let cur = target.connection.status
@@ -172,8 +207,13 @@ public final class ProxyVPNLoopbackFallback: ObservableObject, GnoixProxyVPNProv
             }
             try? await Task.sleep(nanoseconds: 100_000_000)
         }
-        apply(status: target.connection.status)
-        return true
+        let finalStatus = target.connection.status
+        apply(status: finalStatus)
+        if finalStatus == .disconnected || finalStatus == .invalid {
+            return true
+        }
+        NSLog("[ProxyVPNLoopbackFallback] ⚠️ 等待回环 VPN 断开超时 (status=%ld)", Int(finalStatus.rawValue))
+        return false
     }
 
     private func apply(status: NEVPNStatus) {
@@ -184,10 +224,10 @@ public final class ProxyVPNLoopbackFallback: ObservableObject, GnoixProxyVPNProv
 
     private func matchManager(in managers: [NETunnelProviderManager]) -> NETunnelProviderManager? {
         let extBundleID = ProxyVPNEligibility.shared.extensionBundleIdentifier
+        // 仅严格匹配 providerBundleIdentifier，禁止按显示名称模糊兜底，避免误改写同名他人 VPN 配置
         return managers.first { mgr in
             guard let proto = mgr.protocolConfiguration as? NETunnelProviderProtocol else { return false }
             return proto.providerBundleIdentifier == extBundleID
-                || mgr.localizedDescription == ProxySharedConstants.vpnDisplayName
         }
     }
 

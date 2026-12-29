@@ -261,6 +261,13 @@ extension AutoSignManager {
             }
         }
 
+        let capturedInstallSettings = self.pendingInstallSettings
+        self.pendingInstallSettings = nil
+        let isExportOnly = capturedInstallSettings?.exportOnlyWithoutInstall == true
+        defer {
+            capturedInstallSettings?.cleanupStagedTweaks()
+        }
+
         let effectiveBundleIDOverride: String? = {
             if let explicit = targetBundleIDOverride?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
                 return explicit
@@ -268,13 +275,17 @@ extension AutoSignManager {
             if let pending = self.pendingTargetBundleIDOverride?.trimmingCharacters(in: .whitespacesAndNewlines), !pending.isEmpty {
                 return pending
             }
+            if let fromSettings = capturedInstallSettings?.trimmedBundleID {
+                return fromSettings
+            }
             return nil
         }()
         self.pendingTargetBundleIDOverride = nil
         let capturedDisplayName: String? = {
             let raw = self.pendingInstallDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines)
             self.pendingInstallDisplayName = nil
-            return (raw?.isEmpty == false) ? raw : nil
+            if let raw, !raw.isEmpty { return raw }
+            return capturedInstallSettings?.trimmedDisplayName
         }()
 
         let operationStart = Date()
@@ -286,8 +297,8 @@ extension AutoSignManager {
         signingLogs = [">>> [Gnoix Signer] 正在初始化签名引擎..."]
         progress = 0.08
 
-        // 核心前置门禁：Apple ID 7 天签名通道必须已具备设备配对文件与可用通道；独立 P12 证书走本地 OTA 无需回环
-        if resolvedRoute == .appleID {
+        // 核心前置门禁：Apple ID 7 天签名安装（非仅导出）必须已具备设备配对文件与可用通道；独立 P12 证书走本地 OTA 无需回环
+        if resolvedRoute == .appleID && !isExportOnly {
             guard let pairing = pairingFile, pairing.hasValidCredentials else {
                 isProcessing = false
                 progress = 0.0
@@ -420,6 +431,25 @@ extension AutoSignManager {
             if let explicit = keepExtensionsOverride {
                 resolvedKeepExtensions = explicit
                 resolvedAllowedExtensionNames = explicit ? Set(detectedExtensions) : Set<String>()
+            } else if let mode = capturedInstallSettings?.extensionMode, mode != .automatic {
+                switch mode {
+                case .keepAllCompatible:
+                    resolvedKeepExtensions = !detectedExtensions.isEmpty
+                    resolvedAllowedExtensionNames = Set(detectedExtensions)
+                    logSigning(">>> ✅ 按安装设置：保留全部兼容扩展 (\(detectedExtensions.count) 个)")
+                case .removeAll:
+                    resolvedKeepExtensions = false
+                    resolvedAllowedExtensionNames = Set<String>()
+                    logSigning(">>> 🧹 按安装设置：移除全部扩展仅签主应用")
+                case .custom(let names):
+                    let kept = names.intersection(Set(detectedExtensions))
+                    resolvedAllowedExtensionNames = kept
+                    resolvedKeepExtensions = !kept.isEmpty
+                    logSigning(">>> 🧩 按安装设置：保留指定扩展 \(kept.count)/\(detectedExtensions.count) 个")
+                case .automatic:
+                    resolvedKeepExtensions = false
+                    resolvedAllowedExtensionNames = nil
+                }
             } else if !rawDetectedExtensions.isEmpty {
                 logSigning(">>> 🔍 检测到 IPA 包含 \(rawDetectedExtensions.count) 个扩展，可共用 \(detectedExtensions.count) 个，自动跳过 \(disabledExtensionsForSheet.count) 个")
                 statusMessage = "检测到 \(detectedExtensions.count) 个扩展组件，等待选择保留或移除..."
@@ -544,7 +574,8 @@ extension AutoSignManager {
                 var signedIPAURL: URL!
 
                 let hasStoredToken = AppleAuthService.shared.getStoredSessionToken() != nil
-                let preferOfficialChannel = isCloneWithOverride || isHostNonStandardNewInstall || (resolvedHostBundleIDOverride != nil) || hasStoredToken || isLoggedInApple
+                let hasBundleMutations = capturedInstallSettings?.hasBundleMutations == true
+                let preferOfficialChannel = isCloneWithOverride || isHostNonStandardNewInstall || (resolvedHostBundleIDOverride != nil) || hasStoredToken || isLoggedInApple || hasBundleMutations
 
                 if preferOfficialChannel {
                     do {
@@ -556,7 +587,8 @@ extension AutoSignManager {
                             targetBundleIDOverride: resolvedHostBundleIDOverride,
                             keepExtensions: resolvedKeepExtensions,
                             allowedExtensionNames: resolvedAllowedExtensionNames,
-                            displayNameOverride: displayNameOverride
+                            displayNameOverride: displayNameOverride,
+                            installSettings: capturedInstallSettings
                         )
                         self.logSigning(">>> 🎉 Apple 官方通道签名成功！")
                     } catch {
@@ -582,7 +614,8 @@ extension AutoSignManager {
                                 targetBundleIDOverride: resolvedHostBundleIDOverride,
                                 keepExtensions: resolvedKeepExtensions,
                                 allowedExtensionNames: resolvedAllowedExtensionNames,
-                                displayNameOverride: displayNameOverride
+                                displayNameOverride: displayNameOverride,
+                                installSettings: capturedInstallSettings
                             ) {
                                 (signedAppURL, signedIPAURL) = res
                                 fallbackSuccess = true
@@ -748,6 +781,8 @@ extension AutoSignManager {
                     reuseHostExtensionProfiles: isGnoixHostUpdate,
                     hostPluginsToEmbed: hostPluginsToEmbed,
                     hostExtensionsToEmbed: hostExtensionsToEmbed,
+                    installSettings: capturedInstallSettings,
+                    sharedTweaksDir: GnoixContainerManager.shared.sharedTweaksDirectory,
                     onExtensionsRemoved: { removed in
                         removedExtensionsByProfile = removed
                     },
@@ -776,6 +811,18 @@ extension AutoSignManager {
                 self.isProcessing = false
                 logSigning(">>> ❌ \(noCertMsg)")
                 return (false, nil, noCertMsg)
+            }
+
+            // 仅修改并导出已签名 IPA（不注册管理列表、不安装到桌面）
+            if isExportOnly {
+                signingCompletedSuccessfully = true
+                lastSignedPackageURL = packageToInstall
+                isProcessing = false
+                progress = 1.0
+                let exportMsg = "已按安装设置完成修改与签名，可直接导出分享 IPA"
+                statusMessage = exportMsg
+                logSigning(">>> 📦 \(exportMsg): \(packageToInstall.lastPathComponent)")
+                return (true, packageToInstall, exportMsg)
             }
 
             // C. 加入管理列表 (保存应用真实图标)
@@ -932,6 +979,7 @@ extension AutoSignManager {
                     for installAttempt in 0..<2 {
                         installedSuccessfully = false
                         lastInstallErrorDesc = "未知安装错误"
+                        var attemptErrorTexts: [String] = []
                         // 🌟 iOS 17.0 ~ 17.3：CoreDeviceProxy 尚不存在，优先恢复 SideStore 官方 Minimuxer 通道
                         // （该通道在旧版本中已验证可用；minimuxer 内部会处理 lockdownd heartbeat 与 AFC/instproxy 细节）
                         let osVer = ProcessInfo.processInfo.operatingSystemVersion
@@ -956,6 +1004,7 @@ extension AutoSignManager {
                             } catch {
                                 let miniErr = error.localizedDescription
                                 lastInstallErrorDesc = miniErr
+                                attemptErrorTexts.append(miniErr)
                                 NSLog("[AutoSignManager] Minimuxer 桌面安装失败: %@", miniErr)
                             }
                         }
@@ -979,6 +1028,7 @@ extension AutoSignManager {
                             } catch {
                                 let rsdErr = (error as? SideRemoteInstallerService.FFIError)?.description ?? error.localizedDescription
                                 lastInstallErrorDesc = rsdErr
+                                attemptErrorTexts.append(rsdErr)
                                 if rsdErr.lowercased().contains("invalidhostid"),
                                    self.pairingFile?.hasRemotePairingCredentials != true {
                                     self.markPairingCredentialRejected()
@@ -988,9 +1038,13 @@ extension AutoSignManager {
                         }
 
                         if installAttempt == 0, !installedSuccessfully {
+                            let combinedErrorText = attemptErrorTexts.isEmpty
+                                ? lastInstallErrorDesc
+                                : attemptErrorTexts.joined(separator: "\n")
                             let autoRes = await attemptAutoThreeAppBypassIfNeeded(
-                                errorText: lastInstallErrorDesc,
-                                appName: effectiveAppName
+                                errorText: combinedErrorText,
+                                appName: effectiveAppName,
+                                isFreeAppleIDRoute: resolvedRoute == .appleID
                             )
                             if autoRes.succeeded {
                                 didRunAutoThreeAppBypass = true
@@ -1243,6 +1297,7 @@ extension AutoSignManager {
         for installAttempt in 0..<2 {
             installSuccess = false
             installErrorMessage = ""
+            var attemptErrorTexts: [String] = []
             // 🌟 iOS 17.0 ~ 17.3：CoreDeviceProxy 尚不存在，优先恢复已验证可用的 Minimuxer 官方通道
             let osVer = ProcessInfo.processInfo.operatingSystemVersion
             let isPre174 = (osVer.majorVersion < 17) || (osVer.majorVersion == 17 && osVer.minorVersion < 4)
@@ -1265,6 +1320,7 @@ extension AutoSignManager {
                 } catch {
                     let miniErr = error.localizedDescription
                     installErrorMessage = miniErr
+                    attemptErrorTexts.append(miniErr)
                     NSLog("[AutoSignManager] Minimuxer 写入桌面失败: %@", miniErr)
                 }
             }
@@ -1286,6 +1342,7 @@ extension AutoSignManager {
                 } catch {
                     let rsdErr = (error as? SideRemoteInstallerService.FFIError)?.description ?? error.localizedDescription
                     installErrorMessage = rsdErr
+                    attemptErrorTexts.append(rsdErr)
                     if rsdErr.lowercased().contains("invalidhostid"),
                        pairingFile?.hasRemotePairingCredentials != true {
                         markPairingCredentialRejected()
@@ -1295,9 +1352,13 @@ extension AutoSignManager {
             }
 
             if installAttempt == 0, !installSuccess {
+                let combinedErrorText = attemptErrorTexts.isEmpty
+                    ? installErrorMessage
+                    : attemptErrorTexts.joined(separator: "\n")
                 let autoRes = await attemptAutoThreeAppBypassIfNeeded(
-                    errorText: installErrorMessage,
-                    appName: app.appName
+                    errorText: combinedErrorText,
+                    appName: app.appName,
+                    isFreeAppleIDRoute: signingRoute(for: app) == .appleID
                 )
                 if autoRes.succeeded {
                     didRunAutoThreeAppBypass = true

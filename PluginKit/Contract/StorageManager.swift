@@ -618,7 +618,19 @@ public final class StorageManager: ObservableObject {
     
     // MARK: - 目录文件浏览列表获取
     public func listContents(of directoryURL: URL) -> [StorageItem] {
-        guard let urls = try? fileManager.contentsOfDirectory(
+        Self.listContentsSync(of: directoryURL)
+    }
+
+    /// 异步枚举目录并计算子目录大小，避免阻塞主线程（ABI 增量新增，不改动原同步方法签名）。
+    public func listContentsAsync(of directoryURL: URL) async -> [StorageItem] {
+        await Task.detached(priority: .userInitiated) {
+            Self.listContentsSync(of: directoryURL)
+        }.value
+    }
+
+    private nonisolated static func listContentsSync(of directoryURL: URL) -> [StorageItem] {
+        let fm = FileManager.default
+        guard let urls = try? fm.contentsOfDirectory(
             at: directoryURL,
             includingPropertiesForKeys: [.fileSizeKey, .isDirectoryKey, .contentModificationDateKey],
             options: [.skipsHiddenFiles]

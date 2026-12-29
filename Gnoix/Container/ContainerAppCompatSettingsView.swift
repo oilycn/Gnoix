@@ -28,6 +28,7 @@ public struct ContainerAppCompatSettingsView: View {
     @State private var tweakLoadReport: [[String: String]] = []
     @State private var isLoaded: Bool = false
     @State private var isSuppressingAutoSave: Bool = false
+    @State private var hasPendingUnsavedChanges: Bool = false
     @State private var showDeepFixes: Bool = false
     @State private var savedBannerText: String? = nil
     @State private var bannerDismissTask: DispatchWorkItem? = nil
@@ -57,7 +58,8 @@ public struct ContainerAppCompatSettingsView: View {
             loadedSpoofSDKVersion = sdkVal
             spoofSDK185 = (sdkVal != 0)
             orientationLock = (dict["LCOrientationLock"] as? Int) ?? 0
-            bypassAssertMainThread = (dict["bypassAssertMainThread"] as? Bool) ?? false
+            // 兼容迁移旧版误写键名 bypassAssertMainThread -> 官方 LC 键名 bypassAssertBarrierOnQueue
+            bypassAssertMainThread = (dict["bypassAssertBarrierOnQueue"] as? Bool) ?? (dict["bypassAssertMainThread"] as? Bool) ?? false
             safeModeDisableTweaks = (dict["GnoixUserSafeMode"] as? Bool) ?? false
             selectedLanguage = (dict["LCSelectedLanguage"] as? String) ?? (dict["selectedLanguage"] as? String) ?? ""
         }
@@ -99,15 +101,21 @@ public struct ContainerAppCompatSettingsView: View {
             let value = loadedSpoofSDKVersion != 0 ? loadedSpoofSDKVersion : UInt32(0x00120500)
             dict["spoofSDKVersion"] = NSNumber(value: value)
             loadedSpoofSDKVersion = value
-        } else {
+        } else if resetToDefaults {
             dict.removeValue(forKey: "spoofSDKVersion")
+            loadedSpoofSDKVersion = 0
+        } else {
+            // 用户显式关闭时写 0，避免其它回退逻辑将缺失键误判为「未设置」而重新补齐
+            dict["spoofSDKVersion"] = NSNumber(value: 0)
             loadedSpoofSDKVersion = 0
         }
         dict["LCOrientationLock"] = orientationLock
-        dict["bypassAssertMainThread"] = bypassAssertMainThread
+        dict["bypassAssertBarrierOnQueue"] = bypassAssertMainThread
+        dict.removeValue(forKey: "bypassAssertMainThread")
         dict["GnoixUserSafeMode"] = safeModeDisableTweaks
         dict["dontInjectTweakLoader"] = true
         dict["dontLoadTweakLoader"] = safeModeDisableTweaks
+        hasPendingUnsavedChanges = false
         if selectedLanguage.isEmpty {
             dict.removeValue(forKey: "LCSelectedLanguage")
             dict.removeValue(forKey: "selectedLanguage")
@@ -151,6 +159,7 @@ public struct ContainerAppCompatSettingsView: View {
 
     private func triggerAutoSaveIfReady() {
         guard isLoaded, !isSuppressingAutoSave else { return }
+        hasPendingUnsavedChanges = true
         saveSettings()
     }
 
@@ -280,10 +289,11 @@ public struct ContainerAppCompatSettingsView: View {
                         }
                     }
 
+                    // 与官方 LCAppInfo.h LCOrientationLock 枚举严格对齐：Disabled=0, Landscape=1, Portrait=2
                     Picker("屏幕方向锁定", selection: $orientationLock) {
                         Text("跟随应用默认").tag(0)
-                        Text("强制锁定竖屏").tag(1)
-                        Text("强制锁定横屏").tag(2)
+                        Text("强制锁定横屏").tag(1)
+                        Text("强制锁定竖屏").tag(2)
                     }
                 } header: {
                     Text("显示与语言")
@@ -406,8 +416,13 @@ public struct ContainerAppCompatSettingsView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("完成") { dismiss() }
-                        .fontWeight(.semibold)
+                    Button("完成") {
+                        if isLoaded && !isSuppressingAutoSave && hasPendingUnsavedChanges {
+                            saveSettings()
+                        }
+                        dismiss()
+                    }
+                    .fontWeight(.semibold)
                 }
             }
             .overlay(alignment: .bottom) {
@@ -424,6 +439,11 @@ public struct ContainerAppCompatSettingsView: View {
                 }
             }
             .onAppear { loadSettings() }
+            .onDisappear {
+                if isLoaded && !isSuppressingAutoSave && hasPendingUnsavedChanges {
+                    saveSettings()
+                }
+            }
             .onChange(of: compatChangeFingerprint) { _ in
                 triggerAutoSaveIfReady()
             }

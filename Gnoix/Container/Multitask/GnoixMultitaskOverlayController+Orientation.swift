@@ -15,6 +15,12 @@ extension GnoixMultitaskOverlayController {
         if GnoixMultitaskManager.shared.followSystemOrientation {
             return
         }
+        // 手动横屏锁定期间忽略物理重力回竖，避免手机轻微晃动把用户刚切好的横屏打回竖屏
+        if GnoixMultitaskManager.shared.sessions.contains(where: {
+            $0.isRunning && !$0.isMinimized && $0.sceneVC.isManualLandscapeForced
+        }) {
+            return
+        }
         let devOrient = UIDevice.current.orientation
         if devOrient.isLandscape {
             wasDevicePhysicallyLandscape = true
@@ -166,6 +172,102 @@ extension GnoixMultitaskOverlayController {
     }
 
 
+    /// 当前焦点会话是否已经处于横屏状态（含手动强制横屏、客态视频横屏全屏与纯横屏应用）
+    public func isLandscapeActive(for session: GnoixMultitaskSession) -> Bool {
+        if session.sceneVC.isLandscapeOnlyApp { return true }
+        if session.sceneVC.isManualLandscapeForced { return true }
+        if let card = cardViews[session.id], card.isTemporaryFullscreenForLandscape { return true }
+        if session.isMaximized && session.sceneVC.guestPreferredOrientation.isLandscape { return true }
+        if multitaskPreferredOrientationMask == .landscape &&
+            session.isMaximized &&
+            !session.sceneVC.isPeerOrientationLocked {
+            return true
+        }
+        return false
+    }
+
+    /// 多任务侧边栏手动切换横屏：不依赖客态自己上报转屏请求，
+    /// 直接把当前焦点会话强制旋转到横屏全屏，再次触发恢复竖屏（悬浮窗会还原为原悬浮位置与大小）。
+    public func toggleForcedLandscape(for session: GnoixMultitaskSession) {
+        guard session.isRunning,
+              !session.isTerminatedInBackground,
+              !session.isMinimized,
+              !session.isInPiP,
+              let card = cardViews[session.id] else { return }
+        if session.sceneVC.isLandscapeOnlyApp { return }
+
+        let currentlyLandscape = isLandscapeActive(for: session)
+        if currentlyLandscape {
+            lastExitFullscreenTimestamp = Date()
+            wasDevicePhysicallyLandscape = false
+            if card.isTemporaryFullscreenForLandscape {
+                session.sceneVC.endManualLandscapeForced()
+                session.sceneVC.resetGuestPreferredOrientation(.portrait)
+                for other in GnoixMultitaskManager.shared.sessions where other.id != session.id && other.isRunning {
+                    other.sceneVC.unlockOrientationFromPeerSession()
+                }
+                exitTemporaryLandscapeFullscreenIfNeeded(for: session, animateIfVisible: true)
+            } else {
+                for other in GnoixMultitaskManager.shared.sessions where other.id != session.id && other.isRunning {
+                    other.sceneVC.unlockOrientationFromPeerSession()
+                }
+                session.sceneVC.endManualLandscapeForced()
+                session.sceneVC.resetGuestPreferredOrientation(.portrait)
+                session.sceneVC.guestStatusBarHidden = false
+                applyHostOrientationMask(nil, restorePortraitOnPhone: true)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                    session.sceneVC.shouldSkipDebounceOnce = true
+                    session.sceneVC.updateSceneFrame(withDebounce: false)
+                }
+                updateDockVisibility()
+                refreshSystemAppearance()
+            }
+            return
+        }
+
+        // 同一时刻只允许一个子进程占用横屏全屏，其余子进程统一锁定竖屏
+        for other in GnoixMultitaskManager.shared.sessions where other.id != session.id && other.isRunning {
+            other.sceneVC.forceLockOrientationForPeerSession()
+        }
+
+        let devOrient = UIDevice.current.orientation
+        let targetOrientation: UIInterfaceOrientation = (devOrient == .landscapeLeft) ? .landscapeLeft : .landscapeRight
+        lastEnterLandscapeTimestamp = Date()
+        wasDevicePhysicallyLandscape = false
+
+        if !session.isMaximized {
+            if card.portraitFrameBeforeLandscape == nil {
+                card.portraitFrameBeforeLandscape = card.validPortraitFloatingFrame()
+            }
+            card.isTemporaryFullscreenForLandscape = true
+            session.isMaximized = true
+            session.sceneVC.isNativeWindow = true
+        } else {
+            card.isTemporaryFullscreenForLandscape = false
+            card.portraitFrameBeforeLandscape = nil
+            session.isMaximized = true
+            session.sceneVC.isNativeWindow = true
+        }
+
+        session.sceneVC.beginManualLandscapeForced(targetOrientation)
+        applyHostOrientationMask(.landscape, restorePortraitOnPhone: false, preferredOrientation: targetOrientation)
+
+        let currentCanvas = view.bounds.isEmpty ? activeCanvasBounds : view.bounds
+        card.transform = .identity
+        UIView.animate(withDuration: 0.24, delay: 0, options: [.curveEaseInOut, .beginFromCurrentState]) {
+            card.bounds = CGRect(origin: .zero, size: currentCanvas.size)
+            card.center = CGPoint(x: currentCanvas.midX, y: currentCanvas.midY)
+            card.apply(session: session)
+            card.layoutIfNeeded()
+        } completion: { _ in
+            session.sceneVC.shouldSkipDebounceOnce = true
+            session.sceneVC.updateSceneFrame(withDebounce: false)
+        }
+        syncSessionUI(session)
+        updateDockVisibility()
+        refreshSystemAppearance()
+    }
+
     public func toggleWindowAspectOrientation(for session: GnoixMultitaskSession) {
         guard let card = cardViews[session.id] else { return }
         if session.isMaximized {
@@ -284,6 +386,12 @@ extension GnoixMultitaskOverlayController {
 
     public func handleGuestOrientationRequest(_ orientation: UIInterfaceOrientation, for session: GnoixMultitaskSession) {
         guard !session.isMinimized else { return }
+        // 用户手动强制横屏期间，客态自身的竖屏/横屏请求暂不接管宿主方向，由手动横屏按钮统一控制
+        guard !session.sceneVC.isManualLandscapeForced else {
+            NSLog("[Multitask] ⏭️ 手动横屏锁定中，忽略客态转屏请求: app=%@, orientation=%ld",
+                  session.app.folderName, orientation.rawValue)
+            return
+        }
         // 开启「跟随手机系统旋转」时，多任务内的应用不自动强行接管旋转方向，由手机系统底层与控制中心方向锁决定
         guard !GnoixMultitaskManager.shared.followSystemOrientation else {
             NSLog("[Multitask] 🧭 已开启跟随手机系统旋转，忽略客态自动转屏接管: app=%@, orientation=%ld",

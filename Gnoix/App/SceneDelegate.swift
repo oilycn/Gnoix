@@ -855,6 +855,8 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         window.makeKeyAndVisible()
         GlobalSwipeBackManager.shared.install(on: window)
         GnoixWriteContainerBootLog("Scene installHostInterface: 宿主窗口已显示")
+        // 首帧显示后立即后台异步预热需要重签的常规外部插件（避免证书轮换后冷启动冻结 UI）
+        ModulePluginLoader.shared.preloadEagerDeferredPluginsInBackground()
         // 宿主 UI 就绪后立即准备侧边栏插件，避免首个多任务会话才加载时与场景握手抢时序
         GnoixSwitcherPluginManager.shared.loadHostSwitcherPluginIfNeeded()
         // 延迟插件（如影核 TvboxRuntimePlugin）改为按需加载：

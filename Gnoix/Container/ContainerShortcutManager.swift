@@ -283,9 +283,9 @@ public final class ContainerShortcutManager {
         let userSafeMode = (lcInfo["GnoixUserSafeMode"] as? Bool) == true
         lcInfo["dontInjectTweakLoader"] = true
         lcInfo["dontLoadTweakLoader"] = userSafeMode
-        if isUserCustomCompat {
+        if isUserCustomCompat || (lcInfo["GnoixUserExplicitHideLC"] as? Bool) == true {
             lcInfo["hideLiveContainer"] = (lcInfo["hideLiveContainer"] as? Bool) ?? false
-            lcInfo["doUseLCBundleId"] = (lcInfo["doUseLCBundleId"] as? Bool) ?? false
+            lcInfo["doUseLCBundleId"] = isUserCustomCompat ? ((lcInfo["doUseLCBundleId"] as? Bool) ?? false) : false
         } else {
             lcInfo["hideLiveContainer"] = false
             lcInfo["doUseLCBundleId"] = false

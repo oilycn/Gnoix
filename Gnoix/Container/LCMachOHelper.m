@@ -2922,6 +2922,132 @@ static BOOL lc_patchTweakDylibSlice(struct mach_header_64 *hdr, uint64_t sliceLi
     return didChange ? 2 : 1;
 }
 
+static BOOL lc_injectGenericDylibIntoSlice(struct mach_header_64 *hdr, uint64_t sliceLimit, const char *loadPath, BOOL isWeak, BOOL *changed) {
+    if (!hdr || !loadPath || loadPath[0] == '\0') return NO;
+    uint8_t *cmdPtr = (uint8_t *)hdr + sizeof(struct mach_header_64);
+    uint64_t textOffset = 0;
+
+    for (uint32_t i = 0; i < hdr->ncmds; i++) {
+        struct load_command *cmd = (struct load_command *)cmdPtr;
+        if ((uint8_t *)cmd + sizeof(struct load_command) > (uint8_t *)hdr + sliceLimit || cmd->cmdsize == 0) break;
+        if (cmd->cmd == LC_LOAD_DYLIB || cmd->cmd == LC_LOAD_WEAK_DYLIB || cmd->cmd == LC_REEXPORT_DYLIB) {
+            struct dylib_command *dc = (struct dylib_command *)cmd;
+            if (dc->dylib.name.offset < dc->cmdsize && (uint8_t *)dc + dc->cmdsize <= (uint8_t *)hdr + sliceLimit) {
+                const char *existingName = (const char *)dc + dc->dylib.name.offset;
+                if (strcmp(existingName, loadPath) == 0) {
+                    return YES;
+                }
+            }
+        } else if (cmd->cmd == LC_SEGMENT_64) {
+            struct segment_command_64 *seg = (struct segment_command_64 *)cmd;
+            if (strncmp(seg->segname, "__TEXT", 16) == 0) {
+                struct section_64 *sections = (struct section_64 *)((uint8_t *)seg + sizeof(struct segment_command_64));
+                for (uint32_t j = 0; j < seg->nsects; j++) {
+                    if ((uint8_t *)&sections[j] + sizeof(struct section_64) > (uint8_t *)hdr + sliceLimit) break;
+                    if (strncmp(sections[j].sectname, "__text", 16) == 0) {
+                        textOffset = sections[j].offset;
+                        break;
+                    }
+                }
+            }
+        }
+        cmdPtr += cmd->cmdsize;
+    }
+
+    if (textOffset == 0 || textOffset > sliceLimit) {
+        NSLog(@"[LCMachOHelper] ⚠️ 动态库注入失败: 无法定位 __TEXT,__text 文件偏移 (%s)", loadPath);
+        return NO;
+    }
+    uint8_t *loadCommandsEnd = (uint8_t *)hdr + sizeof(struct mach_header_64) + hdr->sizeofcmds;
+    uint8_t *textStart = (uint8_t *)hdr + textOffset;
+    if (loadCommandsEnd >= textStart) {
+        NSLog(@"[LCMachOHelper] ⚠️ 动态库注入失败: load commands 已占满到 __text (%s)", loadPath);
+        return NO;
+    }
+
+    size_t nameLen = strlen(loadPath) + 1;
+    uint32_t cmdSize = (uint32_t)((sizeof(struct dylib_command) + nameLen + 7) & ~7ULL);
+    if ((uint64_t)(textStart - loadCommandsEnd) < cmdSize) {
+        NSLog(@"[LCMachOHelper] ⚠️ 动态库注入失败: load command 区剩余空间不足 (%lu < %u, %s)",
+              (unsigned long)(textStart - loadCommandsEnd), cmdSize, loadPath);
+        return NO;
+    }
+
+    struct dylib_command *dylibCmd = (struct dylib_command *)loadCommandsEnd;
+    memset(dylibCmd, 0, cmdSize);
+    dylibCmd->cmd = isWeak ? LC_LOAD_WEAK_DYLIB : LC_LOAD_DYLIB;
+    dylibCmd->cmdsize = cmdSize;
+    dylibCmd->dylib.name.offset = sizeof(struct dylib_command);
+    dylibCmd->dylib.timestamp = 2;
+    dylibCmd->dylib.current_version = 0x00010000;
+    dylibCmd->dylib.compatibility_version = 0x00010000;
+    strlcpy((char *)dylibCmd + sizeof(struct dylib_command), loadPath, nameLen);
+
+    hdr->ncmds += 1;
+    hdr->sizeofcmds += cmdSize;
+    if (changed) *changed = YES;
+    NSLog(@"[LCMachOHelper] 🧩 已注入动态库 %@ (%s, cmdSize=%u)",
+          isWeak ? @"LC_LOAD_WEAK_DYLIB" : @"LC_LOAD_DYLIB", loadPath, cmdSize);
+    return YES;
+}
+
++ (NSInteger)injectDylibLoadCommand:(NSString *)dylibLoadPath
+                     intoExecutable:(NSString *)executablePath
+                               weak:(BOOL)isWeak {
+    if (dylibLoadPath.length == 0 || executablePath.length == 0 || ![[NSFileManager defaultManager] fileExistsAtPath:executablePath]) {
+        return 0;
+    }
+    const char *loadPathC = dylibLoadPath.UTF8String;
+    if (!loadPathC || loadPathC[0] == '\0') return 0;
+
+    int fd = open(executablePath.fileSystemRepresentation, O_RDWR);
+    if (fd < 0) {
+        NSLog(@"[LCMachOHelper] ⚠️ 动态库注入无法打开文件: %s", strerror(errno));
+        return 0;
+    }
+    struct stat st;
+    if (fstat(fd, &st) < 0 || st.st_size < (off_t)sizeof(struct mach_header_64)) {
+        close(fd);
+        return 0;
+    }
+    void *map = mmap(NULL, (size_t)st.st_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (map == MAP_FAILED) {
+        close(fd);
+        return 0;
+    }
+
+    BOOL ok = NO;
+    BOOL didChange = NO;
+    uint32_t magic = *(uint32_t *)map;
+    if (magic == MH_MAGIC_64) {
+        ok = lc_injectGenericDylibIntoSlice((struct mach_header_64 *)map, (uint64_t)st.st_size, loadPathC, isWeak, &didChange);
+    } else if (magic == FAT_MAGIC || magic == FAT_CIGAM) {
+        struct fat_header *fat = (struct fat_header *)map;
+        uint32_t nfat = (magic == FAT_CIGAM) ? OSSwapInt32(fat->nfat_arch) : fat->nfat_arch;
+        struct fat_arch *archs = (struct fat_arch *)((uint8_t *)map + sizeof(struct fat_header));
+        for (uint32_t i = 0; i < nfat; i++) {
+            uint32_t cputype = (magic == FAT_CIGAM) ? OSSwapInt32(archs[i].cputype) : archs[i].cputype;
+            uint32_t offset = (magic == FAT_CIGAM) ? OSSwapInt32(archs[i].offset) : archs[i].offset;
+            uint32_t size = (magic == FAT_CIGAM) ? OSSwapInt32(archs[i].size) : archs[i].size;
+            if (cputype != CPU_TYPE_ARM64 || (uint64_t)offset + sizeof(struct mach_header_64) > (uint64_t)st.st_size) continue;
+            if ((uint64_t)offset + (uint64_t)size > (uint64_t)st.st_size) continue;
+            struct mach_header_64 *slice = (struct mach_header_64 *)((uint8_t *)map + offset);
+            if (slice->magic != MH_MAGIC_64) continue;
+            if (lc_injectGenericDylibIntoSlice(slice, size, loadPathC, isWeak, &didChange)) {
+                ok = YES;
+            }
+        }
+    }
+
+    if (didChange) {
+        msync(map, (size_t)st.st_size, MS_SYNC);
+    }
+    munmap(map, (size_t)st.st_size);
+    close(fd);
+    if (!ok) return 0;
+    return didChange ? 2 : 1;
+}
+
 + (BOOL)patchExecutableForContainer:(NSString *)executablePath error:(NSError **)error {
     if (![[NSFileManager defaultManager] fileExistsAtPath:executablePath]) {
         if (error) {

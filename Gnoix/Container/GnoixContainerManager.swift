@@ -1388,13 +1388,15 @@ public final class GnoixContainerManager: ObservableObject {
     /// （jitLessCertPasswordKeychainKey），按 loadJITLessCertificatePassword 的既有口径即可解镜像。
     nonisolated private static let jitLessCertP12MirrorKeychainKey = "gnoix_jitless_cert_p12_mirror"
 
-    /// 优先从 Keychain (SecureStore) 读取免 JIT 证书密码；若仅存于旧版 UserDefaults 则自动迁移入 Keychain。
+    /// 优先从 Keychain (SecureStore) 读取免 JIT 证书密码；若仅存于旧版 UserDefaults 则迁移入 Keychain 并清理 UD 明文键。
     nonisolated public static func loadJITLessCertificatePassword() -> String {
         if let kcPass = SecureStore.value(for: jitLessCertPasswordKeychainKey), !kcPass.isEmpty {
             return kcPass
         }
         if let legacyPass = UserDefaults.standard.string(forKey: UDKey.Container.certificatePassword), !legacyPass.isEmpty {
-            SecureStore.set(legacyPass, for: jitLessCertPasswordKeychainKey)
+            if SecureStore.setVerified(legacyPass, for: jitLessCertPasswordKeychainKey) {
+                UserDefaults.standard.removeObject(forKey: UDKey.Container.certificatePassword)
+            }
             return legacyPass
         }
         return ""
@@ -1426,8 +1428,12 @@ public final class GnoixContainerManager: ObservableObject {
             for oldPass in tryPasses where ZSignBridge.verifyP12Data(udData, password: oldPass) {
                 if let repacked = try? ZSignBridge.repackP12Data(udData, oldPassword: oldPass, newPassword: generated) {
                     UserDefaults.standard.set(repacked, forKey: UDKey.Container.certificateData)
-                    UserDefaults.standard.set(generated, forKey: UDKey.Container.certificatePassword)
-                    SecureStore.set(generated, for: jitLessCertPasswordKeychainKey)
+                    if SecureStore.setVerified(generated, for: jitLessCertPasswordKeychainKey) {
+                        UserDefaults.standard.removeObject(forKey: UDKey.Container.certificatePassword)
+                    } else {
+                        NSLog("[GnoixContainer] ⚠️ Keychain 写入随机免 JIT 密码失败，临时回退保留 UD 密码键")
+                        UserDefaults.standard.set(generated, forKey: UDKey.Container.certificatePassword)
+                    }
                     updateJITLessCertificateKeychainMirror(p12Data: repacked)
                     UserDefaults.standard.synchronize()
                     NSLog("[GnoixContainer] ✅ 存量硬编码/空密码免 JIT 证书已重加密为随机高熵密码")
@@ -1595,9 +1601,21 @@ public final class GnoixContainerManager: ObservableObject {
         }
     }
 
-    /// 将当前免 JIT 证书密码同步写入 Keychain（供外部复用/恢复路径在更新 LCCertificatePassword 时保持 Keychain 一致）
-    nonisolated public static func syncJITLessCertificatePasswordToKeychain(_ password: String) {
-        SecureStore.set(password, for: jitLessCertPasswordKeychainKey)
+    /// 将当前免 JIT 证书密码同步写入 Keychain 私有组；成功后立即清理 UserDefaults 中的明文密码残留。
+    @discardableResult
+    nonisolated public static func syncJITLessCertificatePasswordToKeychain(_ password: String) -> Bool {
+        if password.isEmpty {
+            SecureStore.removeValue(for: jitLessCertPasswordKeychainKey)
+            UserDefaults.standard.removeObject(forKey: UDKey.Container.certificatePassword)
+            return true
+        }
+        let ok = SecureStore.setVerified(password, for: jitLessCertPasswordKeychainKey)
+        if ok {
+            UserDefaults.standard.removeObject(forKey: UDKey.Container.certificatePassword)
+        } else {
+            NSLog("[GnoixContainer] ⚠️ 免 JIT 证书密码写入 Keychain 失败，暂保留旧键防丢凭据")
+        }
+        return ok
     }
 
     /// 把 P12 本体镜像写入 Keychain（证书专题第 4 步：主存储的跨域副本）。
@@ -1666,7 +1684,6 @@ public final class GnoixContainerManager: ObservableObject {
                            let restored = findMatchingHostCertificate(inHostSHA1s: hostSHA1s, fallbackPasswords: candidatePasswords) {
                             backupCurrentCertificateToPrevSlot()
                             UserDefaults.standard.set(restored.p12Data, forKey: UDKey.Container.certificateData)
-                            UserDefaults.standard.set(restored.password, forKey: UDKey.Container.certificatePassword)
                             syncJITLessCertificatePasswordToKeychain(restored.password)
                             updateJITLessCertificateKeychainMirror(p12Data: restored.p12Data)
                             UserDefaults.standard.synchronize()
@@ -1696,8 +1713,9 @@ public final class GnoixContainerManager: ObservableObject {
         }
         backupCurrentCertificateToPrevSlot()
         UserDefaults.standard.set(mirror.p12Data, forKey: UDKey.Container.certificateData)
+        // 清理历史明文密码键，密码仅留在 Keychain 私有组
         if !kcPassword.isEmpty {
-            UserDefaults.standard.set(kcPassword, forKey: UDKey.Container.certificatePassword)
+            UserDefaults.standard.removeObject(forKey: UDKey.Container.certificatePassword)
         }
         UserDefaults.standard.synchronize()
         NSLog("[GnoixContainer] ♻️ 主存储免 JIT 证书缺失/损坏，已从 Keychain 镜像自愈恢复 (SHA1: %@，字节数: %ld)", mirror.sha1, mirror.p12Data.count)
@@ -1754,10 +1772,14 @@ public final class GnoixContainerManager: ObservableObject {
             }
         }
 
-        // 主存储写入 Keychain (SecureStore)；同步写入 UserDefaults 仅用于兼容 LiveContainerShared 预编译内核读取
-        SecureStore.set(password, for: Self.jitLessCertPasswordKeychainKey)
+        // 密码主存储写入 Keychain (SecureStore)；成功后立即清除 UserDefaults 中的明文密码键。
+        // 仅在极端 Keychain 全部候选组不可用时打告警并临时回退写入，避免直接丢证书。
         UserDefaults.standard.set(effectiveData, forKey: UDKey.Container.certificateData)
-        UserDefaults.standard.set(password, forKey: UDKey.Container.certificatePassword)
+        if Self.syncJITLessCertificatePasswordToKeychain(password) {
+            UserDefaults.standard.removeObject(forKey: UDKey.Container.certificatePassword)
+        } else if !password.isEmpty {
+            UserDefaults.standard.set(password, forKey: UDKey.Container.certificatePassword)
+        }
         // 证书专题第 4 步：把同一份 P12 镜像写入 Keychain，作为 UD 主存储的跨域副本（静默失败，绝不影响主流程）
         Self.updateJITLessCertificateKeychainMirror(p12Data: effectiveData)
 
@@ -1861,6 +1883,53 @@ public final class GnoixContainerManager: ObservableObject {
         let sdk = LCMachOHelper.guestSDKVersion(forExecutable: path)
         guard sdk > 0 else { return 0 }
         return max(sdk, UInt32(0x000b0000))
+    }
+
+    /// 统一保留或初始化单应用兼容设置，防止扫描补签/覆盖升级/重签把用户已修改的开关洗回默认值。
+    nonisolated static func preserveOrDefaultCompatFlags(
+        in lcDict: inout [String: Any],
+        executablePath: String?
+    ) {
+        let userCustomCompat = (lcDict["GnoixUserCustomCompat"] as? Bool) == true
+        let userExplicitHideLC = (lcDict["GnoixUserExplicitHideLC"] as? Bool) == true
+        let userSafeMode = (lcDict["GnoixUserSafeMode"] as? Bool) == true
+
+        if userCustomCompat {
+            if lcDict["doUseLCBundleId"] == nil {
+                lcDict["doUseLCBundleId"] = false
+            }
+        } else {
+            lcDict["doUseLCBundleId"] = false
+        }
+
+        if userExplicitHideLC || userCustomCompat {
+            if lcDict["hideLiveContainer"] == nil {
+                lcDict["hideLiveContainer"] = false
+            }
+        } else {
+            lcDict["hideLiveContainer"] = false
+        }
+
+        // 兼容旧版误写键名 bypassAssertMainThread -> bypassAssertBarrierOnQueue
+        if lcDict["bypassAssertBarrierOnQueue"] == nil,
+           let legacyBypass = lcDict["bypassAssertMainThread"] as? Bool {
+            lcDict["bypassAssertBarrierOnQueue"] = legacyBypass
+            lcDict.removeValue(forKey: "bypassAssertMainThread")
+        }
+
+        // 对齐官方 LC：免静态 Mach-O 注入架构下，dontInjectTweakLoader 默认设为 true（启动前会按插件状态刷新）
+        if lcDict["dontInjectTweakLoader"] == nil {
+            lcDict["dontInjectTweakLoader"] = true
+        }
+        lcDict["dontLoadTweakLoader"] = userSafeMode
+
+        for pickerKey in ["fixFilePicker", "fixFilePickerNew", "doSymlinkInbox"] where lcDict[pickerKey] == nil {
+            lcDict[pickerKey] = false
+        }
+
+        if !userCustomCompat, let executablePath, !executablePath.isEmpty {
+            _ = applyAutoSpoofSDKVersionIfNeeded(to: &lcDict, executablePath: executablePath)
+        }
     }
 
     /// 对齐官方 LiveContainer：未手动修改兼容选项且尚未设置 spoofSDKVersion 的客态，
@@ -2822,21 +2891,9 @@ public final class GnoixContainerManager: ObservableObject {
                 lcDict["LCPatchRevision"] = 7
                 lcDict["bundlePath"] = appBundleURL.lastPathComponent
                 lcDict["isSharedApp"] = false
-                lcDict["doUseLCBundleId"] = false
-                // 对齐官方 LC：免静态 Mach-O 注入架构下，dontInjectTweakLoader 设为 true 指示 LCBootstrap 动态加载 TweakLoader
-                lcDict["dontInjectTweakLoader"] = true
-                lcDict["dontLoadTweakLoader"] = false
-                lcDict["hideLiveContainer"] = false
-                for pickerKey in ["fixFilePicker", "fixFilePickerNew", "doSymlinkInbox"] where lcDict[pickerKey] == nil {
-                    lcDict[pickerKey] = false
-                }
-                if (lcDict["GnoixUserCustomCompat"] as? Bool) != true {
-                    let execName = (plist["CFBundleExecutable"] as? String) ?? ""
-                    let autoSDK = Self.autoGuestSpoofSDKValue(forExecutablePath: appBundleURL.appendingPathComponent(execName).path)
-                    if autoSDK > 0 {
-                        lcDict["spoofSDKVersion"] = NSNumber(value: autoSDK)
-                    }
-                }
+                let execName = (plist["CFBundleExecutable"] as? String) ?? ""
+                let execPath = execName.isEmpty ? nil : appBundleURL.appendingPathComponent(execName).path
+                Self.preserveOrDefaultCompatFlags(in: &lcDict, executablePath: execPath)
 
                 _ = GnoixContainerService.shared.writeAppInfo(folderName: lcFolderName, info: lcDict)
             }
@@ -3082,14 +3139,23 @@ public final class GnoixContainerManager: ObservableObject {
 
     // MARK: - 安装 IPA 到容器沙盒 (0 桌面名额消耗，导入同名/同 Bundle ID 应用自动原位覆盖升级并 100% 保留沙盒存档)
 
-    public func installIPAIntoContainer(ipaURL: URL, overwriteTargetApp: ContainerAppItem? = nil, overrideDisplayName: String? = nil) async -> (success: Bool, message: String) {
+    public func installIPAIntoContainer(
+        ipaURL: URL,
+        overwriteTargetApp: ContainerAppItem? = nil,
+        overrideDisplayName: String? = nil,
+        installSettings: PreInstallSettings? = nil
+    ) async -> (success: Bool, message: String) {
         isProcessing = true
         progressText = overwriteTargetApp != nil ? "正在准备覆盖升级《\(overwriteTargetApp!.name)》..." : "正在准备沙盒容器环境..."
         progressValue = 0.10
 
         let targetAppsDir = applicationsDirectory
         let targetDataDir = dataDirectory
+        let sharedTweaksDir = self.sharedTweaksDirectory
         let currentInstalledApps = self.installedApps
+        defer {
+            installSettings?.cleanupStagedTweaks()
+        }
 
         // 1. 统一提取签名所需的凭证与描述文件
         let (p12Data, p12Password, tempP12URL) = await resolveActiveSigningCredentials()
@@ -3282,7 +3348,8 @@ public final class GnoixContainerManager: ObservableObject {
                 let baseFolder = cleanBaseName.isEmpty ? "App" : cleanBaseName
                 let defaultCandidateFolder = "\(baseFolder).app"
 
-                let resolvedOverwriteTarget: ContainerAppItem? = overwriteTargetApp ?? {
+                let forceCloneInstall = (overwriteTargetApp == nil && installSettings?.sandboxMode == .independentClone)
+                let resolvedOverwriteTarget: ContainerAppItem? = forceCloneInstall ? nil : (overwriteTargetApp ?? {
                     let sameBundleApps = currentInstalledApps.filter { $0.bundleId.lowercased() == rawBundleId.lowercased() }
                     if let mainApp = sameBundleApps.first(where: { $0.folderName.lowercased() == defaultCandidateFolder.lowercased() }) {
                         return mainApp
@@ -3297,7 +3364,7 @@ public final class GnoixContainerManager: ObservableObject {
                         return sameFolderApp
                     }
                     return nil
-                }()
+                }())
 
                 let bundleFolderName: String
                 let appDestination: URL
@@ -3327,6 +3394,17 @@ public final class GnoixContainerManager: ObservableObject {
                         try fm.moveItem(at: appDestination, to: backup)
                         backupAppURL = backup
                     }
+                } else if forceCloneInstall {
+                    var idx = 2
+                    var candidateFolder = "\(baseFolder) \(idx).app"
+                    while fm.fileExists(atPath: targetAppsDir.appendingPathComponent(candidateFolder, isDirectory: true).path) {
+                        idx += 1
+                        candidateFolder = "\(baseFolder) \(idx).app"
+                    }
+                    bundleFolderName = candidateFolder
+                    appDestination = targetAppsDir.appendingPathComponent(bundleFolderName, isDirectory: true)
+                    finalDisplayName = cleanedOverrideName.isEmpty ? "\(appName) \(idx)" : cleanedOverrideName
+                    folderUUID = UUID().uuidString
                 } else {
                     let candidateDest = targetAppsDir.appendingPathComponent(defaultCandidateFolder, isDirectory: true)
                     bundleFolderName = defaultCandidateFolder
@@ -3389,6 +3467,28 @@ public final class GnoixContainerManager: ObservableObject {
                 // 只覆盖名称，不改 Bundle ID 与可执行文件名。
                 if !cleanedOverrideName.isEmpty {
                     AppBundleDisplayName.applyOverride(cleanedOverrideName, toAppBundle: appDestination, fileManager: fm)
+                }
+
+                // 应用安装前自定义配置（图标 / 版本 / 文件共享 / 机型限制 / 最低系统版本 / Watch 瘦身 / 插件拷贝）
+                if let settings = installSettings {
+                    let customLogs = AppBundleCustomizer.applyInfoPlistAndCleanup(settings, toAppBundle: appDestination, fileManager: fm)
+                    for line in customLogs {
+                        GnoixWriteContainerBootLog("🎨 安装设置: \(line)")
+                    }
+                    if settings.sandboxStripPlugIns {
+                        let plugInsToStrip = appDestination.appendingPathComponent("PlugIns")
+                        if fm.fileExists(atPath: plugInsToStrip.path) {
+                            try? fm.removeItem(at: plugInsToStrip)
+                            GnoixWriteContainerBootLog("🧹 安装设置: 已按用户选择移除 PlugIns 扩展")
+                        }
+                    }
+                    let tweakRes = AppBundleCustomizer.stageTweaksForSandbox(settings, intoAppBundle: appDestination, fileManager: fm)
+                    if !tweakRes.copiedDylibs.isEmpty {
+                        GnoixWriteContainerBootLog("🧩 安装设置: 已注入 \(tweakRes.copiedDylibs.count) 个插件到 Tweaks/ (\(tweakRes.copiedDylibs.joined(separator: ", ")))")
+                    }
+                    for warn in tweakRes.warnings {
+                        installWarnings.append(warn)
+                    }
                 }
 
                 let destExecutableURL = appDestination.appendingPathComponent(executableName)
@@ -3491,26 +3591,13 @@ public final class GnoixContainerManager: ObservableObject {
                 lcAppInfo["LCPatchRevision"] = 7
                 lcAppInfo["bundlePath"] = bundleFolderName
                 lcAppInfo["isSharedApp"] = false
-                lcAppInfo["doUseLCBundleId"] = false
                 // 待签名标记：本次安装签名未完成时写入；启动路径据此 (连同签名标签不匹配) 先补签，补签成功后清除
                 if pendingSign {
                     lcAppInfo["GnoixPendingSign"] = true
                 } else {
                     lcAppInfo.removeValue(forKey: "GnoixPendingSign")
                 }
-                // 对齐官方 LC：免静态 Mach-O 注入架构下，dontInjectTweakLoader 设为 true 指示 LCBootstrap 动态加载 TweakLoader
-                lcAppInfo["dontInjectTweakLoader"] = true
-                lcAppInfo["dontLoadTweakLoader"] = false
-                for pickerKey in ["fixFilePicker", "fixFilePickerNew", "doSymlinkInbox"] where lcAppInfo[pickerKey] == nil {
-                    lcAppInfo[pickerKey] = false
-                }
-                if (lcAppInfo["GnoixUserCustomCompat"] as? Bool) != true,
-                   ((lcAppInfo["spoofSDKVersion"] as? NSNumber)?.uint32Value ?? 0) == 0 {
-                    let autoGuestSDK = Self.autoGuestSpoofSDKValue(forExecutablePath: destExecutableURL.path)
-                    if autoGuestSDK > 0 {
-                        lcAppInfo["spoofSDKVersion"] = NSNumber(value: autoGuestSDK)
-                    }
-                }
+                Self.preserveOrDefaultCompatFlags(in: &lcAppInfo, executablePath: destExecutableURL.path)
                 lcAppInfo["segCountMismatch"] = LCMachOHelper.hasChainedFixupsSegmentCountMismatch(destExecutableURL.path)
                 if lcAppInfo["LCContainers"] == nil {
                     lcAppInfo["LCContainers"] = [
@@ -3519,6 +3606,32 @@ public final class GnoixContainerManager: ObservableObject {
                             "name": "Default"
                         ]
                     ]
+                }
+
+                if let settings = installSettings {
+                    if settings.sandboxEnableJIT {
+                        lcAppInfo["isJITNeeded"] = true
+                        lcAppInfo["isJITEnabled"] = true
+                    }
+                    if !settings.selectedSharedTweakFileNames.isEmpty {
+                        let validSharedPaths = settings.selectedSharedTweakFileNames.sorted().compactMap { name -> String? in
+                            let path = sharedTweaksDir.appendingPathComponent(name).path
+                            return fm.fileExists(atPath: path) ? path : nil
+                        }
+                        if !validSharedPaths.isEmpty {
+                            let existingShared = (lcAppInfo[UDKey.Container.sharedTweaks] as? [String]) ?? []
+                            let merged = Array(Set(existingShared + validSharedPaths)).sorted()
+                            lcAppInfo[UDKey.Container.sharedTweaks] = merged
+                        }
+                    }
+                    if settings.sandboxLaunchMode != .globalDefault {
+                        let targetMode: ContainerAppLaunchMode = (settings.sandboxLaunchMode == .classic) ? .classic : .multitask
+                        let folder = bundleFolderName
+                        await MainActor.run {
+                            self?.appLaunchModes[folder] = targetMode.rawValue
+                            UserDefaults.standard.set(self?.appLaunchModes ?? [:], forKey: Self.appLaunchModesKey)
+                        }
+                    }
                 }
 
                 guard GnoixContainerService.shared.writeAppInfo(folderName: bundleFolderName, info: lcAppInfo),
@@ -4716,7 +4829,9 @@ public final class GnoixContainerManager: ObservableObject {
         lcDict["dontInjectTweakLoader"] = !tweakLoaderStaticActive
         lcDict["dontLoadTweakLoader"] = userSafeMode
         GnoixWriteContainerBootLog("TweakLoader 策略: local=\(enabledTweaks.count) shared=\(sharedPaths.count) safe=\(userSafeMode) static=\(tweakLoaderStaticActive)")
-        lcDict["hideLiveContainer"] = (lcDict["GnoixUserExplicitHideLC"] as? Bool) == true ? (lcDict["hideLiveContainer"] ?? false) : false
+        lcDict["hideLiveContainer"] = ((lcDict["GnoixUserExplicitHideLC"] as? Bool) == true || isUserCustomCompat)
+            ? (lcDict["hideLiveContainer"] ?? false)
+            : false
         lcDict["doUseLCBundleId"] = (isUserCustomCompat ? ((lcDict["doUseLCBundleId"] as? Bool) ?? false) : false)
         // 已有应用保留其历史选择（避免升级引入文件导入回归）；新安装应用默认按官方 LC 保持关闭。
         let userFixPicker = (lcDict["fixFilePicker"] as? Bool) ?? false

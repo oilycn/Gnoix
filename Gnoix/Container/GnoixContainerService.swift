@@ -129,7 +129,8 @@ public final class GnoixContainerService {
             }
         }
         if (info["hideLiveContainer"] as? Bool) == true &&
-            (info["GnoixUserExplicitHideLC"] as? Bool) != true {
+            (info["GnoixUserExplicitHideLC"] as? Bool) != true &&
+            !isUserCustomCompat {
             info["hideLiveContainer"] = false
             dirty = true
         }
@@ -162,12 +163,14 @@ public final class GnoixContainerService {
     public func installIPAIntoContainer(
         ipaURL: URL,
         overwriteTargetApp: ContainerAppItem? = nil,
-        overrideDisplayName: String? = nil
+        overrideDisplayName: String? = nil,
+        installSettings: PreInstallSettings? = nil
     ) async -> (success: Bool, message: String) {
         await manager.installIPAIntoContainer(
             ipaURL: ipaURL,
             overwriteTargetApp: overwriteTargetApp,
-            overrideDisplayName: overrideDisplayName
+            overrideDisplayName: overrideDisplayName,
+            installSettings: installSettings
         )
     }
 

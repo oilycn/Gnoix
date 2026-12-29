@@ -38,6 +38,9 @@ extension ALTTeam {
 /// 独立一次性登录，长期持久化 Session Token，后续全自动无感续签
 public final class AppleAuthService {
     public static let shared = AppleAuthService()
+
+    /// 最近一次解析的签名团队是否为付费开发者账号（用于避免误对付费账号触发 3 App 免费上限突破）
+    public private(set) var lastResolvedTeamIsPaidDeveloper: Bool = false
     
     private let anisetteClient = AnisetteClient.shared
     private let sessionTokenKey = "gnoix_apple_session_token"
@@ -1481,6 +1484,7 @@ public final class AppleAuthService {
             }
         }
         
+        lastResolvedTeamIsPaidDeveloper = (resolved.type == .individual || resolved.type == .organization)
         persistResolvedTeamID(resolved.identifier.trimmingCharacters(in: .whitespacesAndNewlines))
         return resolved
     }
@@ -2577,25 +2581,31 @@ public final class AppleAuthService {
         
         var needsDeleteAndRefresh = false
         var refreshReason = ""
+        var missingRequiredCert = false
+        var missingRequiredUDID = false
+        let normalizedTargetSHA1 = targetCertificateSHA1?.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedCurrentUDID = resolvedUDID?.trimmingCharacters(in: .whitespacesAndNewlines)
         
         if remainingSeconds < 5 * 86400 {
             needsDeleteAndRefresh = true
             refreshReason = "描述文件剩余有效期不足 5 天 (\(String(format: "%.1f", remainingSeconds / 86400.0)) 天)"
         }
         
-        if let targetSHA1 = targetCertificateSHA1?.lowercased().trimmingCharacters(in: .whitespacesAndNewlines), !targetSHA1.isEmpty {
+        if let targetSHA1 = normalizedTargetSHA1, !targetSHA1.isEmpty {
             if !profileCertSHA1s.contains(targetSHA1) {
                 needsDeleteAndRefresh = true
+                missingRequiredCert = true
                 let reason = "苹果服务器返回的描述文件证书白名单未包含当前签名私钥证书 (目标SHA1: \(targetSHA1), 描述文件现有SHA1列表: \(Array(profileCertSHA1s)))"
                 refreshReason = refreshReason.isEmpty ? reason : "\(refreshReason); \(reason)"
             }
         }
         
         // 🌟 核心防 0xe8008015 错误：严格校验描述文件中是否已授权当前真机设备 UDID
-        if let currentUDID = resolvedUDID?.trimmingCharacters(in: .whitespacesAndNewlines), !currentUDID.isEmpty {
+        if let currentUDID = normalizedCurrentUDID, !currentUDID.isEmpty {
             let hasDevice = profile.deviceIDs.contains { $0.caseInsensitiveCompare(currentUDID) == .orderedSame }
             if !hasDevice {
                 needsDeleteAndRefresh = true
+                missingRequiredUDID = true
                 let reason = "描述文件设备白名单未包含当前真机设备 (当前真机UDID: \(currentUDID), 描述文件已含设备数: \(profile.deviceIDs.count))"
                 refreshReason = refreshReason.isEmpty ? reason : "\(refreshReason); \(reason)"
             } else {
@@ -2646,7 +2656,7 @@ public final class AppleAuthService {
         if needsDeleteAndRefresh {
             NSLog("[AppleAuthService] ⚠️ 触发描述文件云端强制刷新机制: %@。正在向苹果服务器注销旧 Profile: identifier=%@, name=%@", refreshReason, profile.identifier ?? "nil", profile.name)
             
-            _ = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+            let deletedOldProfile = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
                 ALTAppleAPI.shared.delete(profile, for: team, session: session) { success, delErr in
                     if let delErr = delErr {
                         NSLog("[AppleAuthService] 注销旧描述文件返回提示: %@", delErr.localizedDescription)
@@ -2670,25 +2680,37 @@ public final class AppleAuthService {
                 }
             }
             
-            if let validFresh = freshProfile {
-                profile = validFresh
-                profileCertSHA1s = extractCertSHA1s(from: profile)
-                NSLog("[AppleAuthService] 🎉 成功拉取苹果重新签发的全新描述文件！所含证书 SHA1: %@, 授权设备数: %ld", Array(profileCertSHA1s), profile.deviceIDs.count)
-                if let currentUDID = resolvedUDID, !currentUDID.isEmpty {
-                    let hasDevice = profile.deviceIDs.contains { $0.caseInsensitiveCompare(currentUDID) == .orderedSame }
-                    if hasDevice {
-                        NSLog("[AppleAuthService] ✅ 重新签发的描述文件已成功包含当前真机设备 UDID: %@", currentUDID)
-                    } else {
-                        NSLog("[AppleAuthService] ⚠️ 警告：重新签发的描述文件仍未包含当前设备 UDID: %@", currentUDID)
+            guard let validFresh = freshProfile else {
+                if deletedOldProfile || missingRequiredCert || missingRequiredUDID || (enableAppGroups && !assignedGroupIdentifiers.isEmpty) {
+                    throw AuthError.apiError("云端描述文件刷新后重新获取失败，请检查网络后重试")
+                }
+                throw AuthError.apiError("云端描述文件刷新失败，未能获取有效描述文件，请重试")
+            }
+
+            profile = validFresh
+            profileCertSHA1s = extractCertSHA1s(from: profile)
+            NSLog("[AppleAuthService] 🎉 成功拉取苹果重新签发的全新描述文件！所含证书 SHA1: %@, 授权设备数: %ld", Array(profileCertSHA1s), profile.deviceIDs.count)
+
+            if missingRequiredCert, let targetSHA1 = normalizedTargetSHA1, !targetSHA1.isEmpty, !profileCertSHA1s.contains(targetSHA1) {
+                throw AuthError.apiError("重新签发的描述文件仍未包含当前签名证书（SHA1: \(targetSHA1)），请检查云端证书状态后重试")
+            }
+            if let currentUDID = normalizedCurrentUDID, !currentUDID.isEmpty {
+                let hasDevice = profile.deviceIDs.contains { $0.caseInsensitiveCompare(currentUDID) == .orderedSame }
+                if hasDevice {
+                    NSLog("[AppleAuthService] ✅ 重新签发的描述文件已成功包含当前真机设备 UDID: %@", currentUDID)
+                } else {
+                    NSLog("[AppleAuthService] ⚠️ 警告：重新签发的描述文件仍未包含当前设备 UDID: %@", currentUDID)
+                    if missingRequiredUDID {
+                        throw AuthError.apiError("重新签发的描述文件仍未授权当前设备 UDID（\(currentUDID)），请确认设备已成功注册后重试")
                     }
                 }
-                let freshMem = (profile.entitlements[.increasedMemoryLimit] as? Bool) == true
-                    || (profile.entitlements[.increasedMemoryLimit] as? NSNumber)?.boolValue == true
-                let freshExtVA = (profile.entitlements[.extendedVirtualAddressing] as? Bool) == true
-                    || (profile.entitlements[.extendedVirtualAddressing] as? NSNumber)?.boolValue == true
-                NSLog("[AppleAuthService] 🔍 重新签发的描述文件内存权限校验: increased-memory-limit=%@, extended-virtual-addressing=%@",
-                      freshMem ? "true" : "false", freshExtVA ? "true" : "false")
             }
+            let freshMem = (profile.entitlements[.increasedMemoryLimit] as? Bool) == true
+                || (profile.entitlements[.increasedMemoryLimit] as? NSNumber)?.boolValue == true
+            let freshExtVA = (profile.entitlements[.extendedVirtualAddressing] as? Bool) == true
+                || (profile.entitlements[.extendedVirtualAddressing] as? NSNumber)?.boolValue == true
+            NSLog("[AppleAuthService] 🔍 重新签发的描述文件内存权限校验: increased-memory-limit=%@, extended-virtual-addressing=%@",
+                  freshMem ? "true" : "false", freshExtVA ? "true" : "false")
         }
         
         // P1-A 签发后 entitlements 差异校验：原应用声明/持有、最终 profile 未包含的能力，
@@ -3368,8 +3390,7 @@ public final class AppleAuthService {
                 // 覆写主存储前先把旧证书转存 .prev 备份槽（证书专题第 2 步安全网）
                 GnoixContainerManager.backupCurrentCertificateToPrevSlot()
                 UserDefaults.standard.set(matched.p12Data, forKey: "LCCertificateData")
-                UserDefaults.standard.set(matched.password, forKey: "LCCertificatePassword")
-                // 同步刷新 Keychain 密码与 P12 镜像，防止 Keychain 旧密码与新复用 P12 失步导致自愈误判
+                // 密码仅存 Keychain 私有组，成功后立即清理 UserDefaults 残留明文键
                 GnoixContainerManager.syncJITLessCertificatePasswordToKeychain(matched.password)
                 GnoixContainerManager.updateJITLessCertificateKeychainMirror(p12Data: matched.p12Data)
                 UserDefaults.standard.synchronize()
@@ -3587,8 +3608,7 @@ public final class AppleAuthService {
                 // 同步写入持久化存储供沙盒容器随时使用（覆写前先把旧证书转存 .prev 备份槽，证书专题第 2 步安全网）
                 GnoixContainerManager.backupCurrentCertificateToPrevSlot()
                 UserDefaults.standard.set(p12Data, forKey: "LCCertificateData")
-                UserDefaults.standard.set(requestPassword, forKey: "LCCertificatePassword")
-                // 第 3 批 hotd0g 修复：同步刷新 Keychain 密码与 P12 镜像，避免 UD/Keychain 密码失步
+                // 第 3 批 hotd0g 修复：密码仅存 Keychain 私有组并清理 UserDefaults 残留明文键
                 GnoixContainerManager.syncJITLessCertificatePasswordToKeychain(requestPassword)
                 GnoixContainerManager.updateJITLessCertificateKeychainMirror(p12Data: p12Data)
                 UserDefaults.standard.synchronize()

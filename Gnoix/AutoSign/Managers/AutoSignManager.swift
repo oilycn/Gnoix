@@ -600,6 +600,8 @@ public final class AutoSignManager: ObservableObject {
     @Published public var pendingInstallSigningRoute: SigningRoute? = nil
     /// #26：安装/签名前允许用户自定义应用显示名称（仅覆盖 CFBundleDisplayName/CFBundleName，不改 Bundle ID）
     @Published public var pendingInstallDisplayName: String? = nil
+    /// 本次安装弹窗配置的「安装设置」（用后即清）
+    @Published public var pendingInstallSettings: PreInstallSettings? = nil
     /// 本次安装弹窗临时选中的 Apple ID（仅作用于本次安装，不改动当前页面选中账号）
     @Published public var pendingInstallAppleID: String? = nil
     /// 临时切号执行安装/续签时锁住页面展示的原选中账号邮箱，避免界面闪烁跳号
