@@ -7,11 +7,13 @@ import UserNotifications
 public enum MarketInstallDestination: String, Codable, CaseIterable {
     case sandbox = "sandbox"
     case springboard = "springboard"
+    case plugin = "plugin"
 
     public var title: String {
         switch self {
         case .sandbox: return "沙盒容器"
         case .springboard: return "桌面应用"
+        case .plugin: return "Gnoix 插件"
         }
     }
 
@@ -19,6 +21,7 @@ public enum MarketInstallDestination: String, Codable, CaseIterable {
         switch self {
         case .sandbox: return "免 JIT · 0 桌面名额"
         case .springboard: return "写入系统主屏幕"
+        case .plugin: return "校验并安装到插件目录"
         }
     }
 }
@@ -202,8 +205,17 @@ final class MarketDownloadRegistry: @unchecked Sendable {
         return tempDirectoryURL().appendingPathComponent("MarketApp_\(appId).resumedata")
     }
 
+    static func finalPackageURL(for appId: Int, isPlugin: Bool) -> URL {
+        let ext = isPlugin ? "gnoixplugin" : "ipa"
+        return tempDirectoryURL().appendingPathComponent("MarketApp_\(appId).\(ext)")
+    }
+
     static func finalIPAURL(for appId: Int) -> URL {
-        return tempDirectoryURL().appendingPathComponent("MarketApp_\(appId).ipa")
+        return finalPackageURL(for: appId, isPlugin: false)
+    }
+
+    static func finalPluginURL(for appId: Int) -> URL {
+        return finalPackageURL(for: appId, isPlugin: true)
     }
 
     static func metadataFileURL() -> URL {
@@ -257,6 +269,10 @@ public final class IPAMarketDownloadManager: NSObject, ObservableObject {
     private var targetAppleIDOverrides: [Int: String] = [:]
     /// 安装弹窗临时选中的签名通道 Override（按 app.id 隔离）
     private var targetSigningRouteOverrides: [Int: SigningRoute] = [:]
+    /// 沙盒目的地安装前设置（由安装弹窗「安装设置」透传，下载完成后应用到容器安装）
+    private var targetSandboxSettings: [Int: PreInstallSettings] = [:]
+    /// 沙盒目的地安装显示名覆盖（由安装弹窗「安装设置 → 软件名称」透传）
+    private var targetSandboxDisplayNames: [Int: String] = [:]
 
     // 全局活跃任务看板 (供主界面横幅展示)
     @Published public var activeTaskTitle: String? = nil
@@ -344,13 +360,13 @@ public final class IPAMarketDownloadManager: NSObject, ObservableObject {
     }
 
     private func restorePersistedTasksOnLaunch() {
-        // 清理上一次进程遗留的孤立完整临时包 MarketApp_*.ipa（如通过 URL 覆盖更新 Gnoix 自身时旧进程被强杀导致未来得及清理）
+        // 清理上一次进程遗留的孤立完整临时包 MarketApp_*.ipa / MarketApp_*.gnoixplugin（如通过 URL 覆盖更新 Gnoix 自身时旧进程被强杀导致未来得及清理）
         let fm = FileManager.default
         let downloadDir = MarketDownloadRegistry.tempDirectoryURL()
         if let files = try? fm.contentsOfDirectory(at: downloadDir, includingPropertiesForKeys: nil) {
             for fileURL in files {
                 let name = fileURL.lastPathComponent
-                if name.hasPrefix("MarketApp_") && name.hasSuffix(".ipa") {
+                if name.hasPrefix("MarketApp_") && (name.hasSuffix(".ipa") || name.hasSuffix(".gnoixplugin")) {
                     try? fm.removeItem(at: fileURL)
                 }
             }
@@ -367,6 +383,7 @@ public final class IPAMarketDownloadManager: NSObject, ObservableObject {
             // 仅当未完成的 .downloading 分片确实存在时才恢复断点；已完成并移交安装的记录直接丢弃
             if diskBytes <= 0 {
                 try? fm.removeItem(at: MarketDownloadRegistry.finalIPAURL(for: appId))
+                try? fm.removeItem(at: MarketDownloadRegistry.finalPluginURL(for: appId))
                 continue
             }
 
@@ -490,33 +507,104 @@ public final class IPAMarketDownloadManager: NSObject, ObservableObject {
     public func startDownloadAndInstall(
         app: IPAMarketApp,
         destination: MarketInstallDestination,
-        targetBundleIDOverride: String? = nil
+        targetBundleIDOverride: String? = nil,
+        signingRouteOverride: SigningRoute? = nil,
+        appleIDOverride: String? = nil,
+        isUpdate: Bool = false
     ) {
         if let current = downloadStates[app.id], current.isDownloadingOrInstalling {
             return
         }
-        if let cleanOverride = targetBundleIDOverride?.trimmingCharacters(in: .whitespacesAndNewlines), !cleanOverride.isEmpty {
-            targetBundleIDOverrides[app.id] = cleanOverride
-        } else {
-            targetBundleIDOverrides.removeValue(forKey: app.id)
-        }
+        let destination: MarketInstallDestination = app.isGnoixPluginAsset ? .plugin : destination
         let pendingRoute = AutoSignManager.shared.takePendingInstallSigningRoute()
         let pendingAppleID = AutoSignManager.shared.pendingInstallAppleID?.trimmingCharacters(in: .whitespacesAndNewlines)
         AutoSignManager.shared.pendingInstallAppleID = nil
+
         if destination == .springboard {
-            if let pendingRoute, pendingRoute != .automatic {
-                targetSigningRouteOverrides[app.id] = pendingRoute
+            let trimmedOverride = targetBundleIDOverride?.trimmingCharacters(in: .whitespacesAndNewlines)
+            var resolvedBundleIDOverride: String? = (trimmedOverride?.isEmpty == false) ? trimmedOverride : nil
+            var resolvedRoute: SigningRoute? = {
+                if let explicit = signingRouteOverride, explicit != .automatic {
+                    return explicit
+                }
+                if let pendingRoute, pendingRoute != .automatic {
+                    return pendingRoute
+                }
+                return nil
+            }()
+            let trimmedAppleID = appleIDOverride?.trimmingCharacters(in: .whitespacesAndNewlines)
+            var resolvedAppleID: String? = {
+                if let trimmedAppleID, !trimmedAppleID.isEmpty, resolvedRoute != .customCertificate {
+                    return trimmedAppleID
+                }
+                if let pendingAppleID, !pendingAppleID.isEmpty, resolvedRoute != .customCertificate {
+                    return pendingAppleID
+                }
+                return nil
+            }()
+
+            // 商店更新或未显式指定账号/通道时，自动匹配本地已安装应用的归属账号与签名通道，防止误用当前活跃账号浪费配额；
+            // 全新安装仅在 Bundle ID 精确命中时才绑定，避免名称前缀兜底把「Music」误绑到「Music-X」的借壳 ID 与旧账号
+            if isUpdate || (resolvedRoute == nil && resolvedAppleID == nil) {
+                if let owner = MarketAppInstallHelper.matchedSideloadedInstallOwner(for: app, exactBundleIDOnly: !isUpdate) {
+                    if resolvedRoute == nil && owner.route != .automatic {
+                        resolvedRoute = owner.route
+                    }
+                    if resolvedBundleIDOverride == nil {
+                        resolvedBundleIDOverride = owner.bundleIDOverride
+                    }
+                    if (resolvedRoute ?? owner.route) == .appleID && resolvedAppleID == nil {
+                        if let email = owner.appleID, !email.isEmpty {
+                            resolvedAppleID = email
+                        } else if let reason = owner.blockReason, !reason.isEmpty {
+                            downloadStates[app.id] = .failed(message: reason)
+                            alertMessage = "无法更新《\(app.title)》：\n\(reason)"
+                            showAlert = true
+                            return
+                        }
+                    }
+                    NSLog("[IPAMarketDownload] 👤 商店更新/安装自动匹配原归属: 《%@》 通道=%@ 账号=%@ Team=%@", app.title, resolvedRoute?.title ?? "自动", resolvedAppleID ?? "当前默认", owner.expectedTeamID ?? "未知")
+                }
+            }
+
+            if let resolvedBundleIDOverride, !resolvedBundleIDOverride.isEmpty {
+                targetBundleIDOverrides[app.id] = resolvedBundleIDOverride
+            } else {
+                targetBundleIDOverrides.removeValue(forKey: app.id)
+            }
+            if let resolvedRoute, resolvedRoute != .automatic {
+                targetSigningRouteOverrides[app.id] = resolvedRoute
             } else {
                 targetSigningRouteOverrides.removeValue(forKey: app.id)
             }
-            if let pendingAppleID, !pendingAppleID.isEmpty, pendingRoute != .customCertificate {
-                targetAppleIDOverrides[app.id] = pendingAppleID
+            if let resolvedAppleID, !resolvedAppleID.isEmpty, resolvedRoute != .customCertificate {
+                targetAppleIDOverrides[app.id] = resolvedAppleID
             } else {
                 targetAppleIDOverrides.removeValue(forKey: app.id)
             }
         } else {
+            targetBundleIDOverrides.removeValue(forKey: app.id)
             targetSigningRouteOverrides.removeValue(forKey: app.id)
             targetAppleIDOverrides.removeValue(forKey: app.id)
+            // 沙盒目的地消费安装弹窗配置：捕获后立即清空全局 pending，避免配置被静默丢弃或残留污染下一次安装
+            if let settings = AutoSignManager.shared.pendingInstallSettings {
+                if let old = targetSandboxSettings[app.id] {
+                    old.cleanupStagedTweaks()
+                }
+                targetSandboxSettings[app.id] = settings
+                AutoSignManager.shared.pendingInstallSettings = nil
+            }
+            let pendingName = AutoSignManager.shared.pendingInstallDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines)
+            AutoSignManager.shared.pendingInstallDisplayName = nil
+            let resolvedName: String? = {
+                if let pendingName, !pendingName.isEmpty { return pendingName }
+                return targetSandboxSettings[app.id]?.trimmedDisplayName
+            }()
+            if let resolvedName, !resolvedName.isEmpty {
+                targetSandboxDisplayNames[app.id] = resolvedName
+            } else {
+                targetSandboxDisplayNames.removeValue(forKey: app.id)
+            }
         }
 
         let gen = UIImpactFeedbackGenerator(style: .medium)
@@ -745,10 +833,11 @@ public final class IPAMarketDownloadManager: NSObject, ObservableObject {
         persistAllTaskMetadata()
         endDownloadBackgroundTaskIfIdle()
 
-        // 彻底删除本地断点与临时 IPA 文件
+        // 彻底删除本地断点与临时安装包文件
         try? FileManager.default.removeItem(at: MarketDownloadRegistry.resumeDataURL(for: appId))
         try? FileManager.default.removeItem(at: MarketDownloadRegistry.downloadingFileURL(for: appId))
         try? FileManager.default.removeItem(at: MarketDownloadRegistry.finalIPAURL(for: appId))
+        try? FileManager.default.removeItem(at: MarketDownloadRegistry.finalPluginURL(for: appId))
         NSLog("[IPAMarketDownload] 🛑 已彻底取消下载任务《%d》并清除临时文件", appId)
     }
 
@@ -862,7 +951,14 @@ public final class IPAMarketDownloadManager: NSObject, ObservableObject {
             if activeCount > 1 {
                 self.activeTaskTitle = "正在安装《\(meta.app.title)》(其余 \(activeCount - 1) 个下载中)..."
             } else {
-                self.activeTaskTitle = "正在安装《\(meta.app.title)》到沙盒..."
+                switch meta.dest {
+                case .plugin:
+                    self.activeTaskTitle = "正在安装插件《\(meta.app.title)》..."
+                case .springboard:
+                    self.activeTaskTitle = "正在安装《\(meta.app.title)》..."
+                case .sandbox:
+                    self.activeTaskTitle = "正在安装《\(meta.app.title)》到沙盒..."
+                }
             }
             self.activeTaskProgress = 0.98
             return
@@ -907,18 +1003,19 @@ public final class IPAMarketDownloadManager: NSObject, ObservableObject {
 
     private func completeDownloadAndDispatchInstall(for context: MarketDownloadTaskContext) {
         let appId = context.appId
+        let isPlugin = context.dest == .plugin || context.app.isGnoixPluginAsset
         let partialFile = MarketDownloadRegistry.downloadingFileURL(for: appId)
-        let finalIPA = MarketDownloadRegistry.finalIPAURL(for: appId)
+        let finalPackage = MarketDownloadRegistry.finalPackageURL(for: appId, isPlugin: isPlugin)
         let fm = FileManager.default
 
         context.closeFileHandle()
         endDownloadBackgroundTaskIfIdle()
 
-        // 若是正常完成（而非由 416 已先移位），将 .downloading 重命名为 .ipa
+        // 若是正常完成（而非由 416 已先移位），将 .downloading 重命名为对应扩展名（.gnoixplugin / .ipa）
         if fm.fileExists(atPath: partialFile.path) {
-            try? fm.removeItem(at: finalIPA)
+            try? fm.removeItem(at: finalPackage)
             do {
-                try fm.moveItem(at: partialFile, to: finalIPA)
+                try fm.moveItem(at: partialFile, to: finalPackage)
             } catch {
                 self.downloadStates[appId] = .failed(message: "安装包保存失败: \(error.localizedDescription)")
                 self.cleanupTask(appId: appId)
@@ -926,21 +1023,22 @@ public final class IPAMarketDownloadManager: NSObject, ObservableObject {
             }
         }
 
-        guard fm.fileExists(atPath: finalIPA.path) else {
+        guard fm.fileExists(atPath: finalPackage.path) else {
             self.downloadStates[appId] = .failed(message: "安装包保存失败: 临时文件已丢失")
             self.cleanupTask(appId: appId)
             return
         }
 
-        // 1. 严格校验下载文件大小 (IPA 文件不应小于 10KB)
-        if let fileAttributes = try? fm.attributesOfItem(atPath: finalIPA.path),
+        // 1. 严格校验下载文件大小（插件包至少 2KB，IPA 包至少 10KB）
+        let minPackageSize: Int64 = isPlugin ? 2048 : 10240
+        if let fileAttributes = try? fm.attributesOfItem(atPath: finalPackage.path),
            let fileSize = fileAttributes[.size] as? Int64 {
-            if fileSize < 10240 {
+            if fileSize < minPackageSize {
                 let title = context.app.title
                 self.downloadStates[appId] = .failed(message: "下载文件损坏或直链已失效")
                 self.alertMessage = "下载《\(title)》失败:\n服务器返回的文件异常（大小仅 \(fileSize) 字节），可能源下载链接已失效或防盗链拦截。"
                 self.showAlert = true
-                try? fm.removeItem(at: finalIPA)
+                try? fm.removeItem(at: finalPackage)
                 self.cleanupTask(appId: appId)
                 return
             }
@@ -957,15 +1055,17 @@ public final class IPAMarketDownloadManager: NSObject, ObservableObject {
         }
 
         // 2. 严格校验文件头部 ZIP 魔数 (前两字节必须为 "PK" 即 0x50, 0x4B)
-        if let handle = try? FileHandle(forReadingFrom: finalIPA) {
+        if let handle = try? FileHandle(forReadingFrom: finalPackage) {
             let header = handle.readData(ofLength: 2)
             try? handle.close()
             if header != Data([0x50, 0x4B]) {
                 let title = context.app.title
-                self.downloadStates[appId] = .failed(message: "非有效 IPA 安装包")
-                self.alertMessage = "下载《\(title)》失败:\n下载的内容并非标准 IPA 安装包（服务器可能返回了网页错误页面）。"
+                self.downloadStates[appId] = .failed(message: isPlugin ? "非有效 Gnoix 插件包" : "非有效 IPA 安装包")
+                self.alertMessage = isPlugin
+                    ? "下载插件《\(title)》失败:\n下载的内容并非有效 Gnoix 插件包（服务器可能返回了网页错误页面）。"
+                    : "下载《\(title)》失败:\n下载的内容并非标准 IPA 安装包（服务器可能返回了网页错误页面）。"
                 self.showAlert = true
-                try? fm.removeItem(at: finalIPA)
+                try? fm.removeItem(at: finalPackage)
                 self.cleanupTask(appId: appId)
                 return
             }
@@ -988,11 +1088,78 @@ public final class IPAMarketDownloadManager: NSObject, ObservableObject {
         }
 
         Task {
+            // GitHub 来源 IPA：下载完成后解析真实 Bundle ID，用于订阅源/本地源与已安装应用精确匹配
+            if context.dest != .plugin,
+               let repoFullName = context.app.githubRepoFullName
+                ?? GitHubRepoSubscriptionManager.repoFullName(fromGitHubPlaceholderBundleID: context.app.bundleID) {
+                let learnedMeta = await Task.detached(priority: .utility) {
+                    try? IPAParserService.shared.inspectIPA(at: finalPackage)
+                }.value
+                if let learnedMeta {
+                    GitHubRepoSubscriptionManager.shared.recordInstalledMetadata(
+                        repoFullName: repoFullName,
+                        assetName: context.app.githubAssetName,
+                        bundleID: learnedMeta.bundleID,
+                        appName: learnedMeta.appName,
+                        version: learnedMeta.version
+                    )
+                }
+            }
             switch context.dest {
+            case .plugin:
+                NSLog("[IPAMarketDownload] 🧩 下载完成，正在校验并安装 Gnoix 插件《%@》...", context.app.title)
+                do {
+                    let manifest = try await ModulePluginLoader.shared.installPluginAsync(from: finalPackage)
+                    try? fm.removeItem(at: finalPackage)
+                    await MainActor.run {
+                        if let repoFullName = context.app.githubRepoFullName {
+                            GitHubRepoSubscriptionManager.shared.recordInstalledMetadata(
+                                repoFullName: repoFullName,
+                                assetName: context.app.githubAssetName,
+                                bundleID: "gnoix.plugin.\(manifest.id)",
+                                appName: manifest.name,
+                                version: manifest.version
+                            )
+                        }
+                        ModulePluginLoader.shared.refreshDiscoveredRecords()
+                        self.downloadStates[appId] = .installed(destination: .plugin)
+                        let needsEmbed = ModulePluginLoader.shared.requiresBundleEmbedToLoadPlugins
+                        var toastMsg = needsEmbed
+                            ? "「\(manifest.name)」v\(manifest.version) 已下载暂存。当前为分发证书，请前往「Gnoix 插件 → 已安装」内嵌重签后生效。"
+                            : "「\(manifest.name)」v\(manifest.version) 已校验并安装，彻底退出重开 Gnoix 后生效。"
+                        if let notice = ModulePluginLoader.shared.lastInstallResignNotice,
+                           !notice.isEmpty,
+                           !needsEmbed {
+                            toastMsg += "\n" + notice
+                        }
+                        GnoixToastCenter.shared.showSuccess(toastMsg, title: "插件安装完成")
+                        self.sendNotification(title: "插件安装完成", body: "「\(manifest.name)」v\(manifest.version) 已安装")
+                        self.cleanupTask(appId: appId)
+                    }
+                } catch {
+                    try? fm.removeItem(at: finalPackage)
+                    await MainActor.run {
+                        let msg = error.localizedDescription
+                        self.downloadStates[appId] = .failed(message: msg)
+                        self.alertMessage = "安装插件《\(context.app.title)》失败:\n\(msg)"
+                        self.showAlert = true
+                        GnoixToastCenter.shared.showNotice(msg, title: "插件安装失败", isSuccess: false)
+                        self.sendNotification(title: "插件安装失败", body: "《\(context.app.title)》安装未完成: \(msg)")
+                        self.cleanupTask(appId: appId)
+                    }
+                }
+
             case .sandbox:
                 NSLog("[IPAMarketDownload] 📦 下载完成，正在将《%@》安装到沙盒容器...", context.app.title)
-                let (success, message) = await GnoixContainerService.shared.installIPAIntoContainer(ipaURL: finalIPA)
-                try? fm.removeItem(at: finalIPA)
+                let (sandboxSettings, sandboxDisplayName) = await MainActor.run {
+                    (self.targetSandboxSettings[appId], self.targetSandboxDisplayNames[appId])
+                }
+                let (success, message) = await GnoixContainerService.shared.installIPAIntoContainer(
+                    ipaURL: finalPackage,
+                    overrideDisplayName: sandboxDisplayName,
+                    installSettings: sandboxSettings
+                )
+                try? fm.removeItem(at: finalPackage)
 
                 await MainActor.run {
                     if success {
@@ -1009,36 +1176,63 @@ public final class IPAMarketDownloadManager: NSObject, ObservableObject {
                 }
 
             case .springboard:
-                let (explicitOverride, routeOverride, appleIDOverride) = await MainActor.run { () -> (String?, SigningRoute?, String?) in
-                    let resolvedOverride: String? = {
+                let (explicitOverride, routeOverride, appleIDOverride, blockError) = await MainActor.run { () -> (String?, SigningRoute?, String?, String?) in
+                    var resolvedOverride: String? = {
                         if let bound = self.targetBundleIDOverrides[appId], !bound.isEmpty {
                             return bound
                         }
                         // 若用户未通过弹窗显式指定其他借壳 ID，则自动检查该应用此前是否以借壳方式自签安装
                         let manualPending = AutoSignManager.shared.pendingTargetBundleIDOverride?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                         if manualPending.isEmpty {
-                            return MarketAppInstallHelper.matchedSideloadedBundleID(for: context.app)
+                            // 下载完成兜底同样只允许 Bundle ID 精确命中，名称前缀不参与借壳绑定
+                            return MarketAppInstallHelper.matchedSideloadedBundleID(for: context.app, exactBundleIDOnly: true)
                         }
                         return nil
                     }()
-                    return (
-                        resolvedOverride,
-                        self.targetSigningRouteOverrides[appId],
-                        self.targetAppleIDOverrides[appId]
-                    )
+                    var resolvedRoute = self.targetSigningRouteOverrides[appId]
+                    var resolvedAppleID = self.targetAppleIDOverrides[appId]
+                    if resolvedRoute == nil && resolvedAppleID == nil {
+                        if let owner = MarketAppInstallHelper.matchedSideloadedInstallOwner(for: context.app, exactBundleIDOnly: true) {
+                            if owner.route != .automatic {
+                                resolvedRoute = owner.route
+                            }
+                            if resolvedOverride == nil {
+                                resolvedOverride = owner.bundleIDOverride
+                            }
+                            if owner.route == .appleID {
+                                if let email = owner.appleID, !email.isEmpty {
+                                    resolvedAppleID = email
+                                } else if let reason = owner.blockReason, !reason.isEmpty {
+                                    return (resolvedOverride, resolvedRoute, nil, reason)
+                                }
+                            }
+                        }
+                    }
+                    return (resolvedOverride, resolvedRoute, resolvedAppleID, nil)
+                }
+                if let blockError {
+                    try? fm.removeItem(at: finalPackage)
+                    await MainActor.run {
+                        self.downloadStates[appId] = .failed(message: blockError)
+                        self.alertMessage = "无法更新《\(context.app.title)》：\n\(blockError)"
+                        self.showAlert = true
+                        self.sendNotification(title: "自签更新已中止", body: "《\(context.app.title)》: \(blockError)")
+                        self.cleanupTask(appId: appId)
+                    }
+                    return
                 }
                 if let explicitOverride {
-                    NSLog("[IPAMarketDownload] 🔏 下载完成，识别到借壳 Bundle ID (%@)，正在为《%@》原位覆盖自签更新...", explicitOverride, context.app.title)
+                    NSLog("[IPAMarketDownload] 🔏 下载完成，识别到借壳 Bundle ID (%@)，正在为《%@》原位覆盖自签更新 (账号: %@)...", explicitOverride, context.app.title, appleIDOverride ?? "当前默认")
                 } else {
-                    NSLog("[IPAMarketDownload] 🔏 下载完成，正在将《%@》自签安装到桌面...", context.app.title)
+                    NSLog("[IPAMarketDownload] 🔏 下载完成，正在将《%@》自签安装到桌面 (账号: %@)...", context.app.title, appleIDOverride ?? "当前默认")
                 }
                 let (success, _, message) = await AutoSignManager.shared.installExternalIPA(
-                    url: finalIPA,
+                    url: finalPackage,
                     targetBundleIDOverride: explicitOverride,
                     signingRouteOverride: routeOverride,
                     appleIDOverride: appleIDOverride
                 )
-                try? fm.removeItem(at: finalIPA)
+                try? fm.removeItem(at: finalPackage)
 
                 await MainActor.run {
                     if success {
@@ -1064,6 +1258,10 @@ public final class IPAMarketDownloadManager: NSObject, ObservableObject {
         self.targetBundleIDOverrides.removeValue(forKey: appId)
         self.targetAppleIDOverrides.removeValue(forKey: appId)
         self.targetSigningRouteOverrides.removeValue(forKey: appId)
+        if let sandboxSettings = self.targetSandboxSettings.removeValue(forKey: appId) {
+            sandboxSettings.cleanupStagedTweaks()
+        }
+        self.targetSandboxDisplayNames.removeValue(forKey: appId)
         self.setContext(nil, for: appId)
         try? FileManager.default.removeItem(at: MarketDownloadRegistry.resumeDataURL(for: appId))
         self.refreshGlobalBanner()
@@ -1216,7 +1414,8 @@ extension IPAMarketDownloadManager: URLSessionDataDelegate {
             // 416 Range Not Satisfiable: 先核对是否其实已完整下载，否则仅在未重试过时清空重下 1 次
             let existing = MarketDownloadRegistry.diskFileSize(at: partialFile)
             let rangeTotal = Self.parseContentRangeTotal(contentRange) ?? Int64(context.app.size)
-            if existing >= 10240 && rangeTotal > 0 && existing == rangeTotal && Self.fileStartsWithZIPMagic(at: partialFile) {
+            let minPackageSize: Int64 = (context.dest == .plugin || context.app.isGnoixPluginAsset) ? 2048 : 10240
+            if existing >= minPackageSize && rangeTotal > 0 && existing == rangeTotal && Self.fileStartsWithZIPMagic(at: partialFile) {
                 NSLog("[IPAMarketDownload] ✅ 收到 HTTP 416 但本地已完整 (%lld 字节)，直接进入安装", existing)
                 _ = context.detachTask()
                 context.closeFileHandle()

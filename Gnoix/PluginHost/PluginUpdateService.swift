@@ -271,7 +271,7 @@ public final class PluginUpdateService: ObservableObject {
 
             installStates[pluginID] = .installing
             // 安装前/后均校验 manifest.id 与索引 id 一致
-            let installedManifest = try ModulePluginLoader.shared.installPlugin(from: destFile, expectedID: pluginID)
+            let installedManifest = try await ModulePluginLoader.shared.installPluginAsync(from: destFile, expectedID: pluginID)
             guard installedManifest.id.caseInsensitiveCompare(pluginID) == .orderedSame else {
                 throw PluginUpdateError.invalidMetadata("已下载插件 manifest.id（\(installedManifest.id)）与索引 id（\(pluginID)）不一致，已拒绝安装")
             }
@@ -480,18 +480,66 @@ public final class PluginUpdateService: ObservableObject {
 
     /// SemVer 语义版本比较（支持 1.0.2 vs 1.0.10、自动忽略前导 v）
     nonisolated public static func isVersionNewer(_ remote: String, than local: String) -> Bool {
-        func parseParts(_ v: String) -> [Int] {
+        func extractParts(_ v: String) -> (nums: [Int], preRank: Int, preNums: [Int])? {
             let trimmed = v.trimmingCharacters(in: .whitespacesAndNewlines)
-                .replacingOccurrences(of: #"^[vV]"#, with: "", options: .regularExpression)
-            let core = trimmed.split(separator: "-", maxSplits: 1).first.map(String.init) ?? trimmed
-            return core.split(separator: ".").map { Int($0) ?? 0 }
+            guard !trimmed.isEmpty else { return nil }
+            let pattern = #"(?i)(?:^|[^a-z0-9])v?(\d+(?:\.\d+)+)(?:[-.](alpha|beta|rc|pre|dev)([a-z0-9.]*))?"#
+            var core: String?
+            var preLabel: String?
+            var preSuffix: String?
+            if let regex = try? NSRegularExpression(pattern: pattern),
+               let match = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
+               let coreRange = Range(match.range(at: 1), in: trimmed) {
+                core = String(trimmed[coreRange])
+                if let pRange = Range(match.range(at: 2), in: trimmed) {
+                    preLabel = String(trimmed[pRange]).lowercased()
+                }
+                if let sRange = Range(match.range(at: 3), in: trimmed) {
+                    preSuffix = String(trimmed[sRange])
+                }
+            } else {
+                let fallbackPattern = #"(?i)^v?(\d{1,5})(?:[-.](alpha|beta|rc|pre|dev)([a-z0-9.]*))?$"#
+                if let regex = try? NSRegularExpression(pattern: fallbackPattern),
+                   let match = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
+                   let coreRange = Range(match.range(at: 1), in: trimmed) {
+                    core = String(trimmed[coreRange])
+                    if let pRange = Range(match.range(at: 2), in: trimmed) {
+                        preLabel = String(trimmed[pRange]).lowercased()
+                    }
+                    if let sRange = Range(match.range(at: 3), in: trimmed) {
+                        preSuffix = String(trimmed[sRange])
+                    }
+                }
+            }
+            guard let core else { return nil }
+            let nums = core.split(separator: ".").map { Int($0) ?? 0 }
+            guard !nums.isEmpty else { return nil }
+            let preRank: Int
+            switch preLabel {
+            case nil: preRank = 4
+            case "rc", "pre": preRank = 3
+            case "beta": preRank = 2
+            case "alpha": preRank = 1
+            case "dev": preRank = 0
+            default: preRank = 4
+            }
+            let preNums: [Int] = (preSuffix ?? "").split { !$0.isNumber }.compactMap { Int($0) }
+            return (nums, preRank, preNums)
         }
-        let r = parseParts(remote)
-        let l = parseParts(local)
-        let count = max(r.count, l.count)
+        guard let r = extractParts(remote), let l = extractParts(local) else { return false }
+        let count = max(r.nums.count, l.nums.count)
         for idx in 0..<count {
-            let rv = idx < r.count ? r[idx] : 0
-            let lv = idx < l.count ? l[idx] : 0
+            let rv = idx < r.nums.count ? r.nums[idx] : 0
+            let lv = idx < l.nums.count ? l.nums[idx] : 0
+            if rv != lv { return rv > lv }
+        }
+        if r.preRank != l.preRank {
+            return r.preRank > l.preRank
+        }
+        let preCount = max(r.preNums.count, l.preNums.count)
+        for idx in 0..<preCount {
+            let rv = idx < r.preNums.count ? r.preNums[idx] : 0
+            let lv = idx < l.preNums.count ? l.preNums[idx] : 0
             if rv != lv { return rv > lv }
         }
         return false

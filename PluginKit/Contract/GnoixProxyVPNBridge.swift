@@ -100,6 +100,7 @@ public protocol GnoixProxyVPNProviding: AnyObject {
 @MainActor
 public final class GnoixProxyVPNRegistry: ObservableObject {
     public static let shared = GnoixProxyVPNRegistry()
+    public static let pluginID = "proxyvpn"
 
     @Published public private(set) var isPluginLoaded: Bool = false
     @Published public private(set) var isEnabled: Bool = false

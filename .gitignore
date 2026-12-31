@@ -58,9 +58,7 @@ Vendor/LiveContainer/
 # Standalone LCSwitcher tweak repository (managed at oilycn/LCSwitcher)
 Tweaks/LCSwitcher/
 
-# Reloc plugin MFi credentials (never commit)
-RelocPlugin/Resources/MFi/*
-!RelocPlugin/Resources/MFi/.gitkeep
+# 插件源码已独立于本仓库（~/Desktop/Plugins），MFi 凭据忽略规则见该目录自带 .gitignore
 
 # Xcode / tooling caches and local design previews
 .zsign_cache/

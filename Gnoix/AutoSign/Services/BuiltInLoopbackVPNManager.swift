@@ -106,7 +106,7 @@ public final class BuiltInLoopbackVPNManager: ObservableObject {
             if customCertAuthorized {
                 return "已导入含 VPN 权限的描述文件，但当前运行的 Gnoix 宿主未由含 VPN 权限的证书签名；需使用该证书重新签名安装宿主后才能开启"
             }
-            return "当前宿主签名未包含 VPN（Network Extension / packet-tunnel-provider）权限；内置回环仅支持使用含 VPN 权限的证书安装的版本，当前请继续使用外部 LocalDevVPN / WireGuard"
+            return "当前宿主签名未包含 VPN（Network Extension / packet-tunnel-provider）权限；内置回环仅支持使用含 VPN 权限的证书安装的版本，当前请使用外部 10.7.0.1 本地回环通道"
         }
         if !extensionProfileAuthorized {
             return "内置回环扩展缺少 VPN 权限签名，请使用同一含 Network Extension 权限的描述文件重新签名扩展组件"

@@ -931,10 +931,10 @@ final class GnoixMultitaskDockView: UIView {
                     sub.frame = stripGrabberView.bounds
                 }
             }
-            // alpha = 0.004 低于 8-bit 屏幕最小色阶（人眼完全看不出任何框影），按防误触档位收窄热区
+            // alpha = 0.012 高于 CoreAnimation 0.01 透明穿透阈值（肉眼几乎不可见），确保跨进程触摸稳定捕获
             let dxInset: CGFloat = (GnoixMultitaskManager.shared.sidebarTriggerGuard == .standard) ? -16 : -10
             let dyInset: CGFloat = (GnoixMultitaskManager.shared.sidebarTriggerGuard == .standard) ? -12 : -8
-            edgeRevealButton.backgroundColor = UIColor(white: 0.5, alpha: 0.004)
+            edgeRevealButton.backgroundColor = UIColor(white: 0.5, alpha: 0.012)
             edgeRevealButton.frame = bounds.insetBy(dx: dxInset, dy: dyInset)
             bringSubviewToFront(stripGrabberView)
             bringSubviewToFront(edgeRevealButton)
@@ -1000,9 +1000,9 @@ final class GnoixMultitaskDismissMaskView: UIView {
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        // 关键：必须设置非零 alpha（人眼完全不可见），否则 BackBoardd / CoreAnimation 会跳过透明层，
+        // 关键：必须设置高于 CoreAnimation 0.01 透明穿透阈值的非零 alpha（肉眼几乎不可见），否则 BackBoardd / CoreAnimation 会跳过透明层，
         // 将点击/滑动直接穿透到下层 LiveProcess 客态进程导致外部无法关闭侧边栏。
-        backgroundColor = UIColor(white: 0.0, alpha: 0.004)
+        backgroundColor = UIColor(white: 0.0, alpha: 0.012)
         isUserInteractionEnabled = true
 
         let pan = UIPanGestureRecognizer(target: self, action: #selector(handleOutsideGesture(_:)))

@@ -547,12 +547,8 @@ static NSString *GnoixNormalizeCertSerial(NSString * _Nullable serial)
         NSNumber *availQty = [responseDictionary[@"availableQuantity"] isKindOfClass:[NSNumber class]] ? responseDictionary[@"availableQuantity"] : nil;
         NSNumber *maxQty = [responseDictionary[@"maxQuantity"] isKindOfClass:[NSNumber class]] ? responseDictionary[@"maxQuantity"] : nil;
         NSNumber *totalRec = [responseDictionary[@"totalRecords"] isKindOfClass:[NSNumber class]] ? responseDictionary[@"totalRecords"] : nil;
-        if (availQty != nil) {
-            self.lastAvailableAppIDQuantity = availQty;
-        }
-        if (maxQty != nil && [maxQty integerValue] > 0) {
-            self.lastMaxAppIDQuantity = maxQty;
-        }
+        self.lastAvailableAppIDQuantity = availQty;
+        self.lastMaxAppIDQuantity = (maxQty != nil && [maxQty integerValue] > 0) ? maxQty : nil;
 
         NSMutableArray<NSString *> *idSummaryList = [NSMutableArray array];
         NSArray *rawAppIDs = [responseDictionary[@"appIds"] isKindOfClass:[NSArray class]] ? responseDictionary[@"appIds"] : @[];

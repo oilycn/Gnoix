@@ -123,8 +123,10 @@ public struct ContainerAppDetailSheetView: View {
                 Button("清空数据", role: .destructive) {
                     containerManager.resetAppData(currentApp)
                     containerManager.showingAlert = false
-                    localAlertMessage = "🎉 已清空《\(currentApp.name)》的所有本地沙盒缓存与偏好数据！"
-                    showingLocalAlert = true
+                    GnoixToastCenter.shared.showSuccess(
+                        "🎉 已清空《\(currentApp.name)》的所有本地沙盒缓存与偏好数据！",
+                        title: "清理完成"
+                    )
                 }
                 Button("取消", role: .cancel) {}
             } message: {
@@ -603,6 +605,8 @@ public struct ContainerAppDetailSheetView: View {
             
             Divider().padding(.leading, 52)
             
+            Divider().padding(.leading, 52)
+            
             // 应用所属分类
             HStack(spacing: 12) {
                 Image(systemName: "folder.fill")
@@ -684,8 +688,7 @@ public struct ContainerAppDetailSheetView: View {
                     isResigning = true
                     let res = await GnoixContainerService.shared.resignApp(currentApp)
                     isResigning = false
-                    localAlertMessage = res.message
-                    showingLocalAlert = true
+                    showLocalFeedback(res.message)
                 }
             } label: {
                 HStack(spacing: 12) {
@@ -824,14 +827,23 @@ public struct ContainerAppDetailSheetView: View {
     }
     
     // MARK: - 启动辅助方法
+
+    /// 成功类反馈走顶部气泡自动消失，失败仍用本地弹窗
+    private func showLocalFeedback(_ message: String, title: String = "操作提示") {
+        if GnoixToastCenter.isSuccessMessage(message) {
+            GnoixToastCenter.shared.showSuccess(message, title: title)
+        } else {
+            localAlertMessage = message
+            showingLocalAlert = true
+        }
+    }
     
     private func launchWithDefaultMode() {
         let target = currentApp
         if target.dataDirectoryError != nil {
             GnoixContainerService.shared.repairContainerDataDirectory(for: target)
             containerManager.showingAlert = false
-            localAlertMessage = containerManager.alertMessage
-            showingLocalAlert = true
+            showLocalFeedback(containerManager.alertMessage)
             return
         }
         
@@ -846,8 +858,7 @@ public struct ContainerAppDetailSheetView: View {
         if target.dataDirectoryError != nil {
             GnoixContainerService.shared.repairContainerDataDirectory(for: target)
             containerManager.showingAlert = false
-            localAlertMessage = containerManager.alertMessage
-            showingLocalAlert = true
+            showLocalFeedback(containerManager.alertMessage)
             return
         }
         presentationMode.wrappedValue.dismiss()

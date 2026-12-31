@@ -1,5 +1,5 @@
 LiveContainer Upstream Core Sync
-Commit: b0f53e8
-Date:   2026-11-20 23:04:28 +0800
-Title:  fix build
-Synced: 2026-11-26 22:51:20 +0800
+Commit: 527ea7e
+Date:   2026-12-27 20:58:08 +0800
+Title:  allow add-on to set badge for a tab
+Synced: 2026-12-29 18:25:51 +0800

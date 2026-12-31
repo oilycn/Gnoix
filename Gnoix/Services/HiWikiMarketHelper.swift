@@ -314,46 +314,69 @@ public enum HiWikiMarketHelper {
         return (nil, 0)
     }
     
-    /// 后台异步低并发预热应用直链
+    /// 后台异步低并发预热应用直链（仅处理缺失直链条目，累计变更满批次或结束时合并回调，避免主线程高频全表刷新）
     public static func enrichAppsInBackground(
         apps: [IPAMarketApp],
         sourceID: String,
         onUpdate: @escaping ([IPAMarketApp]) -> Void
     ) {
+        let pendingIndices = apps.indices.filter {
+            guard let dl = apps[$0].customDownloadURL else { return true }
+            return dl.isEmpty
+        }
+        guard !pendingIndices.isEmpty else { return }
+
         Task.detached(priority: .utility) {
             var updatedApps = apps
+            let indexByID = Dictionary(updatedApps.indices.map { (updatedApps[$0].id, $0) }, uniquingKeysWith: { a, _ in a })
             // 并发度限制为 3，避免突发高负载被远端限流
             let batchSize = 3
-            for i in stride(from: 0, to: updatedApps.count, by: batchSize) {
+            var dirtyCount = 0
+
+            for i in stride(from: 0, to: pendingIndices.count, by: batchSize) {
                 if Task.isCancelled { break }
-                let end = min(i + batchSize, updatedApps.count)
-                let slice = Array(updatedApps[i..<end])
-                
+                let end = min(i + batchSize, pendingIndices.count)
+                let slice = pendingIndices[i..<end].map { updatedApps[$0] }
+
                 await withTaskGroup(of: (Int, String?, Int64).self) { group in
                     for app in slice {
-                        if let dl = app.customDownloadURL, !dl.isEmpty {
-                            continue
-                        }
                         group.addTask {
                             let (url, size) = await resolveDirectIPA(for: app)
                             return (app.id, url, size)
                         }
                     }
-                    
+
                     for await (appId, dlUrl, size) in group {
-                        if let url = dlUrl, let idx = updatedApps.firstIndex(where: { $0.id == appId }) {
+                        guard let idx = indexByID[appId] else { continue }
+                        var itemChanged = false
+                        if let url = dlUrl, !url.isEmpty, updatedApps[idx].customDownloadURL != url {
                             updatedApps[idx].customDownloadURL = url
                             updatedApps[idx].downloadUrl = url
-                            if size > 0 {
-                                updatedApps[idx].size = size
-                            }
+                            itemChanged = true
+                        }
+                        if size > 0 && updatedApps[idx].size != size {
+                            updatedApps[idx].size = size
+                            itemChanged = true
+                        }
+                        if itemChanged {
+                            dirtyCount += 1
                         }
                     }
                 }
-                
-                let currentSnapshot = updatedApps
+
+                if dirtyCount >= 12 {
+                    dirtyCount = 0
+                    let currentSnapshot = updatedApps
+                    await MainActor.run {
+                        onUpdate(currentSnapshot)
+                    }
+                }
+            }
+
+            if dirtyCount > 0 && !Task.isCancelled {
+                let finalSnapshot = updatedApps
                 await MainActor.run {
-                    onUpdate(currentSnapshot)
+                    onUpdate(finalSnapshot)
                 }
             }
         }

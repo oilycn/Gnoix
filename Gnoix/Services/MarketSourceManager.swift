@@ -22,9 +22,11 @@ public final class MarketSourceManager: ObservableObject {
     
     // 并发任务合并映射表，防止重复网络请求互踩
     private var activeRefreshTasks: [String: Task<Void, Never>] = [:]
+    private var cacheLoadTask: Task<Void, Never>? = nil
     
     // 内置官方源 ID
     public static let builtinHiWikiID = "builtin_hiwiki"
+    public static let builtinGitHubSubscriptionID = "builtin_github_subscribed"
     
     // 常用推荐源清单 (供用户一键添加)
     public struct RecommendedSource: Identifiable {
@@ -149,6 +151,30 @@ public final class MarketSourceManager: ObservableObject {
             if !cleanedList.contains(where: { $0.id == Self.builtinHiWikiID || HiWikiMarketHelper.isHiWikiURL($0.urlString) }) {
                 cleanedList.insert(defaultBuiltinSources()[0], at: 0)
             }
+            // 确保内置 GitHub 仓库订阅源存在且唯一（清理历史遗留的重复 .github 条目）
+            let ghIndices = cleanedList.indices.filter {
+                cleanedList[$0].id == Self.builtinGitHubSubscriptionID || cleanedList[$0].type == .github
+            }
+            if let keepIdx = ghIndices.first(where: { cleanedList[$0].id == Self.builtinGitHubSubscriptionID }) ?? ghIndices.first {
+                let existing = cleanedList[keepIdx]
+                let ghSource = MarketSource(
+                    id: Self.builtinGitHubSubscriptionID,
+                    name: "GitHub 订阅",
+                    urlString: "gnoix://github-subscriptions",
+                    iconURLString: nil,
+                    sourceDescription: existing.sourceDescription ?? "手动订阅的 GitHub 仓库，自动检查最新 Release IPA 更新",
+                    type: .github,
+                    isBuiltin: true,
+                    isEnabled: existing.isEnabled,
+                    appsCount: existing.appsCount,
+                    lastUpdatedAt: existing.lastUpdatedAt,
+                    syncError: existing.syncError
+                )
+                cleanedList.removeAll { $0.id == Self.builtinGitHubSubscriptionID || $0.type == .github }
+                cleanedList.append(ghSource)
+            } else {
+                cleanedList.append(makeGitHubSubscriptionSource())
+            }
             
             self.sources = cleanedList.sorted(by: {
                 if $0.isBuiltin != $1.isBuiltin { return $0.isBuiltin }
@@ -161,13 +187,13 @@ public final class MarketSourceManager: ObservableObject {
             saveSourcesToStorage()
         }
         
-        // 加载已缓存的应用 (并清理旧源缓存)
-        loadAppsCache()
-        sourceAppsMap.removeValue(forKey: "builtin_3web")
-        sourceAppsMap.removeValue(forKey: "builtin_altstore")
-        sourceAppsMap.removeValue(forKey: "builtin_sidestore")
-        sourceAppsMap.removeValue(forKey: "builtin_cypwn")
-        saveAppsCache()
+        // 异步读取本地应用缓存（避免首次进入商店在主线程同步反序列化大 JSON），加载后清理旧源键
+        startAsyncAppsCacheLoad()
+    }
+
+    /// 等待本地应用缓存加载完成（供 IPAMarketService 避免在缓存未读完前误判为空而重复拉取网络）
+    public func ensureCacheLoaded() async {
+        await cacheLoadTask?.value
     }
     
     private func defaultBuiltinSources() -> [MarketSource] {
@@ -183,12 +209,78 @@ public final class MarketSourceManager: ObservableObject {
                 isEnabled: true,
                 appsCount: 103,
                 lastUpdatedAt: nil
-            )
+            ),
+            makeGitHubSubscriptionSource()
         ]
+    }
+
+    private func makeGitHubSubscriptionSource() -> MarketSource {
+        MarketSource(
+            id: Self.builtinGitHubSubscriptionID,
+            name: "GitHub 订阅",
+            urlString: "gnoix://github-subscriptions",
+            iconURLString: nil,
+            sourceDescription: "手动订阅的 GitHub 仓库，自动检查最新 Release IPA 更新",
+            type: .github,
+            isBuiltin: true,
+            isEnabled: true,
+            appsCount: 0,
+            lastUpdatedAt: nil,
+            syncError: nil
+        )
+    }
+
+    private func ensureGitHubSubscriptionSourceExists() {
+        if sources.contains(where: { $0.id == Self.builtinGitHubSubscriptionID || $0.type == .github }) {
+            return
+        }
+        var list = sources
+        list.append(makeGitHubSubscriptionSource())
+        sources = list
+        saveSourcesToStorage()
+    }
+
+    /// 用户添加订阅时确保「GitHub 订阅」源处于启用状态
+    public func ensureGitHubSubscriptionSourceEnabled() {
+        ensureGitHubSubscriptionSourceExists()
+        if let idx = sources.firstIndex(where: { $0.id == Self.builtinGitHubSubscriptionID }) {
+            if !sources[idx].isEnabled {
+                sources[idx].isEnabled = true
+                saveSourcesToStorage()
+            }
+        }
+    }
+
+    /// GitHubRepoSubscriptionManager 同步订阅到的 IPA 到内置「GitHub 订阅」源
+    /// （不直接触发 IPAMarketService 重载，由前台商店观察订阅变化或下次进入时刷新）
+    public func setGitHubSubscriptionApps(_ apps: [IPAMarketApp], error: String? = nil) {
+        ensureGitHubSubscriptionSourceExists()
+        let id = Self.builtinGitHubSubscriptionID
+        let filteredApps = apps
+        sourceAppsMap[id] = filteredApps
+        if let idx = sources.firstIndex(where: { $0.id == id }) {
+            sources[idx].appsCount = filteredApps.count
+            sources[idx].lastUpdatedAt = Date()
+            sources[idx].syncError = error
+        }
+        saveSourcesToStorage()
+        if hasCompletedAppsCacheLoad {
+            saveAppsCache(debounce: true)
+        }
+    }
+
+    /// 重新同步「GitHub 订阅」源在 sources 中的启用状态（供订阅页显示/隐藏）
+    public func syncGitHubSubscriptionSourceEnabled() {
+        ensureGitHubSubscriptionSourceExists()
+        if let idx = sources.firstIndex(where: { $0.id == Self.builtinGitHubSubscriptionID }) {
+            sources[idx].isEnabled = true
+            saveSourcesToStorage()
+        }
     }
     
     private let cacheDiskQueue = DispatchQueue(label: "cn.oily.market.cache.disk", qos: .utility)
     private var pendingSaveWorkItem: DispatchWorkItem?
+    private var hasCompletedAppsCacheLoad: Bool = false
     
     private var appsCacheFileURL: URL {
         let urls = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)
@@ -228,19 +320,41 @@ public final class MarketSourceManager: ObservableObject {
         }
     }
     
-    private func loadAppsCache() {
+    private func startAsyncAppsCacheLoad() {
         let fileURL = appsCacheFileURL
-        if let data = try? Data(contentsOf: fileURL),
-           let map = try? JSONDecoder().decode([String: [IPAMarketApp]].self, from: data) {
-            self.sourceAppsMap = map
-            return
-        }
-        
-        if let data = UserDefaults.standard.data(forKey: cachedAppsStorageKey),
-           let map = try? JSONDecoder().decode([String: [IPAMarketApp]].self, from: data) {
-            self.sourceAppsMap = map
-            UserDefaults.standard.removeObject(forKey: cachedAppsStorageKey)
-            saveAppsCache()
+        let legacyKey = cachedAppsStorageKey
+        cacheLoadTask = Task { @MainActor [weak self] in
+            let loaded: (map: [String: [IPAMarketApp]], migratedLegacy: Bool)? = await Task.detached(priority: .userInitiated) {
+                if let data = try? Data(contentsOf: fileURL),
+                   let map = try? JSONDecoder().decode([String: [IPAMarketApp]].self, from: data) {
+                    return (map, false)
+                }
+                if let data = UserDefaults.standard.data(forKey: legacyKey),
+                   let map = try? JSONDecoder().decode([String: [IPAMarketApp]].self, from: data) {
+                    UserDefaults.standard.removeObject(forKey: legacyKey)
+                    return (map, true)
+                }
+                return nil
+            }.value
+
+            guard let self else { return }
+            defer { self.hasCompletedAppsCacheLoad = true }
+            guard let loaded else { return }
+            var merged = loaded.map
+            var removedOld = false
+            for oldKey in ["builtin_3web", "builtin_altstore", "builtin_sidestore", "builtin_cypwn"] {
+                if merged.removeValue(forKey: oldKey) != nil {
+                    removedOld = true
+                }
+            }
+            // 若后台缓存完成前网络已经写入了某源的新数据，则保留最新数据不被旧缓存覆盖
+            for (k, v) in self.sourceAppsMap where !v.isEmpty {
+                merged[k] = v
+            }
+            self.sourceAppsMap = merged
+            if loaded.migratedLegacy || removedOld {
+                self.saveAppsCache(debounce: true)
+            }
         }
     }
     
@@ -403,6 +517,17 @@ public final class MarketSourceManager: ObservableObject {
                 return
             }
             
+            if src.type == .github {
+                await GitHubRepoSubscriptionManager.shared.refreshAll(force: true)
+                if let curIdx = self.sources.firstIndex(where: { $0.id == id }) {
+                    self.sources[curIdx].appsCount = self.sourceAppsMap[id]?.count ?? 0
+                    self.sources[curIdx].lastUpdatedAt = Date()
+                    self.sources[curIdx].syncError = GitHubRepoSubscriptionManager.shared.lastErrorMessage
+                    self.saveSourcesToStorage()
+                }
+                return
+            }
+
             if src.type != .altstore { return }
             
             do {
@@ -536,146 +661,134 @@ public final class MarketSourceManager: ObservableObject {
         guard let data = rawData else {
             throw lastError ?? URLError(.cannotConnectToHost)
         }
-        
-        let sourceDTO = try JSONDecoder().decode(AltStoreSourceDTO.self, from: data)
-        let sourceName = sourceDTO.name ?? "AltStore 源"
-        
-        var parsedApps: [IPAMarketApp] = []
-        var seenBundleKeys = Set<String>()
-        var seenNames = Set<String>()
-        
-        let rawApps = sourceDTO.apps ?? []
-        
-        // 第一轮：先收集所有拥有正式版（非 Beta）的 app 名称
-        var officialAppNames = Set<String>()
-        for appDTO in rawApps {
-            let isBeta = (appDTO.beta == true) || (appDTO.bundleIdentifier?.lowercased().contains("beta") == true)
-            if !isBeta, let name = appDTO.name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
-                officialAppNames.insert(name.lowercased())
-            }
-        }
-        
-        for appDTO in rawApps {
-            guard var appName = appDTO.name?.trimmingCharacters(in: .whitespacesAndNewlines), !appName.isEmpty else { continue }
-            let bundleID = appDTO.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let isBeta = (appDTO.beta == true) || bundleID.lowercased().contains("beta")
-            
-            // 解析下载直链、版本号与体积
-            var downloadURL: String? = appDTO.downloadURL
-            var version: String? = appDTO.version
-            var size: Int64 = appDTO.size ?? 0
-            var updateTimestamp: Int? = nil
-            var releaseNotes: String? = nil
-            
-            // 优先从 versions 列表中提取最新的一个版本
-            let firstVer = appDTO.versions?.first
-            var rawDateStr: String? = firstVer?.date ?? appDTO.versionDate
-            if let latestVersion = firstVer {
-                if let dl = latestVersion.downloadURL, !dl.isEmpty {
-                    downloadURL = dl
-                }
-                if let v = latestVersion.version, !v.isEmpty {
-                    version = v
-                }
-                if let s = latestVersion.size, s > 0 {
-                    size = s
-                }
-                if let note = latestVersion.localizedDescription {
-                    releaseNotes = note
-                }
-                if let d = latestVersion.date, !d.isEmpty {
-                    rawDateStr = d
+
+        // 将 JSON 解码与数百条 DTO 转换移到后台线程，避免阻塞 @MainActor
+        return try await Task.detached(priority: .userInitiated) {
+            let sourceDTO = try JSONDecoder().decode(AltStoreSourceDTO.self, from: data)
+            let sourceName = sourceDTO.name ?? "AltStore 源"
+
+            var parsedApps: [IPAMarketApp] = []
+            var seenBundleKeys = Set<String>()
+            var seenNames = Set<String>()
+
+            let rawApps = sourceDTO.apps ?? []
+
+            // 第一轮：先收集所有拥有正式版（非 Beta）的 app 名称
+            var officialAppNames = Set<String>()
+            for appDTO in rawApps {
+                let isBeta = (appDTO.beta == true) || (appDTO.bundleIdentifier?.lowercased().contains("beta") == true)
+                if !isBeta, let name = appDTO.name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+                    officialAppNames.insert(name.lowercased())
                 }
             }
-            
-            // 强大日期解析：全面兼容 ISO8601、yyyy-MM-dd、时间戳等主流格式
-            if let dateStr = rawDateStr {
-                updateTimestamp = MarketSourceManager.parseDateStringToTimestamp(dateStr)
+
+            for appDTO in rawApps {
+                guard var appName = appDTO.name?.trimmingCharacters(in: .whitespacesAndNewlines), !appName.isEmpty else { continue }
+                let bundleID = appDTO.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let isBeta = (appDTO.beta == true) || bundleID.lowercased().contains("beta")
+
+                // 解析下载直链、版本号与体积
+                var downloadURL: String? = appDTO.downloadURL
+                var version: String? = appDTO.version
+                var size: Int64 = appDTO.size ?? 0
+                var updateTimestamp: Int? = nil
+                var releaseNotes: String? = nil
+
+                // 优先从 versions 列表中提取最新的一个版本
+                let firstVer = appDTO.versions?.first
+                var rawDateStr: String? = firstVer?.date ?? appDTO.versionDate
+                if let latestVersion = firstVer {
+                    if let dl = latestVersion.downloadURL, !dl.isEmpty {
+                        downloadURL = dl
+                    }
+                    if let v = latestVersion.version, !v.isEmpty {
+                        version = v
+                    }
+                    if let s = latestVersion.size, s > 0 {
+                        size = s
+                    }
+                    if let note = latestVersion.localizedDescription {
+                        releaseNotes = note
+                    }
+                    if let d = latestVersion.date, !d.isEmpty {
+                        rawDateStr = d
+                    }
+                }
+
+                // 强大日期解析：全面兼容 ISO8601、yyyy-MM-dd、时间戳等主流格式（复用静态 Formatter）
+                if let dateStr = rawDateStr {
+                    updateTimestamp = MarketSourceManager.parseDateStringToTimestamp(dateStr)
+                }
+
+                // 1. 过滤无效直链
+                guard let validDL = downloadURL?.trimmingCharacters(in: .whitespacesAndNewlines), !validDL.isEmpty else { continue }
+
+                // 2. 过滤 Patreon 付费鉴权锁定的直链 (iOS 侧载无法直接免密下载)
+                if validDL.lowercased().contains("patreon.com") {
+                    continue
+                }
+
+                // 3. 若源内已有正式版，则过滤掉 Beta 测试版，防止重复显示
+                if isBeta && officialAppNames.contains(appName.lowercased()) {
+                    continue
+                }
+
+                // 若该应用只有 Beta 版，且名称未带 Beta，则在标题显著标明避免混淆
+                if isBeta && !appName.lowercased().contains("beta") {
+                    appName = "\(appName) (Beta)"
+                }
+
+                // 4. bundleID / 标题去重
+                let dedupeKey = !bundleID.isEmpty ? bundleID.lowercased() : appName.lowercased()
+                if seenBundleKeys.contains(dedupeKey) || seenNames.contains(appName.lowercased()) {
+                    continue
+                }
+                seenBundleKeys.insert(dedupeKey)
+                seenNames.insert(appName.lowercased())
+
+                // 生成稳定的正整数 ID
+                let idSeed = "\(sourceDTO.identifier ?? url)_\(bundleID.isEmpty ? appName : bundleID)"
+                let stableID = abs(idSeed.hashValue % 800_000_000) + 100_000_000
+
+                let fullDetail = [
+                    appDTO.subtitle,
+                    appDTO.localizedDescription,
+                    releaseNotes != nil ? "\n【最近更新说明】\n\(releaseNotes!)" : nil
+                ].compactMap { $0 }.joined(separator: "\n\n")
+
+                let marketApp = IPAMarketApp(
+                    id: stableID,
+                    title: appName,
+                    type: "1",
+                    version: version,
+                    size: size,
+                    viewCount: nil,
+                    updatedAt: updateTimestamp,
+                    coverUrl: appDTO.iconURL,
+                    cover: appDTO.iconURL,
+                    downloadUrl: validDL,
+                    detail: fullDetail.isEmpty ? "无详细说明" : fullDetail,
+                    sourceID: sourceID,
+                    sourceName: sourceName,
+                    customDownloadURL: validDL,
+                    bundleID: bundleID.isEmpty ? nil : bundleID,
+                    versionDateString: rawDateStr
+                )
+                parsedApps.append(marketApp)
             }
-            
-            // 1. 过滤无效直链
-            guard let validDL = downloadURL?.trimmingCharacters(in: .whitespacesAndNewlines), !validDL.isEmpty else { continue }
-            
-            // 2. 过滤 Patreon 付费鉴权锁定的直链 (iOS 侧载无法直接免密下载)
-            if validDL.lowercased().contains("patreon.com") {
-                continue
-            }
-            
-            // 3. 彻底解决“每个应用重复一次”的根本原因：
-            // 若源内已有正式版（例如已有 Delta 正式版），则过滤掉 Beta 测试版，防止并列显示两个一模一样的“Delta”
-            if isBeta && officialAppNames.contains(appName.lowercased()) {
-                continue
-            }
-            
-            // 若该应用只有 Beta 版，且名称未带 Beta，则在标题显著标明避免混淆
-            if isBeta && !appName.lowercased().contains("beta") {
-                appName = "\(appName) (Beta)"
-            }
-            
-            // 4. bundleID / 标题去重
-            let dedupeKey = !bundleID.isEmpty ? bundleID.lowercased() : appName.lowercased()
-            if seenBundleKeys.contains(dedupeKey) || seenNames.contains(appName.lowercased()) {
-                continue
-            }
-            seenBundleKeys.insert(dedupeKey)
-            seenNames.insert(appName.lowercased())
-            
-            // 生成稳定的正整数 ID
-            let idSeed = "\(sourceDTO.identifier ?? url)_\(bundleID.isEmpty ? appName : bundleID)"
-            let stableID = abs(idSeed.hashValue % 800_000_000) + 100_000_000
-            
-            let fullDetail = [
-                appDTO.subtitle,
-                appDTO.localizedDescription,
-                releaseNotes != nil ? "\n【最近更新说明】\n\(releaseNotes!)" : nil
-            ].compactMap { $0 }.joined(separator: "\n\n")
-            
-            let marketApp = IPAMarketApp(
-                id: stableID,
-                title: appName,
-                type: "1",
-                version: version,
-                size: size,
-                viewCount: nil,
-                updatedAt: updateTimestamp,
-                coverUrl: appDTO.iconURL,
-                cover: appDTO.iconURL,
-                downloadUrl: validDL,
-                detail: fullDetail.isEmpty ? "无详细说明" : fullDetail,
-                sourceID: sourceID,
-                sourceName: sourceName,
-                customDownloadURL: validDL,
-                bundleID: bundleID.isEmpty ? nil : bundleID,
-                versionDateString: rawDateStr
-            )
-            parsedApps.append(marketApp)
-        }
-        
-        return (sourceDTO, parsedApps)
+
+            return (sourceDTO, parsedApps)
+        }.value
     }
-    
-    /// 强力日期解析：全面兼容 ISO8601、yyyy-MM-dd、时间戳等主流格式
-    nonisolated public static func parseDateStringToTimestamp(_ str: String) -> Int? {
-        let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty { return nil }
-        
-        // 1. 纯数字时间戳
-        if let ts = Int(trimmed), ts > 0 {
-            return ts > 10_000_000_000 ? ts / 1000 : ts
-        }
-        
-        // 2. ISO8601 标准及变体
-        let isoFormatter = ISO8601DateFormatter()
-        if let d = isoFormatter.date(from: trimmed) {
-            return Int(d.timeIntervalSince1970)
-        }
-        let isoFractional = ISO8601DateFormatter()
-        isoFractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = isoFractional.date(from: trimmed) {
-            return Int(d.timeIntervalSince1970)
-        }
-        
-        // 3. 常规日期格式 (如 yyyy-MM-dd, yyyy-MM-dd HH:mm:ss, yyyy/MM/dd 等)
+
+    private static let dateParserLock = NSLock()
+    nonisolated(unsafe) private static let sharedISOFormatter = ISO8601DateFormatter()
+    nonisolated(unsafe) private static let sharedISOFractionalFormatter: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+    nonisolated(unsafe) private static let sharedDateFormatters: [DateFormatter] = {
         let formats = [
             "yyyy-MM-dd",
             "yyyy-MM-dd HH:mm:ss",
@@ -685,10 +798,37 @@ public final class MarketSourceManager: ObservableObject {
             "yyyy-MM-dd'T'HH:mm:ss",
             "yyyy-MM-dd'T'HH:mm:ssZ"
         ]
-        let df = DateFormatter()
-        df.locale = Locale(identifier: "en_US_POSIX")
-        for format in formats {
-            df.dateFormat = format
+        return formats.map { fmt in
+            let df = DateFormatter()
+            df.locale = Locale(identifier: "en_US_POSIX")
+            df.dateFormat = fmt
+            return df
+        }
+    }()
+
+    /// 强力日期解析：全面兼容 ISO8601、yyyy-MM-dd、时间戳等主流格式（线程安全复用静态 Formatter）
+    nonisolated public static func parseDateStringToTimestamp(_ str: String) -> Int? {
+        let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return nil }
+
+        // 1. 纯数字时间戳
+        if let ts = Int(trimmed), ts > 0 {
+            return ts > 10_000_000_000 ? ts / 1000 : ts
+        }
+
+        dateParserLock.lock()
+        defer { dateParserLock.unlock() }
+
+        // 2. ISO8601 标准及变体
+        if let d = sharedISOFormatter.date(from: trimmed) {
+            return Int(d.timeIntervalSince1970)
+        }
+        if let d = sharedISOFractionalFormatter.date(from: trimmed) {
+            return Int(d.timeIntervalSince1970)
+        }
+
+        // 3. 常规日期格式
+        for df in sharedDateFormatters {
             if let d = df.date(from: trimmed) {
                 return Int(d.timeIntervalSince1970)
             }

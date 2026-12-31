@@ -68,16 +68,22 @@ public final class MinimuxerPluginInstaller: ObservableObject {
             }
             try data.write(to: tempURL, options: .atomic)
 
-            let manifest = try ModulePluginLoader.shared.installPlugin(from: tempURL, expectedID: Self.pluginID)
+            let manifest = try await ModulePluginLoader.shared.installPluginAsync(from: tempURL, expectedID: Self.pluginID)
             let message: String
+            let logLevel: SystemLogLevel
             if ModulePluginLoader.shared.requiresBundleEmbedToLoadPlugins {
                 message = "「\(manifest.name)」v\(manifest.version) 已下载并暂存。\n当前为分发证书宿主，请前往「设置 → Gnoix 插件」点击「内嵌插件并重签安装」，完成后重新打开即可使用。"
+                logLevel = .info
+            } else if let resignNotice = ModulePluginLoader.shared.lastInstallResignNotice, !resignNotice.isEmpty {
+                message = "「\(manifest.name)」v\(manifest.version) 已下载并保存。\n\n\(resignNotice)"
+                logLevel = .warn
             } else {
-                message = "「\(manifest.name)」v\(manifest.version) 已下载并导入。\n请彻底关闭并重新打开 Gnoix 后生效。"
+                message = "「\(manifest.name)」v\(manifest.version) 已下载并完成重签。\n请彻底关闭并重新打开 Gnoix 后生效。"
+                logLevel = .info
             }
             statusMessage = message
             lastError = nil
-            SystemLogManager.shared.log("[Minimuxer] \(message)", level: .info, tag: "MinimuxerPlugin")
+            SystemLogManager.shared.log("[Minimuxer] \(message)", level: logLevel, tag: "MinimuxerPlugin")
             return (true, message)
         } catch {
             let msg = "下载或导入 MinimuxerPlugin 失败：\(error.localizedDescription)"

@@ -16,7 +16,13 @@ extension AutoSignManager {
             showingAlert = true
             return
         }
-        if shouldPromptReLoginForGrandSlamTicket {
+        let missingAllTickets: Bool = {
+            if savedAppleAccounts.count >= 2 {
+                return savedAppleAccounts.allSatisfy { !$0.hasGrandSlamTicket }
+            }
+            return shouldPromptReLoginForGrandSlamTicket
+        }()
+        if missingAllTickets {
             certReuseRetrySuppressed = false
             showingMissingGrandSlamTicketPrompt = true
             return
@@ -34,6 +40,7 @@ extension AutoSignManager {
             var renewErrors: [String] = []
             var renewedCount = 0
             var renewedAccounts = Set<String>()
+            var didUseBatchCellularGlitch = false
             
             // 1. 优先为本软件管理的所有活跃 Apple ID 7 天签名第三方应用依次执行续签（跳过休眠与独立 P12 通道应用）
             // 严格按归属账号分组排序以减少来回切号；（关键时序：宿主应用放在最后，防止覆盖安装宿主或系统触发刷新中断后续应用队列）
@@ -70,31 +77,189 @@ extension AutoSignManager {
                 }
             }
 
-            for app in appsToRenew {
-                let ownerEmail = self.resolveRenewalOwner(for: app).email?.lowercased()
-                self.statusMessage = "正在为《\(app.appName)》执行续签..."
-                let subRes = await self.renewSingleAppInternal(app)
-                if !subRes.success {
-                    renewErrors.append("《\(app.appName)》: \(subRes.message)")
-                } else {
-                    renewedCount += 1
-                    if let ownerEmail, !ownerEmail.isEmpty {
-                        renewedAccounts.insert(ownerEmail)
+            let totalTargets = appsToRenew.count + (shouldRenewHost ? 1 : 0)
+            let useBatchCellularGlitch: Bool = {
+                guard totalTargets >= 2,
+                      let pairing = pairingFile, pairing.hasValidCredentials else {
+                    return false
+                }
+                let directLockdownAvailable = pairing.hasLockdownCredentials && LoopbackVPNManager.shared.hasDirectLockdownChannel
+                return CellularNetworkChecker.shared.isNoWiFi && !directLockdownAvailable
+            }()
+
+            if useBatchCellularGlitch, let activePairing = pairingFile {
+                // 5G 断网卡点批量模式：联网一次性预下载全部描述文件 → 探测是否真需断网 → 最多只关 1 次蜂窝批量注入 → 再开 1 次蜂窝
+                var prefetchedApps: [SideloadedApp] = []
+                var prefetchedOwnerByBundle: [String: String] = [:]
+                var hostPrefetched = false
+                var hostOwnerEmail: String? = nil
+
+                for app in appsToRenew {
+                    let ownerEmail = self.resolveRenewalOwner(for: app).email?.lowercased()
+                    self.statusMessage = "正在联网预下载《\(app.appName)》的描述文件..."
+                    let subRes = await self.renewSingleAppInternal(app, phase: .preFetchOnly)
+                    if !subRes.success {
+                        renewErrors.append("《\(app.appName)》: \(subRes.message)")
+                    } else {
+                        prefetchedApps.append(app)
+                        if let ownerEmail, !ownerEmail.isEmpty {
+                            prefetchedOwnerByBundle[app.bundleID.lowercased()] = ownerEmail
+                        }
                     }
                 }
-            }
-            
-            // 2. 最终收尾：仅当宿主使用 Apple ID 7 天通道安装时为其执行续签
-            if shouldRenewHost {
-                let hostOwnerEmail = hostApp.flatMap { self.resolveRenewalOwner(for: $0).email?.lowercased() }
-                self.statusMessage = "正在为宿主应用《Gnoix》执行最终续签..."
-                let hostRes = await performRenewInternal(force: true)
-                if !hostRes.success {
-                    renewErrors.append("宿主应用《Gnoix》: \(hostRes.message)")
-                } else {
-                    renewedCount += 1
-                    if let hostOwnerEmail, !hostOwnerEmail.isEmpty {
-                        renewedAccounts.insert(hostOwnerEmail)
+
+                if shouldRenewHost {
+                    hostOwnerEmail = hostApp.flatMap { self.resolveRenewalOwner(for: $0).email?.lowercased() }
+                    self.statusMessage = "正在联网预下载宿主应用《Gnoix》的描述文件..."
+                    let hostRes = await performRenewInternal(force: true, phase: .preFetchOnly)
+                    if !hostRes.success {
+                        renewErrors.append("宿主应用《Gnoix》: \(hostRes.message)")
+                    } else {
+                        hostPrefetched = true
+                    }
+                }
+
+                // 若预下载阶段触发云端证书 7460 预检拦截，优先转入证书复用决策弹窗，不再引导关闭蜂窝
+                if !renewErrors.isEmpty, self.consumeCertReuseBlock(
+                    since: operationStart,
+                    context: .manualRenewAll,
+                    fallbackMessage: renewErrors.joined(separator: "\n")
+                ) {
+                    self.isProcessing = false
+                    self.progress = 1.0
+                    self.statusMessage = "预下载过程中触发云端证书预检拦截，请在弹窗中处理后自动重试。"
+                    return
+                }
+
+                let prefetchedCount = prefetchedApps.count + (hostPrefetched ? 1 : 0)
+                if prefetchedCount > 0 {
+                    var remainingApps = prefetchedApps
+                    var remainingHost = hostPrefetched
+                    var needsGlitchWait = LoopbackVPNManager.shared.assessInstallChannel(for: activePairing).isCellularGlitch
+                    var abortedByInvalidHostID = false
+
+                    if !needsGlitchWait {
+                        // 回环 VPN 在 5G 下可能出现 10.7.0.1 TCP 看似可达但实际注入返回 early eof / refused：
+                        // 先对首个预下载目标做 1 次静默直注尝试；成功则继续静默注完剩余全部（0 次断网），失败则转入单次断网窗口。
+                        if let probeApp = remainingApps.first {
+                            self.statusMessage = "正在尝试直连注入《\(probeApp.appName)》..."
+                            let probeRes = await self.renewSingleAppInternal(probeApp, phase: .injectOnly)
+                            if probeRes.success {
+                                remainingApps.removeFirst()
+                                renewedCount += 1
+                                if let ownerEmail = prefetchedOwnerByBundle[probeApp.bundleID.lowercased()], !ownerEmail.isEmpty {
+                                    renewedAccounts.insert(ownerEmail)
+                                }
+                            } else if probeRes.message.contains("InvalidHostID") || probeRes.message.contains("配对凭证已失效") {
+                                renewErrors.append("《\(probeApp.appName)》: \(probeRes.message)")
+                                abortedByInvalidHostID = true
+                            } else {
+                                needsGlitchWait = true
+                            }
+                        } else if remainingHost {
+                            self.statusMessage = "正在尝试直连注入宿主应用《Gnoix》..."
+                            let probeRes = await performRenewInternal(force: true, phase: .injectOnly)
+                            if probeRes.success {
+                                remainingHost = false
+                                renewedCount += 1
+                                if let hostOwnerEmail, !hostOwnerEmail.isEmpty {
+                                    renewedAccounts.insert(hostOwnerEmail)
+                                }
+                            } else if probeRes.message.contains("InvalidHostID") || probeRes.message.contains("配对凭证已失效") {
+                                renewErrors.append("宿主应用《Gnoix》: \(probeRes.message)")
+                                abortedByInvalidHostID = true
+                            } else {
+                                needsGlitchWait = true
+                            }
+                        }
+                    }
+
+                    if !abortedByInvalidHostID {
+                        let remainingCount = remainingApps.count + (remainingHost ? 1 : 0)
+                        if needsGlitchWait && remainingCount > 0 {
+                            self.cellularGlitchStep = .waitingForTurnOff
+                            self.statusMessage = "已预下载 \(remainingCount) 个应用的描述文件，请下拉控制中心关闭「蜂窝网络」一次性完成注入..."
+                            let didTurnOff = await CellularNetworkChecker.shared.waitForCellularToTurnOff(timeoutSeconds: 40.0)
+                            let isGlitchActive = (self.cellularGlitchStep != .idle)
+
+                            if !(didTurnOff && isGlitchActive) {
+                                self.cellularGlitchStep = .idle
+                                self.isProcessing = false
+                                self.progress = 0.0
+                                let cancelMsg = isGlitchActive
+                                    ? "等待关闭蜂窝网络超时，已取消批量注入（预下载描述文件已保留）。"
+                                    : "已取消 5G 断网批量注入。"
+                                self.statusMessage = cancelMsg
+                                self.alertMessage = cancelMsg
+                                self.showingAlert = true
+                                return
+                            }
+
+                            self.cellularGlitchStep = .capturingHandshake
+                            didUseBatchCellularGlitch = true
+                            self.statusMessage = "⚡️ 已检测到断网，正在一次性注入 \(remainingCount) 个应用的描述文件..."
+                            try? await Task.sleep(nanoseconds: 800_000_000)
+                            SideRemoteInstallerService.shared.disconnect()
+                        }
+
+                        for app in remainingApps {
+                            self.statusMessage = "正在注入《\(app.appName)》..."
+                            let subRes = await self.renewSingleAppInternal(app, phase: .injectOnly)
+                            if !subRes.success {
+                                renewErrors.append("《\(app.appName)》: \(subRes.message)")
+                            } else {
+                                renewedCount += 1
+                                if let ownerEmail = prefetchedOwnerByBundle[app.bundleID.lowercased()], !ownerEmail.isEmpty {
+                                    renewedAccounts.insert(ownerEmail)
+                                }
+                            }
+                        }
+
+                        if remainingHost {
+                            self.statusMessage = "正在注入宿主应用《Gnoix》..."
+                            let hostRes = await performRenewInternal(force: true, phase: .injectOnly)
+                            if !hostRes.success {
+                                renewErrors.append("宿主应用《Gnoix》: \(hostRes.message)")
+                            } else {
+                                renewedCount += 1
+                                if let hostOwnerEmail, !hostOwnerEmail.isEmpty {
+                                    renewedAccounts.insert(hostOwnerEmail)
+                                }
+                            }
+                        }
+
+                        if needsGlitchWait {
+                            self.cellularGlitchStep = .idle
+                        }
+                    }
+                }
+            } else {
+                for app in appsToRenew {
+                    let ownerEmail = self.resolveRenewalOwner(for: app).email?.lowercased()
+                    self.statusMessage = "正在为《\(app.appName)》执行续签..."
+                    let subRes = await self.renewSingleAppInternal(app)
+                    if !subRes.success {
+                        renewErrors.append("《\(app.appName)》: \(subRes.message)")
+                    } else {
+                        renewedCount += 1
+                        if let ownerEmail, !ownerEmail.isEmpty {
+                            renewedAccounts.insert(ownerEmail)
+                        }
+                    }
+                }
+                
+                // 2. 最终收尾：仅当宿主使用 Apple ID 7 天通道安装时为其执行续签
+                if shouldRenewHost {
+                    let hostOwnerEmail = hostApp.flatMap { self.resolveRenewalOwner(for: $0).email?.lowercased() }
+                    self.statusMessage = "正在为宿主应用《Gnoix》执行最终续签..."
+                    let hostRes = await performRenewInternal(force: true)
+                    if !hostRes.success {
+                        renewErrors.append("宿主应用《Gnoix》: \(hostRes.message)")
+                    } else {
+                        renewedCount += 1
+                        if let hostOwnerEmail, !hostOwnerEmail.isEmpty {
+                            renewedAccounts.insert(hostOwnerEmail)
+                        }
                     }
                 }
             }
@@ -117,7 +282,9 @@ extension AutoSignManager {
             if renewErrors.isEmpty {
                 let msg = renewedCount > 1 ? "全部续签成功，共 \(renewedCount) 个应用已延长 7 天有效期\(multiAcctSuffix)。" : "《Gnoix》续签成功，有效期已延长 7 天。"
                 self.statusMessage = msg
-                // 全部续签成功静默完成，不弹窗打扰用户
+                // 全部续签成功以顶部气泡通知提示，不弹居中阻断弹窗
+                let toastMsg = didUseBatchCellularGlitch ? "\(msg) 可重新开启蜂窝网络。" : msg
+                GnoixToastCenter.shared.showSuccess(toastMsg, title: "续签成功")
                 if self.config.sendNotificationOnComplete {
                     ShortcutsRouteHandler.shared.sendLocalNotification(
                         title: "应用续签成功",
@@ -159,7 +326,10 @@ extension AutoSignManager {
             }
             let channel = LoopbackVPNManager.shared.assessInstallChannel(for: pairing)
             if !channel.ready {
-                return (false, isManual ? channel.message : "后台续签未执行：\(channel.message)", 0)
+                let allowOfflineInjectAttempt = (phase == .injectOnly && channel.loopbackDetected)
+                if !allowOfflineInjectAttempt {
+                    return (false, isManual ? channel.message : "后台续签未执行：\(channel.message)", 0)
+                }
             }
             if !isManual && channel.isCellularGlitch {
                 if phase == .injectOnly {
@@ -419,13 +589,15 @@ extension AutoSignManager {
     private func injectProfileOffMain(
         _ profileData: Data,
         pairing: PairingFile,
-        skipWaitForNetworkRestore: Bool
+        skipWaitForNetworkRestore: Bool,
+        allowInteractiveGlitchPrompt: Bool = true
     ) async throws {
         try await Task.detached(priority: .userInitiated) {
             try await SideRemoteInstallerService.shared.installProvisioningProfile(
                 profileData: profileData,
                 pairing: pairing,
-                skipWaitForNetworkRestore: skipWaitForNetworkRestore
+                skipWaitForNetworkRestore: skipWaitForNetworkRestore,
+                allowInteractiveGlitchPrompt: allowInteractiveGlitchPrompt
             )
         }.value
     }
@@ -457,13 +629,23 @@ extension AutoSignManager {
         guard !isProcessing else {
             return (false, "续签任务正在执行中...")
         }
-        // 恰时 Team 选择：仅当存在 Apple ID 7 天签名通道应用时才需要检查
-        if hasAnyAppleIDRoutedApp {
+        let accountSnapshot = captureScopedAccountSnapshot()
+        // 立即进入处理中状态：覆盖下方 Team 选择等待窗口，防止用户中途切号后被快照恢复覆盖
+        isProcessing = true
+        defer {
+            restoreScopedAccountSnapshot(accountSnapshot)
+            if isProcessing {
+                isProcessing = false
+            }
+        }
+        // 恰时 Team 选择：单账号按需询问；多账号模式下仅当宿主归属 Team 无法确定时才提示
+        let hostApp = sideloadedApps.first(where: { $0.isHostApp })
+        let hostTeamKnown = hostApp.map { authoritativeTeamID(for: $0) != nil } ?? false
+        if hasAnyAppleIDRoutedApp && (savedAppleAccounts.count < 2 || !hostTeamKnown) {
             guard await ensureTeamSelectionForInteractiveUse() else {
                 return (false, "已取消签名 Team 选择，未执行续签")
             }
         }
-        isProcessing = true
         let operationStart = Date()
         let res = await performRenewInternal(force: force)
         isProcessing = false
@@ -1054,9 +1236,12 @@ extension AutoSignManager {
             }
             let channel = LoopbackVPNManager.shared.assessInstallChannel(for: pairing)
             if !channel.ready {
-                self.statusMessage = channel.message
-                self.progress = 0.0
-                return (false, channel.message)
+                let allowOfflineInjectAttempt = (phase == .injectOnly && channel.loopbackDetected)
+                if !allowOfflineInjectAttempt {
+                    self.statusMessage = channel.message
+                    self.progress = 0.0
+                    return (false, channel.message)
+                }
             }
         }
         // 0. 宿主应用 (Gnoix) 本身续签：仅当宿主走独立 P12 证书通道时才用 Vault 中独立描述文件直接热更新
@@ -1257,14 +1442,30 @@ extension AutoSignManager {
             }
 
             // 🌟 纯蜂窝环境策略：未连接 Wi-Fi 时强制优先启动支持断网卡点感知调度 (Glitch Handshake) 的直连通道！
+            var didAttemptCellularGlitch = false
+            let directLockdownAvailable = pairing.hasLockdownCredentials && LoopbackVPNManager.shared.hasDirectLockdownChannel
             if !misagentSuccess && isNoWiFi && pairing.hasValidCredentials {
+                let willPromptGlitch = (phase != .injectOnly) && !directLockdownAvailable
                 do {
                     NSLog("[AutoSignManager] 📱 检测到纯蜂窝网络 (免 Wi-Fi)，立即启动交互式断网卡点注入通道...")
-                    try await injectProfileOffMain(profileData, pairing: pairing, skipWaitForNetworkRestore: skipRestore)
+                    try await injectProfileOffMain(
+                        profileData,
+                        pairing: pairing,
+                        skipWaitForNetworkRestore: skipRestore,
+                        allowInteractiveGlitchPrompt: (phase != .injectOnly)
+                    )
                     misagentSuccess = true
                 } catch {
                     let rErr = error.localizedDescription
                     NSLog("[AutoSignManager] 交互式断网注入报告: %@", rErr)
+                    if willPromptGlitch {
+                        didAttemptCellularGlitch = true
+                    }
+                    if rErr.contains("已取消断网续签") || rErr.contains("等待关闭蜂窝网络超时") {
+                        self.progress = 0.0
+                        self.statusMessage = rErr
+                        return (false, rErr)
+                    }
                     errorLogs.append("断网卡点注入: \(rErr)")
                 }
             }
@@ -1273,7 +1474,12 @@ extension AutoSignManager {
             if !misagentSuccess && !isNoWiFi && (pairing.hasRemotePairingCredentials || pairing.hasLockdownCredentials) {
                 do {
                     NSLog("[AutoSignManager] 正在通过原生 IDevice misagent 为《%@》注入 7 天描述文件...", app.appName)
-                    try await injectProfileOffMain(profileData, pairing: pairing, skipWaitForNetworkRestore: skipRestore)
+                    try await injectProfileOffMain(
+                        profileData,
+                        pairing: pairing,
+                        skipWaitForNetworkRestore: skipRestore,
+                        allowInteractiveGlitchPrompt: (phase != .injectOnly)
+                    )
                     misagentSuccess = true
                 } catch {
                     let rErr = error.localizedDescription
@@ -1282,8 +1488,9 @@ extension AutoSignManager {
                 }
             }
             
-            // 备用通道：原生 Lockdown TLS misagent 服务 (支持局域网或 10.7.0.1 回环 VPN)
+            // 备用通道：原生 Lockdown TLS misagent 服务 (支持局域网或 10.7.0.1 回环 VPN；若刚走完断网卡点失败则跳过重复碰撞)
             if !misagentSuccess
+                && !didAttemptCellularGlitch
                 && (!isNoWiFi || isVPNActive)
                 && pairing.hasLockdownCredentials
                 && !SideRemoteInstallerService.shared.isLockdownRejected(for: pairing) {
@@ -1350,6 +1557,22 @@ extension AutoSignManager {
                     return (false, failMsg)
                 }
 
+                // 刚执行过 5G 断网注入且失败时，严禁在蜂窝关闭状态下切入需要联网的 Phase 2 全量重签覆盖安装
+                if didAttemptCellularGlitch {
+                    progress = 0.0
+                    let reason = errorLogs.last ?? "断网通道未建立"
+                    let utunInfo = LoopbackVPNManager.shared.getActiveUtunInfo()
+                    let proxyHint: String
+                    if let uip = utunInfo.ipAddress, !uip.isEmpty, !uip.hasPrefix("10.7.") {
+                        proxyHint = "\n\n检测到当前活跃 VPN 为 \(utunInfo.interfaceName ?? "utun") (\(uip))，非标准 10.7.* 本地回环通道；请先恢复蜂窝网络，并切换至支持 10.7.0.1 本地反射的回环 VPN 后重试。"
+                    } else {
+                        proxyHint = "\n\n请先在控制中心重新开启「蜂窝网络」恢复上网，再检查本地回环 VPN（10.7.0.1）状态后重试。"
+                    }
+                    let failMsg = "5G 断网注入《\(app.appName)》失败：\(reason)\(proxyHint)"
+                    statusMessage = failMsg
+                    return (false, failMsg)
+                }
+
                 // 若已明确是配对凭证失效（InvalidHostID）且无可用回环通道，不再白跑打包与全量重签
                 let stoppedByInvalidHostID = pairingCredentialRejected
                     || errorLogs.contains { $0.localizedCaseInsensitiveContains("InvalidHostID") }
@@ -1399,6 +1622,9 @@ extension AutoSignManager {
                         return (false, installMsg)
                     }
                     NSLog("[AutoSignManager] ⚠️ 全量覆盖自愈安装亦未完成: %@", installMsg)
+                    progress = 0.0
+                    statusMessage = installMsg
+                    return (false, installMsg)
                 }
                 
                 // 宿主应用若两阶段均受阻，给出简短明确的错误原因
@@ -2838,7 +3064,7 @@ extension AutoSignManager {
     }
 
     /// 仅当证书属于当前宿主 Team 时才写入沙盒免 JIT 主槽，防止多账号签名误覆写宿主证书与清空容器缓存
-    private func syncJITLessCertIfHostTeam(p12Data: Data, password: String, invalidateContainers: Bool) {
+    func syncJITLessCertIfHostTeam(p12Data: Data, password: String, invalidateContainers: Bool) {
         let hostTeam = SigningEngine.shared.getCurrentAppTeamIdentifier()?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let certTeam = GnoixContainerManager.getP12CertificateInfo(p12Data: p12Data, password: password).teamId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if !hostTeam.isEmpty && !certTeam.isEmpty && hostTeam.caseInsensitiveCompare(certTeam) != .orderedSame {
@@ -3113,16 +3339,7 @@ extension AutoSignManager {
                 guard let archive = Archive(url: ipaURL, accessMode: .read) else {
                     throw NSError(domain: "OfficialSignError", code: 1, userInfo: [NSLocalizedDescriptionKey: "无法解析源 IPA 压缩包"])
                 }
-                let fm = FileManager.default
-                for entry in archive {
-                    let destinationURL = tempDir.appendingPathComponent(entry.path)
-                    try fm.createDirectory(at: destinationURL.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: nil)
-                    do {
-                        _ = try archive.extract(entry, to: destinationURL, skipCRC32: true, allowUncontainedSymlinks: true)
-                    } catch {
-                        NSLog("[OfficialSign] 解压条目 %@ 警告: %@ (已容错继续)", entry.path, error.localizedDescription)
-                    }
-                }
+                IPAParserService.extractIPAArchive(archive, to: tempDir, logPrefix: "[OfficialSign]")
             }
         }
         
@@ -3306,6 +3523,21 @@ extension AutoSignManager {
         let extensionsURL = appURL.appendingPathComponent("Extensions")
         if fileManager.fileExists(atPath: extensionsURL.path) {
             try? fileManager.removeItem(at: extensionsURL)
+        }
+        var removedWatchDirs: [String] = []
+        for watchDirName in ["Watch", "WatchKit", "com.apple.WatchPlaceholder"] {
+            let watchURL = appURL.appendingPathComponent(watchDirName)
+            if fileManager.fileExists(atPath: watchURL.path) {
+                do {
+                    try fileManager.removeItem(at: watchURL)
+                    removedWatchDirs.append(watchDirName)
+                } catch {
+                    self.logSigning(">>> [官方通道] ⚠️ Watch 伴侣包目录 \(watchDirName) 移除失败：\(error.localizedDescription)（可能导致安装报 InvalidCompanionAppBundleIdentifier）")
+                }
+            }
+        }
+        if !removedWatchDirs.isEmpty {
+            self.logSigning(">>> [官方通道] 检测到 Watch 伴侣包目录 (\(removedWatchDirs.joined(separator: ", ")))，Apple ID 单描述文件不支持独立 Watch 应用，已自动移除以防安装报 InvalidCompanionAppBundleIdentifier")
         }
         
         // 更新 Info.plist 中的 Bundle Identifier

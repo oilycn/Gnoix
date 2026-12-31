@@ -72,6 +72,29 @@ public final class GnoixMultitaskBridge: NSObject {
         }
     }
 
+    /// 零磁盘 I/O 的已安装沙盒应用快照，供 LCSwitcher 宿主侧边栏即时渲染使用
+    @objc public func cachedInstalledAppsSnapshot() -> NSArray {
+        let containerMgr = GnoixContainerManager.shared
+        let apps = ContainerDataProfileManager.shared.expandedDisplayApps(containerMgr.installedApps)
+        let result: [NSDictionary] = apps.map { app in
+            var dict: [String: Any] = [
+                "name": app.name,
+                "folderName": app.folderName,
+                "bundleId": app.bundleId,
+                "version": app.version,
+                "dataUUID": app.dataUUID,
+                "appPath": app.appURL.path,
+                "isJITEnabled": NSNumber(value: app.isJITEnabled),
+                "isPinned": NSNumber(value: containerMgr.isAppPinned(id: app.id.split(separator: "#").first.map(String.init) ?? app.id))
+            ]
+            if let icon = app.iconImage {
+                dict["icon"] = icon
+            }
+            return dict as NSDictionary
+        }
+        return result as NSArray
+    }
+
     /// 抓取会话当前画面，供卡片切换器做 iOS 后台式实时预览
     @objc(snapshotSessionWithDataUUID:)
     public func snapshotSession(dataUUID: String) -> UIImage? {

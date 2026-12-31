@@ -162,6 +162,10 @@ APPLE_AUTH_CLIENT_EXPORT void aauth_client_free(aauth_client* client);
 APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_client_device_info(const aauth_client* client,
                                                                aauth_client_buffer* output);
 APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_client_provision(aauth_client* client);
+// Resynchronize an existing ADI profile via midSyncMachine using a 32-byte SIM challenge.
+APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_client_synchronize(aauth_client* client,
+                                                              const uint8_t* sim,
+                                                              size_t sim_size);
 APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_client_headers(aauth_client* client,
                                                            aauth_client_buffer* output);
 APPLE_AUTH_CLIENT_EXPORT void aauth_account_session_free(aauth_account_session* session);
@@ -235,11 +239,23 @@ APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_store_session_info(const aauth_store
                                                                aauth_client_buffer* output);
 APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_store_session_headers(
     const aauth_store_session* session, const char* url, aauth_client_buffer* output);
+// Pass session to prime its protocol's Store client, or NULL for Android Music.
+APPLE_AUTH_CLIENT_EXPORT aauth_status
+aauth_client_store_prime_sap(aauth_client* client,
+                             const aauth_store_session* session,
+                             const char* prime_url,
+                             int64_t* duration_seconds);
 // Response JSON: status, body (base64), headers (pairs). Session cookies are updated.
 APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_client_store_request(aauth_client* client,
                                                                  aauth_store_session* session,
                                                                  const aauth_http_request* request,
                                                                  aauth_client_buffer* output);
+APPLE_AUTH_CLIENT_EXPORT aauth_status
+aauth_client_store_request_ex(aauth_client* client,
+                              aauth_store_session* session,
+                              const aauth_http_request* request,
+                              uint32_t sap_version,
+                              aauth_client_buffer* output);
 
 typedef enum aauth_store_protocol {
     AAUTH_STORE_ANDROID_MUSIC = 0,
@@ -281,10 +297,19 @@ APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_client_store_login_with_pet(
 APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_store_client_login_with_pet(
     aauth_store_client *client, const char *email, const aauth_account_session *account,
     aauth_client *device, aauth_store_session **output);
+APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_store_client_prime_sap(aauth_store_client* client,
+                                                                   const char* prime_url,
+                                                                   int64_t* duration_seconds);
 APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_store_client_request(aauth_store_client *client,
                                                                  aauth_store_session *session,
                                                                  const aauth_http_request *request,
                                                                  aauth_client_buffer *output);
+APPLE_AUTH_CLIENT_EXPORT aauth_status
+aauth_store_client_request_ex(aauth_store_client* client,
+                              aauth_store_session* session,
+                              const aauth_http_request* request,
+                              uint32_t sap_version,
+                              aauth_client_buffer* output);
 APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_store_session_ios_context(
     const aauth_store_session *session, const char *country, aauth_client_buffer *output);
 APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_store_session_testflight_context(
@@ -443,6 +468,44 @@ APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_normalize_testflight_ipa(const char 
 APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_unwrap_appstore_mac_package(
     const char *source, const char *destination, const uint8_t *hardware6, size_t hardware_size,
     const uint8_t *dp_info, size_t dp_info_size, aauth_client_buffer *output);
+
+// Standalone SAP 200 and SAP 210 (Mescal Prime) session helpers exported from
+// apple_auth_client (using aauth_client_buffer) for single-library callers such as Python.
+APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_client_sap_create(const uint8_t* certificate,
+                                                              size_t certificate_size,
+                                                              uint32_t platform,
+                                                              uint32_t version,
+                                                              const uint8_t initial_entropy[104],
+                                                              const uint8_t profile_entropy[33],
+                                                              const uint8_t certificate_entropy[78],
+                                                              aauth_sap** output);
+APPLE_AUTH_CLIENT_EXPORT void aauth_client_sap_free(aauth_sap* session);
+APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_client_sap_version(const aauth_sap* session,
+                                                               uint32_t* output);
+APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_client_sap_ready(const aauth_sap* session, int* output);
+APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_client_sap_primed(const aauth_sap* session,
+                                                              int* output);
+APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_client_sap_request(const aauth_sap* session,
+                                                               aauth_client_buffer* output);
+APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_client_sap_finish(aauth_sap* session,
+                                                              const uint8_t* reply,
+                                                              size_t reply_size);
+APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_client_sap_prime(const aauth_sap* session,
+                                                             uint32_t action,
+                                                             const uint8_t* body,
+                                                             size_t body_size,
+                                                             const uint8_t nonce[16],
+                                                             aauth_client_buffer* output);
+APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_client_sap_verify_response(aauth_sap* session,
+                                                                       const uint8_t* response,
+                                                                       size_t response_size,
+                                                                       const uint8_t* body,
+                                                                       size_t body_size);
+APPLE_AUTH_CLIENT_EXPORT aauth_status aauth_client_sap_sign(const aauth_sap* session,
+                                                            const uint8_t* body,
+                                                            size_t body_size,
+                                                            const uint8_t nonce[16],
+                                                            aauth_client_buffer* output);
 
 #ifdef __cplusplus
 }

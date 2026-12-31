@@ -139,13 +139,12 @@ public struct ContainerCertDiagnosisSheetView: View {
                 isLightSyncingProfile = false
                 if res.success {
                     GnoixContainerManager.invalidateDiagnosisCache()
-                    localAlertTitle = "轻同步完成"
-                    localAlertMessage = res.message
+                    GnoixToastCenter.shared.showSuccess(res.message, title: "轻同步完成")
                 } else {
                     localAlertTitle = "轻同步未完成"
                     localAlertMessage = res.message
+                    showingLocalAlert = true
                 }
-                showingLocalAlert = true
             }
         }
     }
@@ -460,7 +459,12 @@ public struct ContainerCertDiagnosisSheetView: View {
                 )
             }
             
-            let canLightSync = diag.isTeamIdMatched && !diag.isCertMatched && autoSignManager.isLoggedInApple
+            let isLeafCertMismatch: Bool = {
+                guard let h = diag.hostCertSHA1, !h.isEmpty,
+                      let p = diag.p12CertSHA1, !p.isEmpty else { return false }
+                return h.caseInsensitiveCompare(p) != .orderedSame
+            }()
+            let canLightSync = diag.isTeamIdMatched && !diag.isCertMatched && !isLeafCertMismatch && autoSignManager.isLoggedInApple
 
             // 解决方案 0：同账号免重签轻同步（首选，仅刷新宿主描述文件）
             if canLightSync {

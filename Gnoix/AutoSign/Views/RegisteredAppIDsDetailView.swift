@@ -44,14 +44,26 @@ struct RegisteredAppIDsDetailView: View {
                 VStack(alignment: .leading, spacing: 12) {
                     HStack(alignment: .center) {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text("App ID 周配额")
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundColor(.secondary)
+                            HStack(spacing: 6) {
+                                Text("App ID 周配额")
+                                    .font(.system(size: 13, weight: .medium))
+                                    .foregroundColor(.secondary)
+                                if !manager.displayedActiveAppleID.isEmpty {
+                                    Text(manager.displayedActiveAppleID)
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundColor(.secondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Color(UIColor.tertiarySystemFill), in: Capsule())
+                                }
+                            }
 
                             HStack(alignment: .firstTextBaseline, spacing: 4) {
-                                Text("\(manager.effectiveUsedAppIDQuota)")
+                                Text("\(manager.displayedUsedAppIDQuota)")
                                     .font(.system(size: 26, weight: .bold, design: .rounded))
-                                Text("/ \(manager.effectiveMaxAppIDQuota)")
+                                Text("/ \(manager.displayedMaxAppIDQuota)")
                                     .font(.system(size: 14, weight: .medium, design: .rounded))
                                     .foregroundColor(.secondary)
                             }
@@ -64,36 +76,36 @@ struct RegisteredAppIDsDetailView: View {
                                 .stroke(Color(UIColor.tertiarySystemFill), lineWidth: 5)
                                 .frame(width: 46, height: 46)
                             Circle()
-                                .trim(from: 0.0, to: CGFloat(min(manager.effectiveMaxAppIDQuota, manager.effectiveUsedAppIDQuota)) / CGFloat(max(1, manager.effectiveMaxAppIDQuota)))
-                                .stroke(manager.effectiveRemainingAppIDQuota == 0 ? Color.red : Color.green,
+                                .trim(from: 0.0, to: CGFloat(min(manager.displayedMaxAppIDQuota, manager.displayedUsedAppIDQuota)) / CGFloat(max(1, manager.displayedMaxAppIDQuota)))
+                                .stroke(manager.displayedRemainingAppIDQuota == 0 ? Color.red : Color.green,
                                         style: StrokeStyle(lineWidth: 5, lineCap: .round))
                                 .rotationEffect(.degrees(-90))
                                 .frame(width: 46, height: 46)
 
-                            Text("\(manager.effectiveRemainingAppIDQuota)")
+                            Text("\(manager.displayedRemainingAppIDQuota)")
                                 .font(.system(size: 15, weight: .bold, design: .rounded))
-                                .foregroundColor(manager.effectiveRemainingAppIDQuota == 0 ? .red : .green)
+                                .foregroundColor(manager.displayedRemainingAppIDQuota == 0 ? .red : .green)
                         }
                     }
 
                     AppIDQuotaSlotBar(
-                        liveCount: manager.registeredAppIDs.count,
-                        coolingCount: manager.coolingHistoryAppIDs.count,
-                        unknownCount: manager.unknownHistoricalAppIDQuota,
-                        maxQuota: manager.effectiveMaxAppIDQuota,
+                        liveCount: manager.displayedRegisteredAppIDs.count,
+                        coolingCount: manager.displayedCoolingHistoryAppIDs.count,
+                        unknownCount: manager.displayedUnknownHistoricalAppIDQuota,
+                        maxQuota: manager.displayedMaxAppIDQuota,
                         barHeight: 5.5,
                         spacing: 4
                     )
 
                     HStack(spacing: 12) {
-                        quotaLegendItem(color: .blue.opacity(0.85), text: "存活 \(manager.registeredAppIDs.count)")
-                        if !manager.coolingHistoryAppIDs.isEmpty {
-                            quotaLegendItem(color: .orange, text: "冷却 \(manager.coolingHistoryAppIDs.count)")
+                        quotaLegendItem(color: .blue.opacity(0.85), text: "存活 \(manager.displayedRegisteredAppIDs.count)")
+                        if !manager.displayedCoolingHistoryAppIDs.isEmpty {
+                            quotaLegendItem(color: .orange, text: "冷却 \(manager.displayedCoolingHistoryAppIDs.count)")
                         }
-                        if manager.unknownHistoricalAppIDQuota > 0 {
-                            quotaLegendItem(color: .secondary.opacity(0.4), text: "历史 \(manager.unknownHistoricalAppIDQuota)")
+                        if manager.displayedUnknownHistoricalAppIDQuota > 0 {
+                            quotaLegendItem(color: .secondary.opacity(0.4), text: "历史 \(manager.displayedUnknownHistoricalAppIDQuota)")
                         }
-                        quotaLegendItem(color: .green, text: "可用 \(manager.effectiveRemainingAppIDQuota)")
+                        quotaLegendItem(color: .green, text: "可用 \(manager.displayedRemainingAppIDQuota)")
                         Spacer()
                     }
 
@@ -101,9 +113,9 @@ struct RegisteredAppIDsDetailView: View {
                         .font(.system(size: 11))
                         .foregroundColor(.secondary)
 
-                    if manager.effectiveRemainingAppIDQuota < max(0, manager.effectiveMaxAppIDQuota - manager.registeredAppIDs.count) {
-                        if manager.unknownHistoricalAppIDQuota > 0 {
-                            Text("提示：近 7 天已有已删除/注销的历史 App ID 仍占用名额（账本已追踪 \(manager.coolingHistoryAppIDs.count) 个，另有 \(manager.unknownHistoricalAppIDQuota) 个为开启账本前已被苹果抹除的占用），删除不会退回剩余次数。")
+                    if manager.displayedRemainingAppIDQuota < max(0, manager.displayedMaxAppIDQuota - manager.displayedRegisteredAppIDs.count) {
+                        if manager.displayedUnknownHistoricalAppIDQuota > 0 {
+                            Text("提示：近 7 天已有已删除/注销的历史 App ID 仍占用名额（账本已追踪 \(manager.displayedCoolingHistoryAppIDs.count) 个，另有 \(manager.displayedUnknownHistoricalAppIDQuota) 个为开启账本前已被苹果抹除的占用），删除不会退回剩余次数。")
                                 .font(.system(size: 11))
                                 .foregroundColor(.orange)
                         } else {
@@ -118,7 +130,7 @@ struct RegisteredAppIDsDetailView: View {
                 .cornerRadius(14)
                 
                 // MARK: - 2. 已登记列表
-                if manager.registeredAppIDs.isEmpty && manager.coolingHistoryAppIDs.isEmpty {
+                if manager.displayedRegisteredAppIDs.isEmpty && manager.displayedCoolingHistoryAppIDs.isEmpty {
                     VStack(spacing: 10) {
                         Text(manager.isLoggedInApple ? "暂无已登记 App ID" : "未登录 Apple ID")
                             .font(.system(size: 14))
@@ -139,18 +151,18 @@ struct RegisteredAppIDsDetailView: View {
                     .background(Color(UIColor.secondarySystemGroupedBackground))
                     .cornerRadius(14)
                 } else {
-                    if !manager.registeredAppIDs.isEmpty {
+                    if !manager.displayedRegisteredAppIDs.isEmpty {
                         appIDSection(
-                            title: "现存存活 (\(manager.registeredAppIDs.count))",
-                            items: manager.registeredAppIDs,
+                            title: "现存存活 (\(manager.displayedRegisteredAppIDs.count))",
+                            items: manager.displayedRegisteredAppIDs,
                             isCoolingSection: false
                         )
                     }
                     
-                    if !manager.coolingHistoryAppIDs.isEmpty {
+                    if !manager.displayedCoolingHistoryAppIDs.isEmpty {
                         appIDSection(
-                            title: "7 天历史账本 · 已注销冷却中 (\(manager.coolingHistoryAppIDs.count))",
-                            items: manager.coolingHistoryAppIDs,
+                            title: "7 天历史账本 · 已注销冷却中 (\(manager.displayedCoolingHistoryAppIDs.count))",
+                            items: manager.displayedCoolingHistoryAppIDs,
                             isCoolingSection: true
                         )
                     }
@@ -189,7 +201,7 @@ struct RegisteredAppIDsDetailView: View {
             _ = await manager.fetchAccountAppIDs(force: true)
         }
         .onAppear {
-            if manager.registeredAppIDs.isEmpty && manager.isLoggedInApple {
+            if manager.displayedRegisteredAppIDs.isEmpty && manager.isLoggedInApple {
                 Task {
                     _ = await manager.fetchAccountAppIDs()
                 }
@@ -214,9 +226,13 @@ struct RegisteredAppIDsDetailView: View {
                     Task {
                         let res = await manager.installExternalIPA(url: tempURL, targetBundleIDOverride: targetBundleID)
                         await MainActor.run {
-                            resultAlertTitle = res.success ? "借壳安装完成" : "安装未完成"
-                            resultAlertMessage = res.message
-                            showingResultAlert = true
+                            if res.success {
+                                GnoixToastCenter.shared.showSuccess(res.message, title: "借壳安装完成")
+                            } else {
+                                resultAlertTitle = "安装未完成"
+                                resultAlertMessage = res.message
+                                showingResultAlert = true
+                            }
                         }
                     }
                 } catch {

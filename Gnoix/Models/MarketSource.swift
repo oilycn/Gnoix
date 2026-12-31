@@ -4,6 +4,7 @@ import Foundation
 public enum MarketSourceType: String, Codable {
     case altstore = "altstore"        // AltStore / SideStore 标准 JSON 源
     case hiwiki = "hiwiki"            // HiWiki GitHub 开源精选实时源
+    case github = "github"            // 用户手动订阅的 GitHub 仓库源
 }
 
 /// 商店源定义模型

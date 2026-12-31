@@ -948,7 +948,7 @@ public struct LanguageDictionary {
         "开源协议": "Open Source License",
         "弹幕": "Danmaku",
         "当前": "Current",
-        "当前 Wi-Fi: %@，可穿透小火箭/VPN 回环拦截": "Current Wi-Fi: %@, bypasses Shadowrocket/VPN loopback",
+        "当前 Wi-Fi: %@，可穿透 VPN 回环拦截": "Current Wi-Fi: %@, bypasses VPN loopback",
         "当前为服务器模式，书源及内容由远端服务器托管解析。": "Currently in Server Mode. Book sources and contents are hosted remotely.",
         "当前为本地解析模式，使用内置 JavaScript 引擎与本地书源。": "Currently in Local Mode using built-in JS engine and local sources.",
         "当前主页": "Current Home",

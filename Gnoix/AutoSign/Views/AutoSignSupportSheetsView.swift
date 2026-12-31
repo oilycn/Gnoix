@@ -254,17 +254,17 @@ final class HealthCheckViewModel: ObservableObject {
                 return "回环未打通：10.7.0.1 未响应"
             }()
             let localDevVPNTip: String = wifiActive
-                ? "请打开 LocalDevVPN → 设置，将 Device IP 设为 10.7.0.0/24（不要填成本机 Tunnel IP 10.7.1.1/32），保存后断开再重连；并确认系统当前 VPN 确实是 LocalDevVPN，而非其它代理。"
-                : "iOS 在蜂窝数据开启时会拒绝 LocalDevVPN 的回环新连接；请连接 Wi‑Fi/热点后重测，或保持 LocalDevVPN 连接并在控制中心临时关闭蜂窝数据后再重测（LocalDevVPN 在断网瞬间仍可用）。"
+                ? "请确认当前回环/代理通道已将 10.7.0.1 纳入本机回环，并保持 Wi‑Fi/热点连接；修改配置后断开再重连。"
+                : "iOS 在蜂窝数据下可能拒绝回环新连接；请连接 Wi‑Fi/热点后重测，或使用带 10.7.* 网卡的本地回环隧道。"
             let loopbackFailureHint: String = {
-                let head = "配对：\(pairingModeDescription)。检测到回环接口 \(interfaceSummary)（LocalDevVPN 隧道已建立），但 10.7.0.1:62078 不可用\(diagSuffix)。"
+                let head = "配对：\(pairingModeDescription)。检测到回环接口 \(interfaceSummary)（回环隧道已建立），但 10.7.0.1:62078 不可用\(diagSuffix)。"
                 if wifiActive {
                     return "\(head)\n当前已连接 Wi‑Fi/热点：\(localDevVPNTip)\n并确认「设置 → 隐私与安全性 → 本地网络」中 Gnoix 已开启。"
                 }
                 let dualNote = isDualPairing
                     ? "双协议任一通道都需要可用网络：Wi‑Fi/热点下 Lockdown 可走免 VPN 直连；纯蜂窝/5G 下只能走 10.7.0.1 回环。"
                     : "纯蜂窝/5G 下只能走 10.7.0.1 回环。"
-                return "\(head)\n当前为蜂窝网络且未连接 Wi‑Fi/热点。\(dualNote)\(localDevVPNTip)\n若关闭蜂窝后仍不稳定，再把 LocalDevVPN 的 Device IP 改为 10.7.0.0/24 保存并重连；同时确认「本地网络」中 Gnoix 已开启。"
+                return "\(head)\n当前为蜂窝网络且未连接 Wi‑Fi/热点。\(dualNote)\(localDevVPNTip)\n同时确认「本地网络」中 Gnoix 已开启。"
             }()
 
             DispatchQueue.main.async {
@@ -301,7 +301,7 @@ final class HealthCheckViewModel: ObservableObject {
                             self.vpnSuccess = true
                             self.vpnVerified = true
                             self.vpnStatusText = "回环 VPN 已就绪（5G 断网卡点）"
-                            self.vpnHintText = "已检测到回环接口 \(interfaceSummary)。当前为纯蜂窝网络，安装或续签时会自动引导临时关闭蜂窝完成握手；后台自动续签请使用快捷指令「免 Wi‑Fi 两段续签」（也可连 Wi‑Fi 或开热点直通）。"
+                            self.vpnHintText = "已检测到回环接口 \(interfaceSummary)。当前为蜂窝断网卡点模式（含 5G 未开热点，或 5G 开热点且仅含 RemotePairing），安装或续签时保持 VPN 开启并按提示临时关闭蜂窝完成握手；后台自动续签请使用快捷指令「免 Wi‑Fi 两段续签」。"
                         } else if isDirect {
                             self.vpnStatusText = "免 VPN 直连已就绪"
                             self.vpnHintText = assessment.loopbackVerified
@@ -335,8 +335,13 @@ final class HealthCheckViewModel: ObservableObject {
                             self.vpnHintText = "RemotePairing 模式必须开启本地回环 VPN；或导入 GnoixPair Lockdown 配对文件自动合并后走 Wi‑Fi 免 VPN 直连。"
                         } else {
                             self.probeKind = probe.kind == .none ? nil : probe.kind
-                            self.vpnStatusText = "通道未就绪"
-                            self.vpnHintText = "连接 Wi‑Fi/热点可免 VPN 直连；纯蜂窝请开启本地回环 VPN。"
+                            if probe.kind == .loopbackVPN, probe.utunAddress?.hasPrefix("10.7.") != true {
+                                self.vpnStatusText = "代理 VPN 未放行 10.7.0.1 回环"
+                                self.vpnHintText = "检测到 VPN 接口 \(interfaceSummary)\(diagSuffix)，但 10.7.0.1 未握手。\n请先连接 Wi‑Fi/热点，确认当前网络通道已将 10.7.0.1 纳入本机回环并重新连接；若仍不可用，可改用独立 P12 证书通道（无需回环）或内置回环。" + pairingNote
+                            } else {
+                                self.vpnStatusText = "通道未就绪"
+                                self.vpnHintText = "连接 Wi‑Fi/热点可免 VPN 直连；纯蜂窝请开启本地回环 VPN。\(diagSuffix)"
+                            }
                         }
                     }
                 } else {
@@ -361,7 +366,7 @@ final class HealthCheckViewModel: ObservableObject {
                             self.vpnSuccess = true
                             self.vpnVerified = true
                             self.vpnStatusText = "回环 VPN 已就绪（5G 断网卡点）"
-                            self.vpnHintText = "已检测到回环接口 \(interfaceSummary)。当前为纯蜂窝网络，安装或续签时会自动引导临时关闭蜂窝完成握手；后台自动续签请使用快捷指令「免 Wi‑Fi 两段续签」。" + pairingNote
+                            self.vpnHintText = "已检测到回环接口 \(interfaceSummary)。当前为蜂窝断网卡点模式，安装或续签时保持 VPN 开启并按提示临时关闭蜂窝完成握手；后台自动续签请使用快捷指令「免 Wi‑Fi 两段续签」。" + pairingNote
                         } else if probe.utunAddress?.hasPrefix("10.7.") == true {
                             self.vpnSuccess = false
                             self.vpnStatusText = "\(loopbackFailureTitle)（回环接口已建立）"
@@ -370,7 +375,7 @@ final class HealthCheckViewModel: ObservableObject {
                             self.vpnSuccess = false
                             self.vpnStatusText = "VPN 接口未打通 10.7.0.1 回环"
                             let addrInfo = probe.utunAddress.map { "（\($0)）" } ?? ""
-                            self.vpnHintText = "检测到非 10.7.* 的代理/VPN 接口\(addrInfo)，未放行 10.7.0.1 回环。请切换至 LocalDevVPN / WireGuard / 内置回环，或在当前代理配置中放行 10.7.0.1。" + pairingNote
+                            self.vpnHintText = "检测到非 10.7.* 的代理/VPN 接口\(addrInfo)，未放行 10.7.0.1 回环。请确认当前通道已配置 10.7.0.1 本机回环并重新连接，或改用独立 P12 证书通道 / 内置回环。" + pairingNote
                         }
                     case .selfLAN, .selfLoopback:
                         self.probeKind = probe.kind
@@ -381,7 +386,7 @@ final class HealthCheckViewModel: ObservableObject {
                         self.probeKind = nil
                         self.vpnSuccess = false
                         self.vpnStatusText = "未检测到可用通道"
-                        self.vpnHintText = "连接 Wi‑Fi/热点可免 VPN 直连；纯蜂窝请开启 10.7.0.1 回环 VPN（Clash Mi / WireGuard / 内置回环）。" + pairingNote
+                        self.vpnHintText = "连接 Wi‑Fi/热点可免 VPN 直连；纯蜂窝请开启 10.7.0.1 本地回环通道或内置回环。" + pairingNote
                     }
                 }
             }
@@ -818,7 +823,7 @@ struct OTASettingsSheetView: View {
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text("优先局域网 IP 直连")
                                             .font(.system(size: 14))
-                                        Text("当前 Wi-Fi: \(lanIP)，可穿透小火箭/VPN 回环拦截")
+                                        Text("当前 Wi-Fi: \(lanIP)，可穿透 VPN 回环拦截")
                                             .font(.system(size: 11.5))
                                             .foregroundColor(.secondary)
                                     }
@@ -979,60 +984,55 @@ struct OTASettingsSheetView: View {
     }
 }
 
-/// 设备配对凭证与 UDID 详情管理弹窗 (分层清晰：免电脑自建 + 系统文件导入 + 原生文件导出 + UDID手动修订)
+/// 设备配对凭证与 UDID 详情管理弹窗（统一 GnoixDS 分层：状态与 UDID 一体卡 / 配对方式 / GnoixPair 工具）
 struct EditUDIDSheetView: View {
     @ObservedObject var manager = AutoSignManager.shared
     @Environment(\.presentationMode) var presentationMode
-    
+
     @State private var inputUDID: String = ""
+    @State private var isEditingUDID: Bool = false
     @State private var statusMessage: String? = nil
     @State private var isSuccessMessage: Bool = false
     @State private var showOnDevicePairing: Bool = false
     @State private var showClearConfirm: Bool = false
     @State private var copiedUDID: Bool = false
-    @State private var showExportActionSheet: Bool = false
-    
+
+    private var statusTintColor: Color {
+        guard manager.pairingFile != nil else { return .orange }
+        return manager.pairingCredentialRejected ? .red : .teal
+    }
+
+    private var currentUDIDDisplay: String {
+        if let saved = manager.pairingFile?.udid,
+           !saved.isEmpty,
+           saved != "未绑定设备UDID" {
+            return saved
+        }
+        return ""
+    }
+
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(spacing: 20) {
-                    // MARK: - 1. 状态提示反馈横幅
+                VStack(spacing: 16) {
                     if let msg = statusMessage {
-                        HStack(spacing: 8) {
-                            Image(systemName: isSuccessMessage ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                                .foregroundColor(isSuccessMessage ? .green : .orange)
-                            Text(msg)
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundColor(isSuccessMessage ? .green : .orange)
-                            Spacer()
-                        }
-                        .padding(12)
-                        .background((isSuccessMessage ? Color.green : Color.orange).opacity(0.12))
-                        .cornerRadius(12)
+                        feedbackBanner(message: msg, isSuccess: isSuccessMessage)
                     }
-                    
-                    // MARK: - 2. 当前已配对凭证卡片 (若已就绪，含导出与管理功能)
-                    if let pairing = manager.pairingFile {
-                        currentPairingCard(pairing)
-                    }
-                    
-                    // MARK: - 3. 推荐方式：手机免电脑自建配对 (Hero Card)
-                    recommendedHeroCard
 
-                    // MARK: - 3.5 安卓设备 OTG 免电脑生成 Lockdown 配对文件
-                    androidPairingCard
-                    
-                    // MARK: - 4. 备用方式：从电脑/外部文件导入
-                    externalImportSection
-                    
-                    // MARK: - 5. 设备标识符 (UDID) 查看与修改
-                    udidSection
+                    // 1. 顶部主卡：配对状态 + 协议能力 + 统一 UDID + 导出/清空
+                    statusAndUDIDCard
+
+                    // 2. 配对方式（免电脑配对 + 文件导入）
+                    pairingMethodsSection
+
+                    // 3. GnoixPair 辅助工具（安卓 APK + 桌面版）
+                    pairingToolsSection
                 }
                 .padding(.horizontal, 16)
-                .padding(.top, 16)
+                .padding(.top, 12)
                 .padding(.bottom, 32)
             }
-            .background(Color(UIColor.systemGroupedBackground).ignoresSafeArea())
+            .gnoixAmbientBackground(tint: statusTintColor)
             .navigationTitle("设备配对与 UDID")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -1041,33 +1041,26 @@ struct EditUDIDSheetView: View {
                         presentationMode.wrappedValue.dismiss()
                     }
                 }
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("保存") {
-                        let clean = inputUDID.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !clean.isEmpty {
-                            manager.updatePairingFileUDID(clean)
+                if isEditingUDID {
+                    ToolbarItem(placement: .navigationBarTrailing) {
+                        Button("保存") {
+                            saveInputUDID()
                         }
-                        presentationMode.wrappedValue.dismiss()
+                        .font(.system(size: 15, weight: .semibold))
                     }
-                    .font(.system(size: 15, weight: .semibold))
                 }
             }
             .onAppear {
-                if let saved = manager.pairingFile?.udid, saved != "未绑定设备UDID", !saved.isEmpty {
-                    inputUDID = saved
-                } else {
-                    inputUDID = ""
-                }
+                inputUDID = currentUDIDDisplay
             }
             .sheet(isPresented: $showOnDevicePairing) {
                 OnDevicePairingSheetView { pairedUDID in
                     inputUDID = pairedUDID
+                    isEditingUDID = false
                     if let persistError = manager.pairingPersistenceError {
-                        isSuccessMessage = false
-                        statusMessage = "配对已生效，但持久化失败: \(persistError)"
+                        showFeedback("配对已生效，但持久化失败: \(persistError)", success: false)
                     } else {
-                        isSuccessMessage = true
-                        statusMessage = "手机配对成功"
+                        showFeedback("手机配对成功", success: true)
                     }
                     UINotificationFeedbackGenerator().notificationOccurred(.success)
                 }
@@ -1078,392 +1071,490 @@ struct EditUDIDSheetView: View {
                     message: Text("清空后将无法使用端内直装与自签服务，您可随时重新自建或导入。"),
                     primaryButton: .destructive(Text("清空")) {
                         manager.removePairingFile()
-                        statusMessage = "已清空配对凭证"
-                        isSuccessMessage = true
+                        inputUDID = ""
+                        isEditingUDID = false
+                        showFeedback("已清空配对凭证", success: true)
                     },
                     secondaryButton: .cancel(Text("取消"))
                 )
             }
         }
     }
-    
-    // MARK: - 子视图组件
-    
-    /// 当前配对凭证卡片 (含导出 <UDID>.plist 与管理)
-    private func currentPairingCard(_ pairing: PairingFile) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 8) {
-                Image(systemName: "checkmark.shield.fill")
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundColor(.green)
-                Text("配对已就绪")
-                    .font(.system(size: 14.5, weight: .bold))
-                
-                Spacer()
-            }
 
-            Text(pairing.channelSupportSummary)
-                .font(.system(size: 11.5))
-                .foregroundColor(.secondary)
+    // MARK: - 顶部反馈横幅
+
+    private func feedbackBanner(message: String, isSuccess: Bool) -> some View {
+        let tint: Color = isSuccess ? .green : .orange
+        return HStack(spacing: 8) {
+            Image(systemName: isSuccess ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundColor(tint)
+            Text(message)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundColor(.primary)
                 .fixedSize(horizontal: false, vertical: true)
-
-            Divider()
-            
-            // UDID 快速展示与复制
-            VStack(alignment: .leading, spacing: 4) {
-                Text("设备 UDID")
-                    .font(.system(size: 11.5, weight: .medium))
+            Spacer(minLength: 4)
+            Button {
+                withAnimation(GnoixDS.select) {
+                    statusMessage = nil
+                }
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 11, weight: .bold))
                     .foregroundColor(.secondary)
-                
-                HStack {
-                    Text(pairing.udid)
-                        .font(.system(size: 12.5, weight: .bold, design: .monospaced))
-                        .foregroundColor(.primary)
-                        .lineLimit(1)
-                    Spacer()
-                    Button {
-                        UIPasteboard.general.string = pairing.udid
-                        copiedUDID = true
-                        UINotificationFeedbackGenerator().notificationOccurred(.success)
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
-                            copiedUDID = false
-                        }
-                    } label: {
-                        HStack(spacing: 3) {
-                            Image(systemName: copiedUDID ? "checkmark" : "doc.on.doc")
-                            Text(copiedUDID ? "已复制" : "复制")
-                        }
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(copiedUDID ? .green : .accentColor)
-                    }
-                }
-                .padding(9)
-                .background(Color(UIColor.tertiarySystemGroupedBackground))
-                .cornerRadius(8)
+                    .frame(width: 22, height: 22)
+                    .contentShape(Rectangle())
             }
-            
-            Divider()
-            
-            // 操作栏：导出配对文件 (<UDID>.plist) 与清空凭证
-            HStack(spacing: 10) {
-                // 核心需求：导出配对文件 (系统原生存储/分享，绝不空白)
-                Menu {
-                    Button {
-                        exportPairingFileToSystemPicker(pairing)
-                    } label: {
-                        Label("存储到「文件」App", systemImage: "folder.badge.plus")
-                    }
-                    
-                    Button {
-                        exportPairingFileToShareSheet(pairing)
-                    } label: {
-                        Label("系统分享 (隔空投送 / 微信)", systemImage: "square.and.arrow.up")
-                    }
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "square.and.arrow.up.fill")
-                            .font(.system(size: 13, weight: .semibold))
-                        Text("导出配对文件 (\(pairing.udid.prefix(8))...plist)")
-                            .font(.system(size: 12.5, weight: .bold))
-                            .lineLimit(1)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 10)
-                    .background(Color.blue.opacity(0.12))
-                    .foregroundColor(.blue)
-                    .cornerRadius(9)
-                }
-                
-                Button {
-                    showClearConfirm = true
-                } label: {
-                    Text("清空凭证")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 10)
-                        .background(Color.red.opacity(0.1))
-                        .foregroundColor(.red)
-                        .cornerRadius(9)
-                }
-            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("关闭提示")
         }
-        .padding(14)
-        .background(Color(UIColor.secondarySystemGroupedBackground))
-        .cornerRadius(16)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(tint.opacity(0.12), in: RoundedRectangle(cornerRadius: GnoixDS.controlRadius, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 16)
-                .stroke(Color.green.opacity(0.25), lineWidth: 1)
+            RoundedRectangle(cornerRadius: GnoixDS.controlRadius, style: .continuous)
+                .strokeBorder(tint.opacity(0.24), lineWidth: 0.7)
         )
     }
-    
-    /// 推荐方式：免电脑自建配对 (Hero Card)
-    private var recommendedHeroCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("手机配对")
-                    .font(.system(size: 12.5, weight: .bold))
-                    .foregroundColor(.secondary)
-                Spacer()
-                Text("iOS 27+")
-                    .font(.system(size: 11))
-                    .foregroundColor(.secondary)
-            }
-            .padding(.horizontal, 4)
-            
-            Button {
-                showOnDevicePairing = true
-            } label: {
-                HStack(spacing: 12) {
-                    ZStack {
-                        Circle()
-                            .fill(LinearGradient(
-                                colors: [Color.blue.opacity(0.25), Color.purple.opacity(0.25)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            ))
-                            .frame(width: 48, height: 48)
-                        
-                        Image(systemName: "bolt.badge.automatic.fill")
-                            .font(.system(size: 22, weight: .bold))
-                            .foregroundColor(.white)
-                    }
-                    
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 6) {
-                            Text("免电脑配对")
-                                .font(.system(size: 15, weight: .bold))
-                        }
-                        
-                        Text("在开发者模式中输入 PIN")
-                            .font(.system(size: 11.5))
-                            .opacity(0.9)
-                            .lineLimit(2)
-                    }
-                    
-                    Spacer()
-                    
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 13, weight: .semibold))
-                        .opacity(0.8)
+
+    // MARK: - Section 1: 配对状态 + 协议能力 + 统一 UDID + 导出管理
+
+    private var statusAndUDIDCard: some View {
+        let pairing = manager.pairingFile
+        let isRejected = manager.pairingCredentialRejected
+        let iconName: String = {
+            if pairing == nil { return "link.badge.plus" }
+            return isRejected ? "exclamationmark.shield.fill" : "checkmark.shield.fill"
+        }()
+        let titleText: String = {
+            if pairing == nil { return "未配对设备" }
+            return isRejected ? "配对凭证已失效" : "配对已就绪"
+        }()
+        let subtitleText: String = {
+            guard let pairing else { return "导入或生成配对文件后即可端内直装与续签" }
+            return isRejected ? "系统信任已过期，请重新配对或导入文件" : pairing.channelSupportSummary
+        }()
+        let badgeText: String = {
+            if pairing == nil { return "待配置" }
+            return isRejected ? "已失效" : "已就绪"
+        }()
+
+        return VStack(alignment: .leading, spacing: 0) {
+            // 状态头部
+            HStack(spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 13, style: .continuous)
+                        .fill(statusTintColor.opacity(0.14))
+                        .frame(width: 44, height: 44)
+                    Image(systemName: iconName)
+                        .font(.system(size: 20, weight: .semibold))
+                        .foregroundColor(statusTintColor)
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 14)
-                .background(
-                    LinearGradient(
-                        colors: [Color.blue, Color.purple],
-                        startPoint: .leading,
-                        endPoint: .trailing
-                    )
-                )
-                .foregroundColor(.white)
-                .cornerRadius(14)
-                .shadow(color: Color.blue.opacity(0.25), radius: 6, x: 0, y: 3)
-            }
-        }
-    }
-    
-    /// 安卓设备配对：安卓手机 / 电视 / 投影仪通过 OTG 连接 iPhone，生成 Classic Lockdown 配对文件
-    private var androidPairingCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("安卓设备配对")
-                    .font(.system(size: 12.5, weight: .bold))
-                    .foregroundColor(.secondary)
-                Spacer()
-                Text("无需电脑 · 生成 Lockdown 文件")
-                    .font(.system(size: 11))
-                    .foregroundColor(.secondary)
-            }
-            .padding(.horizontal, 4)
 
-            Button {
-                UIApplication.shared.open(GnoixGitHubLinks.gnoixPairAndroidAPKURL)
-            } label: {
-                HStack(spacing: 12) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(Color.green.opacity(0.12))
-                            .frame(width: 42, height: 42)
-                        Image(systemName: "square.and.arrow.down.fill")
-                            .font(.system(size: 17, weight: .semibold))
-                            .foregroundColor(.green)
-                    }
-
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("下载安卓版 GnoixPair APK")
-                            .font(.system(size: 14.5, weight: .semibold))
-                            .foregroundColor(.primary)
-                        Text("安卓手机 / 电视 / 投影仪 OTG 连接 iPhone，生成 Lockdown 配对文件后返回本页导入")
-                            .font(.system(size: 11.5))
-                            .foregroundColor(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-
-                    Spacer(minLength: 4)
-
-                    Image(systemName: "arrow.down.circle.fill")
-                        .font(.system(size: 19, weight: .semibold))
-                        .foregroundColor(.green)
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 13)
-                .background(Color(UIColor.secondarySystemGroupedBackground))
-                .cornerRadius(14)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 14)
-                        .stroke(Color.green.opacity(0.16), lineWidth: 0.8)
-                )
-            }
-
-            HStack(spacing: 4) {
-                Text("电脑配对可使用 macOS / Windows 桌面版")
-                    .font(.system(size: 11.5))
-                    .foregroundColor(.secondary)
-                Button {
-                    UIApplication.shared.open(GnoixGitHubLinks.gnoixPairReleasesURL)
-                } label: {
-                    Text("GitHub Releases")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundColor(.accentColor)
-                }
-            }
-            .padding(.horizontal, 4)
-        }
-    }
-
-    /// 外部配对文件导入 (纯净系统文件 App 调用)
-    private var externalImportSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("导入配对文件")
-                    .font(.system(size: 12.5, weight: .bold))
-                    .foregroundColor(.secondary)
-                Spacer()
-                Text(".mobiledevicepairing / .plist")
-                    .font(.system(size: 11))
-                    .foregroundColor(.secondary)
-            }
-            .padding(.horizontal, 4)
-            
-            Button {
-                DocumentPickerHelper.pickPairingFile { pairing in
-                    let persisted = manager.savePairingFile(pairing)
-                    inputUDID = pairing.udid
-                    if persisted {
-                        isSuccessMessage = true
-                        statusMessage = "配对文件已导入"
-                    } else {
-                        isSuccessMessage = false
-                        statusMessage = "配对文件已生效，但持久化失败: \(manager.pairingPersistenceError ?? "Keychain 写入失败")"
-                    }
-                    UINotificationFeedbackGenerator().notificationOccurred(.success)
-                } onError: { err in
-                    isSuccessMessage = false
-                    statusMessage = err
-                }
-            } label: {
-                HStack(spacing: 12) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(Color.blue.opacity(0.12))
-                            .frame(width: 40, height: 40)
-                        Image(systemName: "folder.badge.plus")
-                            .font(.system(size: 18, weight: .semibold))
-                            .foregroundColor(.blue)
-                    }
-                    
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("从文件中选择")
-                            .font(.system(size: 14.5, weight: .semibold))
-                            .foregroundColor(.primary)
-                        Text("选择配对文件")
-                            .font(.system(size: 11.5))
-                            .foregroundColor(.secondary)
-                    }
-                    
-                    Spacer()
-                    
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundColor(Color(UIColor.tertiaryLabel))
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 14)
-                .background(Color(UIColor.secondarySystemGroupedBackground))
-                .cornerRadius(14)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 14)
-                        .stroke(Color.primary.opacity(0.04), lineWidth: 0.5)
-                )
-            }
-
-            HStack(spacing: 4) {
-                Text("免 VPN 直连需使用")
-                    .font(.system(size: 11.5))
-                    .foregroundColor(.secondary)
-                Button {
-                    UIApplication.shared.open(GnoixGitHubLinks.gnoixPairReleasesURL)
-                } label: {
-                    Text("GnoixPair 1.0.2+")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundColor(.accentColor)
-                }
-                Text("导出配对文件")
-                    .font(.system(size: 11.5))
-                    .foregroundColor(.secondary)
-            }
-            .padding(.horizontal, 4)
-        }
-    }
-    
-    /// 设备标识符 UDID 查看与修改
-    private var udidSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("设备 UDID")
-                .font(.system(size: 12.5, weight: .bold))
-                .foregroundColor(.secondary)
-                .padding(.horizontal, 4)
-            
-            VStack(spacing: 10) {
-                TextField("输入或粘贴 UDID", text: $inputUDID)
-                    .font(.system(size: 13, design: .monospaced))
-                    .autocapitalization(.none)
-                    .disableAutocorrection(true)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 11)
-                    .background(Color(UIColor.tertiarySystemGroupedBackground))
-                    .cornerRadius(10)
-                
-                HStack {
-                    Button("粘贴") {
-                        if let paste = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines), !paste.isEmpty {
-                            inputUDID = paste
-                        }
-                    }
-                    .font(.system(size: 12))
-                    
-                    Spacer()
-                    
-                    if !inputUDID.isEmpty {
-                        Button("清空") {
-                            inputUDID = ""
-                        }
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(titleText)
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundColor(.primary)
+                    Text(subtitleText)
                         .font(.system(size: 12))
                         .foregroundColor(.secondary)
-                    }
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                .padding(.horizontal, 4)
+
+                Spacer(minLength: 6)
+
+                Text(badgeText)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(statusTintColor)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(statusTintColor.opacity(0.12), in: Capsule())
             }
-            .padding(14)
-            .background(Color(UIColor.secondarySystemGroupedBackground))
-            .cornerRadius(14)
-            .overlay(
-                RoundedRectangle(cornerRadius: 14)
-                    .stroke(Color.primary.opacity(0.04), lineWidth: 0.5)
-            )
+            .padding(16)
+
+            // 协议能力指示条
+            if let pairing {
+                HStack(spacing: 8) {
+                    protocolChip(
+                        title: "Lockdown 免VPN",
+                        available: pairing.hasLockdownCredentials,
+                        tint: .teal
+                    )
+                    protocolChip(
+                        title: "RemotePairing",
+                        available: pairing.hasRemotePairingCredentials,
+                        tint: .indigo
+                    )
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 14)
+            }
+
+            GnoixRowDivider(leadingInset: 16)
+
+            // 统一 UDID 查看 / 复制 / 行内编辑
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("设备 UDID")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(.secondary)
+
+                    Spacer()
+
+                    if !isEditingUDID && !currentUDIDDisplay.isEmpty {
+                        Button {
+                            UIPasteboard.general.string = currentUDIDDisplay
+                            copiedUDID = true
+                            UINotificationFeedbackGenerator().notificationOccurred(.success)
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                                copiedUDID = false
+                            }
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: copiedUDID ? "checkmark" : "doc.on.doc")
+                                Text(copiedUDID ? "已复制" : "复制")
+                            }
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(copiedUDID ? .green : .accentColor)
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    if !currentUDIDDisplay.isEmpty || isEditingUDID {
+                        Text("·")
+                            .font(.system(size: 12))
+                            .foregroundColor(Color(UIColor.tertiaryLabel))
+                    }
+
+                    Button {
+                        withAnimation(GnoixDS.select) {
+                            if isEditingUDID {
+                                inputUDID = currentUDIDDisplay
+                                isEditingUDID = false
+                            } else {
+                                inputUDID = currentUDIDDisplay
+                                isEditingUDID = true
+                            }
+                        }
+                    } label: {
+                        Text(isEditingUDID ? "取消" : "修改")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(isEditingUDID ? .secondary : .accentColor)
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if isEditingUDID {
+                    VStack(spacing: 10) {
+                        TextField("输入或粘贴设备 UDID", text: $inputUDID)
+                            .font(.system(size: 12.5, design: .monospaced))
+                            .autocapitalization(.none)
+                            .disableAutocorrection(true)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 10)
+                            .background(GnoixDS.elevatedFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                        HStack(spacing: 12) {
+                            Button("粘贴") {
+                                if let paste = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines), !paste.isEmpty {
+                                    inputUDID = paste
+                                }
+                            }
+                            .font(.system(size: 12, weight: .medium))
+
+                            if !inputUDID.isEmpty {
+                                Button("清空") {
+                                    inputUDID = ""
+                                }
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundColor(.secondary)
+                            }
+
+                            Spacer()
+
+                            Button {
+                                saveInputUDID()
+                            } label: {
+                                Text("保存 UDID")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                                    .background(Color.accentColor, in: Capsule())
+                            }
+                            .buttonStyle(GnoixPressButtonStyle())
+                            .disabled(inputUDID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+                    }
+                } else {
+                    Text(currentUDIDDisplay.isEmpty ? "尚未绑定 UDID" : currentUDIDDisplay)
+                        .font(.system(size: 12.5, weight: currentUDIDDisplay.isEmpty ? .regular : .semibold, design: .monospaced))
+                        .foregroundColor(currentUDIDDisplay.isEmpty ? .secondary : .primary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 10)
+                        .background(GnoixDS.elevatedFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 13)
+
+            // 导出与清空（仅已配对时显示）
+            if let pairing {
+                GnoixRowDivider(leadingInset: 16)
+
+                HStack(spacing: 10) {
+                    Menu {
+                        Button {
+                            exportPairingFileToSystemPicker(pairing)
+                        } label: {
+                            Label("存储到「文件」App", systemImage: "folder.badge.plus")
+                        }
+
+                        Button {
+                            exportPairingFileToShareSheet(pairing)
+                        } label: {
+                            Label("系统分享 (隔空投送 / 微信)", systemImage: "square.and.arrow.up")
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "square.and.arrow.up")
+                                .font(.system(size: 12.5, weight: .semibold))
+                            Text("导出配对文件")
+                                .font(.system(size: 13, weight: .semibold))
+                                .lineLimit(1)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
+                        .background(Color.blue.opacity(0.11), in: RoundedRectangle(cornerRadius: GnoixDS.controlRadius, style: .continuous))
+                        .foregroundColor(.blue)
+                    }
+
+                    Button {
+                        showClearConfirm = true
+                    } label: {
+                        Text("清空")
+                            .font(.system(size: 13, weight: .semibold))
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+                            .background(Color.red.opacity(0.10), in: RoundedRectangle(cornerRadius: GnoixDS.controlRadius, style: .continuous))
+                            .foregroundColor(.red)
+                    }
+                    .buttonStyle(GnoixPressButtonStyle())
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 13)
+            }
+        }
+        .gnoixCard(
+            radius: GnoixDS.heroRadius,
+            accentBorder: statusTintColor.opacity(0.24),
+            tintWash: statusTintColor
+        )
+    }
+
+    private func protocolChip(title: String, available: Bool, tint: Color) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: available ? "checkmark.circle.fill" : "circle")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundColor(available ? tint : Color(UIColor.tertiaryLabel))
+            Text(title)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundColor(available ? tint : .secondary)
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 4.5)
+        .background(
+            (available ? tint.opacity(0.11) : GnoixDS.elevatedFill),
+            in: Capsule()
+        )
+    }
+
+    // MARK: - Section 2: 配对方式
+
+    private var pairingMethodsSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("配对方式")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(.secondary)
+                Spacer()
+                if manager.pairingFile != nil {
+                    Text("导入新协议会自动合并")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(Color(UIColor.tertiaryLabel))
+                }
+            }
+            .padding(.horizontal, 4)
+
+            VStack(spacing: 0) {
+                Button {
+                    showOnDevicePairing = true
+                } label: {
+                    pairingActionRow(
+                        icon: "bolt.fill",
+                        iconColor: .indigo,
+                        title: "免电脑配对",
+                        badge: "iOS 27+",
+                        subtitle: "在系统开发者模式中输入 PIN 码自动生成",
+                        trailingIcon: "chevron.right"
+                    )
+                }
+                .buttonStyle(GnoixPressButtonStyle())
+
+                GnoixRowDivider(leadingInset: 56)
+
+                Button {
+                    DocumentPickerHelper.pickPairingFile { pairing in
+                        let persisted = manager.savePairingFile(pairing)
+                        inputUDID = pairing.udid
+                        isEditingUDID = false
+                        if persisted {
+                            showFeedback("配对文件已导入", success: true)
+                        } else {
+                            showFeedback("配对文件已生效，但持久化失败: \(manager.pairingPersistenceError ?? "Keychain 写入失败")", success: false)
+                        }
+                        UINotificationFeedbackGenerator().notificationOccurred(.success)
+                    } onError: { err in
+                        showFeedback(err, success: false)
+                    }
+                } label: {
+                    pairingActionRow(
+                        icon: "folder.badge.plus",
+                        iconColor: .blue,
+                        title: "从文件导入配对凭证",
+                        badge: nil,
+                        subtitle: "支持 .mobiledevicepairing / .plist 文件",
+                        trailingIcon: "chevron.right"
+                    )
+                }
+                .buttonStyle(GnoixPressButtonStyle())
+            }
+            .gnoixCard(radius: GnoixDS.cardRadius)
         }
     }
-    
+
+    // MARK: - Section 3: GnoixPair 辅助工具
+
+    private var pairingToolsSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("GnoixPair 辅助工具")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(.secondary)
+                Spacer()
+                Text("生成 Lockdown 免 VPN 凭证")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(Color(UIColor.tertiaryLabel))
+            }
+            .padding(.horizontal, 4)
+
+            VStack(spacing: 0) {
+                Button {
+                    UIApplication.shared.open(GnoixGitHubLinks.gnoixPairAndroidAPKURL)
+                } label: {
+                    pairingActionRow(
+                        icon: "arrow.down.app.fill",
+                        iconColor: .green,
+                        title: "安卓版 GnoixPair APK",
+                        badge: nil,
+                        subtitle: "安卓手机 / 电视 OTG 连接 iPhone 免电脑生成",
+                        trailingIcon: "arrow.up.right"
+                    )
+                }
+                .buttonStyle(GnoixPressButtonStyle())
+
+                GnoixRowDivider(leadingInset: 56)
+
+                Button {
+                    UIApplication.shared.open(GnoixGitHubLinks.gnoixPairReleasesURL)
+                } label: {
+                    pairingActionRow(
+                        icon: "desktopcomputer",
+                        iconColor: .teal,
+                        title: "电脑版 GnoixPair (macOS / Windows)",
+                        badge: nil,
+                        subtitle: "前往 GitHub Releases 下载 1.0.2+ 桌面工具",
+                        trailingIcon: "arrow.up.right"
+                    )
+                }
+                .buttonStyle(GnoixPressButtonStyle())
+            }
+            .gnoixCard(radius: GnoixDS.cardRadius)
+        }
+    }
+
+    private func pairingActionRow(
+        icon: String,
+        iconColor: Color,
+        title: String,
+        badge: String?,
+        subtitle: String,
+        trailingIcon: String
+    ) -> some View {
+        HStack(spacing: 12) {
+            ZStack {
+                RoundedRectangle(cornerRadius: GnoixDS.iconRadius, style: .continuous)
+                    .fill(iconColor.opacity(0.13))
+                    .frame(width: 34, height: 34)
+                Image(systemName: icon)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundColor(iconColor)
+            }
+
+            VStack(alignment: .leading, spacing: 2.5) {
+                HStack(spacing: 6) {
+                    Text(title)
+                        .font(.system(size: 14.5, weight: .semibold))
+                        .foregroundColor(.primary)
+                        .lineLimit(1)
+                    if let badge {
+                        Text(badge)
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(iconColor)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(iconColor.opacity(0.12), in: Capsule())
+                    }
+                }
+                Text(subtitle)
+                    .font(.system(size: 11.5))
+                    .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Spacer(minLength: 6)
+
+            Image(systemName: trailingIcon)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundColor(Color(UIColor.tertiaryLabel))
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .contentShape(Rectangle())
+    }
+
+    private func saveInputUDID() {
+        let clean = inputUDID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        manager.updatePairingFileUDID(clean)
+        withAnimation(GnoixDS.select) {
+            isEditingUDID = false
+        }
+        showFeedback("已更新设备 UDID", success: true)
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+    }
+
+    private func showFeedback(_ message: String, success: Bool) {
+        withAnimation(GnoixDS.select) {
+            isSuccessMessage = success
+            statusMessage = message
+        }
+    }
+
     // MARK: - 原生文件导出与存储逻辑 (杜绝 SwiftUI 嵌套 Sheet 空白 Bug)
     
     /// 直接调用系统「存储到文件」选择器 (原生官方保存通道)

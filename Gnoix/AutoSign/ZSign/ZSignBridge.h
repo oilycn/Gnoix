@@ -73,6 +73,9 @@ NS_ASSUME_NONNULL_BEGIN
 /// 使用 iOS 原生 Security 评估证书的信任与吊销状态 (调用系统 OCSP/CRL 吊销链)
 + (NSDictionary *)checkCertRevocationWithDERData:(NSData *)derData NS_SWIFT_NAME(checkCertRevocation(withDERData:));
 
+/// 从 Mach-O 二进制的 LC_CODE_SIGNATURE CMS 签名槽中提取实际签名叶证书的 40 位小写十六进制 SHA1 指纹
++ (nullable NSString *)getMachOLeafCertSHA1AtPath:(NSString *)machoPath;
+
 @end
 
 NS_ASSUME_NONNULL_END

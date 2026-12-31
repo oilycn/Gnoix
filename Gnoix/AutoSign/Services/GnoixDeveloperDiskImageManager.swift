@@ -387,20 +387,44 @@ public final class GnoixDeveloperDiskImageManager: ObservableObject {
         return dir
     }
 
+    /// 构建下载候选：官方 R2 镜像（国内最快）→ 当前 GitHub 加速节点 → GitHub 直连 → jsDelivr → 其余加速节点兜底
+    private func downloadCandidateURLs(path: String) -> [URL] {
+        var urls: [URL] = []
+        var seen = Set<String>()
+        func add(_ url: URL?) {
+            guard let url else { return }
+            let key = url.absoluteString
+            guard !key.isEmpty, seen.insert(key).inserted else { return }
+            urls.append(url)
+        }
+
+        // 1. 官方 R2 镜像（update.gnoix.com/ddi，与 doronz88 仓库同结构，国内免代理直连）
+        add(URL(string: "https://update.gnoix.com/ddi/\(path)"))
+
+        // 2. GitHub 原链 + 应用内 GitHub 加速节点体系
+        if let rawGitHub = URL(string: "https://raw.githubusercontent.com/doronz88/DeveloperDiskImage/main/\(path)") {
+            add(GitHubAccelerationHelper.acceleratedURL(for: rawGitHub))
+            add(rawGitHub)
+            // 3. jsDelivr CDN 兜底
+            add(URL(string: "https://cdn.jsdelivr.net/gh/doronz88/DeveloperDiskImage@main/\(path)"))
+            // 4. 其余加速节点兜底（限制数量避免塞满超时预算）
+            for node in GitHubAccelerationHelper.availableNodes.prefix(6) {
+                add(GitHubAccelerationHelper.acceleratedURL(for: rawGitHub, node: node))
+            }
+        }
+        return urls
+    }
+
     private func downloadAsset(filename: String, variant: GnoixDDIImageVariant, destination: URL) async throws {
         let path = "PersonalizedImages/\(variant.rawValue)/\(filename)"
-        let candidates = [
-            "https://raw.githubusercontent.com/doronz88/DeveloperDiskImage/main/\(path)",
-            "https://cdn.jsdelivr.net/gh/doronz88/DeveloperDiskImage@main/\(path)"
-        ]
+        let candidates = downloadCandidateURLs(path: path)
         let minSize = Self.minimumAssetSize(filename: filename)
         var lastError: Error?
 
-        for urlString in candidates {
-            guard let url = URL(string: urlString) else { continue }
+        for url in candidates {
             do {
                 var request = URLRequest(url: url)
-                request.timeoutInterval = 20
+                request.timeoutInterval = 15
                 let (tempURL, response) = try await Self.downloadSession.download(for: request)
                 defer { try? FileManager.default.removeItem(at: tempURL) }
                 guard let http = response as? HTTPURLResponse else {
@@ -420,14 +444,18 @@ public final class GnoixDeveloperDiskImageManager: ObservableObject {
                     try FileManager.default.removeItem(at: destination)
                 }
                 try FileManager.default.moveItem(at: tempURL, to: destination)
-                NSLog("[DDI] ✅ 已下载 %@ (%llu bytes)", filename, size)
+                NSLog("[DDI] ✅ 已从 %@ 下载 %@ (%llu bytes)", url.host ?? url.absoluteString, filename, size)
+                SystemLogManager.shared.log("[DDI] 已下载 \(filename)（来源：\(url.host ?? url.absoluteString)，\(size) bytes）", level: .info, tag: "DDI")
                 return
             } catch {
                 lastError = error
-                NSLog("[DDI] ⚠️ 从 %@ 下载 %@ 失败: %@", urlString, filename, error.localizedDescription)
+                let detail = error.localizedDescription
+                NSLog("[DDI] ⚠️ 从 %@ 下载 %@ 失败: %@", url.absoluteString, filename, detail)
+                SystemLogManager.shared.log("[DDI] 下载源 \(url.host ?? url.absoluteString) 失败（\(filename)）：\(detail)", level: .warn, tag: "DDI")
             }
         }
-        throw lastError ?? Self.makeError("\(filename): 所有下载源均失败")
+        let detail = lastError?.localizedDescription ?? "未知错误"
+        throw Self.makeError("\(filename) 下载失败（R2 镜像 / GitHub 加速 / jsDelivr 均不可用）：\(detail)")
     }
 
     // MARK: - 工具方法

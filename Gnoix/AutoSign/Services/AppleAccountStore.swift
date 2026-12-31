@@ -43,7 +43,12 @@ public struct StoredAppleAccountRecord: Codable, Identifiable, Equatable {
     }
 
     public var summary: AppleAccountSummary {
-        AppleAccountSummary(
+        let clampedUsed: Int? = {
+            guard let used = appIDUsedCount else { return nil }
+            let effMax = (appIDMaxQuantity ?? 0) > 0 ? appIDMaxQuantity! : 10
+            return min(effMax, max(0, used))
+        }()
+        return AppleAccountSummary(
             id: id,
             email: email,
             displayName: displayName,
@@ -51,7 +56,7 @@ public struct StoredAppleAccountRecord: Codable, Identifiable, Equatable {
             teamName: lastTeamName,
             hasGrandSlamTicket: hasGrandSlamTicket,
             hasCachedP12: hasCachedP12,
-            appIDUsedCount: appIDUsedCount,
+            appIDUsedCount: clampedUsed,
             appIDMaxQuantity: appIDMaxQuantity,
             updatedAt: updatedAt
         )
@@ -70,6 +75,34 @@ public struct AppleAccountSummary: Identifiable, Equatable {
     public let appIDUsedCount: Int?
     public let appIDMaxQuantity: Int?
     public let updatedAt: Date
+
+    public var shortName: String {
+        let trimmed = email.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let prefix = trimmed.split(separator: "@").first, !prefix.isEmpty else {
+            return trimmed
+        }
+        return String(prefix)
+    }
+
+    public var initialLetter: String {
+        let base = (displayName?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? shortName
+        return base.first.map { String($0).uppercased() } ?? "A"
+    }
+
+    public var colorIndex: Int {
+        Self.stableColorIndex(for: id)
+    }
+
+    /// 基于 FNV-1a 的确定性色相索引（0...4），避免 String.hashValue 随机加盐导致冷启动变色
+    public static func stableColorIndex(for email: String) -> Int {
+        let normalized = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var hash: UInt64 = 14695981039346656037
+        for byte in normalized.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 1099511628211
+        }
+        return Int(hash % 5)
+    }
 }
 
 /// 多 Apple ID 账号加密管理仓库（底层统一走 GnoixVault，零明文入 UserDefaults）
@@ -106,6 +139,7 @@ public final class AppleAccountStore {
     }
 
     private let lock = NSLock()
+    private var cachedRecords: [StoredAppleAccountRecord]? = nil
 
     private init() {}
 
@@ -114,9 +148,35 @@ public final class AppleAccountStore {
     }
 
     private func loadRecordsLocked() -> [StoredAppleAccountRecord] {
-        guard let data = GnoixVault.shared.read(purpose: Self.vaultPurpose),
-              let records = try? JSONDecoder().decode([StoredAppleAccountRecord].self, from: data) else {
+        if let cached = cachedRecords {
+            return cached
+        }
+        guard let data = GnoixVault.shared.read(purpose: Self.vaultPurpose) else {
+            // 仅当 Vault 中确实不存在该记录时才缓存空数组，避免锁屏读失败把空数组永久缓存
+            if !GnoixVault.shared.exists(purpose: Self.vaultPurpose) {
+                cachedRecords = []
+            }
             return []
+        }
+        guard var records = try? JSONDecoder().decode([StoredAppleAccountRecord].self, from: data) else {
+            return []
+        }
+        // 自动自愈历史串号污染的配额快照（如 16/10）：重置为 nil 等待重新拉取，避免显示假的满额红条
+        var didHeal = false
+        for idx in records.indices {
+            if let used = records[idx].appIDUsedCount,
+               let maxQ = records[idx].appIDMaxQuantity,
+               maxQ > 0,
+               used > maxQ {
+                records[idx].appIDUsedCount = nil
+                didHeal = true
+            }
+        }
+        if didHeal {
+            saveRecordsLocked(records)
+            NSLog("[AppleAccountStore] 🧹 已自动清理异常超上限的配额快照，待刷新真实配额")
+        } else {
+            cachedRecords = records
         }
         return records
     }
@@ -125,6 +185,7 @@ public final class AppleAccountStore {
         guard let data = try? JSONEncoder().encode(records) else { return }
         do {
             try GnoixVault.shared.store(purpose: Self.vaultPurpose, data: data)
+            cachedRecords = records
         } catch {
             NSLog("[AppleAccountStore] ⚠️ 多账号加密存储写入失败: %@", error.localizedDescription)
         }
@@ -136,8 +197,9 @@ public final class AppleAccountStore {
         lock.lock()
         let records = loadRecordsLocked()
         lock.unlock()
+        // 使用稳定字典序，避免切号、后台续签或更新配额后列表顺序来回跳动
         return records
-            .sorted { $0.updatedAt > $1.updatedAt }
+            .sorted { $0.id < $1.id }
             .map { $0.summary }
     }
 
@@ -251,6 +313,15 @@ public final class AppleAccountStore {
         let finalAccountID = nonEmpty(activeAccountID) ?? existing?.accountID ?? ""
         let finalDisplayName = nonEmpty(activeName) ?? existing?.displayName
 
+        let mergedMax = (appIDMax.flatMap { $0 > 0 ? $0 : nil }) ?? existing?.appIDMaxQuantity
+        let mergedUsed: Int? = {
+            guard let rawUsed = appIDUsed ?? existing?.appIDUsedCount else { return nil }
+            if let maxQ = mergedMax, maxQ > 0 {
+                return min(maxQ, max(0, rawUsed))
+            }
+            return max(0, rawUsed)
+        }()
+
         let updated = StoredAppleAccountRecord(
             email: trimmedEmail,
             displayName: finalDisplayName,
@@ -266,8 +337,8 @@ public final class AppleAccountStore {
             savedSessionAnisetteJSON: activeAniJSON ?? existing?.savedSessionAnisetteJSON,
             lastTeamID: nonEmpty(teamID) ?? nonEmpty(activeTeamID) ?? existing?.lastTeamID,
             lastTeamName: nonEmpty(teamName) ?? existing?.lastTeamName,
-            appIDUsedCount: appIDUsed ?? existing?.appIDUsedCount,
-            appIDMaxQuantity: appIDMax ?? existing?.appIDMaxQuantity,
+            appIDUsedCount: mergedUsed,
+            appIDMaxQuantity: mergedMax,
             cachedP12DataB64: existing?.cachedP12DataB64,
             cachedP12Password: existing?.cachedP12Password,
             cachedP12TeamID: existing?.cachedP12TeamID,
@@ -327,8 +398,14 @@ public final class AppleAccountStore {
         defer { lock.unlock() }
         var records = loadRecordsLocked()
         guard let idx = records.firstIndex(where: { $0.id == key }) else { return }
-        if let used { records[idx].appIDUsedCount = used }
         if let max, max > 0 { records[idx].appIDMaxQuantity = max }
+        if let used {
+            if let maxQ = records[idx].appIDMaxQuantity, maxQ > 0 {
+                records[idx].appIDUsedCount = Swift.min(maxQ, Swift.max(0, used))
+            } else {
+                records[idx].appIDUsedCount = Swift.max(0, used)
+            }
+        }
         if let teamID = nonEmpty(teamID) { records[idx].lastTeamID = teamID }
         if let teamName = nonEmpty(teamName) { records[idx].lastTeamName = teamName }
         records[idx].updatedAt = Date()
@@ -389,8 +466,9 @@ public final class AppleAccountStore {
             UserDefaults.standard.removeObject(forKey: Self.savedSessionAnisetteKey)
         }
 
-        // 4. 清理旧账号内存指纹缓存并同步签名后端
+        // 4. 清理旧账号内存指纹缓存与认证 Cookie，并同步签名后端
         AppleAuthService.clearSessionCache()
+        ALTAppleAPI.shared.clearAuthenticationCookies()
         if !rec.authToken.isEmpty && !rec.dsid.isEmpty {
             SigningBackendRegistry.shared.current.saveDeveloperSession(
                 token: rec.authToken,

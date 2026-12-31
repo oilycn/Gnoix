@@ -124,9 +124,13 @@ enum AppBundleCustomizer {
             var plistDirty = false
 
             if let ver = settings.trimmedVersion {
-                info["CFBundleShortVersionString"] = ver
-                plistDirty = true
-                logs.append("已修改版本号为 \(ver)")
+                if ver.range(of: #"^\d+(\.\d+){0,2}$"#, options: .regularExpression) != nil {
+                    info["CFBundleShortVersionString"] = ver
+                    plistDirty = true
+                    logs.append("已修改版本号为 \(ver)")
+                } else {
+                    logs.append("⚠️ 版本号格式无效（\(ver)），已忽略")
+                }
             }
 
             if settings.enableFileSharing {

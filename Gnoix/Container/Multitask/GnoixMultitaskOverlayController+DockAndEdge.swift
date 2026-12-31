@@ -280,9 +280,9 @@ extension GnoixMultitaskOverlayController {
         // 核心原理（iOS 多进程 CALayerHost / BackBoardd 触摸路由铁律）：
         // backgroundColor = .clear (alpha == 0) 的 CALayer 会被 Render Server 跳过并直接穿透给下层 LiveProcess 子进程，
         // 导致宿主进程完全收不到边缘触摸事件！
-        // 使用 alpha = 0.015（高于 CoreAnimation 0.01 透明穿透阈值，但人眼完全不可见），
-        // 既实现视觉上 100% 无痕隐形，又确保 BackBoardd 必将屏幕最右边缘触摸路由给宿主以触发侧边栏呼出！
-        rightEdgeCaptureView.backgroundColor = UIColor(white: 0.5, alpha: 0.004)
+        // 使用 alpha = 0.012（高于 CoreAnimation 0.01 透明穿透阈值，但人眼几乎不可见），
+        // 既实现视觉上无痕隐形，又确保 BackBoardd 必将屏幕最右边缘触摸路由给宿主以触发侧边栏呼出！
+        rightEdgeCaptureView.backgroundColor = UIColor(white: 0.5, alpha: 0.012)
         rightEdgeCaptureView.tag = 99901
         rightEdgeCaptureView.isUserInteractionEnabled = true
         if rightEdgeCaptureView.superview == nil {
@@ -430,8 +430,8 @@ extension GnoixMultitaskOverlayController {
                 shouldOpen = (inwardDist >= 34 && abs(trans.x) >= abs(trans.y) * 1.1) ||
                     (velocity.x < -260 && abs(velocity.x) >= abs(velocity.y) * 1.1)
             case .balanced:
-                shouldOpen = (inwardDist >= 46 && abs(trans.x) >= abs(trans.y) * 1.45) ||
-                    (velocity.x < -380 && abs(velocity.x) >= abs(velocity.y) * 1.5)
+                shouldOpen = (inwardDist >= 32 && abs(trans.x) >= abs(trans.y) * 1.35) ||
+                    (velocity.x < -280 && abs(velocity.x) >= abs(velocity.y) * 1.35)
             case .strict:
                 shouldOpen = (inwardDist >= 32 && abs(trans.x) >= abs(trans.y) * 1.0) ||
                     (velocity.x < -240 && abs(velocity.x) >= abs(velocity.y) * 1.0)
@@ -477,11 +477,11 @@ extension GnoixMultitaskOverlayController {
         let width: CGFloat
         switch guardMode {
         case .standard:
-            width = 12.0
+            width = 18.0
         case .balanced:
-            width = 10.0
+            width = 16.0
         case .strict:
-            width = 14.0
+            width = 18.0
         }
         rightEdgePanGesture?.minimumNumberOfTouches = 1
         let topInset = max(safe.top, 44.0)

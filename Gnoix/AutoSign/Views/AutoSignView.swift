@@ -1,4 +1,5 @@
 import SwiftUI
+import Combine
 import GnoixPluginKit
 import NetworkExtension
 import UniformTypeIdentifiers
@@ -313,7 +314,7 @@ private struct AutoSignVPNToolbarButton: View {
             if loopbackVPN.pairingShieldLabel.contains("已检测") {
                 return "\(loopbackVPN.pairingShieldLabel)，点击检测"
             }
-            return "RemotePairing 配对模式需要开启本地回环 VPN（Clash Mi / WireGuard / 内置回环等），当前未就绪，点击检测"
+            return "RemotePairing 配对模式需要开启 10.7.0.1 本地回环通道或内置回环，当前未就绪，点击检测"
         }
         return "本机通道未就绪（\(loopbackVPN.pairingShieldLabel)），点击检测"
     }
@@ -496,8 +497,17 @@ struct AutoSignView: View {
     @State private var containerAppToDelete: ContainerAppItem? = nil
     @State private var containerProfileToDelete: ContainerAppItem? = nil
     @State private var cachedCertDiagnosis: ContainerCertDiagnosis? = nil
+    @State private var updatableSnapshot = ContainerUpdatableSnapshot()
     @State private var showingBootLogSheet: Bool = false
     @State private var showingReorderSheet: Bool = false
+    /// 图标模式整理态（iPhone 桌面式：长按图标直接进入抖动整理，跟手拖动实时让位，松手一次性落盘）
+    @State private var isContainerReorderMode: Bool = false
+    @State private var draggingContainerAppBaseID: String? = nil
+    @State private var draggingContainerAppItem: ContainerAppItem? = nil
+    @State private var liveContainerOrderIDs: [String] = []
+    // 拖拽高频状态放到轻量引用对象中，避免每次手指移动都重绘整个 AutoSignView
+    @State private var dragMotion = ContainerDragMotion()
+    @State private var tileFrameStore = ContainerTileFrameStore()
     @State private var bootLogContent: String = ""
     @State private var bootLogTitle: String = "沙盒启动诊断日志"
     @State private var currentLogFilename: String = "container_boot.log"
@@ -616,6 +626,27 @@ struct AutoSignView: View {
         return "安装与续签旧版应用需要该组件"
     }
 
+    private func refreshUpdatableSnapshot() {
+        let result = MarketAppInstallHelper.updatableAppIDs(
+            from: marketService.apps,
+            containerApps: containerManager.installedApps,
+            sideloadedApps: manager.sideloadedApps
+        )
+        let nextTotal = MarketAppInstallHelper.filterAppsWithUpdate(
+            from: marketService.apps,
+            containerApps: containerManager.installedApps,
+            sideloadedApps: manager.sideloadedApps
+        ).count
+        let next = ContainerUpdatableSnapshot(
+            containerIDs: result.containerIDs,
+            sideloadedBundleIDs: result.sideloadedBundleIDs,
+            totalCount: nextTotal
+        )
+        if next != updatableSnapshot {
+            updatableSnapshot = next
+        }
+    }
+
     private func refreshCachedCertDiagnosis() {
         cachedCertDiagnosis = containerManager.diagnoseCertificate()
     }
@@ -672,11 +703,7 @@ struct AutoSignView: View {
     }
     
     private var marketUpdateCount: Int {
-        MarketAppInstallHelper.filterAppsWithUpdate(
-            from: marketService.apps,
-            containerApps: containerManager.installedApps,
-            sideloadedApps: manager.sideloadedApps
-        ).count
+        updatableSnapshot.totalCount
     }
     
     private var displayedSideloadedApps: [SideloadedApp] {
@@ -726,7 +753,7 @@ struct AutoSignView: View {
                     .ignoresSafeArea()
             } else {
                 ScrollView {
-                    containerScrollBody
+                    AnyView(containerScrollBody)
                 }
                 .scrollDismissesKeyboard(.interactively)
                 .gnoixSoftTopScrollEdge()
@@ -787,10 +814,24 @@ struct AutoSignView: View {
             }
             
             ToolbarItemGroup(placement: .navigationBarTrailing) {
+                if isContainerReorderMode {
+                    // iPhone 桌面式整理态：右上角对号图标退出
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        exitContainerReorderMode()
+                    } label: {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 15, weight: .semibold))
+                    }
+                    .accessibilityLabel("完成排序")
+                } else {
                 // 0. 视图切换（网格图标 / 卡片列表）
                 Button {
                     withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
                         isMinimalMode.toggle()
+                        if !isMinimalMode {
+                            exitContainerReorderMode()
+                        }
                     }
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 } label: {
@@ -826,6 +867,7 @@ struct AutoSignView: View {
                         .font(.system(size: 15, weight: .semibold))
                 }
                 .accessibilityLabel("容器设置")
+                }
             }
         }
         // 统一单点 Sheet 管理
@@ -934,7 +976,12 @@ struct AutoSignView: View {
                         return
                     }
                 }
-                let isSuccess = msg.contains("成功") || msg.contains("🎉")
+                let isSuccess = GnoixToastCenter.isSuccessMessage(msg)
+                if isSuccess {
+                    // 成功提示改为顶部气泡通知：自动消失、无需手动点确定，也不打断当前页面/弹窗
+                    GnoixToastCenter.shared.showSuccess(msg, title: "操作成功")
+                    return
+                }
                 let title = isSuccess ? "操作成功" : "提示信息"
                 // 🌟 如果此时还有登录、设置或应用详情弹窗覆盖在顶层，先自动收起顶层 Sheet 以避免弹窗被遮挡
                 let hadOpenSheet = (activeSheet != nil || selectedAppForDetail != nil || selectedContainerAppForDetail != nil)
@@ -991,7 +1038,12 @@ struct AutoSignView: View {
             if show {
                 let msg = containerManager.alertMessage
                 containerManager.showingAlert = false
-                let isSuccess = msg.contains("成功") || msg.contains("🎉")
+                let isSuccess = GnoixToastCenter.isSuccessMessage(msg)
+                if isSuccess {
+                    // 沙盒成功提示改为顶部气泡通知：自动消失、无需手动确认，且保留当前打开的详情/设置 Sheet
+                    GnoixToastCenter.shared.showSuccess(msg, title: "沙盒操作成功")
+                    return
+                }
                 let title = isSuccess ? "沙盒操作成功" : "沙盒提示"
                 let hadOpenSheet = (activeSheet != nil || selectedAppForDetail != nil || selectedContainerAppForDetail != nil)
                 if activeSheet != nil { activeSheet = nil }
@@ -1069,9 +1121,9 @@ struct AutoSignView: View {
         .onReceive(NotificationCenter.default.publisher(for: GnoixNavNotification.containerInstallFromURL)) { _ in
             manager.showingInstallFromURLInput = true
         }
-        // 🌟 蜂窝网络断网卡点交互弹窗 (类似 WLOC：引导用户下拉控制中心关闭蜂窝并感知断网注入)
+        // 🌟 蜂窝网络断网卡点交互弹窗：仅在等待关闭蜂窝时展示；检测到断网后立即收起，注入进度由底部横幅承接
         .overlay {
-            if manager.cellularGlitchStep != .idle {
+            if manager.cellularGlitchStep == .waitingForTurnOff {
                 CellularGlitchModalView()
                     .zIndex(999)
                     .transition(.opacity.combined(with: .scale(scale: 0.95)))
@@ -1085,6 +1137,7 @@ struct AutoSignView: View {
                     subtitle: manager.pendingInstallLocalMetadata != nil ? "版本: \(manager.pendingInstallLocalMetadata!.version)" : "选择安装方式",
                     iconImage: manager.pendingInstallLocalMetadata?.iconImage,
                     iconURL: nil,
+                    appBundleID: manager.pendingInstallLocalMetadata?.bundleID,
                     onDismiss: {
                         withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
                             manager.showingInstallTargetPicker = false
@@ -1140,6 +1193,7 @@ struct AutoSignView: View {
                     subtitle: "网络 IPA 下载安装",
                     iconImage: nil,
                     iconURL: nil,
+                    appBundleID: targetApp.bundleID,
                     onDismiss: {
                         withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
                             manager.showingURLInstallTargetPicker = false
@@ -1162,7 +1216,7 @@ struct AutoSignView: View {
         .sheet(isPresented: $showingCategoryManageSheet) {
             ContainerCategoryManageSheet()
         }
-        .animation(.spring(response: 0.35, dampingFraction: 0.8), value: manager.cellularGlitchStep)
+        .animation(.spring(response: 0.35, dampingFraction: 0.8), value: manager.cellularGlitchStep == .waitingForTurnOff)
         .onChange(of: manager.showingPairingPicker) { show in
             if show {
                 manager.showingPairingPicker = false
@@ -1179,6 +1233,9 @@ struct AutoSignView: View {
         }
         .onAppear {
             handleOnAppear()
+        }
+        .onDisappear {
+            ContainerTrashDropState.shared.endDrag()
         }
         .onChange(of: requiresForcedOnboarding) { needed in
             // 条件在页面已显示后由外部变化触发（例如移除宿主签名账号）时也立即弹出向导，
@@ -1512,14 +1569,27 @@ struct AutoSignView: View {
             }
 
             if isMinimalMode {
-                minimalModeContent
+                AnyView(minimalModeContent)
             } else {
-                unifiedListContent
+                AnyView(unifiedListContent)
             }
         }
         .padding(.horizontal, 16)
         .padding(.top, 8)
-        .padding(.bottom, 12)
+        // 额外底部留白：避免应用较多时最后一行图标/卡片被底部导航栏（含 iOS 26 悬浮胶囊态）遮挡
+        .padding(.bottom, 36)
+        .background {
+            // 仅在整理态拦截空白区点击退出抖动，不干扰子视图按钮与正常图标点击
+            if isContainerReorderMode {
+                Color.clear
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        guard draggingContainerAppBaseID == nil else { return }
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        exitContainerReorderMode()
+                    }
+            }
+        }
     }
 
     // MARK: - 简洁模式（原生桌面级纯图标空间 · 轻点即进 · 长按弹出应用详情设置）
@@ -1527,11 +1597,7 @@ struct AutoSignView: View {
     @ViewBuilder
     private var minimalModeContent: some View {
         let gridColumns = [GridItem(.adaptive(minimum: 72, maximum: 88), spacing: 18)]
-        let updatable = MarketAppInstallHelper.updatableAppIDs(
-            from: marketService.apps,
-            containerApps: containerManager.installedApps,
-            sideloadedApps: manager.sideloadedApps
-        )
+        let updatable = updatableSnapshot
         
         VStack(spacing: 12) {
             if !manager.isAdHocDirectSignMode {
@@ -1573,7 +1639,8 @@ struct AutoSignView: View {
                             )
                         }
                     } else {
-                        // 开放式原生桌面画布：同时支持容器多开与 ID 签名磁贴，统一原生 ContextMenu 长按菜单
+                        let orderedContainerApps = orderedContainerAppsForDisplay(containerApps)
+                        // 开放式原生桌面画布：同时支持容器多开与 ID 签名磁贴；拖动排序时顶层悬浮跟手预览，松手一次性落盘
                         LazyVGrid(columns: gridColumns, spacing: 20) {
                             ForEach(sideloadedApps) { app in
                                 MinimalSideloadedIconTile(
@@ -1592,47 +1659,31 @@ struct AutoSignView: View {
                                 }
                             }
 
-                            ForEach(containerApps) { app in
-                                let isRunning = multitaskManager.sessions.contains(where: { $0.app.id == app.id })
-                                let isLaunching = (containerManager.launchingAppId == app.id)
-                                let tweakCount = containerManager.activeTweakCount(for: app)
-                                let appHasUpdate = updatable.containerIDs.contains(app.id)
-                                MinimalAppIconTile(
-                                    iconImage: app.iconImage,
-                                    placeholderSystemName: "shippingbox.fill",
-                                    placeholderColor: .secondary,
-                                    accessibilityLabel: app.name,
-                                    isRunning: isRunning,
-                                    isLaunching: isLaunching,
-                                    isJITEnabled: app.isJITEnabled,
-                                    hasError: app.dataDirectoryError != nil,
-                                    hasUpdate: appHasUpdate,
-                                    tweakCount: tweakCount,
-                                    onTap: {
-                                        guard containerManager.launchingAppId == nil else { return }
-                                        if app.dataDirectoryError != nil {
-                                            GnoixContainerService.shared.repairContainerDataDirectory(for: app)
-                                        } else {
-                                            GnoixContainerService.shared.launchApp(app)
-                                        }
-                                    }
-                                )
-                                .contextMenu {
-                                    Button {
-                                        selectedContainerAppForDetail = app
-                                    } label: {
-                                        Label("应用详情与设置", systemImage: "info.circle")
-                                    }
-                                    Divider()
-                                    containerAppContextMenu(app: app, hasUpdate: appHasUpdate)
-                                }
+                            ForEach(orderedContainerApps) { app in
+                                minimalContainerAppTile(app: app, hasUpdate: updatable.containerIDs.contains(app.id))
                             }
                         }
                         .padding(.horizontal, 4)
                         .padding(.top, 6)
+                        .background(ContainerGridCoordinateAnchor(frameStore: tileFrameStore))
+                        .animation(.interactiveSpring(response: 0.30, dampingFraction: 0.78), value: liveContainerOrderIDs)
+                        .overlay(alignment: .topLeading) {
+                            if let draggingItem = draggingContainerAppItem,
+                               let draggingBase = draggingContainerAppBaseID,
+                               containerReorderBaseID(draggingItem.id) == draggingBase {
+                                ContainerFloatingDragOverlay(
+                                    app: draggingItem,
+                                    isRunning: multitaskManager.sessions.contains(where: { $0.app.id == draggingItem.id }),
+                                    isPinned: containerManager.isAppPinned(id: draggingBase),
+                                    hasUpdate: updatable.containerIDs.contains(draggingItem.id),
+                                    tweakCount: containerManager.cachedActiveTweakCount(for: draggingItem),
+                                    motion: dragMotion
+                                )
+                            }
+                        }
                     }
                     
-                    if (containerApps.count + sideloadedApps.count) <= 3 {
+                    if (containerApps.count + sideloadedApps.count) <= 3 && !isContainerReorderMode {
                         HStack(spacing: 5) {
                             Image(systemName: "hand.tap")
                                 .font(.system(size: 10))
@@ -1698,6 +1749,331 @@ struct AutoSignView: View {
                 }
             }
         }
+        .onChange(of: categoryManager.selectedFilterCategory) { newCategory in
+            if newCategory == "ID签名" && isContainerReorderMode {
+                exitContainerReorderMode()
+            } else if isContainerReorderMode && draggingContainerAppBaseID == nil {
+                liveContainerOrderIDs = uniqueBaseIDs(in: displayedContainerApps)
+            }
+        }
+        .onChange(of: searchText) { newQuery in
+            if !newQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && isContainerReorderMode {
+                exitContainerReorderMode()
+            }
+        }
+        .onChange(of: containerManager.pinnedAppIDs) { _ in
+            if isContainerReorderMode && draggingContainerAppBaseID == nil {
+                liveContainerOrderIDs = uniqueBaseIDs(in: displayedContainerApps)
+            }
+        }
+        .onChange(of: containerManager.installedApps.map(\.id)) { _ in
+            if isContainerReorderMode && draggingContainerAppBaseID == nil {
+                if displayedContainerApps.isEmpty {
+                    exitContainerReorderMode()
+                } else {
+                    liveContainerOrderIDs = uniqueBaseIDs(in: displayedContainerApps)
+                }
+            }
+            refreshUpdatableSnapshot()
+        }
+        .onChange(of: containerManager.installedApps) { _ in
+            refreshUpdatableSnapshot()
+        }
+        .onChange(of: manager.sideloadedApps) { _ in
+            refreshUpdatableSnapshot()
+        }
+        .onChange(of: marketService.appsListSignature) { _ in
+            refreshUpdatableSnapshot()
+        }
+    }
+    
+    // MARK: - 图标模式整理（iPhone 桌面式长按抖动 + 跟手悬浮拖动 + 实时让位）
+
+    private func uniqueBaseIDs(in apps: [ContainerAppItem]) -> [String] {
+        var ids: [String] = []
+        for app in apps {
+            let base = containerReorderBaseID(app.id)
+            if !ids.contains(base) {
+                ids.append(base)
+            }
+        }
+        return ids
+    }
+
+    /// 整理态或松手回落期间按 liveContainerOrderIDs 实时重排，数据分身跟随其宿主应用保持分组
+    private func orderedContainerAppsForDisplay(_ apps: [ContainerAppItem]) -> [ContainerAppItem] {
+        guard (isContainerReorderMode || draggingContainerAppBaseID != nil),
+              !liveContainerOrderIDs.isEmpty else {
+            return apps
+        }
+        var grouped: [String: [ContainerAppItem]] = [:]
+        var fallbackOrder: [String] = []
+        for app in apps {
+            let base = containerReorderBaseID(app.id)
+            if grouped[base] == nil {
+                fallbackOrder.append(base)
+            }
+            grouped[base, default: []].append(app)
+        }
+        var result: [ContainerAppItem] = []
+        var consumed = Set<String>()
+        for base in liveContainerOrderIDs {
+            if let items = grouped[base], !consumed.contains(base) {
+                result.append(contentsOf: items)
+                consumed.insert(base)
+            }
+        }
+        for base in fallbackOrder where !consumed.contains(base) {
+            if let items = grouped[base] {
+                result.append(contentsOf: items)
+            }
+        }
+        return result
+    }
+
+    private func enterContainerReorderMode() {
+        liveContainerOrderIDs = uniqueBaseIDs(in: displayedContainerApps)
+        withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+            isMinimalMode = true
+            isContainerReorderMode = true
+        }
+    }
+
+    private func exitContainerReorderMode() {
+        dragMotion.sessionToken += 1
+        tileFrameStore.restoreScrollViewIfNeeded()
+        ContainerTrashDropState.shared.endDrag()
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+            isContainerReorderMode = false
+        }
+        draggingContainerAppBaseID = nil
+        draggingContainerAppItem = nil
+        liveContainerOrderIDs = []
+        dragMotion.resetAfterDrag()
+    }
+
+    /// 数据分身项 id 形如 "base#uuid"，排序时折叠为宿主应用 id
+    private func containerReorderBaseID(_ id: String) -> String {
+        id.split(separator: "#").first.map(String.init) ?? id
+    }
+
+    private func minimalContainerAppTile(app: ContainerAppItem, hasUpdate appHasUpdate: Bool) -> some View {
+        let baseID = containerReorderBaseID(app.id)
+        let isRunning = multitaskManager.sessions.contains(where: { $0.app.id == app.id })
+        let isLaunching = (containerManager.launchingAppId == app.id)
+        let isPinned = containerManager.isAppPinned(id: baseID)
+        let tweakCount = containerManager.cachedActiveTweakCount(for: app)
+        let isDragging = draggingContainerAppBaseID == baseID
+        let isDimmed: Bool = {
+            guard let draggingBase = draggingContainerAppBaseID, draggingBase != baseID else { return false }
+            return containerManager.isAppPinned(id: draggingBase) != isPinned
+        }()
+        return MinimalContainerAppTileCell(
+            app: app,
+            baseID: baseID,
+            isRunning: isRunning,
+            isLaunching: isLaunching,
+            isPinned: isPinned,
+            hasUpdate: appHasUpdate,
+            tweakCount: tweakCount,
+            isContainerReorderMode: isContainerReorderMode,
+            isDragging: isDragging,
+            isAnyDragActive: draggingContainerAppBaseID != nil,
+            isDimmed: isDimmed,
+            frameStore: tileFrameStore,
+            onTap: {
+                guard !isContainerReorderMode else { return }
+                guard containerManager.launchingAppId == nil else { return }
+                if app.dataDirectoryError != nil {
+                    GnoixContainerService.shared.repairContainerDataDirectory(for: app)
+                } else {
+                    GnoixContainerService.shared.launchApp(app)
+                }
+            },
+            onTapInfo: {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                selectedContainerAppForDetail = app
+            },
+            onGestureBegan: { pointInGrid in
+                handleContainerDragBegan(at: pointInGrid, app: app, baseID: baseID)
+            },
+            onGestureMoved: { pointInGrid, isOverTrash in
+                handleContainerDragMoved(at: pointInGrid, baseID: baseID, isOverTrash: isOverTrash)
+            },
+            onGestureEnded: { droppedInTrash in
+                handleContainerDragEnded(baseID: baseID, droppedInTrash: droppedInTrash)
+            }
+        )
+    }
+
+    private func handleContainerDragBegan(at location: CGPoint, app: ContainerAppItem, baseID: String) {
+        let canStartNewSession = draggingContainerAppBaseID == nil || dragMotion.isDropping
+        guard canStartNewSession else { return }
+
+        dragMotion.sessionToken += 1
+        if !isContainerReorderMode {
+            enterContainerReorderMode()
+        } else if liveContainerOrderIDs.isEmpty {
+            liveContainerOrderIDs = uniqueBaseIDs(in: displayedContainerApps)
+        }
+        let startCenter = tileFrameStore.liveFrame(for: baseID)?.gnoixCenter ?? location
+        draggingContainerAppBaseID = baseID
+        draggingContainerAppItem = app
+        dragMotion.isDropping = false
+        dragMotion.isLifted = false
+        dragMotion.isOverTrash = false
+        dragMotion.isDeletingDrop = false
+        dragMotion.didChangeOrder = false
+        dragMotion.orderBeforeDrag = liveContainerOrderIDs
+        dragMotion.lastSwappedTargetBaseID = nil
+        dragMotion.lastSwapDate = .distantPast
+        dragMotion.currentCenter = startCenter
+        dragMotion.touchOffset = CGSize(
+            width: startCenter.x - location.x,
+            height: startCenter.y - location.y
+        )
+        dragMotion.hasCapturedTouchOffset = true
+        ContainerTrashDropState.shared.beginDrag(
+            appName: app.name,
+            isProfileEntry: isExpandedDataProfileEntry(app)
+        )
+        withAnimation(.interactiveSpring(response: 0.22, dampingFraction: 0.74)) {
+            dragMotion.isLifted = true
+        }
+        dragMotion.swapHaptic.prepare()
+        dragMotion.liftHaptic.impactOccurred(intensity: 0.75)
+    }
+
+    private func handleContainerDragMoved(at location: CGPoint, baseID: String, isOverTrash: Bool) {
+        guard draggingContainerAppBaseID == baseID else { return }
+
+        if !dragMotion.hasCapturedTouchOffset {
+            let startCenter = tileFrameStore.liveFrame(for: baseID)?.gnoixCenter ?? location
+            dragMotion.touchOffset = CGSize(
+                width: startCenter.x - location.x,
+                height: startCenter.y - location.y
+            )
+            dragMotion.hasCapturedTouchOffset = true
+        }
+
+        let nextCenter = CGPoint(
+            x: location.x + dragMotion.touchOffset.width,
+            y: location.y + dragMotion.touchOffset.height
+        )
+        // 仅更新悬浮预览子视图的坐标，父页面不参与重绘
+        dragMotion.currentCenter = nextCenter
+        if dragMotion.isOverTrash != isOverTrash {
+            withAnimation(.spring(response: 0.22, dampingFraction: 0.78)) {
+                dragMotion.isOverTrash = isOverTrash
+            }
+            ContainerTrashDropState.shared.updateHover(isOverTrash)
+        }
+        if !isOverTrash {
+            evaluateContainerReorderHit(draggingBaseID: baseID, currentCenter: nextCenter)
+        }
+    }
+
+    private func evaluateContainerReorderHit(draggingBaseID: String, currentCenter: CGPoint) {
+        let now = Date()
+        guard now.timeIntervalSince(dragMotion.lastSwapDate) >= 0.11 else { return }
+
+        let draggingIsPinned = containerManager.isAppPinned(id: draggingBaseID)
+        let frames = tileFrameStore.allLiveFrames()
+        var nearestTarget: String?
+        var nearestDistance: CGFloat = .greatestFiniteMagnitude
+
+        // 严格分区限制：置顶应用只能在置顶区内换位，普通应用只能在普通区内换位
+        for (candidateID, rect) in frames where candidateID != draggingBaseID {
+            guard containerManager.isAppPinned(id: candidateID) == draggingIsPinned else { continue }
+            let center = rect.gnoixCenter
+            let distance = hypot(currentCenter.x - center.x, currentCenter.y - center.y)
+            let thresholdRatio: CGFloat = (candidateID == dragMotion.lastSwappedTargetBaseID) ? 0.38 : 0.56
+            let threshold = min(rect.width, rect.height) * thresholdRatio
+            let containsPoint = rect.insetBy(dx: -4, dy: -4).contains(currentCenter)
+            if (containsPoint || distance < threshold) && distance < nearestDistance {
+                nearestDistance = distance
+                nearestTarget = candidateID
+            }
+        }
+
+        guard let targetBaseID = nearestTarget else { return }
+        if liveContainerOrderIDs.isEmpty {
+            liveContainerOrderIDs = uniqueBaseIDs(in: displayedContainerApps)
+        }
+        guard let fromIdx = liveContainerOrderIDs.firstIndex(of: draggingBaseID),
+              let toIdx = liveContainerOrderIDs.firstIndex(of: targetBaseID),
+              fromIdx != toIdx else { return }
+
+        dragMotion.lastSwapDate = now
+        dragMotion.lastSwappedTargetBaseID = targetBaseID
+        dragMotion.didChangeOrder = true
+
+        var updated = liveContainerOrderIDs
+        if fromIdx < toIdx {
+            updated.move(fromOffsets: IndexSet(integer: fromIdx), toOffset: toIdx + 1)
+        } else {
+            updated.move(fromOffsets: IndexSet(integer: fromIdx), toOffset: toIdx)
+        }
+        withAnimation(.interactiveSpring(response: 0.30, dampingFraction: 0.78)) {
+            liveContainerOrderIDs = updated
+        }
+        dragMotion.swapHaptic.selectionChanged()
+        dragMotion.swapHaptic.prepare()
+    }
+
+    private func handleContainerDragEnded(baseID: String, droppedInTrash: Bool) {
+        guard draggingContainerAppBaseID == baseID else { return }
+        let token = dragMotion.sessionToken
+        ContainerTrashDropState.shared.endDrag()
+
+        if droppedInTrash {
+            let targetApp = draggingContainerAppItem
+            if !dragMotion.orderBeforeDrag.isEmpty {
+                withAnimation(.interactiveSpring(response: 0.26, dampingFraction: 0.82)) {
+                    liveContainerOrderIDs = dragMotion.orderBeforeDrag
+                }
+            }
+            withAnimation(.easeIn(duration: 0.16)) {
+                dragMotion.isDeletingDrop = true
+                dragMotion.isLifted = false
+            }
+            dragMotion.dropHaptic.impactOccurred(intensity: 0.7)
+
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
+                guard self.dragMotion.sessionToken == token else { return }
+                self.draggingContainerAppBaseID = nil
+                self.draggingContainerAppItem = nil
+                self.dragMotion.resetAfterDrag()
+                if let targetApp {
+                    if self.isExpandedDataProfileEntry(targetApp) {
+                        self.containerProfileToDelete = targetApp
+                    } else {
+                        self.containerAppToDelete = targetApp
+                    }
+                }
+            }
+            return
+        }
+
+        if dragMotion.didChangeOrder && !liveContainerOrderIDs.isEmpty {
+            containerManager.applyDisplayedCustomOrder(liveContainerOrderIDs)
+        }
+
+        let targetCenter = tileFrameStore.liveFrame(for: baseID)?.gnoixCenter ?? dragMotion.currentCenter
+        withAnimation(.spring(response: 0.26, dampingFraction: 0.82)) {
+            dragMotion.currentCenter = targetCenter
+            dragMotion.isDropping = true
+            dragMotion.isLifted = false
+            dragMotion.isOverTrash = false
+        }
+        dragMotion.dropHaptic.impactOccurred(intensity: 0.55)
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.26) {
+            guard self.dragMotion.sessionToken == token else { return }
+            self.draggingContainerAppBaseID = nil
+            self.draggingContainerAppItem = nil
+            self.dragMotion.resetAfterDrag()
+        }
     }
     
     @ViewBuilder
@@ -1709,7 +2085,6 @@ struct AutoSignView: View {
         let ringProgress = min(1.0, max(0.08, Double(days) / 7.0))
         let isJITReady = manager.isAdHocDirectSignMode || (certDiag.isConfigured && certDiag.isCertMatched)
         let jitIconColor: Color = !certDiag.isConfigured ? .blue : .orange
-        let runningCount = multitaskManager.sessions.count
 
         VStack(spacing: 10) {
             // 搜索框与证书剩余天数/续签按钮同处一行，减少首屏高度占用
@@ -1818,53 +2193,6 @@ struct AutoSignView: View {
             }
             .animation(.spring(response: 0.25, dampingFraction: 0.85), value: isSearchFocused)
 
-            // 仅当多任务真实存在活跃运行会话且非直签无沙盒模式时展示切换/管理条
-            if runningCount > 0 && !manager.isAdHocDirectSignMode {
-                HStack(spacing: 8) {
-                    Circle()
-                        .fill(Color.green)
-                        .frame(width: 7, height: 7)
-                    Text("多任务运行中 · \(runningCount) 个会话")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundColor(.green)
-                    Spacer(minLength: 6)
-                    Menu {
-                        ForEach(multitaskManager.sessions) { session in
-                            Button {
-                                multitaskManager.restoreAndFocus(sessionID: session.id)
-                            } label: {
-                                Label("切回 \(session.app.name)", systemImage: "macwindow")
-                            }
-                        }
-
-                        Divider()
-
-                        Button(role: .destructive) {
-                            multitaskManager.terminateAllSessions()
-                        } label: {
-                            Label("结束全部会话", systemImage: "xmark.circle")
-                        }
-                    } label: {
-                        HStack(spacing: 3) {
-                            Text("切换")
-                            Image(systemName: "chevron.down")
-                                .font(.system(size: 9, weight: .bold))
-                        }
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(.green)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
-                        .background(Color.green.opacity(0.14), in: Capsule())
-                    }
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
-                .background(
-                    RoundedRectangle(cornerRadius: 11, style: .continuous)
-                        .fill(Color.green.opacity(0.08))
-                )
-            }
-
             // 仅在免 JIT 证书未配置或与当前签名证书不匹配（且非直签无沙盒模式）时显示同步提醒
             if !isJITReady && !manager.isAdHocDirectSignMode {
                 HStack(spacing: 10) {
@@ -1948,6 +2276,7 @@ struct AutoSignView: View {
                 }
                 
                 await MainActor.run {
+                    refreshUpdatableSnapshot()
                     refreshCachedCertDiagnosis()
                     containerManager.checkAndShowDiagnosisIfNeeded()
                 }
@@ -1986,6 +2315,12 @@ struct AutoSignView: View {
             }
             
             Divider()
+            
+            Button {
+                enterContainerReorderMode()
+            } label: {
+                Label("进入图标整理模式", systemImage: "square.grid.2x2")
+            }
             
             Button {
                 showingReorderSheet = true
@@ -2168,11 +2503,7 @@ struct AutoSignView: View {
         let sideloadedApps = displayedSideloadedApps
         let containerApps = displayedContainerApps
         let totalCount = sideloadedApps.count + containerApps.count
-        let updatable = MarketAppInstallHelper.updatableAppIDs(
-            from: marketService.apps,
-            containerApps: containerManager.installedApps,
-            sideloadedApps: manager.sideloadedApps
-        )
+        let updatable = updatableSnapshot
         
         VStack(spacing: 12) {
             // 统一应用大列表
@@ -2384,7 +2715,7 @@ struct AutoSignView: View {
     private func containerAppIconView(app: ContainerAppItem) -> some View {
         let isRunning = multitaskManager.sessions.contains(where: { $0.app.id == app.id })
         let isLaunching = (containerManager.launchingAppId == app.id)
-        let tweakCount = containerManager.activeTweakCount(for: app)
+        let tweakCount = containerManager.cachedActiveTweakCount(for: app)
         
         ZStack(alignment: .bottomTrailing) {
             ZStack {
@@ -2966,6 +3297,8 @@ struct AutoSignView: View {
         requestedSettings: PreInstallSettings?
     ) {
         switch target {
+        case .plugin:
+            break
         case .sandbox:
             Task {
                 let (_, message) = await GnoixContainerService.shared.installIPAIntoContainer(
@@ -3168,15 +3501,16 @@ struct AppRowCard: View {
         manager.signingRoute(for: app) == .customCertificate
     }
 
-    private var ownerAccountTag: String? {
+    private var ownerAccountTag: (label: String, tint: Color)? {
         guard !isCustomCertificateRoute, manager.savedAppleAccounts.count >= 2 else { return nil }
         if let email = (manager.resolveOwningAccountEmail(for: app) ?? app.signedAppleID)?
             .trimmingCharacters(in: .whitespacesAndNewlines),
            !email.isEmpty {
-            return email.split(separator: "@").first.map(String.init) ?? email
+            let short = email.split(separator: "@").first.map(String.init) ?? email
+            return (short, AppleAccountPalette.tintColor(forEmail: email))
         }
         if let teamID = manager.authoritativeTeamID(for: app), !teamID.isEmpty {
-            return String(teamID.suffix(4))
+            return (String(teamID.suffix(4)), AppleAccountPalette.tintColor(forEmail: teamID))
         }
         return nil
     }
@@ -3239,14 +3573,18 @@ struct AppRowCard: View {
                     }
 
                     if let ownerTag = ownerAccountTag {
-                        Text(ownerTag)
-                            .font(.system(size: 9.5, weight: .medium))
-                            .foregroundColor(.secondary)
-                            .lineLimit(1)
-                            .padding(.horizontal, 5.5)
-                            .padding(.vertical, 1.5)
-                            .background(Color.secondary.opacity(0.12))
-                            .clipShape(Capsule())
+                        HStack(spacing: 2.5) {
+                            Image(systemName: "person.fill")
+                                .font(.system(size: 7.5, weight: .bold))
+                            Text(ownerTag.label)
+                                .font(.system(size: 9.5, weight: .semibold))
+                        }
+                        .foregroundColor(ownerTag.tint)
+                        .lineLimit(1)
+                        .padding(.horizontal, 5.5)
+                        .padding(.vertical, 1.5)
+                        .background(ownerTag.tint.opacity(0.12))
+                        .clipShape(Capsule())
                     }
 
                     if hasUpdate {
@@ -3343,15 +3681,25 @@ private struct MinimalAppIconTile: View {
     let accessibilityLabel: String
     let isRunning: Bool
     var isLaunching: Bool = false
+    var isPinned: Bool = false
     let isJITEnabled: Bool
     let hasError: Bool
     var hasUpdate: Bool = false
     var tweakCount: Int = 0
-    let onTap: () -> Void
     
     var body: some View {
         VStack(spacing: 6) {
             ZStack {
+                RoundedRectangle(cornerRadius: 15.5, style: .continuous)
+                    .fill(Color(UIColor.secondarySystemGroupedBackground))
+                    .frame(width: 64, height: 64)
+                    .shadow(
+                        color: isRunning ? Color.green.opacity(0.45) : Color.black.opacity(0.12),
+                        radius: isRunning ? 6 : 5,
+                        x: 0,
+                        y: isRunning ? 2 : 2.5
+                    )
+
                 Group {
                     if let icon = iconImage {
                         Image(uiImage: icon)
@@ -3393,9 +3741,6 @@ private struct MinimalAppIconTile: View {
                         lineWidth: isRunning ? 2 : 0.75
                     )
                     .frame(width: 64, height: 64)
-                    .shadow(color: isRunning ? Color.green.opacity(0.65) : Color.clear, radius: 4)
-                    .shadow(color: Color.black.opacity(0.10), radius: 8, x: 0, y: 4)
-                    .shadow(color: Color.black.opacity(0.05), radius: 2, x: 0, y: 1)
                 
                 // 右上角极简状态角标（异常 > 可更新 > JIT）
                 if hasError {
@@ -3429,6 +3774,18 @@ private struct MinimalAppIconTile: View {
                         .frame(width: 70, height: 70, alignment: .topTrailing)
                 }
                 
+                // 左下角置顶角标（不与左上角 ⓘ、右上角状态、右下角插件数重叠）
+                if isPinned {
+                    Image(systemName: "pin.fill")
+                        .font(.system(size: 8, weight: .bold))
+                        .foregroundColor(.white)
+                        .frame(width: 16, height: 16)
+                        .background(Color.orange)
+                        .clipShape(Circle())
+                        .overlay(Circle().stroke(Color(UIColor.systemGroupedBackground), lineWidth: 1.8))
+                        .frame(width: 70, height: 70, alignment: .bottomLeading)
+                }
+
                 // 右下角插件数量指示角标
                 if tweakCount > 0 {
                     HStack(spacing: 2) {
@@ -3465,11 +3822,6 @@ private struct MinimalAppIconTile: View {
             .frame(maxWidth: 76)
         }
         .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .onTapGesture {
-            guard !isLaunching else { return }
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-            onTap()
-        }
         .accessibilityLabel(accessibilityLabel)
     }
 }
@@ -3503,6 +3855,11 @@ private struct MinimalSideloadedIconTile: View {
     var body: some View {
         VStack(spacing: 6) {
             ZStack {
+                RoundedRectangle(cornerRadius: 15.5, style: .continuous)
+                    .fill(Color(UIColor.secondarySystemGroupedBackground))
+                    .frame(width: 64, height: 64)
+                    .shadow(color: Color.black.opacity(0.12), radius: 5, x: 0, y: 2.5)
+
                 AppIconView(app: app, size: 64)
                     .clipShape(RoundedRectangle(cornerRadius: 15.5, style: .continuous))
                     .opacity(app.isInactive ? 0.62 : 1.0)
@@ -3517,8 +3874,6 @@ private struct MinimalSideloadedIconTile: View {
                                 lineWidth: 0.75
                             )
                     )
-                    .shadow(color: Color.black.opacity(0.10), radius: 8, x: 0, y: 4)
-                    .shadow(color: Color.black.opacity(0.05), radius: 2, x: 0, y: 1)
 
                 if hasUpdate {
                     Image(systemName: "arrow.down")
@@ -3555,5 +3910,813 @@ private struct MinimalSideloadedIconTile: View {
             onTap()
         }
         .accessibilityLabel(displayTitle)
+    }
+}
+
+// MARK: - 图标模式整理：图标坐标收集
+
+/// 收集图标网格更新快照（避免每次 body 刷新重复过滤商店列表）
+private struct ContainerUpdatableSnapshot: Equatable {
+    var containerIDs: Set<String> = []
+    var sideloadedBundleIDs: Set<String> = []
+    var totalCount: Int = 0
+}
+
+/// 图标拖拽时底部垃圾桶替换导航栏的全局轻量状态
+@MainActor
+final class ContainerTrashDropState: ObservableObject {
+    static let shared = ContainerTrashDropState()
+
+    @Published var isDraggingApp: Bool = false
+    @Published var isHoveringTrash: Bool = false
+    @Published var draggingAppName: String = ""
+    @Published var isProfileEntry: Bool = false
+
+    private weak var hiddenTabBar: UITabBar?
+    private let enterTrashHaptic = UIImpactFeedbackGenerator(style: .heavy)
+    private let leaveTrashHaptic = UIImpactFeedbackGenerator(style: .light)
+
+    private init() {}
+
+    func beginDrag(appName: String, isProfileEntry: Bool) {
+        draggingAppName = appName
+        self.isProfileEntry = isProfileEntry
+        isHoveringTrash = false
+        enterTrashHaptic.prepare()
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+            isDraggingApp = true
+        }
+        if let tabBar = Self.findActiveTabBar() {
+            hiddenTabBar = tabBar
+            tabBar.isUserInteractionEnabled = false
+            UIView.animate(withDuration: 0.18, delay: 0, options: [.beginFromCurrentState, .curveEaseOut]) {
+                tabBar.alpha = 0.0
+            }
+        }
+    }
+
+    func updateHover(_ hovering: Bool) {
+        guard isHoveringTrash != hovering else { return }
+        withAnimation(.spring(response: 0.24, dampingFraction: 0.76)) {
+            isHoveringTrash = hovering
+        }
+        if hovering {
+            enterTrashHaptic.impactOccurred(intensity: 0.9)
+        } else {
+            leaveTrashHaptic.impactOccurred(intensity: 0.45)
+        }
+    }
+
+    func endDrag() {
+        let wasDragging = isDraggingApp || hiddenTabBar != nil
+        guard wasDragging else { return }
+        withAnimation(.spring(response: 0.26, dampingFraction: 0.84)) {
+            isDraggingApp = false
+            isHoveringTrash = false
+        }
+        draggingAppName = ""
+        isProfileEntry = false
+        if let tabBar = hiddenTabBar {
+            tabBar.isUserInteractionEnabled = true
+            UIView.animate(withDuration: 0.22, delay: 0, options: [.beginFromCurrentState, .curveEaseOut]) {
+                tabBar.alpha = 1.0
+            }
+            hiddenTabBar = nil
+        }
+    }
+
+    private static func findActiveTabBar() -> UITabBar? {
+        let scenes = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .filter { $0.activationState == .foregroundActive }
+        let windows = scenes.flatMap(\.windows).filter { !$0.isHidden }
+        for window in windows {
+            if let root = window.rootViewController, let found = searchTabBar(in: root) {
+                return found
+            }
+            if let found = searchTabBar(in: window) {
+                return found
+            }
+        }
+        return nil
+    }
+
+    private static func searchTabBar(in vc: UIViewController) -> UITabBar? {
+        if let tbc = vc as? UITabBarController {
+            return tbc.tabBar
+        }
+        for child in vc.children {
+            if let found = searchTabBar(in: child) {
+                return found
+            }
+        }
+        if let presented = vc.presentedViewController, let found = searchTabBar(in: presented) {
+            return found
+        }
+        return nil
+    }
+
+    private static func searchTabBar(in view: UIView) -> UITabBar? {
+        if let tabBar = view as? UITabBar {
+            return tabBar
+        }
+        for subview in view.subviews {
+            if let found = searchTabBar(in: subview) {
+                return found
+            }
+        }
+        return nil
+    }
+}
+
+/// 底部悬浮垃圾桶区域：仅在图标拖拽期间替代导航栏出现，松手后立即恢复导航栏
+struct ContainerTrashDropDockView: View {
+    @ObservedObject private var state = ContainerTrashDropState.shared
+
+    var body: some View {
+        VStack {
+            Spacer()
+            if state.isDraggingApp {
+                HStack(spacing: 8) {
+                    Image(systemName: state.isHoveringTrash ? "trash.fill" : "trash")
+                        .font(.system(size: state.isHoveringTrash ? 18 : 16, weight: .semibold))
+                        .scaleEffect(state.isHoveringTrash ? 1.12 : 1.0)
+
+                    Text(
+                        state.isHoveringTrash
+                            ? "松手删除《\(state.draggingAppName)》"
+                            : (state.isProfileEntry ? "拖到此处删除分身" : "拖到此处删除")
+                    )
+                    .font(.system(size: 14, weight: .semibold))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                }
+                .foregroundColor(state.isHoveringTrash ? .white : .red)
+                .padding(.horizontal, 22)
+                .frame(height: 54)
+                .frame(maxWidth: 280)
+                .background {
+                    if state.isHoveringTrash {
+                        Capsule()
+                            .fill(
+                                LinearGradient(
+                                    colors: [
+                                        Color(red: 0.96, green: 0.24, blue: 0.24),
+                                        Color(red: 0.78, green: 0.12, blue: 0.16)
+                                    ],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                )
+                            )
+                    } else {
+                        Capsule()
+                            .fill(.ultraThinMaterial)
+                            .overlay(Capsule().fill(Color.red.opacity(0.10)))
+                    }
+                }
+                .overlay(
+                    Capsule()
+                        .strokeBorder(
+                            state.isHoveringTrash ? Color.white.opacity(0.28) : Color.red.opacity(0.32),
+                            lineWidth: state.isHoveringTrash ? 1.0 : 1.0
+                        )
+                )
+                .shadow(
+                    color: state.isHoveringTrash ? Color.red.opacity(0.42) : Color.black.opacity(0.12),
+                    radius: state.isHoveringTrash ? 14 : 8,
+                    x: 0,
+                    y: state.isHoveringTrash ? 6 : 3
+                )
+                .scaleEffect(state.isHoveringTrash ? 1.07 : 1.0)
+                .padding(.bottom, 10)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .allowsHitTesting(false)
+    }
+}
+
+/// 高频拖拽状态容器：仅悬浮预览子视图订阅 @Published，父页面不随手指移动重绘
+private final class ContainerDragMotion: ObservableObject {
+    @Published var currentCenter: CGPoint = .zero
+    @Published var isDropping: Bool = false
+    @Published var isLifted: Bool = false
+    @Published var isOverTrash: Bool = false
+    @Published var isDeletingDrop: Bool = false
+
+    // 复用触感反馈器，避免拖动过程中频繁创建
+    let liftHaptic = UIImpactFeedbackGenerator(style: .medium)
+    let dropHaptic = UIImpactFeedbackGenerator(style: .light)
+    let swapHaptic = UISelectionFeedbackGenerator()
+
+    // 以下为不参与视图观察的拖拽内部状态
+    var touchOffset: CGSize = .zero
+    var hasCapturedTouchOffset: Bool = false
+    var lastSwapDate: Date = .distantPast
+    var lastSwappedTargetBaseID: String? = nil
+    var sessionToken: Int = 0
+    var didChangeOrder: Bool = false
+    var orderBeforeDrag: [String] = []
+
+    func resetAfterDrag() {
+        isDropping = false
+        isLifted = false
+        isOverTrash = false
+        isDeletingDrop = false
+        touchOffset = .zero
+        hasCapturedTouchOffset = false
+        lastSwappedTargetBaseID = nil
+        lastSwapDate = .distantPast
+        didChangeOrder = false
+        orderBeforeDrag = []
+    }
+}
+
+/// UIKit 实时图标坐标存储：滚动期间零 GeometryReader / PreferenceKey 开销，仅拖拽命中时按需转换坐标
+private final class ContainerTileFrameStore {
+    private final class WeakViewBox {
+        weak var view: UIView?
+        init(_ view: UIView) {
+            self.view = view
+        }
+    }
+
+    weak var gridContainerView: UIView?
+    weak var activeScrollView: UIScrollView?
+    private var tileViews: [String: WeakViewBox] = [:]
+
+    func registerTileView(_ view: UIView, for baseID: String) {
+        tileViews[baseID] = WeakViewBox(view)
+    }
+
+    func unregisterTileView(_ view: UIView, for baseID: String) {
+        if tileViews[baseID]?.view === view {
+            tileViews.removeValue(forKey: baseID)
+        }
+    }
+
+    func resolveScrollView(from view: UIView?) -> UIScrollView? {
+        var cursor = view?.superview
+        while let current = cursor {
+            if let sv = current as? UIScrollView {
+                activeScrollView = sv
+                return sv
+            }
+            cursor = current.superview
+        }
+        return activeScrollView
+    }
+
+    func liveFrame(for baseID: String) -> CGRect? {
+        guard let grid = gridContainerView, grid.window != nil,
+              let tile = tileViews[baseID]?.view, tile.window != nil else {
+            return nil
+        }
+        return tile.convert(tile.bounds, to: grid)
+    }
+
+    func allLiveFrames() -> [String: CGRect] {
+        guard let grid = gridContainerView, grid.window != nil else { return [:] }
+        var result: [String: CGRect] = [:]
+        var deadKeys: [String] = []
+        for (id, box) in tileViews {
+            guard let tile = box.view, tile.window != nil else {
+                deadKeys.append(id)
+                continue
+            }
+            result[id] = tile.convert(tile.bounds, to: grid)
+        }
+        for key in deadKeys {
+            tileViews.removeValue(forKey: key)
+        }
+        return result
+    }
+
+    func restoreScrollViewIfNeeded() {
+        if let sv = activeScrollView, !sv.isScrollEnabled {
+            sv.isScrollEnabled = true
+        }
+    }
+}
+
+/// 单个轻量锚点视图：仅用于为 LazyVGrid 提供稳定的 UIKit 坐标系参照
+private struct ContainerGridCoordinateAnchor: UIViewRepresentable {
+    let frameStore: ContainerTileFrameStore
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.isUserInteractionEnabled = false
+        view.backgroundColor = .clear
+        view.isOpaque = false
+        view.isAccessibilityElement = false
+        frameStore.gridContainerView = view
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        frameStore.gridContainerView = uiView
+    }
+}
+
+private extension CGRect {
+    var gnoixCenter: CGPoint {
+        CGPoint(x: midX, y: midY)
+    }
+}
+
+/// GPU 驱动桌面图标抖动修饰器：仅切换布尔值由 Render Server 以 120Hz 驱动正弦摆动，零主线程逐帧重绘
+private struct DesktopWiggleModifier: ViewModifier {
+    let active: Bool
+    let paused: Bool
+    let seed: Int
+    @State private var isWiggling: Bool = false
+
+    private var absSeed: Int {
+        seed == .min ? 0 : abs(seed)
+    }
+
+    private var magnitude: Double {
+        1.50 + Double(absSeed % 6) * 0.10 // 1.50° ~ 2.00°
+    }
+
+    private var halfPeriod: Double {
+        0.12 + Double(absSeed % 5) * 0.008 // 0.12s ~ 0.152s
+    }
+
+    private var staggerDelayNs: UInt64 {
+        UInt64((absSeed % 8) * 16) * 1_000_000 // 0 ~ 112ms 错峰且脱离外层事务
+    }
+
+    private var shouldWiggle: Bool {
+        active && !paused
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .rotationEffect(.degrees(shouldWiggle ? (isWiggling ? magnitude : -magnitude) : 0))
+            .task(id: shouldWiggle) {
+                guard shouldWiggle else {
+                    withAnimation(.easeOut(duration: 0.12)) {
+                        isWiggling = false
+                    }
+                    return
+                }
+                isWiggling = false
+                try? await Task.sleep(nanoseconds: staggerDelayNs)
+                guard !Task.isCancelled && shouldWiggle else { return }
+                withAnimation(.easeInOut(duration: halfPeriod).repeatForever(autoreverses: true)) {
+                    isWiggling = true
+                }
+            }
+    }
+}
+
+/// 独立名义类型隔离 SwiftUI 泛型层级，避免 AutoSignView.body 元数据解析爆栈
+/// 悬浮拖拽预览包装：只订阅拖拽位移，避免父页面整页重绘
+private struct ContainerFloatingDragOverlay: View {
+    let app: ContainerAppItem
+    let isRunning: Bool
+    let isPinned: Bool
+    let hasUpdate: Bool
+    let tweakCount: Int
+    @ObservedObject var motion: ContainerDragMotion
+
+    var body: some View {
+        FloatingDraggedAppIconView(
+            app: app,
+            isRunning: isRunning,
+            isPinned: isPinned,
+            hasUpdate: hasUpdate,
+            tweakCount: tweakCount,
+            isLifted: motion.isLifted,
+            isOverTrash: motion.isOverTrash,
+            isDeletingDrop: motion.isDeletingDrop,
+            center: motion.currentCenter
+        )
+    }
+}
+
+private struct FloatingDraggedAppIconView: View {
+    let app: ContainerAppItem
+    let isRunning: Bool
+    let isPinned: Bool
+    let hasUpdate: Bool
+    let tweakCount: Int
+    let isLifted: Bool
+    let isOverTrash: Bool
+    let isDeletingDrop: Bool
+    let center: CGPoint
+
+    private var currentScale: CGFloat {
+        if isDeletingDrop { return 0.35 }
+        if isOverTrash { return 0.80 }
+        return isLifted ? 1.12 : 1.0
+    }
+
+    private var currentOpacity: Double {
+        if isDeletingDrop { return 0.0 }
+        if isOverTrash { return 0.78 }
+        return isLifted ? 0.96 : 1.0
+    }
+
+    var body: some View {
+        MinimalAppIconTile(
+            iconImage: app.iconImage,
+            placeholderSystemName: "shippingbox.fill",
+            placeholderColor: .secondary,
+            accessibilityLabel: app.name,
+            isRunning: isRunning,
+            isLaunching: false,
+            isPinned: isPinned,
+            isJITEnabled: app.isJITEnabled,
+            hasError: app.dataDirectoryError != nil,
+            hasUpdate: hasUpdate,
+            tweakCount: tweakCount
+        )
+        .allowsHitTesting(false)
+        .scaleEffect(currentScale)
+        .opacity(currentOpacity)
+        .shadow(
+            color: isOverTrash
+                ? Color.red.opacity(0.45)
+                : Color.black.opacity(isLifted ? 0.28 : 0.12),
+            radius: isOverTrash ? 14 : (isLifted ? 16 : 6),
+            x: 0,
+            y: isLifted ? 10 : 3
+        )
+        .position(center)
+        .zIndex(100)
+    }
+}
+
+/// 独立名义类型隔离网格单元修饰链，避免内联 @ViewBuilder 膨胀 SwiftUI 泛型签名
+private struct MinimalContainerAppTileCell: View {
+    let app: ContainerAppItem
+    let baseID: String
+    let isRunning: Bool
+    let isLaunching: Bool
+    let isPinned: Bool
+    let hasUpdate: Bool
+    let tweakCount: Int
+    let isContainerReorderMode: Bool
+    let isDragging: Bool
+    let isAnyDragActive: Bool
+    let isDimmed: Bool
+    let frameStore: ContainerTileFrameStore
+    let onTap: () -> Void
+    let onTapInfo: () -> Void
+    let onGestureBegan: (CGPoint) -> Void
+    let onGestureMoved: (CGPoint, Bool) -> Void
+    let onGestureEnded: (Bool) -> Void
+
+    var body: some View {
+        // 使用稳定容器结构，避免从普通态长按切入整理态时重建视图导致手势中断
+        ZStack {
+            if isContainerReorderMode && isDragging {
+                VStack(spacing: 6) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 15, style: .continuous)
+                            .fill(Color.accentColor.opacity(0.06))
+                            .frame(width: 64, height: 64)
+                        RoundedRectangle(cornerRadius: 15, style: .continuous)
+                            .strokeBorder(
+                                Color.accentColor.opacity(0.35),
+                                style: StrokeStyle(lineWidth: 1.5, dash: [5, 4])
+                            )
+                            .frame(width: 64, height: 64)
+                    }
+                    .frame(width: 70, height: 70)
+
+                    Text(app.name)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .lineLimit(1)
+                        .frame(maxWidth: 76)
+                        .hidden()
+                }
+            }
+
+            MinimalAppIconTile(
+                iconImage: app.iconImage,
+                placeholderSystemName: "shippingbox.fill",
+                placeholderColor: .secondary,
+                accessibilityLabel: app.name,
+                isRunning: isRunning,
+                isLaunching: isLaunching,
+                isPinned: isPinned,
+                isJITEnabled: app.isJITEnabled,
+                hasError: app.dataDirectoryError != nil,
+                hasUpdate: hasUpdate,
+                tweakCount: tweakCount
+            )
+            .modifier(DesktopWiggleModifier(active: isContainerReorderMode, paused: isDragging || isAnyDragActive, seed: baseID.hashValue))
+            .opacity(isContainerReorderMode && isDragging ? 0 : (isDimmed ? 0.45 : 1.0))
+            .animation(.easeInOut(duration: 0.18), value: isDimmed)
+        }
+        // UIKit 手势捕获与坐标注册：拖拽期间直接读取固定网格坐标并同步锁定滚动
+        .overlay {
+            ContainerTileGestureCapturer(
+                baseID: baseID,
+                frameStore: frameStore,
+                isEnabled: !isLaunching,
+                minimumPressDuration: isContainerReorderMode ? 0.14 : 0.32,
+                onTap: {
+                    guard !isLaunching else { return }
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    onTap()
+                },
+                onDragBegan: onGestureBegan,
+                onDragMoved: onGestureMoved,
+                onDragEnded: onGestureEnded
+            )
+        }
+        .overlay(alignment: .topLeading) {
+            if isContainerReorderMode && !isDragging {
+                // 整理态提供详情/管理入口（替代图标长按菜单）
+                Button(action: onTapInfo) {
+                    Image(systemName: "info.circle.fill")
+                        .font(.system(size: 19))
+                        .symbolRenderingMode(.palette)
+                        .foregroundStyle(.white, Color.accentColor)
+                        .shadow(color: Color.black.opacity(0.25), radius: 2, y: 1)
+                        .frame(width: 30, height: 30)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .offset(x: -7, y: -7)
+                .zIndex(2)
+            }
+        }
+    }
+}
+
+/// 弱引用转发器，避免 CADisplayLink 强持有手势 Coordinator 造成内存泄漏
+private final class ContainerAutoScrollDisplayLinkProxy: NSObject {
+    weak var coordinator: ContainerTileGestureCapturer.Coordinator?
+
+    init(_ coordinator: ContainerTileGestureCapturer.Coordinator) {
+        self.coordinator = coordinator
+    }
+
+    @objc func tick() {
+        coordinator?.handleAutoScrollTick()
+    }
+}
+
+/// UIKit 手势捕获层：
+/// - 常规浏览时允许与父级 ScrollView Pan 并行识别，零滚动延迟
+/// - 进入拖拽瞬间同步锁定 ScrollView 滚动并基于固定网格坐标回传，彻底杜绝换位瞬移与抢手势
+/// - 拖至可视区域上下边缘时自动平滑滚动列表并持续更新悬浮坐标
+private struct ContainerTileGestureCapturer: UIViewRepresentable {
+    let baseID: String
+    let frameStore: ContainerTileFrameStore
+    let isEnabled: Bool
+    let minimumPressDuration: TimeInterval
+    let onTap: () -> Void
+    let onDragBegan: (CGPoint) -> Void
+    let onDragMoved: (CGPoint, Bool) -> Void
+    let onDragEnded: (Bool) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(self)
+    }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.backgroundColor = .clear
+        view.isOpaque = false
+        view.isAccessibilityElement = false
+
+        let longPress = UILongPressGestureRecognizer(
+            target: context.coordinator,
+            action: #selector(Coordinator.handleLongPress(_:))
+        )
+        longPress.minimumPressDuration = minimumPressDuration
+        longPress.allowableMovement = 14
+        longPress.cancelsTouchesInView = false
+        longPress.delaysTouchesBegan = false
+        longPress.delaysTouchesEnded = false
+        longPress.delegate = context.coordinator
+        longPress.numberOfTouchesRequired = 1
+
+        let tap = UITapGestureRecognizer(
+            target: context.coordinator,
+            action: #selector(Coordinator.handleTap(_:))
+        )
+        tap.cancelsTouchesInView = false
+        tap.delaysTouchesBegan = false
+        tap.delaysTouchesEnded = false
+        tap.delegate = context.coordinator
+        tap.numberOfTapsRequired = 1
+        tap.numberOfTouchesRequired = 1
+
+        view.addGestureRecognizer(longPress)
+        view.addGestureRecognizer(tap)
+        context.coordinator.longPressRecognizer = longPress
+        context.coordinator.tapRecognizer = tap
+        context.coordinator.registeredBaseID = baseID
+        frameStore.registerTileView(view, for: baseID)
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        let oldID = context.coordinator.registeredBaseID
+        context.coordinator.parent = self
+        if oldID != baseID {
+            if let oldID {
+                frameStore.unregisterTileView(uiView, for: oldID)
+            }
+            context.coordinator.registeredBaseID = baseID
+        }
+        frameStore.registerTileView(uiView, for: baseID)
+        context.coordinator.longPressRecognizer?.minimumPressDuration = minimumPressDuration
+        context.coordinator.longPressRecognizer?.isEnabled = isEnabled
+        context.coordinator.tapRecognizer?.isEnabled = isEnabled
+    }
+
+    static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
+        if let id = coordinator.registeredBaseID {
+            coordinator.parent.frameStore.unregisterTileView(uiView, for: id)
+        }
+        coordinator.forceCleanupDragState()
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var parent: ContainerTileGestureCapturer
+        var registeredBaseID: String?
+        weak var longPressRecognizer: UILongPressGestureRecognizer?
+        weak var tapRecognizer: UITapGestureRecognizer?
+        private weak var lockedScrollView: UIScrollView?
+        private var autoScrollLink: CADisplayLink?
+        private var lastTouchPointInScrollWindow: CGPoint = .zero
+        private var isDragging: Bool = false
+        private var isCurrentlyOverTrash: Bool = false
+
+        init(_ parent: ContainerTileGestureCapturer) {
+            self.parent = parent
+        }
+
+        deinit {
+            autoScrollLink?.invalidate()
+            autoScrollLink = nil
+            if isDragging, let sv = lockedScrollView {
+                DispatchQueue.main.async {
+                    sv.isScrollEnabled = true
+                }
+            }
+        }
+
+        private func gridLocation(of gesture: UIGestureRecognizer, fallbackView: UIView) -> CGPoint {
+            if let grid = parent.frameStore.gridContainerView, grid.window != nil {
+                return gesture.location(in: grid)
+            }
+            return gesture.location(in: fallbackView)
+        }
+
+        private func startAutoScroll() {
+            guard autoScrollLink == nil else { return }
+            let proxy = ContainerAutoScrollDisplayLinkProxy(self)
+            let link = CADisplayLink(target: proxy, selector: #selector(ContainerAutoScrollDisplayLinkProxy.tick))
+            link.add(to: .main, forMode: .common)
+            autoScrollLink = link
+        }
+
+        private func stopAutoScroll() {
+            autoScrollLink?.invalidate()
+            autoScrollLink = nil
+        }
+
+        private func releaseScrollLock() {
+            if let sv = lockedScrollView {
+                sv.isScrollEnabled = true
+            }
+            lockedScrollView = nil
+        }
+
+        func forceCleanupDragState() {
+            stopAutoScroll()
+            releaseScrollLock()
+            if isDragging {
+                isDragging = false
+                isCurrentlyOverTrash = false
+                parent.onDragEnded(false)
+            }
+        }
+
+        private func isPointInTrashZone(_ pointInWindow: CGPoint, in window: UIWindow) -> Bool {
+            let bottomZoneHeight = max(window.safeAreaInsets.bottom, 16.0) + 74.0
+            return pointInWindow.y >= (window.bounds.height - bottomZoneHeight)
+        }
+
+        @objc func handleAutoScrollTick() {
+            guard isDragging,
+                  !isCurrentlyOverTrash,
+                  let sv = lockedScrollView,
+                  let win = sv.window,
+                  let gesture = longPressRecognizer,
+                  let fallbackView = gesture.view else {
+                if !isDragging {
+                    stopAutoScroll()
+                }
+                return
+            }
+
+            let fingerInSVBounds = sv.convert(lastTouchPointInScrollWindow, from: win)
+            let visibleTop = sv.bounds.minY + sv.adjustedContentInset.top
+            let visibleBottom = sv.bounds.maxY - sv.adjustedContentInset.bottom
+            let topZone: CGFloat = 68.0
+            let bottomZone: CGFloat = 78.0
+            let maxSpeed: CGFloat = 10.0
+
+            var deltaY: CGFloat = 0
+            if fingerInSVBounds.y < visibleTop + topZone {
+                let factor = min(1.0, max(0.0, (visibleTop + topZone - fingerInSVBounds.y) / topZone))
+                deltaY = -maxSpeed * factor
+            } else if fingerInSVBounds.y > visibleBottom - bottomZone {
+                let factor = min(1.0, max(0.0, (fingerInSVBounds.y - (visibleBottom - bottomZone)) / bottomZone))
+                deltaY = maxSpeed * factor
+            }
+
+            guard abs(deltaY) > 0.25 else { return }
+            let minOffsetY = -sv.adjustedContentInset.top
+            let maxOffsetY = max(minOffsetY, sv.contentSize.height - sv.bounds.height + sv.adjustedContentInset.bottom)
+            let nextOffsetY = min(max(sv.contentOffset.y + deltaY, minOffsetY), maxOffsetY)
+            guard abs(nextOffsetY - sv.contentOffset.y) > 0.25 else { return }
+
+            sv.contentOffset.y = nextOffsetY
+            let updatedGridPoint = gridLocation(of: gesture, fallbackView: fallbackView)
+            parent.onDragMoved(updatedGridPoint, isCurrentlyOverTrash)
+        }
+
+        @objc func handleTap(_ gesture: UITapGestureRecognizer) {
+            guard gesture.state == .ended, !isDragging else { return }
+            parent.onTap()
+        }
+
+        @objc func handleLongPress(_ gesture: UILongPressGestureRecognizer) {
+            guard let view = gesture.view else { return }
+            switch gesture.state {
+            case .began:
+                isDragging = true
+                isCurrentlyOverTrash = false
+                if let sv = parent.frameStore.resolveScrollView(from: view) {
+                    lockedScrollView = sv
+                    let pan = sv.panGestureRecognizer
+                    if pan.state == .began || pan.state == .changed {
+                        pan.isEnabled = false
+                        pan.isEnabled = true
+                    }
+                    sv.isScrollEnabled = false
+                    if let win = sv.window {
+                        lastTouchPointInScrollWindow = gesture.location(in: win)
+                    }
+                }
+                startAutoScroll()
+                let pointInGrid = gridLocation(of: gesture, fallbackView: view)
+                parent.onDragBegan(pointInGrid)
+            case .changed:
+                guard isDragging else { return }
+                var overTrash = false
+                if let win = lockedScrollView?.window ?? view.window {
+                    let pt = gesture.location(in: win)
+                    lastTouchPointInScrollWindow = pt
+                    overTrash = isPointInTrashZone(pt, in: win)
+                }
+                isCurrentlyOverTrash = overTrash
+                let pointInGrid = gridLocation(of: gesture, fallbackView: view)
+                parent.onDragMoved(pointInGrid, overTrash)
+            case .ended:
+                guard isDragging else { return }
+                let droppedInTrash = isCurrentlyOverTrash
+                stopAutoScroll()
+                releaseScrollLock()
+                isDragging = false
+                isCurrentlyOverTrash = false
+                parent.onDragEnded(droppedInTrash)
+            case .cancelled, .failed:
+                guard isDragging else { return }
+                stopAutoScroll()
+                releaseScrollLock()
+                isDragging = false
+                isCurrentlyOverTrash = false
+                parent.onDragEnded(false)
+            default:
+                break
+            }
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            if otherGestureRecognizer === longPressRecognizer || otherGestureRecognizer === tapRecognizer {
+                return false
+            }
+            if isDragging,
+               let pan = otherGestureRecognizer as? UIPanGestureRecognizer,
+               pan.view is UIScrollView {
+                return false
+            }
+            return true
+        }
     }
 }

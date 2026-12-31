@@ -83,6 +83,29 @@ bool ZBundle::GetSignFolderInfo(const string& strFolder, jvalue& jvNode, bool bG
 	return true;
 }
 
+static string GnoixNormalizeExecutablePath(const string& path)
+{
+	// 去重连续斜杠并去除尾部斜杠，保证「bundle_executable 拼接路径」与 EnumFolder 枚举出的路径形态一致
+	string out;
+	out.reserve(path.size());
+	bool lastSlash = false;
+	for (char c : path) {
+		if (c == '/') {
+			if (lastSlash) {
+				continue;
+			}
+			lastSlash = true;
+		} else {
+			lastSlash = false;
+		}
+		out.push_back(c);
+	}
+	while (out.size() > 1 && out.back() == '/') {
+		out.pop_back();
+	}
+	return out;
+}
+
 bool ZBundle::GetObjectsToSign(const string& strFolder, jvalue& jvInfo)
 {
 	vector<string> allBundles;
@@ -113,9 +136,21 @@ bool ZBundle::GetObjectsToSign(const string& strFolder, jvalue& jvInfo)
 		return depthA > depthB;
 	});
 	
+	set<string> setBundleExecutables;
+	if (jvInfo.has("bundle_executable")) {
+		string strRootExe = jvInfo["bundle_executable"].as_string();
+		if (!strRootExe.empty()) {
+			setBundleExecutables.insert(GnoixNormalizeExecutablePath(strFolder + "/" + strRootExe));
+		}
+	}
+
 	for (const string& bundlePath : allBundles) {
 		jvalue jvNode;
 		if (GetSignFolderInfo(bundlePath, jvNode)) {
+			string strSubExe = jvNode["bundle_executable"].as_string();
+			if (!strSubExe.empty()) {
+				setBundleExecutables.insert(GnoixNormalizeExecutablePath(bundlePath + "/" + strSubExe));
+			}
 			jvInfo["folders"].push_back(jvNode);
 		}
 	}
@@ -123,6 +158,11 @@ bool ZBundle::GetObjectsToSign(const string& strFolder, jvalue& jvInfo)
 	ZFile::EnumFolder(strFolder.c_str(), true, NULL, [&](bool bFolder, const string& strPath) {
 		if (bFolder || string::npos != strPath.find(".dSYM") ||
 			string::npos != strPath.find("_WatchKitStub")) {
+			return false;
+		}
+		// 跳过已归入根 bundle 或子 bundle folders 的主可执行文件，避免被 SignNode 重复签名两次；
+		// 独立 .dylib（如 TweakLoader.dylib / LCSwitcher.dylib）不在此集合中，仍正常签名。
+		if (setBundleExecutables.count(GnoixNormalizeExecutablePath(strPath)) > 0) {
 			return false;
 		}
 		bool bMachO = false;
@@ -408,36 +448,43 @@ bool ZBundle::SignNode(jvalue& jvNode)
 		if (!m_pSignAssets->empty()) {
 			m_pSignAsset = &m_pSignAssets->front();
 		}
-		auto endsWith = [](const string& str, const string& suffix) {
-			return str.size() >= suffix.size() && 0 == str.compare(str.size()-suffix.size(), suffix.size(), suffix);
-		};
-		bool matchedAsset = false;
-		for (auto it = m_pSignAssets->rbegin(); it != m_pSignAssets->rend(); ++it) {
-			if (endsWith(it->m_strApplicationId, "." + strBundleId) || it->m_strApplicationId == strBundleId || endsWith(it->m_strApplicationId, strBundleId)) {
-				m_pSignAsset = &(*it);
-				if (!ZFile::WriteFileV(m_pSignAsset->m_strProvData, "%s/%s/embedded.mobileprovision", m_strAppFolder.c_str(), strFolder.c_str())) {
-					ZLog::ErrorV(">>> Can't write embedded.mobileprovision!\n");
-					return false;
-				}
-				bForceSign = true;
-				matchedAsset = true;
-				break;
-			}
-		}
-		if (!matchedAsset && "/" != strFolder) {
+		// 仅根包、嵌套 .app 与 .appex 可以携带 embedded.mobileprovision；
+		// .framework / .xctest 等动态框架绝不应被通配匹配写入描述文件并封入 CodeResources。
+		bool bCanCarryProvision = ("/" == strFolder ||
+			ZFile::IsPathSuffix(strFolder, ".app") ||
+			ZFile::IsPathSuffix(strFolder, ".appex"));
+		if (bCanCarryProvision) {
+			auto endsWith = [](const string& str, const string& suffix) {
+				return str.size() >= suffix.size() && 0 == str.compare(str.size()-suffix.size(), suffix.size(), suffix);
+			};
+			bool matchedAsset = false;
 			for (auto it = m_pSignAssets->rbegin(); it != m_pSignAssets->rend(); ++it) {
-				size_t dotPos = it->m_strApplicationId.find('.');
-				string pattern = (dotPos != string::npos) ? it->m_strApplicationId.substr(dotPos + 1) : it->m_strApplicationId;
-				bool wildcardMatched = (pattern == "*") ||
-					(!pattern.empty() && pattern.back() == '*' && strBundleId.rfind(pattern.substr(0, pattern.size() - 1), 0) == 0);
-				if (wildcardMatched) {
+				if (endsWith(it->m_strApplicationId, "." + strBundleId) || it->m_strApplicationId == strBundleId || endsWith(it->m_strApplicationId, strBundleId)) {
 					m_pSignAsset = &(*it);
 					if (!ZFile::WriteFileV(m_pSignAsset->m_strProvData, "%s/%s/embedded.mobileprovision", m_strAppFolder.c_str(), strFolder.c_str())) {
 						ZLog::ErrorV(">>> Can't write embedded.mobileprovision!\n");
 						return false;
 					}
 					bForceSign = true;
+					matchedAsset = true;
 					break;
+				}
+			}
+			if (!matchedAsset && "/" != strFolder) {
+				for (auto it = m_pSignAssets->rbegin(); it != m_pSignAssets->rend(); ++it) {
+					size_t dotPos = it->m_strApplicationId.find('.');
+					string pattern = (dotPos != string::npos) ? it->m_strApplicationId.substr(dotPos + 1) : it->m_strApplicationId;
+					bool wildcardMatched = (pattern == "*") ||
+						(!pattern.empty() && pattern.back() == '*' && strBundleId.rfind(pattern.substr(0, pattern.size() - 1), 0) == 0);
+					if (wildcardMatched) {
+						m_pSignAsset = &(*it);
+						if (!ZFile::WriteFileV(m_pSignAsset->m_strProvData, "%s/%s/embedded.mobileprovision", m_strAppFolder.c_str(), strFolder.c_str())) {
+							ZLog::ErrorV(">>> Can't write embedded.mobileprovision!\n");
+							return false;
+						}
+						bForceSign = true;
+						break;
+					}
 				}
 			}
 		}
@@ -545,7 +592,11 @@ bool ZBundle::ModifyPluginsBundleId(const string& strOldBundleId, const string& 
 		if (jvInfo.has("WKCompanionAppBundleIdentifier")) {
 			string strOldWKCBundleID = jvInfo["WKCompanionAppBundleIdentifier"];
 			string strNewWKCBundleID = strOldWKCBundleID;
-			ZUtil::StringReplace(strNewWKCBundleID, strOldBundleId, strNewBundleId);
+			if (!strNewBundleId.empty()) {
+				strNewWKCBundleID = strNewBundleId;
+			} else {
+				ZUtil::StringReplace(strNewWKCBundleID, strOldBundleId, strNewBundleId);
+			}
 			jvInfo["WKCompanionAppBundleIdentifier"] = strNewWKCBundleID;
 			ZLog::PrintV(">>> BundleId: \t%s -> %s, Plugin-WKCompanionAppBundleIdentifier\n", strOldWKCBundleID.c_str(), strNewWKCBundleID.c_str());
 		}
@@ -556,6 +607,19 @@ bool ZBundle::ModifyPluginsBundleId(const string& strOldBundleId, const string& 
 					string strOldWKBundleID = jvInfo["NSExtension"]["NSExtensionAttributes"]["WKAppBundleIdentifier"];
 					string strNewWKBundleID = strOldWKBundleID;
 					ZUtil::StringReplace(strNewWKBundleID, strOldBundleId, strNewBundleId);
+					if (!strNewBundleId.empty()) {
+						string requiredPrefix = strNewBundleId + ".";
+						if (strNewWKBundleID.rfind(requiredPrefix, 0) != 0) {
+							string suffix;
+							size_t lastDot = strOldWKBundleID.rfind('.');
+							if (lastDot != string::npos && lastDot + 1 < strOldWKBundleID.length()) {
+								suffix = strOldWKBundleID.substr(lastDot + 1);
+							} else {
+								suffix = "watchkitapp";
+							}
+							strNewWKBundleID = requiredPrefix + suffix;
+						}
+					}
 					jvInfo["NSExtension"]["NSExtensionAttributes"]["WKAppBundleIdentifier"] = strNewWKBundleID;
 					ZLog::PrintV(">>> BundleId: \t%s -> %s, NSExtension-NSExtensionAttributes-WKAppBundleIdentifier\n", strOldWKBundleID.c_str(), strNewWKBundleID.c_str());
 				}

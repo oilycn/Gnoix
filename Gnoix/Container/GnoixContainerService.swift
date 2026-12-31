@@ -16,6 +16,7 @@ public final class GnoixContainerService {
     public static let shared = GnoixContainerService()
 
     private let manager: GnoixContainerManager
+    private var lastCatalogAuditSignature: String?
 
     private init(manager: GnoixContainerManager = .shared) {
         self.manager = manager
@@ -151,10 +152,33 @@ public final class GnoixContainerService {
     @MainActor
     public func scanInstalledApps(force: Bool = true) {
         manager.scanInstalledApps(force: force)
-        // 用官方 LCAppInfo 模型解析一遍，确认 Gnoix 扫描结果与官方模型读取一致。
-        let lcCount = GnoixLCAppCatalog.installedAppCount()
-        if lcCount != manager.installedApps.count {
-            GnoixWriteContainerBootLog("⚠️ [ContainerService] Gnoix 与官方 LC 应用数量不一致: gnoix=\(manager.installedApps.count), lc=\(lcCount)")
+        // 用官方 LCAppInfo 模型审计一遍，按变化去重输出差异与残留诊断信息，避免重复刷屏。
+        let audit = GnoixLCAppCatalog.auditCatalog()
+        let gnoixFolders = Set(manager.installedApps.map(\.folderName))
+        let validLCFolders = Set(audit.validPrivateFolders)
+        let onlyInGnoix = gnoixFolders.subtracting(validLCFolders).sorted()
+        let onlyInLC = validLCFolders.subtracting(gnoixFolders).sorted()
+
+        let signature = [
+            "g:\(gnoixFolders.count)",
+            "lc:\(audit.validPrivateFolders.count)",
+            "og:\(onlyInGnoix.joined(separator: ","))",
+            "ol:\(onlyInLC.joined(separator: ","))",
+            "b:\(audit.brokenPrivateFolders.joined(separator: ","))",
+            "s:\(audit.sharedOnlyFolders.joined(separator: ","))"
+        ].joined(separator: "|")
+
+        guard signature != lastCatalogAuditSignature else { return }
+        lastCatalogAuditSignature = signature
+
+        if !onlyInGnoix.isEmpty || !onlyInLC.isEmpty {
+            GnoixWriteContainerBootLog("⚠️ [ContainerService] Gnoix 与官方 LC 有效应用不一致: gnoix=\(gnoixFolders.count), lc=\(audit.validPrivateFolders.count), 仅Gnoix=\(onlyInGnoix), 仅LC=\(onlyInLC)")
+        }
+        if !audit.brokenPrivateFolders.isEmpty {
+            GnoixWriteContainerBootLog("ℹ️ [ContainerService] 检测到 \(audit.brokenPrivateFolders.count) 个缺少有效 Info.plist 的残留容器条目: \(audit.brokenPrivateFolders.joined(separator: ", "))（可在「存储与文件管理 → 临时与解压残留」中清理）")
+        }
+        if !audit.sharedOnlyFolders.isEmpty {
+            GnoixWriteContainerBootLog("ℹ️ [ContainerService] 检测到 App Group 共享目录另有 \(audit.sharedOnlyFolders.count) 个容器应用: \(audit.sharedOnlyFolders.joined(separator: ", "))（未计入私有容器列表）")
         }
     }
 
@@ -234,7 +258,7 @@ public final class GnoixContainerService {
 
     // MARK: - 统一签名桥（LC 官方签名回退 → Gnoix ZSignBridge）
 
-    /// LC 官方 `LCUtils.signAppBundleWithZSign` 的宿主桥接实现。
+    /// LC 官方 `LCUtils.signAppBundleWithURL:` 的宿主桥接实现（兼容旧版 `signAppBundleWithZSign:`）。
     /// 返回 NSProgress 以兼容 LCAppModel 进度回调，真实签名在后台队列执行。
     public func signAppBundleForLC(
         atPath path: String,
@@ -272,7 +296,7 @@ public final class GnoixContainerService {
         return progress
     }
 
-    /// LC `LCUtils.signFilesWithZSignWithURLs` 的宿主桥接实现：按父目录去重后使用 Gnoix ZSignBridge 签名。
+    /// LC `LCUtils.signFilesWithURLs:` 的宿主桥接实现（兼容旧版 `signFilesWithZSignWithURLs:`）：按父目录去重后使用 Gnoix ZSignBridge 签名。
     public func signMachOFilesForLC(
         atPaths paths: [String],
         completion: @escaping (Bool, NSError?) -> Void

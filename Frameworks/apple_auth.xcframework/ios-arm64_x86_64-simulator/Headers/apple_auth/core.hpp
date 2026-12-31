@@ -83,11 +83,19 @@ class Profile {
                                                  ProfilePlatform platform);
     APPLE_AUTH_EXPORT ProfileKind kind() const noexcept;
     APPLE_AUTH_EXPORT ProfilePlatform platform() const noexcept;
+    // Raw 64-bit ADI DSID stored in the profile: UINT64_MAX - 1 for GrandSlam,
+    // UINT64_MAX for machine-wide Store AMD, or the account DSID for per-DSID Store V1 MD.
+    APPLE_AUTH_EXPORT std::uint64_t dsid() const noexcept;
     APPLE_AUTH_EXPORT MachineId machine_id() const noexcept;
     APPLE_AUTH_EXPORT Block otp(std::uint32_t counter) const;
     APPLE_AUTH_EXPORT Bytes otp_envelope(std::uint32_t counter) const;
     APPLE_AUTH_EXPORT std::string otp_header(std::uint32_t counter) const;
     APPLE_AUTH_EXPORT std::string machine_id_header() const;
+    // Build an ADISynchronize response (SRM) for a 32-byte server SIM challenge.
+    APPLE_AUTH_EXPORT Bytes synchronize(ByteView sim, std::uint32_t unix_seconds) const;
+    APPLE_AUTH_EXPORT Bytes synchronize(ByteView sim,
+                                        std::uint32_t unix_seconds,
+                                        const std::array<std::uint8_t, 13>& padding) const;
     // Canonical name; keep different profile kinds in separate directories.
     APPLE_AUTH_EXPORT std::string_view filename() const noexcept;
     APPLE_AUTH_EXPORT Bytes
@@ -120,8 +128,12 @@ struct SapEntropy {
 };
 
 enum class SapPlatform : std::uint32_t { macos = 1, android = 66 };
+enum class SapVersion : std::uint32_t {
+    v200 = 200,
+    v210 = 210
+};
 
-// SAP 200. The caller supplies the certificate and setup reply over HTTPS.
+// SAP 200 and SAP 210. The caller supplies the certificate and setup reply over HTTPS.
 class SapSession {
   public:
     APPLE_AUTH_EXPORT explicit SapSession(ByteView certificate,
@@ -129,14 +141,27 @@ class SapSession {
     APPLE_AUTH_EXPORT SapSession(ByteView certificate,
                                  SapPlatform platform,
                                  const SapEntropy& entropy = SapEntropy::random());
+    APPLE_AUTH_EXPORT SapSession(ByteView certificate,
+                                 SapVersion version,
+                                 const SapEntropy& entropy = SapEntropy::random());
+    APPLE_AUTH_EXPORT SapSession(ByteView certificate,
+                                 SapPlatform platform,
+                                 SapVersion version,
+                                 const SapEntropy& entropy = SapEntropy::random());
     APPLE_AUTH_EXPORT ~SapSession();
     APPLE_AUTH_EXPORT SapSession(SapSession&&) noexcept;
     APPLE_AUTH_EXPORT SapSession& operator=(SapSession&&) noexcept;
     SapSession(const SapSession&) = delete;
     SapSession& operator=(const SapSession&) = delete;
+    APPLE_AUTH_EXPORT SapVersion version() const noexcept;
     APPLE_AUTH_EXPORT ByteView request() const noexcept;
     APPLE_AUTH_EXPORT void finish(ByteView reply);
     APPLE_AUTH_EXPORT bool ready() const noexcept;
+    APPLE_AUTH_EXPORT bool primed() const noexcept;
+    // Action-scoped priming signature (0x64 on SAP 210 ignores body).
+    APPLE_AUTH_EXPORT Bytes prime(std::uint32_t action = 0x64, ByteView body = {}) const;
+    APPLE_AUTH_EXPORT Bytes prime(std::uint32_t action, ByteView body, const Block& nonce) const;
+    APPLE_AUTH_EXPORT void verify_response(ByteView response, ByteView body = {});
     APPLE_AUTH_EXPORT Bytes sign(ByteView body) const;
     APPLE_AUTH_EXPORT Bytes sign(ByteView body, const Block& nonce) const;
 
@@ -159,6 +184,14 @@ class ProvisioningSession {
                         const HardwareId& hardware,
                         std::uint32_t unix_seconds,
                         ProfileKind kind,
+                        const ProvisioningEntropy& entropy = ProvisioningEntropy::random());
+    // Store ADI provisioning for an explicit DSID: UINT64_MAX for machine-wide Store AMD
+    // (X-Apple-AMD) or a nonzero account DSID (not UINT64_MAX - 1) for per-DSID Store V1 MD.
+    APPLE_AUTH_EXPORT
+    ProvisioningSession(ByteView challenge,
+                        const HardwareId& hardware,
+                        std::uint32_t unix_seconds,
+                        std::uint64_t store_dsid,
                         const ProvisioningEntropy& entropy = ProvisioningEntropy::random());
     APPLE_AUTH_EXPORT
     ProvisioningSession(ByteView challenge,

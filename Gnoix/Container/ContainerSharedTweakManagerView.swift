@@ -300,9 +300,10 @@ public struct ContainerSharedTweakManagerView: View {
                         alertMessage = err.localizedDescription
                         showingAlert = true
                     } else if !imported.isEmpty {
-                        alertTitle = "导入成功"
-                        alertMessage = "已添加 \(imported.count) 个沙盒插件：\n\(imported.joined(separator: "\n"))"
-                        showingAlert = true
+                        GnoixToastCenter.shared.showSuccess(
+                            "已添加 \(imported.count) 个沙盒插件：\n\(imported.joined(separator: "\n"))",
+                            title: "导入成功"
+                        )
                     }
                 }
             }

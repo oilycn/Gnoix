@@ -497,8 +497,9 @@ static void gnoix_loadGuestTweaksOnce(void) {
     dispatch_once(&onceToken, ^{
         // 注意：官方 LCBootstrap.m 已在 dlopen 客态主程序后自动载入官方 Frameworks/TweakLoader.dylib
         // （挂载了全部官方 LC 客态兼容层：DocumentPicker / UIKit+GuestHooks / BackgroundTasks / Notification）。
-        // 此处仅恢复被官方 TweakLoader.m unsetenv 的 LC_GLOBAL_TWEAKS_FOLDER，并按需加载 GnoixTweakLoader.dylib。
+        // 此处仅恢复被官方 TweakLoader.m unsetenv 的环境变量（同时兼容 LC_TWEAKS_FOLDER_ROOT 与旧版 LC_GLOBAL_TWEAKS_FOLDER），并按需加载 GnoixTweakLoader.dylib。
         if (g_globalTweaksFolderForGuest.length > 0) {
+            setenv("LC_TWEAKS_FOLDER_ROOT", g_globalTweaksFolderForGuest.fileSystemRepresentation, 1);
             setenv("LC_GLOBAL_TWEAKS_FOLDER", g_globalTweaksFolderForGuest.fileSystemRepresentation, 1);
         }
         if ([g_guestLCInfoForGuest[@"dontLoadTweakLoader"] boolValue]) {
@@ -1950,10 +1951,11 @@ int main(int argc, char *argv[]) {
                 (void)gnoix_spawnSingleOpenJITHelper(docs, gnoix_deviceHasTXM());
             }
             
-            // 确保沙盒必需的 Tweaks 目录存在，避免符号链接失败
+            // 确保沙盒必需的 Tweaks 目录存在，避免符号链接失败（同步设置新版 LC_TWEAKS_FOLDER_ROOT 与旧版 LC_GLOBAL_TWEAKS_FOLDER）
             if (docs) {
                 NSString *tweaksDir = [docs stringByAppendingPathComponent:@"Tweaks"];
                 [[NSFileManager defaultManager] createDirectoryAtPath:tweaksDir withIntermediateDirectories:YES attributes:nil error:nil];
+                setenv("LC_TWEAKS_FOLDER_ROOT", [tweaksDir UTF8String], 1);
                 setenv("LC_GLOBAL_TWEAKS_FOLDER", [tweaksDir UTF8String], 1);
             }
             
@@ -2464,9 +2466,10 @@ int main(int argc, char *argv[]) {
                         [[NSFileManager defaultManager] createSymbolicLinkAtPath:link2 withDestinationPath:bundleTweakLoader error:nil];
                     }
                     
-                    // 对齐官方 LiveContainer 与 LiveProcess：LC_GLOBAL_TWEAKS_FOLDER 指向全局 Documents/Tweaks，LCTweakFolder 指向应用独立插件目录
+                    // 对齐官方 LiveContainer 与 LiveProcess：LC_TWEAKS_FOLDER_ROOT（及旧版 LC_GLOBAL_TWEAKS_FOLDER）指向全局 Documents/Tweaks，LCTweakFolder 指向应用独立插件目录
                     NSString *globalTweaksDir = docs.length > 0 ? [docs stringByAppendingPathComponent:@"Tweaks"] : @"";
                     if (globalTweaksDir.length > 0) {
+                        setenv("LC_TWEAKS_FOLDER_ROOT", [globalTweaksDir UTF8String], 1);
                         setenv("LC_GLOBAL_TWEAKS_FOLDER", [globalTweaksDir UTF8String], 1);
                     }
                     NSString *tweaksFolder = guestLCInfo[@"LCTweakFolder"];

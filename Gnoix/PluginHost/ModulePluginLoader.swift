@@ -118,7 +118,7 @@ public final class ModulePluginLoader: ObservableObject {
     /// 按需懒加载插件（首屏不阻塞主线程，首次进入对应模块/详情页时再加载）
     private static let lazyOnDemandPluginIDs: Set<String> = ["tvbox-runtime"]
     /// 延迟加载插件的附加元信息侧表（不改动 GnoixPluginManifest 结构体布局，保持 ABI 兼容）
-    private struct DeferredPluginMeta {
+    private struct DeferredPluginMeta: Sendable {
         let lazyLoad: Bool
         let targetModuleID: String?
         let loadingTitle: String?
@@ -582,7 +582,7 @@ public final class ModulePluginLoader: ObservableObject {
     }
 
     /// 从 framework 的 Info.plist 读取插件元数据
-    private func readEmbeddedManifest(in frameworkURL: URL) -> GnoixPluginManifest? {
+    nonisolated private static func parseEmbeddedManifest(in frameworkURL: URL) -> GnoixPluginManifest? {
         let plistURL = frameworkURL.appendingPathComponent("Info.plist")
         guard let data = try? Data(contentsOf: plistURL),
               let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
@@ -604,39 +604,53 @@ public final class ModulePluginLoader: ObservableObject {
         )
     }
 
-    /// 从任意插件目录读取清单：优先 manifest.json，其次目录本身或子目录中 .framework 的 Info.plist
-    private func readManifest(in directory: URL) -> GnoixPluginManifest? {
+    private func readEmbeddedManifest(in frameworkURL: URL) -> GnoixPluginManifest? {
+        Self.parseEmbeddedManifest(in: frameworkURL)
+    }
+
+    /// 线程安全地从插件目录解析 manifest 与延迟加载元数据
+    nonisolated private static func parseManifest(in directory: URL) -> (manifest: GnoixPluginManifest, deferredMeta: DeferredPluginMeta?)? {
         let candidates = ["manifest.json", "plugin.json", "Info.json"]
         for name in candidates {
             let url = directory.appendingPathComponent(name)
             guard let data = try? Data(contentsOf: url) else { continue }
             if let m = try? JSONDecoder().decode(GnoixPluginManifest.self, from: data) {
+                var meta: DeferredPluginMeta? = nil
                 if let raw = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
                     let lazyFlag = raw["lazyLoad"] as? Bool
                     let targetMod = raw["deferredForModuleID"] as? String
                     let loadingText = raw["deferredLoadingTitle"] as? String
                     if lazyFlag != nil || targetMod != nil || loadingText != nil {
-                        deferredPluginMetaByID[m.id] = DeferredPluginMeta(
+                        meta = DeferredPluginMeta(
                             lazyLoad: lazyFlag ?? Self.lazyOnDemandPluginIDs.contains(m.id),
                             targetModuleID: targetMod,
                             loadingTitle: loadingText
                         )
                     }
                 }
-                return m
+                return (m, meta)
             }
         }
-        if directory.pathExtension == "framework", let m = readEmbeddedManifest(in: directory) {
-            return m
+        if directory.pathExtension == "framework", let m = parseEmbeddedManifest(in: directory) {
+            return (m, nil)
         }
         if let items = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) {
             for item in items where item.pathExtension == "framework" {
-                if let m = readEmbeddedManifest(in: item) {
-                    return m
+                if let m = parseEmbeddedManifest(in: item) {
+                    return (m, nil)
                 }
             }
         }
         return nil
+    }
+
+    /// 从任意插件目录读取清单：优先 manifest.json，其次目录本身或子目录中 .framework 的 Info.plist
+    private func readManifest(in directory: URL) -> GnoixPluginManifest? {
+        guard let parsed = Self.parseManifest(in: directory) else { return nil }
+        if let meta = parsed.deferredMeta {
+            deferredPluginMetaByID[parsed.manifest.id] = meta
+        }
+        return parsed.manifest
     }
 
     // MARK: - 加载
@@ -658,6 +672,12 @@ public final class ModulePluginLoader: ObservableObject {
         deferredPlugins.removeAll()
         eagerBackgroundPluginIDs.removeAll()
 
+        // 在循环外一次性预解析凭据与 HMAC 密钥，避免对每个插件重复读取 Keychain / 解析 P12
+        let cachedCred = requiresBundleEmbedToLoadPlugins ? nil : resolvePluginSigningCredentials()
+        let cachedHmacKey = requiresBundleEmbedToLoadPlugins ? nil : stampHmacKey()
+        let hostBundleId = Bundle.main.bundleIdentifier ?? "cn.oily.gnoix"
+        let cachedCertHash = cachedCred.map { SHA256.hash(data: $0.p12Data).compactMap { String(format: "%02x", $0) }.joined() }
+
         for item in discovered.sorted(by: { $0.manifest.id < $1.manifest.id }) {
             let enabled = isPluginEnabled(id: item.manifest.id)
             let outcome: GnoixPluginLoadOutcome
@@ -668,12 +688,40 @@ public final class ModulePluginLoader: ObservableObject {
                 outcome = .skipped("后台准备中")
             } else if item.source == .installed,
                       !requiresBundleEmbedToLoadPlugins,
-                      loadedHandles[item.manifest.id] == nil,
-                      needsAsyncResignOnColdLaunch(manifest: item.manifest, directory: item.directory) {
-                // 避免首帧前在主线程执行全文件 SHA256 与 ZSign 递归重签，转交后台异步加载管线并在首帧后立即预热
-                deferredPlugins[item.manifest.id] = (item.manifest, item.directory, item.source)
-                eagerBackgroundPluginIDs.insert(item.manifest.id)
-                outcome = .skipped("后台重签加载中")
+                      loadedHandles[item.manifest.id] == nil {
+                // 首帧快路径：已用当前证书签过名且通过毫秒级元数据 + Keychain HMAC 校验的插件，
+                // 直接在首帧前同步 dlopen(RTLD_LAZY) + register()，体感与内嵌插件完全一致；
+                // 仅在首次安装、刚换证或签名戳失效需要重签时，才转入后台串行队列重签，避免主线程冻结。
+                if let cred = cachedCred,
+                   let hmacKey = cachedHmacKey,
+                   let binaryURL = locateBinary(manifest: item.manifest, directory: item.directory),
+                   Self.isSignatureCacheValid(
+                       directory: item.directory,
+                       manifest: item.manifest,
+                       binaryURL: binaryURL,
+                       cred: cred,
+                       hmacKey: hmacKey,
+                       hostBundleId: hostBundleId,
+                       precomputedCertHash: cachedCertHash
+                   ) {
+                    let syncOutcome = load(
+                        manifest: item.manifest,
+                        directory: item.directory,
+                        prevalidatedBinaryURL: binaryURL,
+                        allowSyncResignOnFallback: false
+                    )
+                    if case .failed(let msg) = syncOutcome, msg == "需要后台重签" {
+                        deferredPlugins[item.manifest.id] = (item.manifest, item.directory, item.source)
+                        eagerBackgroundPluginIDs.insert(item.manifest.id)
+                        outcome = .skipped("后台加载中")
+                    } else {
+                        outcome = syncOutcome
+                    }
+                } else {
+                    deferredPlugins[item.manifest.id] = (item.manifest, item.directory, item.source)
+                    eagerBackgroundPluginIDs.insert(item.manifest.id)
+                    outcome = .skipped("后台加载中")
+                }
             } else {
                 outcome = load(manifest: item.manifest, directory: item.directory)
             }
@@ -700,48 +748,37 @@ public final class ModulePluginLoader: ObservableObject {
         return outcomes
     }
 
-    /// 在首帧渲染完成后于后台线程预热全部延迟插件，避免首次切换 Tab 时阻塞主线程
-    public func preloadDeferredPluginsInBackground() {
-        let pendingIDs = Array(deferredPlugins.keys)
-        for id in pendingIDs {
-            Task { [weak self] in
-                _ = await self?.ensureDeferredPluginLoadedAsync(id: id)
+    private var backgroundPreloadTask: Task<Void, Never>?
+    private var queuedBackgroundPreloadIDs: [String] = []
+
+    /// 串行执行后台插件预热：避免多路并发 ZSign + refreshFile + dlopen 冲击 iOS 27 TXM，并让共享依赖（SnapKit/Kanna/SwiftSoup）正确复用
+    private func enqueueBackgroundPreload(ids: [String]) {
+        for id in ids.sorted() where !queuedBackgroundPreloadIDs.contains(id) {
+            queuedBackgroundPreloadIDs.append(id)
+        }
+        guard backgroundPreloadTask == nil else { return }
+        backgroundPreloadTask = Task { [weak self] in
+            defer { self?.backgroundPreloadTask = nil }
+            while let self, !self.queuedBackgroundPreloadIDs.isEmpty {
+                let nextID = self.queuedBackgroundPreloadIDs.removeFirst()
+                _ = await self.ensureDeferredPluginLoadedAsync(id: nextID)
             }
         }
     }
 
-    /// 首帧显示后立即后台预热因证书轮换/首次安装而延后重签的常规外部插件（不影响 tvbox-runtime 等纯按需插件）
+    /// 在首帧渲染完成后于后台线程串行预热全部延迟插件，避免首次切换 Tab 时阻塞主线程
+    public func preloadDeferredPluginsInBackground() {
+        let pendingIDs = Array(deferredPlugins.keys)
+        guard !pendingIDs.isEmpty else { return }
+        enqueueBackgroundPreload(ids: pendingIDs)
+    }
+
+    /// 首帧显示后立即后台串行预热因证书轮换/首次安装而延后重签的常规外部插件（不影响 tvbox-runtime 等纯按需插件）
     public func preloadEagerDeferredPluginsInBackground() {
         let pendingIDs = Array(eagerBackgroundPluginIDs)
         guard !pendingIDs.isEmpty else { return }
         eagerBackgroundPluginIDs.removeAll()
-        for id in pendingIDs {
-            Task { [weak self] in
-                _ = await self?.ensureDeferredPluginLoadedAsync(id: id)
-            }
-        }
-    }
-
-    /// 冷启动极轻量预判：仅读取 `.gnoix_sign_stamp` 前缀字段（版本/证书哈希/宿主 BundleID/插件 ID 与版本），
-    /// 不对大二进制计算全文件 SHA256 也不调用 ZSign。若缺少戳记或任一元数据不匹配，则返回 true 交由后台异步重签。
-    private func needsAsyncResignOnColdLaunch(manifest: GnoixPluginManifest, directory: URL) -> Bool {
-        let stampURL = directory.appendingPathComponent(Self.signStampFilename)
-        guard let saved = try? String(contentsOf: stampURL, encoding: .utf8) else {
-            return true
-        }
-        let parts = saved.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: "|", omittingEmptySubsequences: false)
-        guard parts.count >= 6, parts[0] == "v6" else {
-            return true
-        }
-        guard let cred = resolvePluginSigningCredentials() else {
-            return true
-        }
-        let certHash = SHA256.hash(data: cred.p12Data).compactMap { String(format: "%02x", $0) }.joined()
-        let hostBundleId = Bundle.main.bundleIdentifier ?? "cn.oily.gnoix"
-        return String(parts[1]) != certHash
-            || String(parts[2]) != hostBundleId
-            || String(parts[3]) != manifest.id
-            || String(parts[4]) != manifest.version
+        enqueueBackgroundPreload(ids: pendingIDs)
     }
 
     /// 兼容旧同步签名：绝不阻塞主线程，若尚未加载则触发后台异步加载并立即返回当前是否已就绪
@@ -1008,8 +1045,7 @@ public final class ModulePluginLoader: ObservableObject {
             self.deferredLoadTasks.removeValue(forKey: id)
 
             let finalOutcome: GnoixPluginLoadOutcome
-            if ModuleRegistry.shared.sortedModules.contains(where: { $0.id == manifest.id })
-                || GnoixPluginCapabilityRegistry.shared.hasCapability(id: manifest.id) {
+            if self.isPluginRegisteredInKnownRegistry(id: manifest.id) {
                 finalOutcome = .loaded(moduleID: manifest.id, name: manifest.name)
             } else {
                 finalOutcome = .failed("入口类执行了但模块或能力 \(manifest.id) 未出现在注册表")
@@ -1027,7 +1063,12 @@ public final class ModulePluginLoader: ObservableObject {
     }
 
     /// 加载单个插件
-    public func load(manifest: GnoixPluginManifest, directory: URL) -> GnoixPluginLoadOutcome {
+    public func load(
+        manifest: GnoixPluginManifest,
+        directory: URL,
+        prevalidatedBinaryURL: URL? = nil,
+        allowSyncResignOnFallback: Bool = true
+    ) -> GnoixPluginLoadOutcome {
         // 1. 契约版本闸门
         guard manifest.apiVersion == Self.apiVersion else {
             return .skipped("契约版本不匹配（插件 v\(manifest.apiVersion)，宿主 v\(Self.apiVersion)）")
@@ -1047,7 +1088,12 @@ public final class ModulePluginLoader: ObservableObject {
         }
 
         // 3. 定位动态库
-        guard let binaryURL = locateBinary(manifest: manifest, directory: directory) else {
+        let binaryURL: URL
+        if let prevalidatedBinaryURL {
+            binaryURL = prevalidatedBinaryURL
+        } else if let located = locateBinary(manifest: manifest, directory: directory) {
+            binaryURL = located
+        } else {
             let listing = (try? FileManager.default.contentsOfDirectory(atPath: directory.path))?
                 .sorted().joined(separator: ", ") ?? "<无法读取>"
             return .failed("找不到动态库文件（目录 \(directory.lastPathComponent) 内容：\(listing)）")
@@ -1062,7 +1108,10 @@ public final class ModulePluginLoader: ObservableObject {
                 log("[\(manifest.id)] 当前为分发证书宿主（无 get-task-allow），外部暂存插件需内嵌进 Gnoix.app/Frameworks 后加载", level: .info)
                 return .skipped("待内嵌重签生效")
             }
-            if isSignatureCacheValid(directory: directory, manifest: manifest, binaryURL: binaryURL) {
+            if prevalidatedBinaryURL != nil {
+                skippedResignByCache = true
+                log("[\(manifest.id)] 命中签名缓存（首帧快路径），跳过重复重签", level: .info)
+            } else if isSignatureCacheValid(directory: directory, manifest: manifest, binaryURL: binaryURL) {
                 skippedResignByCache = true
                 log("[\(manifest.id)] 命中签名缓存，跳过重复重签", level: .info)
             } else if !resignIfPossible(directory: directory, manifest: manifest, binaryURL: binaryURL) {
@@ -1089,13 +1138,20 @@ public final class ModulePluginLoader: ObservableObject {
             }
         }
         if handle == nil, skippedResignByCache {
-            log("[\(manifest.id)] 命中缓存后 dlopen 失败，兜底强制重签并重试...", level: .warn)
-            if resignIfPossible(directory: directory, manifest: manifest, binaryURL: binaryURL) {
-                preloadBundledDependencies(for: manifest.id, directory: directory, binaryURL: binaryURL)
-                handle = dlopen(binaryURL.path, RTLD_LAZY | RTLD_GLOBAL)
-                if handle == nil {
-                    _ = preloadAllBundledDependenciesFallback(for: manifest.id, directory: directory, binaryURL: binaryURL)
+            let initialDetail = String(cString: dlerror())
+            if !allowSyncResignOnFallback && !initialDetail.contains("file system sandbox blocked mmap()") {
+                log("[\(manifest.id)] 首帧快路径 dlopen 未通过，交由后台串行队列重签并重试：\(initialDetail)", level: .warn)
+                return .failed("需要后台重签")
+            }
+            if allowSyncResignOnFallback {
+                log("[\(manifest.id)] 命中缓存后 dlopen 失败，兜底强制重签并重试...", level: .warn)
+                if resignIfPossible(directory: directory, manifest: manifest, binaryURL: binaryURL) {
+                    preloadBundledDependencies(for: manifest.id, directory: directory, binaryURL: binaryURL)
                     handle = dlopen(binaryURL.path, RTLD_LAZY | RTLD_GLOBAL)
+                    if handle == nil {
+                        _ = preloadAllBundledDependenciesFallback(for: manifest.id, directory: directory, binaryURL: binaryURL)
+                        handle = dlopen(binaryURL.path, RTLD_LAZY | RTLD_GLOBAL)
+                    }
                 }
             }
         }
@@ -1123,12 +1179,30 @@ public final class ModulePluginLoader: ObservableObject {
         entry.register()
         loadedHandles[manifest.id] = handle
 
-        // 9. 校验确实注册进了模块注册表或能力插件注册表（后者用于 Minimuxer 等非 UI 能力插件）
-        if ModuleRegistry.shared.sortedModules.contains(where: { $0.id == manifest.id })
-            || GnoixPluginCapabilityRegistry.shared.hasCapability(id: manifest.id) {
+        // 9. 校验确实注册进了模块注册表、能力插件注册表或专用功能注册表（后者用于 Minimuxer / MCP / ProxyVPN 等非 UI 插件）
+        if isPluginRegisteredInKnownRegistry(id: manifest.id) {
             return .loaded(moduleID: manifest.id, name: manifest.name)
         }
         return .failed("入口类执行了但模块或能力 \(manifest.id) 未出现在注册表")
+    }
+
+    /// 校验插件入口是否已登记进任一宿主可识别的注册表：
+    /// ModuleRegistry（UI 模块）、GnoixPluginCapabilityRegistry（通用能力），以及 MCP / ProxyVPN 等专用功能注册表
+    private func isPluginRegisteredInKnownRegistry(id: String) -> Bool {
+        if ModuleRegistry.shared.sortedModules.contains(where: { $0.id == id }) {
+            return true
+        }
+        if GnoixPluginCapabilityRegistry.shared.hasCapability(id: id) {
+            return true
+        }
+        let lower = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower == GnoixMCPRegistry.pluginID, GnoixMCPRegistry.shared.isPluginLoaded {
+            return true
+        }
+        if lower == GnoixProxyVPNRegistry.pluginID, GnoixProxyVPNRegistry.shared.isPluginLoaded {
+            return true
+        }
+        return false
     }
 
     // MARK: - 辅助
@@ -1645,22 +1719,30 @@ public final class ModulePluginLoader: ObservableObject {
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
-    /// 计算当前外部插件的签名指纹（v6：证书哈希 + 宿主 BundleID + 插件 id/版本 + 主二进制 SHA256 + 嵌套依赖元数据指纹）。
-    /// 移除 hostShortVersion#hostBuild：同证书同 BundleID 升级宿主 Build 不再触发全量重签 123 个 Mach-O。
+    /// 计算当前外部插件的签名指纹（v7：证书哈希 + 宿主 BundleID + 插件 id/版本 + 主二进制 stat 元数据 + 嵌套依赖元数据指纹）。
+    /// 使用 Darwin.stat 元数据替代全文件 SHA-256 并保留 Keychain HMAC 认证，使冷启动首帧前全量校验 < 5ms，
+    /// 可识别换证、覆盖替换、路径替换与权限变更；二进制内容完整性最终由 AMFI 代码签名校验兜底。
     nonisolated private static func computeSigningFingerprint(
         directory: URL,
         manifest: GnoixPluginManifest,
         binaryURL: URL,
         cred: ResolvedSigningCredentials,
         hmacKey: SymmetricKey,
-        hostBundleId: String
+        hostBundleId: String,
+        precomputedCertHash: String? = nil
     ) -> String? {
-        guard let contentHash = sha256Hex(ofFileAt: binaryURL) else {
+        // 使用 stat（跟随符号链接）读取主二进制元数据，避免 lstat 对符号链接只记录链接自身元数据而漏检目标文件替换
+        var st = stat()
+        let statResult: Int32 = binaryURL.path.withCString { cPath in
+            stat(cPath, &st)
+        }
+        guard statResult == 0 else {
             return nil
         }
-        let certHash = SHA256.hash(data: cred.p12Data).compactMap { String(format: "%02x", $0) }.joined()
+        let binaryMeta = "\(st.st_size)|\(st.st_mtimespec.tv_sec).\(st.st_mtimespec.tv_nsec)|\(st.st_ctimespec.tv_sec).\(st.st_ctimespec.tv_nsec)|\(st.st_ino)|\(st.st_mode)"
+        let certHash = precomputedCertHash ?? SHA256.hash(data: cred.p12Data).compactMap { String(format: "%02x", $0) }.joined()
         let depsHash = dependencyManifestHash(directory: directory, binaryURL: binaryURL)
-        let raw = "v6|\(certHash)|\(hostBundleId)|\(manifest.id)|\(manifest.version)|\(contentHash)|\(depsHash)"
+        let raw = "v7|\(certHash)|\(hostBundleId)|\(manifest.id)|\(manifest.version)|\(binaryMeta)|\(depsHash)"
         let code = HMAC<SHA256>.authenticationCode(for: Data(raw.utf8), using: hmacKey)
         let mac = code.map { String(format: "%02x", $0) }.joined()
         return "\(raw)|hmac=\(mac)"
@@ -1672,7 +1754,8 @@ public final class ModulePluginLoader: ObservableObject {
         binaryURL: URL,
         cred: ResolvedSigningCredentials,
         hmacKey: SymmetricKey,
-        hostBundleId: String
+        hostBundleId: String,
+        precomputedCertHash: String? = nil
     ) -> Bool {
         guard let expected = computeSigningFingerprint(
             directory: directory,
@@ -1680,7 +1763,8 @@ public final class ModulePluginLoader: ObservableObject {
             binaryURL: binaryURL,
             cred: cred,
             hmacKey: hmacKey,
-            hostBundleId: hostBundleId
+            hostBundleId: hostBundleId,
+            precomputedCertHash: precomputedCertHash
         ) else {
             return false
         }
@@ -1716,7 +1800,7 @@ public final class ModulePluginLoader: ObservableObject {
         try? fingerprint.write(to: stampURL, atomically: true, encoding: .utf8)
     }
 
-    nonisolated private static func resignIfPossible(
+    nonisolated private static func resignIfPossibleWithDetail(
         directory: URL,
         manifest: GnoixPluginManifest?,
         binaryURL: URL?,
@@ -1724,10 +1808,11 @@ public final class ModulePluginLoader: ObservableObject {
         hmacKey: SymmetricKey?,
         hostBundleId: String,
         logs: inout [(String, SystemLogLevel)]
-    ) -> Bool {
+    ) -> (ok: Bool, errorDetail: String?) {
         guard let cred else {
-            logs.append(("重签跳过：未找到与宿主同 Team ID 的可用签名证书", .error))
-            return false
+            let msg = "未找到与宿主同 Team ID 的可用签名证书"
+            logs.append(("重签跳过：\(msg)", .error))
+            return (false, nil)
         }
         let fm = FileManager.default
         // 主动丢弃旧签名戳与文件级切片缓存，确保本次是完整重签而不是复用可能损坏的旧签名结果
@@ -1755,11 +1840,32 @@ public final class ModulePluginLoader: ObservableObject {
                 )
             }
             logs.append(("已使用[\(cred.label)]完成插件递归重签并通过签名校验：\(directory.lastPathComponent)", .info))
-            return true
+            return (true, nil)
         } catch {
-            logs.append(("使用[\(cred.label)]重签失败：\(error.localizedDescription)", .error))
-            return false
+            let detail = error.localizedDescription
+            logs.append(("使用[\(cred.label)]重签失败：\(detail)", .error))
+            return (false, detail)
         }
+    }
+
+    nonisolated private static func resignIfPossible(
+        directory: URL,
+        manifest: GnoixPluginManifest?,
+        binaryURL: URL?,
+        cred: ResolvedSigningCredentials?,
+        hmacKey: SymmetricKey?,
+        hostBundleId: String,
+        logs: inout [(String, SystemLogLevel)]
+    ) -> Bool {
+        resignIfPossibleWithDetail(
+            directory: directory,
+            manifest: manifest,
+            binaryURL: binaryURL,
+            cred: cred,
+            hmacKey: hmacKey,
+            hostBundleId: hostBundleId,
+            logs: &logs
+        ).ok
     }
 
     private func isSignatureCacheValid(directory: URL, manifest: GnoixPluginManifest, binaryURL: URL) -> Bool {
@@ -1797,6 +1903,8 @@ public final class ModulePluginLoader: ObservableObject {
 
     /// 当用户新导入/更换企业证书或一年分发证书后，立即用新证书重签全部已安装的外部插件
     public func resignAllInstalledPluginsIfNeeded() {
+        Self.pluginInstallLock.lock()
+        defer { Self.pluginInstallLock.unlock() }
         let discovered = discover().filter { $0.source == .installed }
         for item in discovered {
             let binaryURL = locateBinary(manifest: item.manifest, directory: item.directory)
@@ -1810,10 +1918,31 @@ public final class ModulePluginLoader: ObservableObject {
 
     // MARK: - 安装 / 卸载（供插件管理 UI 调用）
 
-    /// 安装外部插件：支持 `.gnoixplugin` / `.zip` 压缩包，以及 `.framework` 或插件目录
-    @discardableResult
-    public func installPlugin(from sourceURL: URL, expectedID: String? = nil) throws -> GnoixPluginManifest {
-        lastInstallResignNotice = nil
+    /// 插件目录变更全局互斥锁：串行化「解压 → 拷贝 → ZSign 重签 → 写签名戳」与批量重签/卸载，
+    /// 防止自动更新与手动导入并发互相删除/覆盖同一插件目录，或并发 ZSign 产生半签名状态
+    nonisolated private static let pluginInstallLock = NSLock()
+
+    private struct InstallPluginWorkResult: Sendable {
+        let manifest: GnoixPluginManifest
+        let deferredMeta: DeferredPluginMeta?
+        let resignNotice: String?
+        let logs: [(String, SystemLogLevel)]
+    }
+
+    nonisolated private static func stageAndInstallPlugin(
+        sourceURL: URL,
+        expectedID: String?,
+        pluginsDirectory: URL,
+        requiresBundleEmbed: Bool,
+        existingInstalledDirsByID: [String: URL],
+        cred: ResolvedSigningCredentials?,
+        hmacKey: SymmetricKey?,
+        hostBundleId: String
+    ) throws -> InstallPluginWorkResult {
+        // 整个解压/拷贝/重签/写戳过程持锁，避免并发安装同一插件 id 互相踩踏
+        Self.pluginInstallLock.lock()
+        defer { Self.pluginInstallLock.unlock() }
+        var logs: [(String, SystemLogLevel)] = []
         let fm = FileManager.default
         let accessed = sourceURL.startAccessingSecurityScopedResource()
         defer { if accessed { sourceURL.stopAccessingSecurityScopedResource() } }
@@ -1849,9 +1978,10 @@ public final class ModulePluginLoader: ObservableObject {
             stagingRoot = unwrapSingleContainerDirIfNeeded(in: tempStage)
         }
 
-        guard let manifest = readManifest(in: stagingRoot) else {
+        guard let parsed = parseManifest(in: stagingRoot) else {
             throw GnoixPluginInstallError.invalidPackage("未找到有效的 manifest.json 或带 GnoixPluginID 的 Info.plist")
         }
+        let manifest = parsed.manifest
         // 第 4 批 hotd0g：更新安装必须校验包内 manifest.id 与索引 id 一致，防换包投毒
         if let expectedID = expectedID?.trimmingCharacters(in: .whitespacesAndNewlines), !expectedID.isEmpty,
            manifest.id.caseInsensitiveCompare(expectedID) != .orderedSame {
@@ -1860,7 +1990,7 @@ public final class ModulePluginLoader: ObservableObject {
         guard manifest.apiVersion == Self.apiVersion else {
             throw GnoixPluginInstallError.incompatibleAPI(pluginVersion: manifest.apiVersion, hostVersion: Self.apiVersion)
         }
-        guard locateBinary(manifest: manifest, directory: stagingRoot) != nil else {
+        guard locateBinary(manifest: manifest, directory: stagingRoot, logs: &logs) != nil else {
             throw GnoixPluginInstallError.invalidPackage("插件包内缺少可加载的 .framework 或 .dylib")
         }
 
@@ -1871,14 +2001,55 @@ public final class ModulePluginLoader: ObservableObject {
         let destURL = pluginsDirectory.appendingPathComponent(folderName, isDirectory: true)
 
         // 若同一 id 曾以不同目录名安装过，先清理旧目录避免重复
-        if let existing = discover().first(where: { $0.source == .installed && $0.manifest.id == manifest.id }),
-           existing.directory.standardizedFileURL != destURL.standardizedFileURL {
-            try? fm.removeItem(at: existing.directory)
+        if let existingDir = existingInstalledDirsByID[manifest.id],
+           existingDir.standardizedFileURL != destURL.standardizedFileURL {
+            try? fm.removeItem(at: existingDir)
         }
         if fm.fileExists(atPath: destURL.path) {
             try fm.removeItem(at: destURL)
         }
         try fm.copyItem(at: stagingRoot, to: destURL)
+
+        var resignNotice: String? = nil
+        if requiresBundleEmbed {
+            resignNotice = "当前为分发证书宿主（无 get-task-allow），请点击插件页顶部的「内嵌插件并重签安装」，将插件写入安装包并覆盖安装后即可正常加载。"
+        } else {
+            // 开发证书模式下预重签并写入签名缓存
+            let installedBinary = locateBinary(manifest: manifest, directory: destURL, logs: &logs)
+            let resignRes = resignIfPossibleWithDetail(
+                directory: destURL,
+                manifest: manifest,
+                binaryURL: installedBinary,
+                cred: cred,
+                hmacKey: hmacKey,
+                hostBundleId: hostBundleId,
+                logs: &logs
+            )
+            if !resignRes.ok {
+                if let detail = resignRes.errorDetail, !detail.isEmpty {
+                    resignNotice = "注意：插件已保存，但本地重签失败：\(detail)"
+                } else {
+                    resignNotice = "注意：插件已保存，但当前未检测到可用的同源签名证书，重启前请先完成 Apple ID 登录或导入同源 P12 证书。"
+                }
+            }
+        }
+
+        return InstallPluginWorkResult(
+            manifest: manifest,
+            deferredMeta: parsed.deferredMeta,
+            resignNotice: resignNotice,
+            logs: logs
+        )
+    }
+
+    private func finalizeInstalledPlugin(_ result: InstallPluginWorkResult) -> GnoixPluginManifest {
+        let manifest = result.manifest
+        if let meta = result.deferredMeta {
+            deferredPluginMetaByID[manifest.id] = meta
+        }
+        for (msg, lvl) in result.logs {
+            log(msg, level: lvl)
+        }
 
         // 确保导入后默认处于启用状态，并清除同 id 的待卸载内嵌标记
         var disabled = disabledPluginIDs
@@ -1891,26 +2062,76 @@ public final class ModulePluginLoader: ObservableObject {
             UserDefaults.standard.set(Array(pendingRemove).sorted(), forKey: Self.pendingRemoveEmbeddedPluginsDefaultsKey)
         }
 
-        if requiresBundleEmbedToLoadPlugins {
-            lastInstallResignNotice = "当前为分发证书宿主（无 get-task-allow），请点击插件页顶部的「内嵌插件并重签安装」，将插件写入安装包并覆盖安装后即可正常加载。"
-        } else {
-            // 开发证书模式下预重签并写入签名缓存
-            let installedBinary = locateBinary(manifest: manifest, directory: destURL)
-            let resigned = resignIfPossible(directory: destURL, manifest: manifest, binaryURL: installedBinary)
-            if !resigned {
-                lastInstallResignNotice = "注意：插件已保存，但当前未检测到可用的同源签名证书，重启前请先完成 Apple ID 登录或导入同源 P12 证书。"
-            }
-        }
-
+        lastInstallResignNotice = result.resignNotice
         needsRestartToApplyChanges = true
         refreshDiscoveredRecords()
         log("[\(manifest.id)] ✅ 已安装外部插件 \(manifest.name) v\(manifest.version)", level: .info)
         return manifest
     }
 
+    /// 异步安装外部插件：将解压、拷贝、ZSign 递归重签与校验放到后台线程，避免阻塞主线程（尤其 iOS 16 低内存设备）
+    @discardableResult
+    public func installPluginAsync(from sourceURL: URL, expectedID: String? = nil) async throws -> GnoixPluginManifest {
+        lastInstallResignNotice = nil
+        let pluginsDir = pluginsDirectory
+        let needsEmbed = requiresBundleEmbedToLoadPlugins
+        let existingDirs = Dictionary(
+            discover()
+                .filter { $0.source == .installed }
+                .map { ($0.manifest.id, $0.directory) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let cred = needsEmbed ? nil : resolvePluginSigningCredentials()
+        let hmacKey = needsEmbed ? nil : stampHmacKey()
+        let hostBundleId = Bundle.main.bundleIdentifier ?? "cn.oily.gnoix"
+
+        let result = try await Task.detached(priority: .userInitiated) {
+            try Self.stageAndInstallPlugin(
+                sourceURL: sourceURL,
+                expectedID: expectedID,
+                pluginsDirectory: pluginsDir,
+                requiresBundleEmbed: needsEmbed,
+                existingInstalledDirsByID: existingDirs,
+                cred: cred,
+                hmacKey: hmacKey,
+                hostBundleId: hostBundleId
+            )
+        }.value
+        return finalizeInstalledPlugin(result)
+    }
+
+    /// 安装外部插件：支持 `.gnoixplugin` / `.zip` 压缩包，以及 `.framework` 或插件目录
+    @discardableResult
+    public func installPlugin(from sourceURL: URL, expectedID: String? = nil) throws -> GnoixPluginManifest {
+        lastInstallResignNotice = nil
+        let needsEmbed = requiresBundleEmbedToLoadPlugins
+        let existingDirs = Dictionary(
+            discover()
+                .filter { $0.source == .installed }
+                .map { ($0.manifest.id, $0.directory) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let cred = needsEmbed ? nil : resolvePluginSigningCredentials()
+        let hmacKey = needsEmbed ? nil : stampHmacKey()
+        let hostBundleId = Bundle.main.bundleIdentifier ?? "cn.oily.gnoix"
+        let result = try Self.stageAndInstallPlugin(
+            sourceURL: sourceURL,
+            expectedID: expectedID,
+            pluginsDirectory: pluginsDirectory,
+            requiresBundleEmbed: needsEmbed,
+            existingInstalledDirsByID: existingDirs,
+            cred: cred,
+            hmacKey: hmacKey,
+            hostBundleId: hostBundleId
+        )
+        return finalizeInstalledPlugin(result)
+    }
+
     /// 卸载外部安装的插件（内嵌插件不可卸载，只能禁用）
     public func uninstallPlugin(id: String) throws {
         guard let record = records.first(where: { $0.id == id && $0.source == .installed }) else { return }
+        Self.pluginInstallLock.lock()
+        defer { Self.pluginInstallLock.unlock() }
         try FileManager.default.removeItem(at: record.directory)
         var disabled = disabledPluginIDs
         disabled.remove(id)
@@ -1927,8 +2148,8 @@ public final class ModulePluginLoader: ObservableObject {
     }
 
     /// 解压 zip 后若顶层只有一个非 .framework 的包装文件夹（排除 __MACOSX），自动向内展开一层
-    private func unwrapSingleContainerDirIfNeeded(in dir: URL) -> URL {
-        if readManifest(in: dir) != nil { return dir }
+    nonisolated private static func unwrapSingleContainerDirIfNeeded(in dir: URL) -> URL {
+        if parseManifest(in: dir) != nil { return dir }
         let fm = FileManager.default
         guard let items = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) else {
             return dir

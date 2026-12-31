@@ -8,7 +8,7 @@
 import Foundation
 import UIKit
 
-@objc public enum SystemLogLevel: Int {
+@objc public enum SystemLogLevel: Int, Sendable {
     case info = 0
     case warn = 1
     case error = 2

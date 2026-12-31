@@ -960,7 +960,11 @@ public final class SideSignerService {
         // 先尝试同步已持久化的 Rust 会话至 SecureStore，尽量免重复 certSignin 直接拿到完整 expirationDate 与真实剩余配额
         syncSessionToSecureStore(appleID: cleanAppleID)
         if AppleAuthService.shared.getStoredSessionToken() != nil,
-           let directResult = try? await AppleAuthService.shared.fetchRegisteredAppIDsWithQuota(anisetteServerURL: cleanAnisette, retryOnExpired: false) {
+           let directResult = try? await AppleAuthService.shared.fetchRegisteredAppIDsWithQuota(
+               anisetteServerURL: cleanAnisette,
+               retryOnExpired: false,
+               expectedAppleID: cleanAppleID
+           ) {
             return directResult
         }
         guard SideFFI.isSideInstallerFFIAvailable else {
@@ -1051,7 +1055,11 @@ public final class SideSignerService {
         }.value
         
         // 用 freshly synced 会话请求 ios/listAppIds.action，补齐每条 expirationDate 以及 availableQuantity / maxQuantity
-        if let enrichedResult = try? await AppleAuthService.shared.fetchRegisteredAppIDsWithQuota(anisetteServerURL: cleanAnisette, retryOnExpired: false) {
+        if let enrichedResult = try? await AppleAuthService.shared.fetchRegisteredAppIDsWithQuota(
+            anisetteServerURL: cleanAnisette,
+            retryOnExpired: false,
+            expectedAppleID: cleanAppleID
+        ) {
             var appleByID: [String: RegisteredAppID] = [:]
             for item in enrichedResult.appIDs {
                 appleByID[item.identifier] = item
@@ -1078,14 +1086,18 @@ public final class SideSignerService {
             return AppleAuthService.RegisteredAppIDsQuotaResult(
                 appIDs: merged,
                 availableQuantity: enrichedResult.availableQuantity,
-                maxQuantity: enrichedResult.maxQuantity
+                maxQuantity: enrichedResult.maxQuantity,
+                appleID: cleanAppleID,
+                teamID: enrichedResult.teamID
             )
         }
         
         return AppleAuthService.RegisteredAppIDsQuotaResult(
             appIDs: rustItems,
             availableQuantity: nil,
-            maxQuantity: nil
+            maxQuantity: nil,
+            appleID: cleanAppleID,
+            teamID: nil
         )
     }
     

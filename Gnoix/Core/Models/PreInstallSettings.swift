@@ -137,6 +137,7 @@ public struct PreInstallSettings: Equatable {
     public func summaryBadges(for isAdHocDirectSignMode: Bool = false) -> [String] {
         var badges: [String] = []
         if customIconPNGData != nil { badges.append("改图标") }
+        if trimmedDisplayName != nil { badges.append("改名") }
         if trimmedBundleID != nil { badges.append("改ID") }
         if trimmedVersion != nil { badges.append("改版本") }
         let tweakTotal = selectedSharedTweakFileNames.count + importedTweakFileURLs.count

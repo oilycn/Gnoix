@@ -111,12 +111,25 @@ public final class GitHubAccelerationHelper: ObservableObject {
         }
     }
     
+    /// 线程安全的内存缓存，避免商店/列表渲染时反复触发磁盘读取 + Keychain 查询 + HMAC 验签 + JSON 解码
+    private static let cacheLock = NSLock()
+    nonisolated(unsafe) private static var cachedAvailableNodes: [AccelerationNode]?
+    nonisolated(unsafe) private static var cachedActiveNodeID: String?
+    nonisolated(unsafe) private static var cachedProxyPrefixes: [String]?
+
     /// 当前所有可用节点 (内置 + 自定义)
     /// 第 4 批 hotd0g 防御：节点 JSON 存文件 + HMAC，旧 UD 明文迁移后删除。
     private static let nodesConfigName = "github_acceleration_nodes"
     private static let activeNodeConfigName = "github_acceleration_active_node"
     public static var availableNodes: [AccelerationNode] {
         get {
+            cacheLock.lock()
+            if let cached = cachedAvailableNodes {
+                cacheLock.unlock()
+                return cached
+            }
+            cacheLock.unlock()
+
             let data: Data?
             if SignedConfigStore.hasFile(name: nodesConfigName) {
                 data = SignedConfigStore.read(name: nodesConfigName)
@@ -129,12 +142,19 @@ public final class GitHubAccelerationHelper: ObservableObject {
                     }
                 )
             }
+            let resolved: [AccelerationNode]
             if let data,
                let nodes = try? JSONDecoder().decode([AccelerationNode].self, from: data),
                !nodes.isEmpty {
-                return nodes
+                resolved = nodes
+            } else {
+                resolved = defaultNodes
             }
-            return defaultNodes
+            cacheLock.lock()
+            cachedAvailableNodes = resolved
+            cachedProxyPrefixes = nil
+            cacheLock.unlock()
+            return resolved
         }
         set {
             if let data = try? JSONEncoder().encode(newValue) {
@@ -144,6 +164,10 @@ public final class GitHubAccelerationHelper: ObservableObject {
                     NSLog("[GitHubAcceleration] ⚠️ 加速节点配置签名写入失败，保留旧配置等待重试")
                 }
             }
+            cacheLock.lock()
+            cachedAvailableNodes = newValue
+            cachedProxyPrefixes = nil
+            cacheLock.unlock()
             NotificationCenter.default.post(name: .gnoixAccelerationNodesUpdated, object: nil)
         }
     }
@@ -151,19 +175,32 @@ public final class GitHubAccelerationHelper: ObservableObject {
     /// 获取当前用户选中的加速节点
     public static var currentNode: AccelerationNode {
         get {
-            var savedId = "gh_proxy"
-            if SignedConfigStore.hasFile(name: activeNodeConfigName),
-               let data = SignedConfigStore.read(name: activeNodeConfigName),
-               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let id = obj["id"] as? String, !id.isEmpty {
-                savedId = id
-            } else if let legacyId = UserDefaults.standard.string(forKey: activeNodeIdStorageKey), !legacyId.isEmpty {
-                // 旧明文配置迁移为签名文件后删除 UD 字段
-                if let data = try? JSONSerialization.data(withJSONObject: ["id": legacyId]),
-                   SignedConfigStore.write(name: activeNodeConfigName, data: data) {
-                    UserDefaults.standard.removeObject(forKey: activeNodeIdStorageKey)
+            let savedId: String
+            cacheLock.lock()
+            let cachedID = cachedActiveNodeID
+            cacheLock.unlock()
+
+            if let cachedID {
+                savedId = cachedID
+            } else {
+                var resolvedId = "gh_proxy"
+                if SignedConfigStore.hasFile(name: activeNodeConfigName),
+                   let data = SignedConfigStore.read(name: activeNodeConfigName),
+                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let id = obj["id"] as? String, !id.isEmpty {
+                    resolvedId = id
+                } else if let legacyId = UserDefaults.standard.string(forKey: activeNodeIdStorageKey), !legacyId.isEmpty {
+                    // 旧明文配置迁移为签名文件后删除 UD 字段
+                    if let data = try? JSONSerialization.data(withJSONObject: ["id": legacyId]),
+                       SignedConfigStore.write(name: activeNodeConfigName, data: data) {
+                        UserDefaults.standard.removeObject(forKey: activeNodeIdStorageKey)
+                    }
+                    resolvedId = legacyId
                 }
-                savedId = legacyId
+                cacheLock.lock()
+                cachedActiveNodeID = resolvedId
+                cacheLock.unlock()
+                savedId = resolvedId
             }
             let nodes = availableNodes
             return nodes.first { $0.id == savedId } ?? nodes.first ?? defaultNodes[0]
@@ -176,12 +213,22 @@ public final class GitHubAccelerationHelper: ObservableObject {
                     NSLog("[GitHubAcceleration] ⚠️ 当前加速节点签名写入失败，保留旧配置等待重试")
                 }
             }
+            cacheLock.lock()
+            cachedActiveNodeID = newValue.id
+            cacheLock.unlock()
             NotificationCenter.default.post(name: .gnoixAccelerationNodeChanged, object: newValue)
         }
     }
     
     /// 所有有效的代理前缀集合
     public static var proxyPrefixes: [String] {
+        cacheLock.lock()
+        if let cached = cachedProxyPrefixes {
+            cacheLock.unlock()
+            return cached
+        }
+        cacheLock.unlock()
+
         let prefixes = availableNodes.map { $0.prefix }.filter { !$0.isEmpty }
         // 补上一些常见的已知前缀，确保能正确剥离 cleanOriginalURLString
         let common = [
@@ -196,7 +243,11 @@ public final class GitHubAccelerationHelper: ObservableObject {
         ]
         var set = Set<String>(prefixes)
         set.formUnion(common)
-        return Array(set)
+        let resolved = Array(set)
+        cacheLock.lock()
+        cachedProxyPrefixes = resolved
+        cacheLock.unlock()
+        return resolved
     }
     
     // MARK: - 自定义节点管理

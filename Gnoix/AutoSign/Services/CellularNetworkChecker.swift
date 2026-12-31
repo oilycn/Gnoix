@@ -7,15 +7,37 @@ public final class CellularNetworkChecker: ObservableObject {
     public static let shared = CellularNetworkChecker()
     
     private let monitor = NWPathMonitor()
+    /// 专用蜂窝数据路径监听器：绕过 VPN/TUN 导致的默认路径 `.other` 遮蔽，并排除 VoLTE/IMS，准确反映蜂窝数据开关状态。
+    private let cellularMonitor = NWPathMonitor(requiredInterfaceType: .cellular)
     private let queue = DispatchQueue(label: "cn.oily.Gnoix.network.monitor")
     
     @Published public private(set) var isConnected: Bool = false
     @Published public private(set) var isWiFi: Bool = false
     @Published public private(set) var isCellularOnly: Bool = false
+    @Published public private(set) var isCellularDataAvailable: Bool = false
     
     private var stateChangeHandlers: [(NWPath) -> Void] = []
+    private var cellularChangeHandlers: [(NWPath) -> Void] = []
     private var cancelCallbacks: [() -> Void] = []
     private let handlerLock = NSLock()
+    private var hasReceivedCellularPath: Bool = false
+    private var latestCellularSatisfied: Bool = false
+    private var latestWiFiSatisfied: Bool = false
+    
+    /// 同步实时读取蜂窝互联网数据是否开启（兼容开启任何回环 VPN / 代理隧道）
+    public var isCellularDataActiveNow: Bool {
+        handlerLock.lock()
+        let received = hasReceivedCellularPath
+        let satisfied = latestCellularSatisfied
+        handlerLock.unlock()
+        if received {
+            return satisfied
+        }
+        if cellularMonitor.currentPath.status == .satisfied {
+            return true
+        }
+        return NetworkInterface.isCellularInterfaceActive()
+    }
     
     /// 是否处于免 Wi-Fi (未连接 Wi-Fi) 状态 (0 延迟即时感知，结合底层物理网卡 en0 真实局域网 IPv4 状态)
     public var isNoWiFi: Bool {
@@ -45,6 +67,7 @@ public final class CellularNetworkChecker: ObservableObject {
     public func cancelWait() {
         handlerLock.lock()
         stateChangeHandlers.removeAll()
+        cellularChangeHandlers.removeAll()
         let callbacks = cancelCallbacks
         cancelCallbacks.removeAll()
         handlerLock.unlock()
@@ -58,22 +81,53 @@ public final class CellularNetworkChecker: ObservableObject {
             guard let self = self else { return }
             let connected = (path.status == .satisfied)
             let wifi = path.usesInterfaceType(.wifi)
-            let cellularOnly = path.usesInterfaceType(.cellular) && !path.usesInterfaceType(.wifi)
+            let wifiActive = wifi || Self.isWiFiInterfaceActive()
             
+            self.handlerLock.lock()
+            self.latestWiFiSatisfied = wifi
+            let cellularSatisfied = self.hasReceivedCellularPath
+                ? self.latestCellularSatisfied
+                : (path.usesInterfaceType(.cellular) || NetworkInterface.isCellularInterfaceActive())
+            let handlers = self.stateChangeHandlers
+            self.handlerLock.unlock()
+            
+            let cellularOnly = cellularSatisfied && !wifiActive
             DispatchQueue.main.async {
                 self.isConnected = connected
                 self.isWiFi = wifi
                 self.isCellularOnly = cellularOnly
+                self.isCellularDataAvailable = cellularSatisfied
             }
             
-            self.handlerLock.lock()
-            let handlers = self.stateChangeHandlers
-            self.handlerLock.unlock()
             for handler in handlers {
                 handler(path)
             }
         }
+        
+        cellularMonitor.pathUpdateHandler = { [weak self] path in
+            guard let self = self else { return }
+            let cellularSatisfied = (path.status == .satisfied)
+            
+            self.handlerLock.lock()
+            self.hasReceivedCellularPath = true
+            self.latestCellularSatisfied = cellularSatisfied
+            let wifiActive = self.latestWiFiSatisfied || Self.isWiFiInterfaceActive()
+            let handlers = self.cellularChangeHandlers
+            self.handlerLock.unlock()
+            
+            let cellularOnly = cellularSatisfied && !wifiActive
+            DispatchQueue.main.async {
+                self.isCellularDataAvailable = cellularSatisfied
+                self.isCellularOnly = cellularOnly
+            }
+            
+            for handler in handlers {
+                handler(path)
+            }
+        }
+        
         monitor.start(queue: queue)
+        cellularMonitor.start(queue: queue)
     }
     
     /// 检查当前网络通道适配状态
@@ -84,85 +138,169 @@ public final class CellularNetworkChecker: ObservableObject {
         return nil
     }
     
-    /// 异步等待用户关闭蜂窝网络 (检测到蜂窝断开或无网络时立即返回 true)
+    /// 异步等待用户关闭蜂窝网络 (兼容开启任何 VPN 回环，以专用蜂窝监听器 + 轻量轮询为准)
     public func waitForCellularToTurnOff(timeoutSeconds: Double = 35.0) async -> Bool {
-        // 如果当前已经没有蜂窝或者断网了，直接返回
-        if !isCellularOnly || !isConnected {
+        // 只有真实蜂窝数据已经关闭时才立即返回 true
+        if !isCellularDataActiveNow {
             return true
         }
         
         return await withCheckedContinuation { continuation in
+            let lock = NSLock()
             var hasResumed = false
-            let resumeOnce: (Bool) -> Void = { result in
-                if !hasResumed {
-                    hasResumed = true
-                    continuation.resume(returning: result)
+            var pollTimer: DispatchSourceTimer?
+            
+            let resumeOnce: (Bool) -> Void = { [weak self] result in
+                lock.lock()
+                guard !hasResumed else {
+                    lock.unlock()
+                    return
                 }
+                hasResumed = true
+                let timerToCancel = pollTimer
+                pollTimer = nil
+                lock.unlock()
+                
+                timerToCancel?.cancel()
+                if let self {
+                    self.handlerLock.lock()
+                    self.cellularChangeHandlers.removeAll()
+                    self.cancelCallbacks.removeAll()
+                    self.handlerLock.unlock()
+                }
+                continuation.resume(returning: result)
             }
             
             let handler: (NWPath) -> Void = { path in
-                let cellular = path.usesInterfaceType(.cellular)
-                let satisfied = (path.status == .satisfied)
-                // 当蜂窝关闭或者整个网络断开时判定为已关闭
-                if !cellular || !satisfied {
+                if path.status != .satisfied {
                     resumeOnce(true)
                 }
             }
             
             self.handlerLock.lock()
-            self.stateChangeHandlers.append(handler)
+            self.cellularChangeHandlers.append(handler)
             self.cancelCallbacks.append {
                 resumeOnce(false)
             }
             self.handlerLock.unlock()
             
+            // 二次复核，防止在注册 handler 的瞬态窗口内蜂窝已断开
+            if !self.isCellularDataActiveNow {
+                resumeOnce(true)
+                return
+            }
+            
+            // 200ms 轻量兜底轮询，防止极端情况下 NWPathMonitor 回调延迟或丢失
+            let timer = DispatchSource.makeTimerSource(queue: self.queue)
+            timer.schedule(deadline: .now() + 0.2, repeating: 0.2)
+            timer.setEventHandler { [weak self] in
+                guard let self else {
+                    resumeOnce(false)
+                    return
+                }
+                if !self.isCellularDataActiveNow {
+                    resumeOnce(true)
+                }
+            }
+            lock.lock()
+            if hasResumed {
+                lock.unlock()
+                timer.cancel()
+                return
+            }
+            pollTimer = timer
+            lock.unlock()
+            timer.resume()
+            
             // 超时保护
-            DispatchQueue.global().asyncAfter(deadline: .now() + timeoutSeconds) { [weak self] in
-                guard let self = self else { return }
-                self.handlerLock.lock()
-                self.stateChangeHandlers.removeAll()
-                self.cancelCallbacks.removeAll()
-                self.handlerLock.unlock()
+            self.queue.asyncAfter(deadline: .now() + timeoutSeconds) {
                 resumeOnce(false)
             }
         }
     }
     
-    /// 异步等待用户重新开启蜂窝网络恢复连接
+    /// 异步等待用户重新开启蜂窝网络或连接 Wi-Fi 恢复网络连接 (兼容开启任何 VPN 回环)
     public func waitForNetworkToRestore(timeoutSeconds: Double = 35.0) async -> Bool {
-        if isConnected && (isCellularOnly || isWiFi) {
+        if isCellularDataActiveNow || Self.isWiFiInterfaceActive() || monitor.currentPath.usesInterfaceType(.wifi) {
             return true
         }
         
         return await withCheckedContinuation { continuation in
+            let lock = NSLock()
             var hasResumed = false
-            let resumeOnce: (Bool) -> Void = { result in
-                if !hasResumed {
-                    hasResumed = true
-                    continuation.resume(returning: result)
+            var pollTimer: DispatchSourceTimer?
+            
+            let resumeOnce: (Bool) -> Void = { [weak self] result in
+                lock.lock()
+                guard !hasResumed else {
+                    lock.unlock()
+                    return
                 }
+                hasResumed = true
+                let timerToCancel = pollTimer
+                pollTimer = nil
+                lock.unlock()
+                
+                timerToCancel?.cancel()
+                if let self {
+                    self.handlerLock.lock()
+                    self.stateChangeHandlers.removeAll()
+                    self.cellularChangeHandlers.removeAll()
+                    self.cancelCallbacks.removeAll()
+                    self.handlerLock.unlock()
+                }
+                continuation.resume(returning: result)
             }
             
-            let handler: (NWPath) -> Void = { path in
+            let wifiHandler: (NWPath) -> Void = { path in
+                if path.usesInterfaceType(.wifi) {
+                    resumeOnce(true)
+                }
+            }
+            let cellularHandler: (NWPath) -> Void = { path in
                 if path.status == .satisfied {
                     resumeOnce(true)
                 }
             }
             
             self.handlerLock.lock()
-            self.stateChangeHandlers.append(handler)
+            self.stateChangeHandlers.append(wifiHandler)
+            self.cellularChangeHandlers.append(cellularHandler)
             self.cancelCallbacks.append {
                 resumeOnce(false)
             }
             self.handlerLock.unlock()
             
+            // 二次复核
+            if self.isCellularDataActiveNow || Self.isWiFiInterfaceActive() || self.monitor.currentPath.usesInterfaceType(.wifi) {
+                resumeOnce(true)
+                return
+            }
+            
+            // 250ms 轻量兜底轮询
+            let timer = DispatchSource.makeTimerSource(queue: self.queue)
+            timer.schedule(deadline: .now() + 0.25, repeating: 0.25)
+            timer.setEventHandler { [weak self] in
+                guard let self else {
+                    resumeOnce(false)
+                    return
+                }
+                if self.isCellularDataActiveNow || Self.isWiFiInterfaceActive() || self.monitor.currentPath.usesInterfaceType(.wifi) {
+                    resumeOnce(true)
+                }
+            }
+            lock.lock()
+            if hasResumed {
+                lock.unlock()
+                timer.cancel()
+                return
+            }
+            pollTimer = timer
+            lock.unlock()
+            timer.resume()
+            
             // 超时保护
-            DispatchQueue.global().asyncAfter(deadline: .now() + timeoutSeconds) { [weak self] in
-                guard let self = self else { return }
-                self.handlerLock.lock()
-                self.stateChangeHandlers.removeAll()
-                self.cancelCallbacks.removeAll()
-                self.handlerLock.unlock()
+            self.queue.asyncAfter(deadline: .now() + timeoutSeconds) {
                 resumeOnce(false)
             }
         }

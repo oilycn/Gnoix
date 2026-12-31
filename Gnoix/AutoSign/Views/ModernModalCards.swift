@@ -1346,6 +1346,8 @@ public struct ExportCertificateCard: View {
     let appleID: String
     var onDismiss: () -> Void
     
+    @State private var certOptions: [AutoSignManager.ExternalCertOption] = []
+    @State private var selectedOptionID: String = ""
     @State private var isExporting: Bool = false
     @State private var statusMessage: String? = nil
     @State private var isError: Bool = false
@@ -1356,15 +1358,82 @@ public struct ExportCertificateCard: View {
         self.onDismiss = onDismiss
     }
     
+    private var isDirectSyncMode: Bool {
+        callbackTemplate.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+    
+    private var selectedOption: AutoSignManager.ExternalCertOption? {
+        certOptions.first(where: { $0.id == selectedOptionID }) ?? certOptions.first
+    }
+    
     public var body: some View {
-        VStack(spacing: 16) {
-            Text("LiveContainer 证书授权")
+        VStack(spacing: 14) {
+            Text(isDirectSyncMode ? "同步证书至外部 LiveContainer" : "LiveContainer 证书授权")
                 .font(.system(size: 17, weight: .bold))
                 .foregroundColor(.primary)
                 .padding(.top, 20)
             
+            if certOptions.count > 1 {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("选择要同步的账号证书")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(.secondary)
+                        .padding(.horizontal, 2)
+                    
+                    ForEach(certOptions) { opt in
+                        let isSelected = (selectedOption?.id == opt.id)
+                        Button {
+                            selectedOptionID = opt.id
+                            statusMessage = nil
+                            isError = false
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                    .font(.system(size: 16))
+                                    .foregroundColor(isSelected ? .accentColor : .secondary)
+                                
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(opt.title)
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundColor(.primary)
+                                        .lineLimit(1)
+                                    Text("Team: \(opt.teamID ?? "未知")")
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .foregroundColor(.secondary)
+                                }
+                                
+                                Spacer(minLength: 4)
+                                
+                                HStack(spacing: 4) {
+                                    if opt.isLiveContainerOwner {
+                                        certBadge("LC 签名账号", color: .indigo)
+                                    }
+                                    if opt.isHostTeam {
+                                        certBadge("宿主", color: .purple)
+                                    }
+                                    certBadge(opt.hasLocalCache ? "已缓存" : "需拉取", color: opt.hasLocalCache ? .green : .orange)
+                                }
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 9)
+                            .background(isSelected ? Color.accentColor.opacity(0.10) : Color(UIColor.tertiarySystemGroupedBackground))
+                            .cornerRadius(10)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10)
+                                    .stroke(isSelected ? Color.accentColor.opacity(0.45) : Color.clear, lineWidth: 1)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isExporting)
+                    }
+                }
+                .padding(.horizontal, 16)
+            }
+            
             VStack(spacing: 8) {
-                DetailRow(label: "开发者账号", value: appleID.isEmpty ? "当前账号" : appleID)
+                DetailRow(label: "开发者账号", value: selectedOption?.title ?? (appleID.isEmpty ? "当前账号" : appleID))
+                Divider().opacity(0.3)
+                DetailRow(label: "团队 ID (Team)", value: selectedOption?.teamID ?? "待获取")
                 Divider().opacity(0.3)
                 DetailRow(label: "证书格式", value: "PKCS#12 (.p12)")
             }
@@ -1399,7 +1468,7 @@ public struct ExportCertificateCard: View {
                                 .progressViewStyle(CircularProgressViewStyle(tint: .white))
                                 .scaleEffect(0.8)
                         }
-                        Text(isExporting ? "导出中..." : "授权导出")
+                        Text(isExporting ? (isDirectSyncMode ? "同步中..." : "导出中...") : (isDirectSyncMode ? "同步证书" : "授权导出"))
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundColor(.white)
                     }
@@ -1413,50 +1482,97 @@ public struct ExportCertificateCard: View {
             .padding(.horizontal, 16)
             .padding(.bottom, 16)
         }
+        .onAppear {
+            let options = AutoSignManager.shared.availableExternalCertOptions()
+            self.certOptions = options
+            let targetLower = appleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !targetLower.isEmpty,
+               let matched = options.first(where: {
+                   if case .appleAccount(let email) = $0.source {
+                       return email.lowercased() == targetLower
+                   }
+                   return $0.title.lowercased() == targetLower
+               }) {
+                self.selectedOptionID = matched.id
+            } else {
+                self.selectedOptionID = options.first?.id ?? ""
+            }
+        }
+    }
+    
+    private func certBadge(_ text: String, color: Color) -> some View {
+        Text(text)
+            .font(.system(size: 9.5, weight: .semibold))
+            .foregroundColor(color)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 2)
+            .background(color.opacity(0.14))
+            .clipShape(Capsule())
     }
     
     private func performExportAndCallback() {
         guard !isExporting else { return }
+        let chosenOption = selectedOption
         isExporting = true
-        statusMessage = "正在通过签名内核提取证书私钥..."
+        statusMessage = (chosenOption?.hasLocalCache == false)
+            ? "正在向 Apple 拉取所选账号证书..."
+            : "正在按所选账号提取证书私钥..."
         isError = false
         
         Task {
             do {
-                let certBase64: String
-                let password: String
-                
-                // 1. 若本地沙盒已持久化合规免 JIT 证书，直接秒级复用
-                if let cached = UserDefaults.standard.data(forKey: "LCCertificateData"),
-                   cached.count >= 500 && cached.first == 0x30 {
-                    certBase64 = cached.base64EncodedString()
-                    let stored = GnoixContainerManager.loadJITLessCertificatePassword()
-                    password = stored.isEmpty ? (UserDefaults.standard.string(forKey: "LCCertificatePassword") ?? "") : stored
-                } else if let (kcData, kcPass) = GnoixContainerManager.searchKeychainForSigningCertificate() {
-                    certBase64 = kcData.base64EncodedString()
-                    password = kcPass
-                } else {
-                    // 2. 尝试从本地持久化的 SideSigner 导出
-                    do {
-                        let res = try await SigningBackendRegistry.shared.current.exportCertificateConfig(appleID: appleID)
-                        certBase64 = res.certBase64
-                        password = res.password
-                    } catch {
-                        throw NSError(domain: "GnoixExport", code: 404, userInfo: [NSLocalizedDescriptionKey: "本地未找到可导出的免 JIT 证书，请前往「容器 → 设置」登录 Apple ID 或导入独立 P12 证书。"])
-                    }
-                }
+                let resolved = try await AutoSignManager.shared.resolveP12ForExternalSync(option: chosenOption)
+                let certBase64 = resolved.p12Data.base64EncodedString()
+                let password = resolved.password
                 
                 var allowedChars = CharacterSet.urlQueryAllowed
                 allowedChars.remove(charactersIn: ";/?:@&=+$, ")
                 let encodedCert = certBase64.addingPercentEncoding(withAllowedCharacters: allowedChars) ?? certBase64
+                let encodedPassword = password.addingPercentEncoding(withAllowedCharacters: allowedChars) ?? password
+                
+                if isDirectSyncMode {
+                    await MainActor.run {
+                        AutoSignManager.shared.syncJITLessCertIfHostTeam(
+                            p12Data: resolved.p12Data,
+                            password: password,
+                            invalidateContainers: false
+                        )
+                    }
+                    let lcURLString = "livecontainer://certificate?cert=\(encodedCert)&password=\(encodedPassword)"
+                    guard let lcURL = URL(string: lcURLString) else {
+                        await MainActor.run {
+                            self.isExporting = false
+                            self.isError = true
+                            self.statusMessage = "LiveContainer 证书同步链接格式异常"
+                        }
+                        return
+                    }
+                    await MainActor.run {
+                        self.statusMessage = "证书已就绪 (Team: \(resolved.teamID ?? "未知"))，正在跳转 LiveContainer..."
+                        self.isError = false
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                            UIApplication.shared.open(lcURL, options: [:]) { success in
+                                self.isExporting = false
+                                self.onDismiss()
+                                if !success {
+                                    AutoSignManager.shared.exportCertificateAndShare(
+                                        option: chosenOption,
+                                        preResolved: (resolved.p12Data, password, resolved.teamID)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    return
+                }
                 
                 var targetURLString = callbackTemplate
                 if targetURLString.contains("$(BASE64_CERT)") {
                     targetURLString = targetURLString.replacingOccurrences(of: "$(BASE64_CERT)", with: encodedCert)
-                    targetURLString = targetURLString.replacingOccurrences(of: "$(PASSWORD)", with: password)
-                } else if !targetURLString.isEmpty {
+                    targetURLString = targetURLString.replacingOccurrences(of: "$(PASSWORD)", with: encodedPassword)
+                } else {
                     let separator = targetURLString.contains("?") ? "&" : "?"
-                    targetURLString += "\(separator)p12=\(encodedCert)&password=\(password)"
+                    targetURLString += "\(separator)p12=\(encodedCert)&password=\(encodedPassword)"
                 }
                 
                 guard let callbackURL = URL(string: targetURLString) else {
@@ -1469,11 +1585,11 @@ public struct ExportCertificateCard: View {
                 }
                 
                 await MainActor.run {
-                    self.statusMessage = "证书已就绪，正在返回 LiveContainer..."
+                    self.statusMessage = "证书已就绪 (Team: \(resolved.teamID ?? "未知"))，正在返回 LiveContainer..."
                     self.isError = false
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
                         UIApplication.shared.open(callbackURL, options: [:]) { success in
-                            NSLog("[ExportCert] 回调 LiveContainer 结果: %d", success)
+                            NSLog("[ExportCert] 回调 LiveContainer 结果: %d (Team: %@)", success, resolved.teamID ?? "未知")
                             self.isExporting = false
                             self.onDismiss()
                         }

@@ -117,7 +117,7 @@ extension AutoSignManager {
             previousAccountBeforeLogin = previousEmail
             let teamID = rememberedTeamIDForCurrentAccount ?? certInfo.teamID
             let teamName = (certInfo.teamID == teamID) ? certInfo.teamName : nil
-            let usedQuota = registeredAppIDs.isEmpty ? nil : effectiveUsedAppIDQuota
+            let usedQuota = verifiedUsedQuotaForSnapshot(email: previousEmail)
             AppleAccountStore.shared.upsertFromActiveSession(
                 email: previousEmail,
                 password: applePassword.isEmpty ? nil : applePassword,
@@ -179,9 +179,7 @@ extension AutoSignManager {
                     self.isLoggingInApple = false
                     self.isProcessing = false
                     self.isLoggedInApple = true
-                    self.registeredAppIDs = []
-                    self.appIDAvailableQuantity = nil
-                    self.coolingHistoryAppIDs = self.loadActiveCoolingHistoryAppIDs(for: self.config.appleID)
+                    self.hydrateAppIDQuotaFromLocalCache(forEmail: targetAppleID)
                     UserDefaults.standard.set(true, forKey: self.isLoggedInAppleKey)
                     self.progress = 1.0
                     let msg = "Apple ID 登录成功，已保存开发者会话，正在后台同步账号配额与证书。"
@@ -189,7 +187,7 @@ extension AutoSignManager {
                     self.showingAlert = true
                     completion?(true, msg)
                 }
-                _ = await self.fetchAccountAppIDs()
+                _ = await self.fetchAccountAppIDs(force: true)
                 await self.silentSyncAppleCertificateToContainer()
             } catch is CancellationError {
                 NSLog("[AutoSignManager] ℹ️ 登录任务已随弹窗关闭取消: %@", targetAppleID)
@@ -454,9 +452,7 @@ extension AutoSignManager {
                     self.pendingPassword = nil
                     self.isProcessing = false
                     self.isLoggedInApple = true
-                    self.registeredAppIDs = []
-                    self.appIDAvailableQuantity = nil
-                    self.coolingHistoryAppIDs = self.loadActiveCoolingHistoryAppIDs(for: self.config.appleID)
+                    self.hydrateAppIDQuotaFromLocalCache(forEmail: self.config.appleID)
                     UserDefaults.standard.set(true, forKey: self.isLoggedInAppleKey)
                     self.showingTwoFactorInput = false
                     self.twoFactorCode = ""
@@ -465,7 +461,7 @@ extension AutoSignManager {
                     self.alertMessage = "双重认证通过，已保存开发者会话，正在后台同步账号配额与证书。"
                     self.showingAlert = true
                 }
-                _ = await self.fetchAccountAppIDs()
+                _ = await self.fetchAccountAppIDs(force: true)
                 await self.silentSyncAppleCertificateToContainer()
             } catch {
                 NSLog("[AutoSignManager] ❌ 2FA 验证提交失败: %@", error.localizedDescription)
@@ -568,7 +564,7 @@ extension AutoSignManager {
         savedAppleAccounts = AppleAccountStore.shared.allSummaries()
     }
 
-    /// 捕获当前页面账号状态并锁住 displayedActiveAppleID，供临时切号执行后无损还原
+    /// 捕获当前页面账号状态并锁住 displayedActiveAppleID / displayedTeamID / displayed* 配额快照，供临时切号执行后无损还原
     public func captureScopedAccountSnapshot() -> ScopedAppleAccountSnapshot {
         let originalEmail = config.appleID.trimmingCharacters(in: .whitespacesAndNewlines)
         var didPin = false
@@ -579,7 +575,7 @@ extension AutoSignManager {
         if isLoggedInApple && !originalEmail.isEmpty {
             let teamID = rememberedTeamIDForCurrentAccount ?? certInfo.teamID
             let teamName = (certInfo.teamID == teamID) ? certInfo.teamName : nil
-            let usedQuota = registeredAppIDs.isEmpty ? nil : effectiveUsedAppIDQuota
+            let usedQuota = verifiedUsedQuotaForSnapshot(email: originalEmail)
             AppleAccountStore.shared.upsertFromActiveSession(
                 email: originalEmail,
                 password: applePassword.isEmpty ? nil : applePassword,
@@ -589,7 +585,7 @@ extension AutoSignManager {
                 appIDMax: appIDMaxQuantity
             )
         }
-        return ScopedAppleAccountSnapshot(
+        let snap = ScopedAppleAccountSnapshot(
             originalAppleID: originalEmail,
             originalPassword: applePassword,
             originalIsLoggedIn: isLoggedInApple,
@@ -599,14 +595,44 @@ extension AutoSignManager {
             originalMaxQty: appIDMaxQuantity,
             didPinDisplay: didPin
         )
+        if didPin {
+            pinnedDisplaySnapshot = snap
+        }
+        return snap
     }
 
     /// 将临时切号后的状态写回其自身账号 Vault，并无损恢复页面原选中账号、底层凭证与配额缓存
     public func restoreScopedAccountSnapshot(_ snapshot: ScopedAppleAccountSnapshot) {
         let currentEmail = config.appleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let originalEmail = snapshot.originalAppleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 全程未发生实际切号（同账号操作，如续签/导出）：保留操作期间对配额/App ID 列表/登录态的最新更新，
+        // 仅把当前会话快照写回账号仓库，避免把期间刷新到的数据回滚成旧值
+        let sameAccountWithoutSwitch = !originalEmail.isEmpty
+            && currentEmail.caseInsensitiveCompare(originalEmail) == .orderedSame
+        if sameAccountWithoutSwitch {
+            if isLoggedInApple {
+                let teamID = rememberedTeamIDForCurrentAccount ?? certInfo.teamID
+                let teamName = (certInfo.teamID == teamID) ? certInfo.teamName : nil
+                let usedQuota = verifiedUsedQuotaForSnapshot(email: originalEmail)
+                AppleAccountStore.shared.upsertFromActiveSession(
+                    email: originalEmail,
+                    password: applePassword.isEmpty ? nil : applePassword,
+                    teamID: teamID,
+                    teamName: teamName,
+                    appIDUsed: usedQuota,
+                    appIDMax: appIDMaxQuantity
+                )
+            }
+            if snapshot.didPinDisplay {
+                pinnedDisplayAppleID = nil
+                pinnedDisplaySnapshot = nil
+            }
+            refreshSavedAppleAccounts()
+            return
+        }
         if !currentEmail.isEmpty && currentEmail.caseInsensitiveCompare(snapshot.originalAppleID) != .orderedSame {
             let teamID = rememberedTeamIDForCurrentAccount ?? AppleAccountStore.shared.record(forEmail: currentEmail)?.lastTeamID
-            let usedQuota = registeredAppIDs.isEmpty ? nil : effectiveUsedAppIDQuota
+            let usedQuota = verifiedUsedQuotaForSnapshot(email: currentEmail)
             AppleAccountStore.shared.upsertFromActiveSession(
                 email: currentEmail,
                 password: applePassword.isEmpty ? nil : applePassword,
@@ -623,14 +649,25 @@ extension AutoSignManager {
         applePassword = snapshot.originalPassword
         isLoggedInApple = snapshot.originalIsLoggedIn
         UserDefaults.standard.set(snapshot.originalIsLoggedIn, forKey: isLoggedInAppleKey)
-        registeredAppIDs = snapshot.originalRegisteredAppIDs
-        coolingHistoryAppIDs = snapshot.originalCoolingHistory
-        appIDAvailableQuantity = snapshot.originalAvailableQty
-        appIDMaxQuantity = snapshot.originalMaxQty
+        let latestPinned = (snapshot.didPinDisplay ? pinnedDisplaySnapshot : nil) ?? snapshot
+        registeredAppIDs = latestPinned.originalRegisteredAppIDs
+        coolingHistoryAppIDs = latestPinned.originalCoolingHistory
+        appIDAvailableQuantity = latestPinned.originalAvailableQty
+        appIDMaxQuantity = latestPinned.originalMaxQty
+        registeredAppIDsOwnerEmail = originalEmail.isEmpty ? nil : originalEmail.lowercased()
         if snapshot.didPinDisplay {
             pinnedDisplayAppleID = nil
+            pinnedDisplaySnapshot = nil
         }
         refreshSavedAppleAccounts()
+        if snapshot.didPinDisplay && !isProcessing && isLoggedInApple && !originalEmail.isEmpty {
+            Task { @MainActor [weak self] in
+                guard let self, self.pinnedDisplayAppleID == nil, !self.isProcessing else { return }
+                if self.registeredAppIDs.isEmpty {
+                    _ = await self.fetchAccountAppIDs()
+                }
+            }
+        }
     }
 
     /// 在不改变当前页面选中账号的前提下，临时切换至指定 Apple ID 执行单次操作
@@ -653,6 +690,12 @@ extension AutoSignManager {
         let targetEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !targetEmail.isEmpty else { return false }
 
+        // 防止用户在签名/续签任务执行途中手动切换活跃账号，造成 Keychain 会话串号
+        if persistConfig && isProcessing {
+            NSLog("[AutoSignManager] 🛡️ 当前有签名/续签任务执行中，拒绝手动切换账号至 %@", targetEmail)
+            return false
+        }
+
         let currentEmail = config.appleID.trimmingCharacters(in: .whitespacesAndNewlines)
         if isLoggedInApple && !currentEmail.isEmpty && currentEmail.caseInsensitiveCompare(targetEmail) == .orderedSame {
             refreshSavedAppleAccounts()
@@ -663,7 +706,15 @@ extension AutoSignManager {
         if isLoggedInApple && !currentEmail.isEmpty {
             let teamID = rememberedTeamIDForCurrentAccount ?? certInfo.teamID
             let teamName = (certInfo.teamID == teamID) ? certInfo.teamName : nil
-            let usedQuota = registeredAppIDs.isEmpty ? nil : effectiveUsedAppIDQuota
+            let usedQuota = verifiedUsedQuotaForSnapshot(email: currentEmail)
+            if registeredAppIDsOwnerEmail == currentEmail.lowercased() && (!registeredAppIDs.isEmpty || appIDAvailableQuantity != nil) {
+                saveCachedAppIDQuota(
+                    forEmail: currentEmail,
+                    registeredAppIDs: registeredAppIDs,
+                    availableQuantity: appIDAvailableQuantity,
+                    maxQuantity: appIDMaxQuantity
+                )
+            }
             AppleAccountStore.shared.upsertFromActiveSession(
                 email: currentEmail,
                 password: applePassword.isEmpty ? nil : applePassword,
@@ -686,15 +737,15 @@ extension AutoSignManager {
         let hasUsableCreds = !activated.authToken.isEmpty || activated.hasGrandSlamTicket || !activated.password.isEmpty
         isLoggedInApple = hasUsableCreds
         UserDefaults.standard.set(hasUsableCreds, forKey: isLoggedInAppleKey)
-        registeredAppIDs = []
-        appIDAvailableQuantity = nil
-        appIDMaxQuantity = (activated.appIDMaxQuantity ?? 10) > 0 ? (activated.appIDMaxQuantity ?? 10) : 10
-        coolingHistoryAppIDs = loadActiveCoolingHistoryAppIDs(for: activated.email)
+        hydrateAppIDQuotaFromLocalCache(forEmail: activated.email)
+        if persistConfig {
+            saveRegisteredAppIDs()
+        }
         refreshSavedAppleAccounts()
 
         if !silent {
             Task {
-                _ = await self.fetchAccountAppIDs()
+                _ = await self.fetchAccountAppIDs(force: true)
             }
         }
         return true
@@ -705,6 +756,7 @@ extension AutoSignManager {
         let isRemovingActive = config.appleID.trimmingCharacters(in: .whitespacesAndNewlines)
             .caseInsensitiveCompare(targetEmail) == .orderedSame
         AppleAccountStore.shared.removeAccount(email: targetEmail)
+        removeCachedAppIDQuota(forEmail: targetEmail)
         refreshSavedAppleAccounts()
         if isRemovingActive {
             if let next = savedAppleAccounts.first {
@@ -721,6 +773,7 @@ extension AutoSignManager {
         let oldID = config.appleID.trimmingCharacters(in: .whitespacesAndNewlines)
         if !oldID.isEmpty {
             AppleAccountStore.shared.removeAccount(email: oldID)
+            removeCachedAppIDQuota(forEmail: oldID)
         }
         refreshSavedAppleAccounts()
         if let next = savedAppleAccounts.first {
@@ -748,6 +801,9 @@ extension AutoSignManager {
         coolingHistoryAppIDs = []
         appIDAvailableQuantity = nil
         appIDMaxQuantity = 10
+        registeredAppIDsOwnerEmail = nil
+        UserDefaults.standard.removeObject(forKey: registeredAppIDsKey)
+        UserDefaults.standard.removeObject(forKey: registeredAppIDsOwnerKey)
         UserDefaults.standard.removeObject(forKey: "gnoix_appid_avail_qty_v1")
         UserDefaults.standard.removeObject(forKey: "gnoix_appid_max_qty_v1")
         alertMessage = "已退出 Apple ID"

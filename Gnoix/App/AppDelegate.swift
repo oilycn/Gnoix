@@ -63,6 +63,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         GnoixProxyVPNRegistry.shared.registerFallback(ProxyVPNLoopbackFallback.shared)
         _ = ProxyVPNExtensionManager.shared
         GnoixMCPRegistry.shared.hostBridge = GnoixMCPHostBridge.shared
+        GnoixDeveloperServicesRegistry.shared.provider = GnoixDeveloperServicesBridge.shared
         // 仅设置代理，权限申请延后到首次进入前台后（见 applicationDidBecomeActive），避免与首帧渲染抢时间
         UNUserNotificationCenter.current().delegate = self
         

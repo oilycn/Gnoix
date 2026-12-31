@@ -20,6 +20,7 @@ struct ContentView: View {
     @ObservedObject private var languageManager = LanguageManager.shared
     @State private var hasCheckedUpdateOnLaunch: Bool = false
     @State private var hasCheckedPluginUpdateOnLaunch: Bool = false
+    @State private var hasCheckedGitHubSubscriptionUpdateOnLaunch: Bool = false
     @State private var hasShownMinimuxerPluginPrompt: Bool = false
     @State private var showingMinimuxerPluginPrompt: Bool = false
     @State private var showingMinimuxerPluginResult: Bool = false
@@ -41,8 +42,12 @@ struct ContentView: View {
     private func downloadAndImportMinimuxerPlugin() {
         Task { @MainActor in
             let result = await MinimuxerPluginInstaller.shared.downloadAndImport()
-            minimuxerPluginResultMessage = result.message
-            showingMinimuxerPluginResult = true
+            if result.success {
+                GnoixToastCenter.shared.showSuccess(result.message, title: "MinimuxerPlugin")
+            } else {
+                minimuxerPluginResultMessage = result.message
+                showingMinimuxerPluginResult = true
+            }
         }
     }
 
@@ -170,6 +175,7 @@ struct ContentView: View {
             Text(minimuxerPluginResultMessage)
         }
         .onAppear {
+            GnoixToastCenter.shared.startIfNeeded()
             GnoixWriteContainerBootLog("ContentView.onAppear 开始")
             // 容器桥接必须第一时间安装，后续任何容器操作都依赖它；本身仅做方法 Hook，开销极低。
             LCContainerHostAdapter.shared.configureIfNeeded()
@@ -249,6 +255,14 @@ struct ContentView: View {
                     await PluginUpdateService.shared.checkAllInstalledPlugins(force: false)
                 }
             }
+            // GitHub 仓库订阅：启动后静默检查最新 Release IPA（30 分钟内不重复检查）
+            if !hasCheckedGitHubSubscriptionUpdateOnLaunch {
+                hasCheckedGitHubSubscriptionUpdateOnLaunch = true
+                Task {
+                    try? await Task.sleep(nanoseconds: 4_000_000_000)
+                    await GitHubRepoSubscriptionManager.shared.refreshIfNeeded()
+                }
+            }
             // iOS 17.4 以下：启动后检查旧版 Minimuxer 插件并提示按需下载
             if MinimuxerPluginInstaller.needsPlugin && !hasShownMinimuxerPluginPrompt {
                 hasShownMinimuxerPluginPrompt = true
@@ -259,6 +273,11 @@ struct ContentView: View {
                 }
             }
             GnoixWriteContainerBootLog("ContentView.onAppear 完成")
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            Task {
+                await GitHubRepoSubscriptionManager.shared.refreshIfNeeded()
+            }
         }
         .onReceive(nowPlayingTrackPublisher) { hasTrack in
             if hasActiveMusicTrack != hasTrack {
@@ -353,21 +372,19 @@ struct ContentView: View {
                 provider.makeOverlayPresenter()
             }
 
-            // 全局悬浮 Mini 音乐播放条 (悬浮于原生 TabBar 上方)
+            // 全局悬浮 Mini 音乐播放条 (悬浮于原生 TabBar 上方，图标拖拽删除时自动淡出避让)
             if hasActiveMusicTrack {
-                VStack {
-                    Spacer()
-                    if let nowPlaying = ModuleRegistry.shared.nowPlaying {
-                        nowPlaying.makeMiniPlayerView()
-                            .padding(.bottom, 50)
-                    }
-                }
-                .transition(.asymmetric(
-                    insertion: .move(edge: .bottom).combined(with: .opacity),
-                    removal: .move(edge: .bottom).combined(with: .opacity)
-                ))
-                .ignoresSafeArea(.keyboard)
+                ContainerTrashAwareMiniPlayerContainer()
+                    .transition(.asymmetric(
+                        insertion: .move(edge: .bottom).combined(with: .opacity),
+                        removal: .move(edge: .bottom).combined(with: .opacity)
+                    ))
+                    .ignoresSafeArea(.keyboard)
             }
+
+            // 图标长按拖拽时替换底部导航栏的悬浮垃圾桶
+            ContainerTrashDropDockView()
+                .zIndex(50)
         }
         .background(themeManager.getBackgroundColor().ignoresSafeArea())
     }
@@ -460,6 +477,20 @@ struct ContentView: View {
 
     @ViewBuilder
     private var rootTabView: some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            // 原生底栏收起行为（Liquid Glass）：向下浏览内容时自动缩小成悬浮图标胶囊，往回滑动自动展开
+            tabViewCore
+                .tabBarMinimizeBehavior(.onScrollDown)
+        } else {
+            tabViewCore
+        }
+        #else
+        tabViewCore
+        #endif
+    }
+
+    private var tabViewCore: some View {
         TabView(selection: tabSelectionBinding) {
             ForEach(barTabs) { page in
                 tabContentView(for: page)
@@ -622,7 +653,10 @@ struct ContentView: View {
             do {
                 let result = try HostMigrationService.shared.importBackup(at: backup)
                 await MainActor.run {
-                    self.migrationImportResult = "✅ 已完整恢复 \(result.restored) 项数据与沙盒存档，列表已自动刷新！"
+                    GnoixToastCenter.shared.showSuccess(
+                        "✅ 已完整恢复 \(result.restored) 项数据与沙盒存档，列表已自动刷新！",
+                        title: "导入完成"
+                    )
                 }
             } catch {
                 await MainActor.run {
@@ -899,5 +933,23 @@ struct ModuleUnavailableView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(uiColor: .systemBackground))
+    }
+}
+
+/// 隔离订阅拖拽状态的 Mini 播放条容器：拖拽图标至底部垃圾桶时淡出避让，避免牵连 ContentView 重绘
+private struct ContainerTrashAwareMiniPlayerContainer: View {
+    @ObservedObject private var trashState = ContainerTrashDropState.shared
+
+    var body: some View {
+        VStack {
+            Spacer()
+            if let nowPlaying = ModuleRegistry.shared.nowPlaying {
+                nowPlaying.makeMiniPlayerView()
+                    .padding(.bottom, 50)
+            }
+        }
+        .opacity(trashState.isDraggingApp ? 0 : 1)
+        .allowsHitTesting(!trashState.isDraggingApp)
+        .animation(.easeInOut(duration: 0.16), value: trashState.isDraggingApp)
     }
 }

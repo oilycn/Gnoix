@@ -939,7 +939,10 @@ public final class GnoixContainerManager: ObservableObject {
         }
 
         let storedPass = Self.loadJITLessCertificatePassword()
-        let diagCacheKey = "\(hostTeamId ?? "")|\(hostCertSHA1s.sorted().joined(separator: ","))|\(p12Data.count)|\(p12Data.prefix(32).base64EncodedString())|\(storedPass)|\(crashErr ?? "")"
+        let hostActualLeafSHA1: String? = Bundle.main.executablePath
+            .flatMap { ZSignBridge.getMachOLeafCertSHA1(atPath: $0)?.lowercased() }
+            .flatMap { $0.isEmpty ? nil : $0 }
+        let diagCacheKey = "\(hostTeamId ?? "")|\(hostActualLeafSHA1 ?? "")|\(hostCertSHA1s.sorted().joined(separator: ","))|\(p12Data.count)|\(p12Data.prefix(32).base64EncodedString())|\(storedPass)|\(crashErr ?? "")"
 
         Self.diagnosisCacheLock.lock()
         if diagCacheKey == Self.cachedDiagnosisKey, let cached = Self.cachedDiagnosisResult {
@@ -971,15 +974,25 @@ public final class GnoixContainerManager: ObservableObject {
         }
 
         let isSHA1Matched = (p12CertSHA1 != nil && hostCertSHA1s.contains(p12CertSHA1!.lowercased()))
+        let isLeafCertMatched: Bool
+        if let leaf = hostActualLeafSHA1, let pSha = p12CertSHA1, !pSha.isEmpty {
+            isLeafCertMatched = (leaf.caseInsensitiveCompare(pSha) == .orderedSame)
+        } else {
+            isLeafCertMatched = true
+        }
 
-        // 核心对齐：在宿主 Profile 的所有证书中，优先查找与沙盒 P12 指纹一致的证书项
+        // 核心对齐：优先展示宿主可执行文件真实签名的叶证书项，避免在描述文件含多张证书时误用沙盒 P12 顶替宿主指纹
+        var leafItem: HostProfileCertItem? = nil
+        if let leaf = hostActualLeafSHA1 {
+            leafItem = hostCertItems.first(where: { $0.sha1.caseInsensitiveCompare(leaf) == .orderedSame })
+        }
         var matchedItem: HostProfileCertItem? = nil
         if let pSha = p12CertSHA1 {
             matchedItem = hostCertItems.first(where: { $0.sha1.caseInsensitiveCompare(pSha) == .orderedSame })
         }
-        let targetItem = matchedItem ?? hostCertItems.first
+        let targetItem = leafItem ?? matchedItem ?? hostCertItems.first
         let hostCertName = targetItem?.name ?? "未知宿主证书"
-        let hostSHA1 = targetItem?.sha1
+        let hostSHA1 = hostActualLeafSHA1 ?? targetItem?.sha1
 
         // 宿主描述文件 (Profile) 剩余时间
         let hostProfileRemainingText: String = {
@@ -1044,6 +1057,9 @@ public final class GnoixContainerManager: ObservableObject {
         } else if let hTeam = hostTeamId, let pTeam = p12TeamId, !hTeam.isEmpty, !pTeam.isEmpty, hTeam != pTeam {
             isCertMatched = false
             summary = "Team ID 错配：宿主[\(hTeam)] 与 沙盒[\(pTeam)] 属于不同开发者账号"
+        } else if !isLeafCertMatched, let leaf = hostActualLeafSHA1, let pSha = p12CertSHA1 {
+            isCertMatched = false
+            summary = "证书指纹不同源 (同 Team 不同签名证书)：宿主由外部/Xcode 证书 [\(leaf.prefix(8).uppercased())] 签名，沙盒 P12 为 [\(pSha.prefix(8).uppercased())]，请执行「重签宿主 App」覆盖对齐"
         } else if !hostCertSHA1s.isEmpty && !isSHA1Matched {
             // 核心痛点：同属一个 Team，但宿主是由外部工具安装签名的，沙盒内 P12 属于另外签发的证书公私钥
             isCertMatched = false
@@ -1058,6 +1074,7 @@ public final class GnoixContainerManager: ObservableObject {
         Self.logDiagnosisThrottled(
             hostTeamId: hostTeamId,
             p12TeamId: p12TeamId,
+            hostLeafSHA1: hostActualLeafSHA1,
             hostCertSHA1s: hostCertSHA1s,
             p12CertSHA1: p12CertSHA1,
             isPrivateKeyValid: isPrivateKeyValid,
@@ -1095,16 +1112,17 @@ public final class GnoixContainerManager: ObservableObject {
     nonisolated private static func logDiagnosisThrottled(
         hostTeamId: String?,
         p12TeamId: String?,
+        hostLeafSHA1: String?,
         hostCertSHA1s: Set<String>,
         p12CertSHA1: String?,
         isPrivateKeyValid: Bool,
         summary: String
     ) {
-        let key = "\(hostTeamId ?? "")_\(p12CertSHA1 ?? "")_\(isPrivateKeyValid)_\(summary)"
+        let key = "\(hostTeamId ?? "")_\(hostLeafSHA1 ?? "")_\(p12CertSHA1 ?? "")_\(isPrivateKeyValid)_\(summary)"
         guard key != lastLogSummary else { return }
         lastLogSummary = key
-        NSLog("[ContainerCertDiagnosis] 🔍 比对详情: 宿主TeamId=%@, 沙盒TeamId=%@, 宿主Profile-SHA1列表=[%@], 沙盒P12-SHA1=%@, 私钥有效=%d, 最终判定=%@",
-              hostTeamId ?? "nil", p12TeamId ?? "nil", hostCertSHA1s.joined(separator: ", "), p12CertSHA1 ?? "nil", isPrivateKeyValid ? 1 : 0, summary)
+        NSLog("[ContainerCertDiagnosis] 🔍 比对详情: 宿主TeamId=%@, 沙盒TeamId=%@, 宿主实签Leaf-SHA1=%@, 宿主Profile-SHA1列表=[%@], 沙盒P12-SHA1=%@, 私钥有效=%d, 最终判定=%@",
+              hostTeamId ?? "nil", p12TeamId ?? "nil", hostLeafSHA1 ?? "nil", hostCertSHA1s.joined(separator: ", "), p12CertSHA1 ?? "nil", isPrivateKeyValid ? 1 : 0, summary)
     }
 
     /// 核心检测：检查启动或恢复时是否有上次容器闪退报错（如 dlopen errno=1 代码签名无效），若有则自动呼出全息诊断面板
@@ -2496,12 +2514,92 @@ public final class GnoixContainerManager: ObservableObject {
     }
 
     public func setCustomAppOrder(_ ids: [String]) {
+        let pinnedSet = Set(pinnedAppIDs)
+        let incomingPinned = ids.filter { pinnedSet.contains($0) }
+        if !incomingPinned.isEmpty {
+            var nextPinned = pinnedAppIDs
+            let subset = Set(incomingPinned)
+            let positions = nextPinned.enumerated().filter { subset.contains($0.element) }.map(\.offset)
+            if positions.count == incomingPinned.count {
+                for (pos, id) in zip(positions, incomingPinned) {
+                    nextPinned[pos] = id
+                }
+                if nextPinned != pinnedAppIDs {
+                    self.pinnedAppIDs = nextPinned
+                    UserDefaults.standard.set(nextPinned, forKey: Self.pinnedAppsKey)
+                }
+            }
+        }
+
         self.customAppOrderIDs = ids
         UserDefaults.standard.set(ids, forKey: Self.customAppOrderKey)
         self.sortOrder = .custom
         UserDefaults.standard.set(ContainerAppSortOrder.custom.rawValue, forKey: Self.appSortOrderKey)
         self.installedApps = sortAppsList(self.installedApps)
         self.objectWillChange.send()
+    }
+
+    /// 图标模式网格拖动排序：按「置顶区」与「普通区」分别独立重排，
+    /// 未展示的应用保持原有相对位置；调用方需将数据分身项 id 折叠为宿主应用 id。
+    /// 仅当普通区顺序实际变化时才切换到 .custom，避免仅调整置顶顺序时覆盖当前排序规则。
+    public func applyDisplayedCustomOrder(_ displayedOrderedIDs: [String]) {
+        var deduped: [String] = []
+        for id in displayedOrderedIDs where !deduped.contains(id) {
+            deduped.append(id)
+        }
+        let pinnedSet = Set(pinnedAppIDs)
+        let displayedPinned = deduped.filter { pinnedSet.contains($0) }
+        let displayedUnpinned = deduped.filter { !pinnedSet.contains($0) }
+        var didChange = false
+
+        // 1. 置顶区：仅在 pinnedAppIDs 内按相对位置重排
+        if displayedPinned.count >= 2 {
+            var nextPinned = pinnedAppIDs
+            let subset = Set(displayedPinned)
+            let positions = nextPinned.enumerated().filter { subset.contains($0.element) }.map(\.offset)
+            if positions.count == displayedPinned.count {
+                for (pos, id) in zip(positions, displayedPinned) {
+                    nextPinned[pos] = id
+                }
+                if nextPinned != pinnedAppIDs {
+                    self.pinnedAppIDs = nextPinned
+                    UserDefaults.standard.set(nextPinned, forKey: Self.pinnedAppsKey)
+                    didChange = true
+                }
+            }
+        }
+
+        // 2. 普通区：仅在 customAppOrderIDs 内重排；若顺序未变则保留原有排序方式
+        if !displayedUnpinned.isEmpty {
+            var fullIDs = customAppOrderIDs
+            if fullIDs.isEmpty {
+                fullIDs = installedApps.map { $0.id }
+            }
+            for app in installedApps where !fullIDs.contains(app.id) {
+                fullIDs.append(app.id)
+            }
+            let validUnpinned = displayedUnpinned.filter { fullIDs.contains($0) }
+            let subset = Set(validUnpinned)
+            let positions = fullIDs.enumerated().filter { subset.contains($0.element) }.map(\.offset)
+            if positions.count == validUnpinned.count {
+                let previousUnpinnedOrder = positions.map { fullIDs[$0] }
+                if previousUnpinnedOrder != validUnpinned {
+                    for (pos, id) in zip(positions, validUnpinned) {
+                        fullIDs[pos] = id
+                    }
+                    self.customAppOrderIDs = fullIDs
+                    UserDefaults.standard.set(fullIDs, forKey: Self.customAppOrderKey)
+                    self.sortOrder = .custom
+                    UserDefaults.standard.set(ContainerAppSortOrder.custom.rawValue, forKey: Self.appSortOrderKey)
+                    didChange = true
+                }
+            }
+        }
+
+        if didChange {
+            self.installedApps = sortAppsList(self.installedApps)
+            self.objectWillChange.send()
+        }
     }
 
     public func moveCustomAppOrder(fromOffsets source: IndexSet, toOffset destination: Int) {
@@ -2558,20 +2656,19 @@ public final class GnoixContainerManager: ObservableObject {
 
     public func sortAppsList(_ list: [ContainerAppItem]) -> [ContainerAppItem] {
         return list.sorted { a, b in
+            // 置顶区在所有排序模式下始终位于普通区之前，各自区域内独立排序
             let aPinnedIndex = pinnedAppIDs.firstIndex(of: a.id)
             let bPinnedIndex = pinnedAppIDs.firstIndex(of: b.id)
 
             if let aPin = aPinnedIndex, let bPin = bPinnedIndex {
-                // 两者均置顶，按置顶先后的顺序排列
                 return aPin < bPin
             } else if aPinnedIndex != nil {
-                // a 置顶，排在前
                 return true
             } else if bPinnedIndex != nil {
-                // b 置顶，排在前
                 return false
-            } else {
-                switch sortOrder {
+            }
+
+            switch sortOrder {
                 case .lastOpenedDesc:
                     let aOpened = lastOpenedDates[a.id] ?? 0
                     let bOpened = lastOpenedDates[b.id] ?? 0
@@ -2630,7 +2727,6 @@ public final class GnoixContainerManager: ObservableObject {
                     } else {
                         return a.installedDate > b.installedDate
                     }
-                }
             }
         }
     }
@@ -2934,6 +3030,8 @@ public final class GnoixContainerManager: ObservableObject {
 
         self.installedApps = sortAppsList(apps)
         saveCachedInstalledApps(apps)
+        invalidateTweakCountCache(for: nil)
+        prewarmTweakCounts(for: apps)
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
             ContainerShortcutManager.shared.updateQuickActions(apps: self.installedApps)
@@ -3215,51 +3313,7 @@ public final class GnoixContainerManager: ObservableObject {
                 }
                 // 使用纯粹词法规范化路径（.standardized），绝不使用 .standardizedFileURL，
                 // 避免 iOS 上已存在目录被剥离 /private 前缀（/var/...）而未创建子文件仍保留 /private/var/... 导致前缀校验全部误判跳过！
-                let extractRootLexPath = tempExtractDir.standardized.path
-                var entryWarnCount = 0
-                var extractedEntryCount = 0
-                for entry in archive {
-                    var rawPath = entry.path.replacingOccurrences(of: "\\", with: "/")
-                    while rawPath.hasPrefix("./") {
-                        rawPath = String(rawPath.dropFirst(2))
-                    }
-                    while rawPath.hasPrefix("/") {
-                        rawPath = String(rawPath.dropFirst())
-                    }
-                    if rawPath.isEmpty || rawPath.hasPrefix("__MACOSX/") || rawPath.contains("/__MACOSX/") {
-                        continue
-                    }
-                    let pathComponents = rawPath.split(separator: "/")
-                    if pathComponents.isEmpty || pathComponents.contains("..") {
-                        continue
-                    }
-                    let destinationURL = tempExtractDir.appendingPathComponent(rawPath)
-                    let destLexPath = destinationURL.standardized.path
-                    guard destLexPath == extractRootLexPath || destLexPath.hasPrefix(extractRootLexPath + "/") else {
-                        continue
-                    }
-                    if entry.type == .directory {
-                        try? fm.createDirectory(at: destinationURL, withIntermediateDirectories: true)
-                        extractedEntryCount += 1
-                        continue
-                    }
-                    try fm.createDirectory(at: destinationURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-                    if fm.fileExists(atPath: destinationURL.path) {
-                        try? fm.removeItem(at: destinationURL)
-                    }
-                    do {
-                        _ = try archive.extract(entry, to: destinationURL, skipCRC32: true, allowUncontainedSymlinks: true)
-                        extractedEntryCount += 1
-                    } catch {
-                        entryWarnCount += 1
-                        if entryWarnCount <= 5 {
-                            NSLog("[GnoixContainer] ⚠️ 解压条目 %@ 警告: %@ (已容错继续)", rawPath, error.localizedDescription)
-                        }
-                    }
-                }
-                if entryWarnCount > 0 || extractedEntryCount == 0 {
-                    NSLog("[GnoixContainer] ℹ️ IPA 解压完成: extracted=%d, warnings=%d, file=%@", extractedEntryCount, entryWarnCount, ipaURL.lastPathComponent)
-                }
+                IPAParserService.extractIPAArchive(archive, to: tempExtractDir, logPrefix: "[GnoixContainer]")
 
                 await MainActor.run {
                     self?.progressText = "正在解析应用二进制配置..."
@@ -5412,9 +5466,13 @@ public final class GnoixContainerManager: ObservableObject {
     }
 
     private var embeddedTweaksCache: [String: [ContainerTweakItem]] = [:]
+    private var activeTweakCountCache: [String: Int] = [:]
+    private var pendingTweakCountFolders: Set<String> = []
+    private var tweakCountBatchWorkItem: DispatchWorkItem?
+    private var tweakCountGeneration: Int = 0
 
     /// 排除系统/Swift/Hook 运行时基础库，避免误将运行依赖识别为可关闭的内置插件
-    private static func isRuntimeOrSystemDylib(_ fileName: String) -> Bool {
+    nonisolated private static func isRuntimeOrSystemDylib(_ fileName: String) -> Bool {
         let lower = fileName.lowercased()
         let base = lower.hasSuffix(".disabled") ? String(lower.dropLast(".disabled".count)) : lower
         if base.hasPrefix("libswift") || base.hasPrefix("libobjc") || base.hasPrefix("libclang") ||
@@ -5578,8 +5636,160 @@ public final class GnoixContainerManager: ObservableObject {
 
         // Mach-O 头或内置动态库状态已变化，清除签名标签以便下次启动自动重签
         invalidateSignatureTag(for: app)
-        embeddedTweaksCache.removeValue(forKey: app.folderName)
+        invalidateTweakCountCache(for: app.folderName)
         objectWillChange.send()
+    }
+
+    /// 非阻塞读取应用启用插件数量：命中内存缓存立即返回，未命中则合并入后台批扫描
+    public func cachedActiveTweakCount(for app: ContainerAppItem) -> Int {
+        if let cached = activeTweakCountCache[app.folderName] {
+            return cached
+        }
+        pendingTweakCountFolders.insert(app.folderName)
+        scheduleBackgroundTweakCountScan()
+        return 0
+    }
+
+    /// 失效插件计数缓存（folderName 为 nil 时清空全部缓存）
+    public func invalidateTweakCountCache(for folderName: String? = nil) {
+        tweakCountGeneration += 1
+        if let folderName {
+            activeTweakCountCache.removeValue(forKey: folderName)
+            embeddedTweaksCache.removeValue(forKey: folderName)
+        } else {
+            activeTweakCountCache.removeAll()
+            pendingTweakCountFolders.removeAll()
+            tweakCountBatchWorkItem?.cancel()
+            tweakCountBatchWorkItem = nil
+        }
+    }
+
+    /// 预热指定应用列表的插件数量缓存（后台一次性批量扫描，不阻塞主线程）
+    public func prewarmTweakCounts(for apps: [ContainerAppItem]) {
+        guard !apps.isEmpty else { return }
+        for app in apps {
+            pendingTweakCountFolders.insert(app.folderName)
+        }
+        scheduleBackgroundTweakCountScan()
+    }
+
+    private func scheduleBackgroundTweakCountScan() {
+        tweakCountBatchWorkItem?.cancel()
+        let workItem = DispatchWorkItem { [weak self] in
+            self?.runPendingTweakCountScan()
+        }
+        tweakCountBatchWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.025, execute: workItem)
+    }
+
+    private func runPendingTweakCountScan() {
+        guard !pendingTweakCountFolders.isEmpty else { return }
+        let generation = tweakCountGeneration
+        let folders = Array(pendingTweakCountFolders)
+        pendingTweakCountFolders.removeAll()
+
+        let appsDir = applicationsDirectory
+        let sharedDir = sharedTweaksDirectory
+        let globalShared = globalAllAppsSharedTweakFileNames()
+        var enabledSharedByFolder: [String: Set<String>] = [:]
+        var cachedEmbeddedCounts: [String: Int] = [:]
+        for folder in folders {
+            let key = "Gnoix_EnabledSharedTweaks_\(folder)"
+            let saved = UserDefaults.standard.stringArray(forKey: key) ?? []
+            enabledSharedByFolder[folder] = Set(saved).union(globalShared)
+            if let cachedEmbedded = embeddedTweaksCache[folder] {
+                cachedEmbeddedCounts[folder] = cachedEmbedded.filter { $0.isEnabled }.count
+            }
+        }
+
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let sharedEnabledNames = Self.scanEnabledDylibFileNames(in: sharedDir)
+            var computedCounts: [String: Int] = [:]
+            computedCounts.reserveCapacity(folders.count)
+
+            for folder in folders {
+                let appBundleURL = appsDir.appendingPathComponent(folder, isDirectory: true)
+                let tweaksDir = appBundleURL.appendingPathComponent("Tweaks", isDirectory: true)
+                let appCount = Self.scanEnabledDylibFileNames(in: tweaksDir).count
+                let enabledShared = enabledSharedByFolder[folder] ?? []
+                let sharedCount = enabledShared.intersection(sharedEnabledNames).count
+                let embeddedCount: Int
+                if let cached = cachedEmbeddedCounts[folder] {
+                    embeddedCount = cached
+                } else {
+                    embeddedCount = Self.countEnabledEmbeddedDylibs(in: appBundleURL)
+                }
+                computedCounts[folder] = appCount + sharedCount + embeddedCount
+            }
+
+            Task { @MainActor [weak self] in
+                guard let self, self.tweakCountGeneration == generation else { return }
+                var didChange = false
+                for (folder, count) in computedCounts {
+                    let prev = self.activeTweakCountCache[folder] ?? 0
+                    self.activeTweakCountCache[folder] = count
+                    if prev != count {
+                        didChange = true
+                    }
+                }
+                if didChange {
+                    self.objectWillChange.send()
+                }
+            }
+        }
+    }
+
+    nonisolated private static func scanEnabledDylibFileNames(in directory: URL) -> Set<String> {
+        let fm = FileManager.default
+        guard let contents = try? fm.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) else {
+            return []
+        }
+        var names = Set<String>()
+        for url in contents {
+            let fileName = url.lastPathComponent
+            let lower = fileName.lowercased()
+            guard !fileName.hasPrefix("."),
+                  lower.hasSuffix(".dylib"),
+                  lower != "tweakloader.dylib",
+                  lower != "gnoixtweakloader.dylib",
+                  lower != "lcswitcher.dylib" else { continue }
+            names.insert(fileName)
+        }
+        return names
+    }
+
+    nonisolated private static func countEnabledEmbeddedDylibs(in appBundleURL: URL) -> Int {
+        let fm = FileManager.default
+        let skipDirNames: Set<String> = ["_codesignature", "plugins", "watch", "extensions", "tweaks"]
+        guard let enumerator = fm.enumerator(
+            at: appBundleURL,
+            includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else { return 0 }
+
+        var seenBaseNames = Set<String>()
+        for case let url as URL in enumerator {
+            let lowerName = url.lastPathComponent.lowercased()
+            let rv = try? url.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey])
+            if rv?.isDirectory == true {
+                if skipDirNames.contains(lowerName) ||
+                    url.pathExtension.lowercased() == "framework" ||
+                    url.pathExtension.lowercased() == "appex" ||
+                    url.pathExtension.lowercased() == "app" {
+                    enumerator.skipDescendants()
+                }
+                continue
+            }
+            guard rv?.isRegularFile == true, lowerName.hasSuffix(".dylib") else { continue }
+            let fileName = url.lastPathComponent
+            if isRuntimeOrSystemDylib(fileName) { continue }
+            seenBaseNames.insert(lowerName)
+        }
+        return seenBaseNames.count
     }
 
     /// 获取指定沙盒应用当前启用的插件总数（专属插件 + 真实存在的公共插件 + 内置插件）
@@ -5587,7 +5797,9 @@ public final class GnoixContainerManager: ObservableObject {
         let appTweaksCount = getTweaks(for: app).filter { $0.isEnabled }.count
         let sharedTweaksCount = enabledSharedTweakPaths(for: app).count
         let embeddedTweaksCount = getEmbeddedTweaks(for: app).filter { $0.isEnabled }.count
-        return appTweaksCount + sharedTweaksCount + embeddedTweaksCount
+        let total = appTweaksCount + sharedTweaksCount + embeddedTweaksCount
+        activeTweakCountCache[app.folderName] = total
+        return total
     }
 
     private func sharedTweakDefaultsKey(for app: ContainerAppItem) -> String {
@@ -5637,6 +5849,7 @@ public final class GnoixContainerManager: ObservableObject {
         for app in installedApps {
             syncSharedTweaksToLCAppInfo(for: app)
         }
+        invalidateTweakCountCache(for: nil)
         objectWillChange.send()
     }
 
@@ -5658,6 +5871,7 @@ public final class GnoixContainerManager: ObservableObject {
         }
         UserDefaults.standard.set(Array(current).sorted(), forKey: sharedTweakDefaultsKey(for: app))
         syncSharedTweaksToLCAppInfo(for: app)
+        invalidateTweakCountCache(for: app.folderName)
         objectWillChange.send()
     }
 
@@ -5832,6 +6046,7 @@ public final class GnoixContainerManager: ObservableObject {
         let importedFileNames = try await extractTweakFiles(from: sourceURL, into: sharedTweaksDirectory)
         resignTweaksDirectory(sharedTweaksDirectory, label: "公共沙盒插件库")
         await MainActor.run {
+            self.invalidateTweakCountCache(for: nil)
             self.objectWillChange.send()
         }
         return importedFileNames
@@ -5860,6 +6075,7 @@ public final class GnoixContainerManager: ObservableObject {
             }
             syncSharedTweaksToLCAppInfo(for: app)
         }
+        invalidateTweakCountCache(for: nil)
         objectWillChange.send()
     }
 
@@ -6031,6 +6247,7 @@ public final class GnoixContainerManager: ObservableObject {
         let appBundleURL = applicationsDirectory.appendingPathComponent(app.folderName, isDirectory: true)
         let signTagURL = appBundleURL.appendingPathComponent(".gnoix_signed_tag")
         try? FileManager.default.removeItem(at: signTagURL)
+        invalidateTweakCountCache(for: app.folderName)
     }
 }
 

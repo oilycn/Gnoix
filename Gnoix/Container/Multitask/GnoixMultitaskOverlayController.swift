@@ -710,6 +710,13 @@ public final class GnoixMultitaskOverlayController: UIViewController {
         if let popup = scaleSliderPopupView, popup.superview === view {
             view.bringSubviewToFront(popup)
         }
+        if let win = overlayWindow {
+            for sub in win.subviews {
+                if NSStringFromClass(type(of: sub)).contains("LCSwitcherPassthroughView") {
+                    win.bringSubviewToFront(sub)
+                }
+            }
+        }
     }
 
     func refreshActiveStatusBarTarget() {

@@ -49,12 +49,14 @@ struct ShortcutsHelpView: View {
             return "当前配对凭证已失效，请重新导入后再启用快捷指令自动续签。"
         }
         switch pairingMode {
-        case .dual, .lockdownOnly:
-            return "优先用方案一：连 Wi‑Fi / 热点可直接免 VPN 静默续签；纯 5G 场景请用方案二。"
+        case .dual:
+            return "双协议（推荐）：Wi‑Fi 或热点激活时免 VPN 一步直连；5G 未开热点时自动切 10.7.0.1 回环 VPN，请用方案二两段续签。"
+        case .lockdownOnly:
+            return "Lockdown（GnoixPair）：Wi‑Fi 或热点激活时免 VPN 一步直连；5G 未开热点时需开 10.7.0.1 回环 VPN，并用方案二两段续签。"
         case .remoteOnly:
-            return "当前为 RemotePairing，必须配合本地回环 VPN；纯 5G 场景请用方案二两段续签。"
+            return "RemotePairing：不支持 Wi‑Fi/热点免 VPN 直连，任何网络都需开 10.7.0.1 回环 VPN；5G 请用方案二两段续签。"
         case .none:
-            return "请先导入配对文件，再根据 Wi‑Fi 或 5G 环境选择下方方案。"
+            return "请先导入配对文件，再根据 Wi‑Fi / 热点 / 5G 环境选择下方方案。"
         }
     }
 
@@ -142,6 +144,11 @@ struct ShortcutsHelpView: View {
                 stepRow(index: "3", color: .blue, text: "保持默认「完整一键续签」（可按需开启「忽略阈值强制续签」）")
             }
 
+            Text("Wi‑Fi（含同时开热点）与 5G 热点已激活网卡时，Lockdown / 双协议可直接免 VPN 一步续签；纯 RemotePairing 需先开启 10.7.0.1 回环 VPN。")
+                .font(.system(size: 12))
+                .foregroundColor(.secondary)
+                .lineSpacing(2)
+
             Text("另内置「查看签名与证书状态」指令，可直接返回剩余天数文本供条件判断或推送通知。")
                 .font(.system(size: 12))
                 .foregroundColor(.secondary)
@@ -190,12 +197,13 @@ struct ShortcutsHelpView: View {
                     .clipShape(Capsule())
             }
 
-            Text("5G 下无法后台弹窗断网，按以下顺序编排 1 条快捷指令即可全自动完成：")
+            Text("5G 未开热点（或 5G 开热点但仅含 RemotePairing 凭证）时，无法后台弹窗断网，按以下顺序编排 1 条快捷指令即可全自动完成：")
                 .font(.system(size: 12.5))
                 .foregroundColor(.secondary)
+                .lineSpacing(2)
 
             VStack(alignment: .leading, spacing: 8) {
-                stepRow(index: "1", color: .teal, text: "开启本地回环 VPN（LocalDevVPN / WireGuard）")
+                stepRow(index: "1", color: .teal, text: "开启 10.7.0.1 本地回环通道")
                 stepRow(index: "2", color: .teal, text: "Gnoix「一键续签全部已安装应用」→ 选「第一步：仅联网预下载描述文件」")
                 stepRow(index: "3", color: .teal, text: "系统「设定蜂窝数据」→ 关闭，再添加「等待 1 秒」")
                 stepRow(index: "4", color: .teal, text: "Gnoix「一键续签全部已安装应用」→ 选「第二步：仅离线卡点注入描述文件」")

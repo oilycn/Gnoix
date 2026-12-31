@@ -1423,7 +1423,7 @@ extension AutoSignManager {
             if installErrorMessage.lowercased().contains("invalidhostid") || friendlyErr != installErrorMessage {
                 failMsg = friendlyErr
             } else {
-                failMsg = "写入桌面失败：\(installErrorMessage)\n\n排查建议：\n1. 确认通道：Wi‑Fi/热点下 Lockdown 凭证可免 VPN 直连；仅 RemotePairing 凭证或纯蜂窝请开启 10.7.0.1 回环 VPN（Clash Mi / WireGuard / 内置回环等），且避免第三方代理抢占 VPN 位；\n2. 双协议兜底：若当前仅有 iOS 27 端内配对的 RemotePairing 凭证，可再导入 GnoixPair 导出的 Lockdown 配对文件（同一设备会自动合并，提供免 VPN 直连）；\n3. 确认设备配对文件有效（系统大版本升级、抹除或解除信任后需重新生成）；\n4. 若桌面已有同 Bundle ID 的旧版应用，请先卸载后重试。"
+                failMsg = "写入桌面失败：\(installErrorMessage)\n\n排查建议：\n1. 确认通道：Wi‑Fi/热点下 Lockdown 凭证可免 VPN 直连；仅 RemotePairing 凭证或纯蜂窝请开启 10.7.0.1 本地回环通道或内置回环；\n2. 双协议兜底：若当前仅有 iOS 27 端内配对的 RemotePairing 凭证，可再导入 GnoixPair 导出的 Lockdown 配对文件（同一设备会自动合并，提供免 VPN 直连）；\n3. 确认设备配对文件有效（系统大版本升级、抹除或解除信任后需重新生成）；\n4. 若桌面已有同 Bundle ID 的旧版应用，请先卸载后重试。"
             }
             statusMessage = failMsg
             if showAlertOnFailure {
@@ -2051,26 +2051,29 @@ extension AutoSignManager {
             try? fm.removeItem(at: stageDir)
         })
         alert.addAction(UIAlertAction(title: "安装", style: .default) { [weak self] _ in
-            defer { try? fm.removeItem(at: stageDir) }
-            do {
-                let manifest = try ModulePluginLoader.shared.installPlugin(from: stagedURL)
-                var msg: String
-                if ModulePluginLoader.shared.requiresBundleEmbedToLoadPlugins {
-                    msg = "已暂存 Gnoix 插件「\(manifest.name)」(v\(manifest.version))。\n请前往「设置 → Gnoix 插件」点击「内嵌插件并重签安装」以完成加载。"
-                } else {
-                    _ = ModulePluginLoader.shared.loadAll()
-                    msg = "已安装 Gnoix 插件「\(manifest.name)」(v\(manifest.version))，如需完整刷新界面可重启 Gnoix。"
+            // 解压 + 拷贝 + ZSign 递归重签全量耗时操作放后台线程，避免大插件导入阻塞主线程
+            Task { @MainActor [weak self] in
+                defer { try? fm.removeItem(at: stageDir) }
+                do {
+                    let manifest = try await ModulePluginLoader.shared.installPluginAsync(from: stagedURL)
+                    var msg: String
+                    if ModulePluginLoader.shared.requiresBundleEmbedToLoadPlugins {
+                        msg = "已暂存 Gnoix 插件「\(manifest.name)」(v\(manifest.version))。\n请前往「设置 → Gnoix 插件」点击「内嵌插件并重签安装」以完成加载。"
+                    } else {
+                        _ = ModulePluginLoader.shared.loadAll()
+                        msg = "已安装 Gnoix 插件「\(manifest.name)」(v\(manifest.version))，如需完整刷新界面可重启 Gnoix。"
+                    }
+                    if let notice = ModulePluginLoader.shared.lastInstallResignNotice,
+                       !notice.isEmpty,
+                       !ModulePluginLoader.shared.requiresBundleEmbedToLoadPlugins {
+                        msg += "\n\n" + notice
+                    }
+                    self?.alertMessage = msg
+                    self?.showingAlert = true
+                } catch {
+                    self?.alertMessage = "插件导入失败：\(error.localizedDescription)"
+                    self?.showingAlert = true
                 }
-                if let notice = ModulePluginLoader.shared.lastInstallResignNotice,
-                   !notice.isEmpty,
-                   !ModulePluginLoader.shared.requiresBundleEmbedToLoadPlugins {
-                    msg += "\n\n" + notice
-                }
-                self?.alertMessage = msg
-                self?.showingAlert = true
-            } catch {
-                self?.alertMessage = "插件导入失败：\(error.localizedDescription)"
-                self?.showingAlert = true
             }
         })
         presenter.present(alert, animated: true)
@@ -2309,32 +2312,354 @@ extension AutoSignManager {
 
     // MARK: - LiveContainer 免 JIT 证书导入联动
 
+    /// 供外部 LiveContainer 同步或手动导出 P12 使用的可选证书来源描述
+    public struct ExternalCertOption: Identifiable, Equatable {
+        public enum Source: Equatable {
+            case appleAccount(email: String)
+            case customCertificate
+            case hostLocalSlot
+        }
+
+        public let id: String
+        public let source: Source
+        public let title: String
+        public let teamID: String?
+        public let teamName: String?
+        public let certName: String?
+        public let isLiveContainerOwner: Bool
+        public let isHostTeam: Bool
+        public let hasLocalCache: Bool
+    }
+
+    /// 识别已登记的外部 LiveContainer 所对应的归属账号与 Team ID（优先活跃实例）
+    public func externalLiveContainerOwnerInfo() -> (emails: Set<String>, teamIDs: Set<String>, preferredEmail: String?) {
+        let lcApps = sideloadedApps.filter { app in
+            !app.isHostApp && (
+                app.bundleID.lowercased().contains("livecontainer")
+                    || app.appName.lowercased().contains("livecontainer")
+            )
+        }
+        // 优先活跃应用，再兜底休眠应用
+        let ordered = lcApps.filter { !$0.isInactive } + lcApps.filter { $0.isInactive }
+        var emails = Set<String>()
+        var teamIDs = Set<String>()
+        var preferredEmail: String? = nil
+
+        for app in ordered {
+            let owner = resolveRenewalOwner(for: app)
+            let resolvedEmail = owner.email?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let signedEmail = app.signedAppleID?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let email = (resolvedEmail?.isEmpty == false ? resolvedEmail : signedEmail), !email.isEmpty {
+                emails.insert(email.lowercased())
+                if preferredEmail == nil {
+                    preferredEmail = email
+                }
+            }
+            if let team = (owner.expectedTeamID ?? authoritativeTeamID(for: app))?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !team.isEmpty {
+                teamIDs.insert(team.uppercased())
+            }
+        }
+        return (emails, teamIDs, preferredEmail)
+    }
+
+    /// 汇总当前可用于同步到外部 LiveContainer / 导出的全部账号与证书选项（按 LC 归属 → 当前选中 → 已缓存 排序）
+    public func availableExternalCertOptions() -> [ExternalCertOption] {
+        let summaries = AppleAccountStore.shared.allSummaries()
+        let lcOwners = externalLiveContainerOwnerInfo()
+        let hostTeamID = GnoixContainerManager.getHostProvisioningProfileDetails().teamId?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .uppercased()
+
+        var hostSlotTeam: String? = nil
+        var hostSlotName: String? = nil
+        var hasHostSlotData = false
+        if let mainP12 = UserDefaults.standard.data(forKey: "LCCertificateData"),
+           mainP12.count >= 500 && mainP12.first == 0x30 {
+            hasHostSlotData = true
+            let kcPass = GnoixContainerManager.loadJITLessCertificatePassword()
+            let pass = kcPass.isEmpty ? (UserDefaults.standard.string(forKey: "LCCertificatePassword") ?? "") : kcPass
+            let info = GnoixContainerManager.getP12CertificateInfo(p12Data: mainP12, password: pass)
+            hostSlotTeam = info.teamId?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            hostSlotName = info.certName
+        }
+
+        let activeDisplayEmail = displayedActiveAppleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let fallbackActiveEmail = config.appleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        var options: [ExternalCertOption] = []
+        var representedEmails = Set<String>()
+        var representedTeams = Set<String>()
+
+        func appendAppleOption(email: String, fallbackTeamID: String?, fallbackTeamName: String?) {
+            let trimmedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
+            let lowerEmail = trimmedEmail.lowercased()
+            guard !lowerEmail.isEmpty, representedEmails.insert(lowerEmail).inserted else { return }
+
+            let cached = AppleAccountStore.shared.cachedP12(forEmail: trimmedEmail)
+            let p12Info = cached.map { GnoixContainerManager.getP12CertificateInfo(p12Data: $0.p12Data, password: $0.password) }
+            let rawTeam = (p12Info?.teamId ?? cached?.teamID ?? fallbackTeamID)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let teamID = (rawTeam?.isEmpty == false) ? rawTeam!.uppercased() : nil
+            let teamMatchesHostSlot = (teamID != nil && hostSlotTeam != nil && teamID == hostSlotTeam)
+                || (teamID == nil && summaries.count <= 1 && hasHostSlotData && fallbackTeamID == nil)
+            let certName = p12Info?.certName ?? (teamMatchesHostSlot ? hostSlotName : nil)
+            let hasLocalCache = (cached != nil) || teamMatchesHostSlot
+            let isLCOwner = lcOwners.emails.contains(lowerEmail)
+                || (teamID.map { lcOwners.teamIDs.contains($0) } ?? false)
+            let isHostTeam = (teamID != nil && hostTeamID != nil && !hostTeamID!.isEmpty && teamID == hostTeamID)
+
+            if let teamID {
+                representedTeams.insert(teamID)
+            }
+            options.append(ExternalCertOption(
+                id: "apple:\(lowerEmail)",
+                source: .appleAccount(email: trimmedEmail),
+                title: trimmedEmail,
+                teamID: teamID,
+                teamName: fallbackTeamName,
+                certName: certName,
+                isLiveContainerOwner: isLCOwner,
+                isHostTeam: isHostTeam,
+                hasLocalCache: hasLocalCache
+            ))
+        }
+
+        for summary in summaries {
+            appendAppleOption(email: summary.email, fallbackTeamID: summary.teamID, fallbackTeamName: summary.teamName)
+        }
+        if isLoggedInApple && !config.appleID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let curTeam = rememberedTeamIDForCurrentAccount ?? certInfo.teamID
+            let curTeamName = (curTeam != nil && curTeam == certInfo.teamID) ? certInfo.teamName : nil
+            appendAppleOption(email: config.appleID, fallbackTeamID: curTeam, fallbackTeamName: curTeamName)
+        }
+
+        if let creds = SigningEngine.shared.getActiveCustomSigningCredentialsData(),
+           creds.p12Data.count >= 500 && creds.p12Data.first == 0x30 {
+            let info = GnoixContainerManager.getP12CertificateInfo(p12Data: creds.p12Data, password: creds.password)
+            let customTeam = info.teamId?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            if let customTeam, !customTeam.isEmpty {
+                representedTeams.insert(customTeam)
+            }
+            options.append(ExternalCertOption(
+                id: "custom:active",
+                source: .customCertificate,
+                title: "独立导入 P12 证书",
+                teamID: customTeam,
+                teamName: nil,
+                certName: info.certName,
+                isLiveContainerOwner: customTeam.map { lcOwners.teamIDs.contains($0) } ?? false,
+                isHostTeam: (customTeam != nil && hostTeamID != nil && !hostTeamID!.isEmpty && customTeam == hostTeamID),
+                hasLocalCache: true
+            ))
+        }
+
+        if hasHostSlotData {
+            let alreadyRepresented = (hostSlotTeam.map { representedTeams.contains($0) } ?? false)
+            if !alreadyRepresented {
+                options.append(ExternalCertOption(
+                    id: "host:local_slot",
+                    source: .hostLocalSlot,
+                    title: "宿主本地免 JIT 证书",
+                    teamID: hostSlotTeam,
+                    teamName: nil,
+                    certName: hostSlotName,
+                    isLiveContainerOwner: hostSlotTeam.map { lcOwners.teamIDs.contains($0) } ?? false,
+                    isHostTeam: true,
+                    hasLocalCache: true
+                ))
+            }
+        }
+
+        // 稳定排序：外部 LC 归属账号 → 当前页面选中账号 → 已本地缓存 → 保持原顺序
+        return options.enumerated().sorted { lhs, rhs in
+            let l = lhs.element
+            let r = rhs.element
+            if l.isLiveContainerOwner != r.isLiveContainerOwner {
+                return l.isLiveContainerOwner
+            }
+            let lIsActive: Bool = {
+                guard case .appleAccount(let e) = l.source else { return false }
+                let lower = e.lowercased()
+                return lower == activeDisplayEmail || lower == fallbackActiveEmail
+            }()
+            let rIsActive: Bool = {
+                guard case .appleAccount(let e) = r.source else { return false }
+                let lower = e.lowercased()
+                return lower == activeDisplayEmail || lower == fallbackActiveEmail
+            }()
+            if lIsActive != rIsActive {
+                return lIsActive
+            }
+            if l.hasLocalCache != r.hasLocalCache {
+                return l.hasLocalCache
+            }
+            return lhs.offset < rhs.offset
+        }.map(\.element)
+    }
+
+    /// 严格按目标账号 / 证书来源解析对应的 P12（多账号下绝不误回落宿主 LCCertificateData）
+    public func resolveP12ForExternalSync(
+        option: ExternalCertOption? = nil
+    ) async throws -> (p12Data: Data, password: String, teamID: String?, certName: String?) {
+        let effectiveOption = option ?? availableExternalCertOptions().first
+
+        func finalize(_ data: Data, _ password: String) -> (p12Data: Data, password: String, teamID: String?, certName: String?) {
+            let info = GnoixContainerManager.getP12CertificateInfo(p12Data: data, password: password)
+            return (data, password, info.teamId?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(), info.certName)
+        }
+
+        func readHostLocalSlot() -> (p12Data: Data, password: String, teamID: String?)? {
+            guard let cached = UserDefaults.standard.data(forKey: "LCCertificateData"),
+                  cached.count >= 500 && cached.first == 0x30 else {
+                return nil
+            }
+            let kcPass = GnoixContainerManager.loadJITLessCertificatePassword()
+            let pass = kcPass.isEmpty ? (UserDefaults.standard.string(forKey: "LCCertificatePassword") ?? "") : kcPass
+            // 密码槽完全缺失时返回空密码只会产出无法导入的凭据，直接视为主槽不可用
+            guard !pass.isEmpty else { return nil }
+            let info = GnoixContainerManager.getP12CertificateInfo(p12Data: cached, password: pass)
+            return (cached, pass, info.teamId?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased())
+        }
+
+        switch effectiveOption?.source {
+        case .appleAccount(let email):
+            // a) 优先命中该账号专属 Vault 缓存 P12（已过期则跳过，继续走宿主主槽/云端流程）
+            if let cached = AppleAccountStore.shared.cachedP12(forEmail: email) {
+                let expired = ZSignBridge.getCertExpirationDate(fromP12Data: cached.p12Data, password: cached.password)
+                    .map { $0 < Date() } ?? false
+                if !expired {
+                    return finalize(cached.p12Data, cached.password)
+                }
+            }
+
+            // b) 仅当宿主 LCCertificateData 的 Team ID 严格匹配目标账号（或单账号无 Team 历史态）时才允许复用
+            let expectedTeamID = (effectiveOption?.teamID ?? AppleAccountStore.shared.record(forEmail: email)?.lastTeamID)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let isSingleAccountLegacy = (expectedTeamID?.isEmpty ?? true) && AppleAccountStore.shared.allSummaries().count <= 1
+            if let hostSlot = readHostLocalSlot() {
+                let teamMatches: Bool = {
+                    if let expected = expectedTeamID, !expected.isEmpty {
+                        guard let slotTeam = hostSlot.teamID, !slotTeam.isEmpty else { return false }
+                        return slotTeam.caseInsensitiveCompare(expected) == .orderedSame
+                    }
+                    return isSingleAccountLegacy
+                }()
+                if teamMatches {
+                    return finalize(hostSlot.p12Data, hostSlot.password)
+                }
+            }
+
+            // c) 在不改变当前 UI 选中账号的前提下，临时切号向 Apple 拉取该账号对应 Team 的开发证书
+            // 切号失败必须中止：否则后续请求会沿用当前活跃账号的会话，跨账号申请证书烧配额或返回错误账号的证书
+            guard let snapshot = beginScopedAppleAccount(email: email) else {
+                throw NSError(
+                    domain: "GnoixExport",
+                    code: 409,
+                    userInfo: [NSLocalizedDescriptionKey: "无法切换至账号 \(email) 的签名会话，已中止证书导出。\n\n请确认该账号已在本机登录且未被移除，重新登录后再试。"]
+                )
+            }
+            defer { restoreScopedAccountSnapshot(snapshot) }
+            // forceRefresh：调用方已在上方完成 Vault 缓存与宿主主槽的严格校验，此处必须跳过服务内部
+            // 基于「当前账号记忆 Team」的免刷新快路径，防止其绕过 expectedTeamID 返回其他 Team 的证书
+            let (p12Data, p12Password, _) = try await AppleAuthService.shared.fetchOrCreateDevelopmentCertificateP12(
+                password: GnoixContainerManager.getOrCreateRandomJITLessPassword(),
+                anisetteServerURL: self.config.anisetteServerURL,
+                forceRefresh: true,
+                expectedTeamID: (expectedTeamID?.isEmpty == false) ? expectedTeamID : nil
+            )
+            return finalize(p12Data, p12Password)
+
+        case .customCertificate:
+            guard let creds = SigningEngine.shared.getActiveCustomSigningCredentialsData(),
+                  creds.p12Data.count >= 500 else {
+                throw NSError(domain: "GnoixExport", code: 404, userInfo: [NSLocalizedDescriptionKey: "未找到已导入的独立 P12 证书，请先在「签名与证书」中重新导入。"])
+            }
+            return finalize(creds.p12Data, creds.password)
+
+        case .hostLocalSlot, .none:
+            if let hostSlot = readHostLocalSlot() {
+                return finalize(hostSlot.p12Data, hostSlot.password)
+            }
+            if let (kcData, kcPass) = GnoixContainerManager.searchKeychainForSigningCertificate(),
+               kcData.count >= 500 {
+                return finalize(kcData, kcPass)
+            }
+            if let creds = SigningEngine.shared.getActiveCustomSigningCredentialsData(),
+               creds.p12Data.count >= 500 {
+                return finalize(creds.p12Data, creds.password)
+            }
+            let targetAppleID = config.appleID.isEmpty ? (SigningBackendRegistry.shared.current.getSavedAppleID() ?? "") : config.appleID
+            if !targetAppleID.isEmpty {
+                let res = try await SigningBackendRegistry.shared.current.exportCertificateConfig(appleID: targetAppleID)
+                if let decoded = Data(base64Encoded: res.certBase64), decoded.count >= 500 {
+                    return finalize(decoded, res.password)
+                }
+            }
+            throw NSError(domain: "GnoixExport", code: 404, userInfo: [NSLocalizedDescriptionKey: "本地未检测到可用的免 JIT 证书。\n\n请前往「容器 → 设置」登录 Apple ID，或导入独立 P12 证书后再试。"])
+        }
+    }
+
     func handleCertificateExportScheme(url: URL) {
         let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
         let queryItems = components?.queryItems?.reduce(into: [String: String]()) { $0[$1.name.lowercased()] = $1.value } ?? [:]
 
         let callbackTemplate = (queryItems["callback"] ?? queryItems["callback_template"])?.removingPercentEncoding ?? ""
-        let targetAppleID = config.appleID.isEmpty ? (SigningBackendRegistry.shared.current.getSavedAppleID() ?? "") : config.appleID
+        let explicitAppleID = queryItems["apple_id"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetAppleID: String = {
+            if let explicitAppleID, !explicitAppleID.isEmpty {
+                return explicitAppleID
+            }
+            if let preferredLC = externalLiveContainerOwnerInfo().preferredEmail, !preferredLC.isEmpty {
+                return preferredLC
+            }
+            return config.appleID.isEmpty ? (SigningBackendRegistry.shared.current.getSavedAppleID() ?? "") : config.appleID
+        }()
 
-        NSLog("[AutoSignManager] 收到 LiveContainer 证书导出请求，回调模板: %@", callbackTemplate)
+        NSLog("[AutoSignManager] 收到 LiveContainer 证书导出请求，目标账号: %@，回调模板: %@", targetAppleID, callbackTemplate)
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
             self.presentModernModalTopmost(.exportCertificate(callbackTemplate: callbackTemplate, appleID: targetAppleID))
         }
     }
 
-    /// 将高质感现代化居中模态卡片呈现在当前最顶层 ViewController 之上
+    /// 将高质感现代化居中模态卡片呈现在当前最顶层 ViewController 之上（带转场就绪重试，避免在 dismiss 动画中被系统静默忽略）
     @MainActor
     public func presentModernModalTopmost(_ modal: CustomModalType) {
+        // 成功类提示统一改为顶部气泡通知，自动消失，无需手动确认
+        if case .alert(let title, let message, true) = modal {
+            GnoixToastCenter.shared.showSuccess(message, title: title)
+            return
+        }
+        presentModernModalTopmost(modal, attempt: 0)
+    }
+
+    @MainActor
+    private func presentModernModalTopmost(_ modal: CustomModalType, attempt: Int) {
         guard let windowScene = UIApplication.shared.connectedScenes.first(where: { $0.activationState == .foregroundActive }) as? UIWindowScene
                 ?? UIApplication.shared.connectedScenes.first as? UIWindowScene,
               let rootVC = windowScene.windows.first(where: { $0.isKeyWindow })?.rootViewController else {
+            NSLog("[AutoSignManager] ⚠️ presentModernModalTopmost 放弃：未找到前台窗口或根控制器")
             return
         }
 
         var topVC = rootVC
         while let presented = topVC.presentedViewController {
             topVC = presented
+        }
+        // 刚关闭设置页等场景下最顶层 VC 可能仍在 dismiss 转场中（此时 present 会被系统静默忽略）：
+        // 沿 presenting 链回到已就绪的父级，若父级仍在展示被关闭的子 VC 或自身处于转场/未挂载窗口，则短延迟重试
+        while topVC.isBeingDismissed, let parent = topVC.presentingViewController {
+            topVC = parent
+        }
+        if topVC.isBeingDismissed || topVC.isBeingPresented || topVC.view.window == nil || topVC.presentedViewController != nil {
+            guard attempt < 10 else {
+                NSLog("[AutoSignManager] ⚠️ presentModernModalTopmost 放弃：顶层 VC 持续处于转场中 (attempt=%d)", attempt)
+                return
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                self?.presentModernModalTopmost(modal, attempt: attempt + 1)
+            }
+            return
         }
 
         struct TopModalWrapper: View {
@@ -2383,64 +2708,31 @@ extension AutoSignManager {
         return vc
     }
 
-    /// 一键直接向 LiveContainer 同步签名证书（免 JIT 模式专用，纯本地离线优先，零网络 Anisette 依赖）
+    /// 一键直接向 LiveContainer 同步签名证书（多账号时弹窗明确选择账号与 Team，绝不覆写宿主免 JIT 主槽）
     @MainActor
-    public func syncCertificateToLiveContainer() {
+    public func syncCertificateToLiveContainer(option: ExternalCertOption? = nil) {
+        if option == nil {
+            let options = availableExternalCertOptions()
+            if options.count > 1 {
+                let preselectedID: String = {
+                    if let preferred = options.first {
+                        return preferred.title
+                    }
+                    return config.appleID
+                }()
+                self.presentModernModalTopmost(.exportCertificate(callbackTemplate: "", appleID: preselectedID))
+                return
+            }
+        }
+
         Task {
             do {
-                var p12Data: Data? = nil
-                var password = ""
-                var loadedFromLocalJITLessCache = false
+                let resolved = try await resolveP12ForExternalSync(option: option)
+                let validP12Data = resolved.p12Data
+                let password = resolved.password
 
-                // 1. 优先从本地沙盒持久化数据读取，密码优先取 Keychain 主存储
-                if let cached = UserDefaults.standard.data(forKey: "LCCertificateData"),
-                   cached.count >= 500 && cached.first == 0x30 {
-                    p12Data = cached
-                    loadedFromLocalJITLessCache = true
-                    let keychainPass = GnoixContainerManager.loadJITLessCertificatePassword()
-                    password = keychainPass.isEmpty ? (UserDefaults.standard.string(forKey: "LCCertificatePassword") ?? "") : keychainPass
-                }
-
-                // 第 3 批 hotd0g：已停写并删除 Documents/cert.p12 与 pass.txt 明文双文件轨，不再兼容读取存量。
-
-                // 3. 优先从系统 Keychain 检索
-                if p12Data == nil, let (kcData, kcPass) = GnoixContainerManager.searchKeychainForSigningCertificate() {
-                    p12Data = kcData
-                    password = kcPass
-                }
-
-                // 4. 优先从自签证书库检索（Vault 内存凭证，不再落盘 CustomCerts 明文）
-                if p12Data == nil, let credsData = SigningEngine.shared.getActiveCustomSigningCredentialsData() {
-                    p12Data = credsData.p12Data
-                    password = credsData.password
-                }
-
-                // 5. 本地无证书但登录了 Apple ID 时，尝试读取本地 session 导出的配置
-                if p12Data == nil {
-                    let targetAppleID = config.appleID.isEmpty ? (SigningBackendRegistry.shared.current.getSavedAppleID() ?? "") : config.appleID
-                    if !targetAppleID.isEmpty, let res = try? await SigningBackendRegistry.shared.current.exportCertificateConfig(appleID: targetAppleID) {
-                        p12Data = Data(base64Encoded: res.certBase64)
-                        password = res.password
-                    }
-                }
-
-                guard let validP12Data = p12Data, validP12Data.count >= 500 else {
-                    self.presentModernModalTopmost(.alert(
-                        title: "未找到免 JIT 证书",
-                        message: "本地未检测到可用的免 JIT 证书。\n\n请前往「容器 → 设置」登录 Apple ID，或导入独立 P12 证书后再试。",
-                        isSuccess: false
-                    ))
-                    return
-                }
-
-                // 确保内置与外部容器环境同时拥有最新证书（绝不用空密码覆写 Keychain 既有真实密码）
-                if password.isEmpty && loadedFromLocalJITLessCache {
-                    let existingKeychainPass = GnoixContainerManager.loadJITLessCertificatePassword()
-                    if !existingKeychainPass.isEmpty {
-                        password = existingKeychainPass
-                    }
-                }
-                GnoixContainerManager.shared.saveJITLessCertificate(p12Data: validP12Data, password: password)
+                // 仅当证书属于当前宿主 Team 时才写入宿主沙盒免 JIT 主槽，避免多账号同步破坏宿主免 JIT
+                syncJITLessCertIfHostTeam(p12Data: validP12Data, password: password, invalidateContainers: false)
 
                 let certBase64 = validP12Data.base64EncodedString()
                 var allowedChars = CharacterSet.urlQueryAllowed
@@ -2458,7 +2750,10 @@ extension AutoSignManager {
                 UIApplication.shared.open(lcURL, options: [:]) { success in
                     if !success {
                         // 如果无法直接唤起 LiveContainer，自动降级唤起系统分享面板供手动导入
-                        self.exportCertificateAndShare()
+                        self.exportCertificateAndShare(
+                            option: option,
+                            preResolved: (validP12Data, password, resolved.teamID)
+                        )
                     }
                 }
             } catch {
@@ -2469,7 +2764,10 @@ extension AutoSignManager {
 
     /// 手动导出 ALTCertificate.p12 并唤起系统分享面板 (供 LiveContainer 文件手动导入)
     @MainActor
-    public func exportCertificateAndShare() {
+    public func exportCertificateAndShare(
+        option: ExternalCertOption? = nil,
+        preResolved: (p12Data: Data, password: String, teamID: String?)? = nil
+    ) {
         self.isProcessing = true
         self.statusMessage = "正在打包提取免 JIT 证书 (P12)...\n请稍候..."
 
@@ -2480,44 +2778,39 @@ extension AutoSignManager {
                 }
             }
             do {
-                let p12URL: URL
+                let p12Data: Data
                 let password: String
+                let teamID: String?
 
-                if let cached = UserDefaults.standard.data(forKey: "LCCertificateData"),
-                   cached.count >= 500 && cached.first == 0x30 {
-                    let pass = GnoixContainerManager.loadJITLessCertificatePassword().isEmpty
-                        ? (UserDefaults.standard.string(forKey: "LCCertificatePassword") ?? "")
-                        : GnoixContainerManager.loadJITLessCertificatePassword()
-                    let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent("ALTCertificate.p12")
-                    try cached.write(to: tempURL)
-                    p12URL = tempURL
-                    password = pass
+                if let preResolved {
+                    p12Data = preResolved.p12Data
+                    password = preResolved.password
+                    teamID = preResolved.teamID
                 } else {
-                    let targetAppleID = config.appleID.isEmpty ? (SigningBackendRegistry.shared.current.getSavedAppleID() ?? "") : config.appleID
-                    do {
-                        (p12URL, password) = try await SigningBackendRegistry.shared.current.exportP12File(appleID: targetAppleID)
-                    } catch {
-                        NSLog("[AutoSignManager] SideSigner 导出失败，尝试备用 AppleAuthService: %@", error.localizedDescription)
-                        let randomPass = GnoixContainerManager.getOrCreateRandomJITLessPassword()
-                        let (_, pass, resURL) = try await AppleAuthService.shared.fetchOrCreateDevelopmentCertificateP12(password: randomPass, anisetteServerURL: self.config.anisetteServerURL)
-                        p12URL = resURL
-                        password = pass
-                    }
+                    let resolved = try await resolveP12ForExternalSync(option: option)
+                    p12Data = resolved.p12Data
+                    password = resolved.password
+                    teamID = resolved.teamID
                 }
+
+                let p12URL = FileManager.default.temporaryDirectory.appendingPathComponent("ALTCertificate.p12")
+                try p12Data.write(to: p12URL, options: .atomic)
 
                 // 1. 自动将密码复制到系统剪切板，彻底防止用户保存后找不到密码
                 await MainActor.run {
                     UIPasteboard.general.string = password
                 }
 
-                // 2. 在临时目录下同时生成包含密码的文本凭据文件
-                let passFileName = password.isEmpty ? "ALTCertificate_无密码.txt" : "ALTCertificate_密码_\(password).txt"
+                // 2. 在临时目录下同时生成包含密码与团队 ID 的文本凭据文件
+                // 密码写进文件名会随「存储到文件」/分享进 iCloud 备份，改为固定文件名（密码只写在凭据文本内）
+                let passFileName = password.isEmpty ? "ALTCertificate_无密码.txt" : "ALTCertificate_密码.txt"
                 let passURL = FileManager.default.temporaryDirectory.appendingPathComponent(passFileName)
                 let passContent = """
                 ==========================================
                 Gnoix 沙盒容器免 JIT 证书凭据
                 ==========================================
                 证书文件: ALTCertificate.p12
+                团队 ID: \(teamID ?? "未知")
                 证书密码: \(password)
                 导出时间: \(Date())
 
@@ -2629,10 +2922,10 @@ extension AutoSignManager {
             let ip = utunInfo.ipAddress ?? ""
             if !ip.hasPrefix("10.7.") {
                 // 检测到非 10.7 专用回环的第三方代理 VPN (如小火箭、Clash、Surge、Loon 等)
-                warning = "检测到第三方 VPN 正在运行（\(utunInfo.interfaceName ?? "utun") / \(ip)），可能会抢占 10.7.0.1 回环通道；若安装失败，请先关闭代理或切换为回环 VPN（Clash Mi / WireGuard）。"
+                warning = "检测到 VPN 隧道正在运行（\(utunInfo.interfaceName ?? "utun") / \(ip)），如安装失败请确认当前通道支持 10.7.0.1 回环，或切换至本地回环通道。"
             }
         } else if CellularNetworkChecker.shared.isNoWiFi && !LoopbackVPNManager.shared.is10_7_LoopbackActive {
-            warning = "当前处于蜂窝网络且未开启 10.7.0.1 回环 VPN，若隧道连接失败，请开启回环 VPN（Clash Mi / WireGuard）或连接 Wi-Fi / 热点后重试。"
+            warning = "当前处于蜂窝网络且未开启 10.7.0.1 本地回环通道，若隧道连接失败，请开启回环通道或连接 Wi-Fi / 热点后重试。"
         }
 
         return InstallPreflightCheckResult(

@@ -32,7 +32,7 @@ public struct DownloadCenterSheet: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 14)
             }
-            .background(Color(UIColor.systemGroupedBackground).ignoresSafeArea())
+            .gnoixAmbientBackground(tint: .cyan)
             .navigationTitle("下载管理中心")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -117,26 +117,28 @@ public struct DownloadCenterSheet: View {
                                         .font(.system(size: 11, weight: .bold))
                                 }
                             }
-                            .padding(.horizontal, 10)
+                            .padding(.horizontal, 11)
                             .padding(.vertical, 8)
                             .background(
                                 isSelected ?
                                 AnyShapeStyle(Color.accentColor) :
-                                AnyShapeStyle(Color(UIColor.secondarySystemGroupedBackground))
+                                AnyShapeStyle(GnoixDS.elevatedFill)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .strokeBorder(isSelected ? Color.clear : GnoixDS.cardBorder, lineWidth: 0.7)
                             )
                             .foregroundColor(isSelected ? .white : .primary)
                             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                            .shadow(color: isSelected ? Color.accentColor.opacity(0.25) : Color.black.opacity(0.04), radius: 3, x: 0, y: 1.5)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(GnoixPressButtonStyle())
                     }
                 }
                 .padding(.vertical, 2)
             }
         }
-        .padding(12)
-        .background(Color(UIColor.secondarySystemGroupedBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .padding(14)
+        .gnoixCard(radius: 16)
     }
     
     // MARK: - 2. 批量控制栏
@@ -180,7 +182,7 @@ public struct DownloadCenterSheet: View {
                     .foregroundColor(.accentColor)
                     .clipShape(Capsule())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(GnoixPressButtonStyle())
                 
                 // 全部取消
                 Button {
@@ -198,7 +200,7 @@ public struct DownloadCenterSheet: View {
                     .foregroundColor(.red)
                     .clipShape(Capsule())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(GnoixPressButtonStyle())
             }
         }
         .padding(.horizontal, 4)
@@ -228,12 +230,22 @@ public struct DownloadCenterSheet: View {
                         .lineLimit(1)
                     
                     Text(item.app.sourceName)
-                        .font(.system(size: 9, weight: .medium))
+                        .font(.system(size: 9, weight: .semibold))
                         .padding(.horizontal, 5)
                         .padding(.vertical, 2)
                         .background(Color.accentColor.opacity(0.10))
                         .foregroundColor(.accentColor)
                         .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                        .lineLimit(1)
+
+                    Text(item.dest == .plugin ? "插件" : (item.dest == .springboard ? "桌面" : "沙盒"))
+                        .font(.system(size: 9, weight: .semibold))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(item.dest == .plugin ? Color.indigo.opacity(0.12) : (item.dest == .springboard ? Color.blue.opacity(0.10) : Color.green.opacity(0.10)))
+                        .foregroundColor(item.dest == .plugin ? .indigo : (item.dest == .springboard ? .blue : .green))
+                        .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                        .lineLimit(1)
                 }
                 
                 // 进度条
@@ -244,17 +256,19 @@ public struct DownloadCenterSheet: View {
                 // 状态说明文本
                 HStack {
                     if item.isInstalling {
-                        Text(item.dest == .springboard ? "正在自签安装至桌面..." : "正在解压并安装至沙盒...")
+                        Text(item.dest == .plugin ? "正在校验并安装插件..." : (item.dest == .springboard ? "正在自签安装至桌面..." : "正在解压并安装至沙盒..."))
                             .font(.system(size: 11, weight: .medium))
-                            .foregroundColor(.green)
+                            .foregroundColor(item.dest == .plugin ? .indigo : .green)
                     } else if item.isPaused {
                         Text("已暂停 - \(item.downloadedText) / \(item.totalText)")
                             .font(.system(size: 11))
+                            .monospacedDigit()
                             .foregroundColor(.secondary)
                     } else {
                         let percent = Int(item.progress * 100)
                         Text("下载中: \(item.downloadedText) / \(item.totalText) (\(percent)%)")
                             .font(.system(size: 11))
+                            .monospacedDigit()
                             .foregroundColor(.secondary)
                     }
                     Spacer()
@@ -283,7 +297,7 @@ public struct DownloadCenterSheet: View {
                                 .foregroundColor(item.isPaused ? .blue : .accentColor)
                         }
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(GnoixPressButtonStyle())
                 }
                 
                 // 2. 取消下载按钮
@@ -302,13 +316,11 @@ public struct DownloadCenterSheet: View {
                             .foregroundColor(.red)
                     }
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(GnoixPressButtonStyle())
             }
         }
         .padding(12)
-        .background(Color(UIColor.secondarySystemGroupedBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
-        .shadow(color: .black.opacity(0.03), radius: 3, x: 0, y: 1)
+        .gnoixCard(radius: 16)
     }
     
     // MARK: - 空状态视图
@@ -331,7 +343,6 @@ public struct DownloadCenterSheet: View {
                 .padding(.bottom, 30)
         }
         .frame(maxWidth: .infinity)
-        .background(Color(UIColor.secondarySystemGroupedBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .gnoixCard(radius: 16)
     }
 }

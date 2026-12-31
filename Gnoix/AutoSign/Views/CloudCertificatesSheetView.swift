@@ -436,7 +436,10 @@ public struct CloudCertificatesSheetView: View {
                         manager.retryAfterCertReuseResolution()
                         return
                     }
-                    revokeToast = "✅ 已撤销证书 …\(String(cert.serialNumber.suffix(6)))。这不会影响其它证书；如需继续刚才的签名或续签，请返回并重新发起操作。"
+                    GnoixToastCenter.shared.showSuccess(
+                        "已撤销证书 …\(String(cert.serialNumber.suffix(6)))。这不会影响其它证书；如需继续刚才的签名或续签，请返回并重新发起操作。",
+                        title: "✅ 已撤销证书"
+                    )
                     loadCertificates()
                 }
             } catch {

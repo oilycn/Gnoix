@@ -291,11 +291,39 @@ case "${1:-ipa}" in
             done
         fi
 
-        # 将可选 VPN 扩展从主 App 的 PlugIns 中剥离，避免主 IPA 无谓增大 ~10MB
+        # 将可选 VPN 扩展从主 App 的 PlugIns 中剥离，避免主 IPA 无谓增大 ~10MB；
+        # 若主工程未内嵌 GnoixProxyTunnel.appex（便于 Xcode 免费账号直跑），则在此独立编译打包为 GnoixVPNExtension.zip
         if [[ -d "$OUTPUT_DIR/Payload/${FULL_PRODUCT_NAME}/PlugIns/GnoixProxyTunnel.appex" ]]; then
             echo "🧩 剥离按需下载的 VPN 扩展组件 GnoixProxyTunnel.appex..."
             cp -R "$OUTPUT_DIR/Payload/${FULL_PRODUCT_NAME}/PlugIns/GnoixProxyTunnel.appex" "$VPN_EXT_STAGE/"
             rm -rf "$OUTPUT_DIR/Payload/${FULL_PRODUCT_NAME}/PlugIns/GnoixProxyTunnel.appex"
+        else
+            echo "🧩 独立编译可选 VPN 扩展组件 GnoixProxyTunnel.appex..."
+            if xcodebuild build \
+                -project Gnoix.xcodeproj \
+                -target GnoixProxyTunnel \
+                -configuration "$BUILD_CONFIGURATION" \
+                -destination "$DESTINATION" \
+                -derivedDataPath "$DERIVED_DATA_PATH" \
+                CODE_SIGNING_ALLOWED=NO \
+                CODE_SIGNING_REQUIRED=NO \
+                CODE_SIGN_IDENTITY="" >/tmp/gnoix_proxy_build.log 2>&1; then
+                if [[ -d "${BUILT_PRODUCTS_DIR}/GnoixProxyTunnel.appex" ]]; then
+                    cp -R "${BUILT_PRODUCTS_DIR}/GnoixProxyTunnel.appex" "$VPN_EXT_STAGE/"
+                    rm -rf "$VPN_EXT_STAGE/GnoixProxyTunnel.appex/_CodeSignature"
+                    rm -f "$VPN_EXT_STAGE/GnoixProxyTunnel.appex/embedded.mobileprovision"
+                    HOST_ACTUAL_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$OUTPUT_DIR/Payload/${FULL_PRODUCT_NAME}/Info.plist" 2>/dev/null || echo "${TARGET_BUNDLE_ID}")
+                    /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier ${HOST_ACTUAL_ID}.proxy" "$VPN_EXT_STAGE/GnoixProxyTunnel.appex/Info.plist" 2>/dev/null || true
+                    if [[ -n "${TARGET_APP_VER:-}" ]]; then
+                        /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $TARGET_APP_VER" "$VPN_EXT_STAGE/GnoixProxyTunnel.appex/Info.plist" 2>/dev/null || true
+                    fi
+                    if [[ -n "${TARGET_APP_BUILD:-}" ]]; then
+                        /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $TARGET_APP_BUILD" "$VPN_EXT_STAGE/GnoixProxyTunnel.appex/Info.plist" 2>/dev/null || true
+                    fi
+                fi
+            else
+                echo "⚠️ GnoixProxyTunnel.appex 独立编译失败，跳过生成 GnoixVPNExtension.zip（详见 /tmp/gnoix_proxy_build.log）"
+            fi
         fi
 
         # 严格校验并修复 Frameworks 目录下各动态库的 CFBundleIdentifier，确保独一无二，绝不与主 App 冲突 (防止 iOS installd 报 DuplicateIdentifier)

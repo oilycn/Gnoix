@@ -1103,11 +1103,10 @@ struct PluginManagementView: View {
         Task { @MainActor in
             do {
                 let manifest = try await updater.installUpdate(for: id)
-                alertTitle = "插件更新完成"
-                alertMessage = loader.requiresBundleEmbedToLoadPlugins
+                let msg = loader.requiresBundleEmbedToLoadPlugins
                     ? "「\(manifest.name)」v\(manifest.version) 已下载暂存。\n请点击本页顶部的「内嵌插件并重签安装」覆盖当前 Gnoix 后生效。"
                     : "「\(manifest.name)」已更新至 v\(manifest.version) 并完成同源重签。\n请彻底退出并重新打开 Gnoix 生效。"
-                showingAlert = true
+                GnoixToastCenter.shared.showSuccess(msg, title: "插件更新完成")
             } catch {
                 alertTitle = "插件更新失败"
                 alertMessage = error.localizedDescription
@@ -1121,12 +1120,19 @@ struct PluginManagementView: View {
         Task { @MainActor in
             defer { isUpdatingAll = false }
             let result = await updater.installAllAvailableUpdates()
-            alertTitle = result.failed == 0 ? "全部插件已更新" : "部分插件更新完成"
             let tail = loader.requiresBundleEmbedToLoadPlugins
                 ? "。\n请点击本页顶部的「内嵌插件并重签安装」覆盖当前 Gnoix 后生效。"
                 : "。\n请彻底退出并重新打开 Gnoix 生效。"
-            alertMessage = "成功更新 \(result.succeeded) 个插件" + (result.failed > 0 ? "，失败 \(result.failed) 个。" : tail)
-            showingAlert = true
+            if result.failed == 0 {
+                GnoixToastCenter.shared.showSuccess(
+                    "成功更新 \(result.succeeded) 个插件" + tail,
+                    title: "全部插件已更新"
+                )
+            } else {
+                alertTitle = "部分插件更新完成"
+                alertMessage = "成功更新 \(result.succeeded) 个插件，失败 \(result.failed) 个。"
+                showingAlert = true
+            }
         }
     }
 
@@ -1135,15 +1141,13 @@ struct PluginManagementView: View {
             do {
                 let manifest = try await store.install(item: item)
                 selectedStoreItemForSheet = nil
-                alertTitle = "安装完成"
                 var msg = loader.requiresBundleEmbedToLoadPlugins
                     ? "「\(manifest.name)」v\(manifest.version) 已下载暂存。\n由于当前为分发证书，请切回「已安装」点击「内嵌插件并重签安装」后生效。"
                     : "「\(manifest.name)」v\(manifest.version) 已校验并安装。\n请彻底退出并重新打开 Gnoix 生效。"
                 if let notice = loader.lastInstallResignNotice, !notice.isEmpty && !loader.requiresBundleEmbedToLoadPlugins {
                     msg += "\n\n" + notice
                 }
-                alertMessage = msg
-                showingAlert = true
+                GnoixToastCenter.shared.showSuccess(msg, title: "安装完成")
             } catch {
                 alertTitle = "安装失败"
                 alertMessage = error.localizedDescription
@@ -1193,17 +1197,14 @@ struct PluginManagementView: View {
                     if !(FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && isDir.boolValue) {
                         targetURL = try DocumentPickerHelper.stageFileToSandboxSafely(from: url, subdirectory: stageSubdir)
                     }
-                    let manifest = try loader.installPlugin(from: targetURL)
-                    alertTitle = "导入成功"
+                    let manifest = try await loader.installPluginAsync(from: targetURL)
                     var msg = loader.requiresBundleEmbedToLoadPlugins
                         ? "已暂存 Gnoix 插件「\(manifest.name)」(v\(manifest.version))。\n由于当前为分发证书（无 get-task-allow），请点击插件页顶部的「内嵌插件并重签安装」将插件写入安装包并覆盖安装后加载。"
                         : "已安装 Gnoix 插件「\(manifest.name)」(v\(manifest.version))。\n请彻底退出并重新打开 Gnoix 以加载该插件。"
                     if let notice = loader.lastInstallResignNotice, !notice.isEmpty && !loader.requiresBundleEmbedToLoadPlugins {
                         msg += "\n\n" + notice
                     }
-                    alertMessage = msg
-                    try? await Task.sleep(nanoseconds: 350_000_000)
-                    showingAlert = true
+                    GnoixToastCenter.shared.showSuccess(msg, title: "导入成功")
                 } catch {
                     alertTitle = "导入失败"
                     alertMessage = error.localizedDescription
@@ -1227,7 +1228,7 @@ struct PluginManagementView: View {
 
 // MARK: - 商店插件详情 Sheet
 
-private struct PluginStoreDetailSheet: View {
+struct PluginStoreDetailSheet: View {
     let item: PluginStoreItem
     let onInstall: (PluginStoreItem) -> Void
     let onOpenInstalled: (String) -> Void
@@ -1416,7 +1417,7 @@ private struct PluginStoreDetailSheet: View {
 
 // MARK: - 插件源管理 Sheet
 
-private struct PluginStoreSourcesSheet: View {
+struct PluginStoreSourcesSheet: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var store = PluginStoreService.shared
 
@@ -1577,7 +1578,7 @@ private struct PluginStoreSourcesSheet: View {
 
 // MARK: - 点击插件弹出的详情、设置与管理 Sheet
 
-private struct PluginDetailSheetView: View {
+struct PluginDetailSheetView: View {
     let pluginID: String
     let isUpdatingAll: Bool
     let onUpdateSingle: (String) -> Void
@@ -1874,7 +1875,7 @@ private struct PluginDetailSheetView: View {
 // MARK: - 共享插件视觉元信息与图标组件
 
 @MainActor
-private enum PluginVisualMeta {
+enum PluginVisualMeta {
     static func style(for id: String) -> (symbol: String, colors: [Color]) {
         switch id.lowercased() {
         case "yingmu":
@@ -1893,6 +1894,12 @@ private enum PluginVisualMeta {
             return ("cpu.fill", [.indigo, .purple])
         case "minimuxer":
             return ("cable.connector", [.teal, .blue])
+        case "threeappbypass":
+            return ("bolt.shield.fill", [.orange, .yellow])
+        case "proxyvpn":
+            return ("network.badge.shield.half.filled", [.cyan, .blue])
+        case "mcp":
+            return ("terminal.fill", [.purple, .indigo])
         case "video":
             return ("play.tv.fill", [.blue, .cyan])
         default:
@@ -2003,7 +2010,7 @@ private struct PluginIconBadge: View {
     }
 }
 
-private struct StorePluginIconBadge: View {
+struct StorePluginIconBadge: View {
     let item: PluginStoreItem
     let size: CGFloat
     let cornerRadius: CGFloat

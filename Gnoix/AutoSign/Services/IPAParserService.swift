@@ -18,6 +18,60 @@ public final class IPAParserService {
     
     private init() {}
     
+    /// 容错解压整个 IPA 压缩包到目标目录。
+    /// 部分第三方重打包工具（如飞网/爱思助手类）会把 `Payload/` 等目录条目写成普通文件属性（0100755 而非 040755），
+    /// ZIPFoundation 会将其判定为 .file，先落成 0 字节文件，随后嵌套条目创建目录时报
+    /// “无法将文件“Payload”保存在文件夹“official_sign_xxx”中，因为已存在同名文件”。
+    /// 这里统一把以 `/` 结尾或类型为目录的条目按目录处理，并对目标路径做存在性清理与词法越界校验。
+    public static func extractIPAArchive(_ archive: Archive, to destinationDir: URL, logPrefix: String = "[IPAParser]") {
+        let fm = FileManager.default
+        let rootLexPath = destinationDir.standardized.path
+        for entry in archive {
+            var rawPath = entry.path.replacingOccurrences(of: "\\", with: "/")
+            while rawPath.hasPrefix("./") {
+                rawPath = String(rawPath.dropFirst(2))
+            }
+            while rawPath.hasPrefix("/") {
+                rawPath = String(rawPath.dropFirst())
+            }
+            if rawPath.isEmpty || rawPath.hasPrefix("__MACOSX/") || rawPath.contains("/__MACOSX/") {
+                continue
+            }
+            let components = rawPath.split(separator: "/")
+            if components.isEmpty || components.contains("..") {
+                continue
+            }
+            let destinationURL = destinationDir.appendingPathComponent(rawPath)
+            let destLexPath = destinationURL.standardized.path
+            guard destLexPath == rootLexPath || destLexPath.hasPrefix(rootLexPath + "/") else {
+                continue
+            }
+            let isDirectoryEntry = entry.type == .directory || rawPath.hasSuffix("/")
+            if isDirectoryEntry {
+                var isDir: ObjCBool = false
+                if fm.fileExists(atPath: destinationURL.path, isDirectory: &isDir), !isDir.boolValue {
+                    try? fm.removeItem(at: destinationURL)
+                }
+                try? fm.createDirectory(at: destinationURL, withIntermediateDirectories: true)
+                continue
+            }
+            try? fm.createDirectory(at: destinationURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if fm.fileExists(atPath: destinationURL.path) {
+                var isDir: ObjCBool = false
+                if fm.fileExists(atPath: destinationURL.path, isDirectory: &isDir), isDir.boolValue {
+                    // 目录与文件条目同名冲突时优先保留目录内容，跳过该异常文件条目
+                    continue
+                }
+                try? fm.removeItem(at: destinationURL)
+            }
+            do {
+                _ = try archive.extract(entry, to: destinationURL, skipCRC32: true, allowUncontainedSymlinks: true)
+            } catch {
+                NSLog("%@ 解压条目 %@ 警告: %@ (已容错继续)", logPrefix, rawPath, error.localizedDescription)
+            }
+        }
+    }
+    
     /// 从外部导入的 IPA 快速解析元数据（仅按需提取 Info.plist 与图标，毫秒级响应）
     public func inspectIPA(at ipaURL: URL) throws -> IPAMetadata {
         let fileManager = FileManager.default
@@ -423,15 +477,7 @@ public final class IPAParserService {
         
         progressHandler?("正在解压 Payload 应用资源包...", 0.25)
         usleep(60_000)
-        for entry in archive {
-            let destinationURL = tempExtractDir.appendingPathComponent(entry.path)
-            try fileManager.createDirectory(at: destinationURL.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: nil)
-            do {
-                _ = try archive.extract(entry, to: destinationURL, skipCRC32: true, allowUncontainedSymlinks: true)
-            } catch {
-                NSLog("[IPAParser] 解压条目 %@ 警告: %@ (已容错继续)", entry.path, error.localizedDescription)
-            }
-        }
+        Self.extractIPAArchive(archive, to: tempExtractDir)
         
         // 2. 定位 Payload/*.app
         let payloadDir = tempExtractDir.appendingPathComponent("Payload")
@@ -1081,15 +1127,7 @@ public final class IPAParserService {
             throw NSError(domain: "IPAParserError", code: 20, userInfo: [NSLocalizedDescriptionKey: "无法打开待签名 IPA 文件"])
         }
         
-        for entry in archive {
-            let destinationURL = tempExtractDir.appendingPathComponent(entry.path)
-            try fileManager.createDirectory(at: destinationURL.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: nil)
-            do {
-                _ = try archive.extract(entry, to: destinationURL, skipCRC32: true, allowUncontainedSymlinks: true)
-            } catch {
-                NSLog("[IPAParser] 解压条目 %@ 警告: %@ (已容错继续)", entry.path, error.localizedDescription)
-            }
-        }
+        Self.extractIPAArchive(archive, to: tempExtractDir)
         
         // 2. 定位 Payload/*.app
         let payloadDir = tempExtractDir.appendingPathComponent("Payload")

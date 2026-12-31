@@ -13,6 +13,8 @@
 #include <openssl/evp.h>
 #include <openssl/x509.h>
 #include <openssl/pem.h>
+#include <openssl/cms.h>
+#include <openssl/pkcs7.h>
 #include <openssl/provider.h>
 #include <openssl/err.h>
 #include <fcntl.h>
@@ -853,9 +855,20 @@ static NSArray<NSString *> *GnoixCollectMachOFilesForVerify(NSString *appFolderP
     }
 
     if (failedCount > 0) {
+        NSString *failedList = [failedRelPaths componentsJoinedByString:@", "];
+        if (!hasInfoPlist) {
+            // 插件/无 Info.plist 目录模式：任一 Mach-O 签名失败必须直接返回 NO，避免静默掩盖真实失败原因
+            NSString *message = [NSString stringWithFormat:@"%lu 个 Mach-O 签名失败：%@",
+                                 (unsigned long)failedCount, failedList];
+            NSLog(@"[ZSignBridge] ❌ %@", message);
+            if (error) {
+                *error = [NSError errorWithDomain:@"ZSignError" code:4 userInfo:@{NSLocalizedDescriptionKey: message}];
+            }
+            return NO;
+        }
         // 逐文件容错：非关键 Mach-O (次要 dylib / 资源型二进制) 签名失败只跳过并记录相对路径清单，不再拖垮整包
         NSLog(@"[ZSignBridge] ⚠️ %lu 个非关键 Mach-O 签名失败已跳过 (主程序不受影响): %@",
-              (unsigned long)failedCount, [failedRelPaths componentsJoinedByString:@", "]);
+              (unsigned long)failedCount, failedList);
     }
     
     // 递归清除沙盒应用包及其 Frameworks 内部旧的 _CodeSignature 目录，避免 dyld 尝试加载失效的 CodeResources 导致 code signature invalid (errno=1)
@@ -1254,6 +1267,150 @@ static NSDate *DateFromX509Time(const ASN1_TIME *tm) {
     CFRelease(cert);
     
     return @{@"isRevoked": @(isRevoked), @"statusText": statusText};
+}
+
+static NSString * _Nullable GnoixExtractThinMachOLeafCertSHA1(const uint8_t *base, size_t sliceLen) {
+    if (!base || sliceLen < 32 || GnoixReadLE32(base) != 0xfeedfacf) {
+        return nil;
+    }
+    uint32_t ncmds = GnoixReadLE32(base + 16);
+    uint32_t sizeofcmds = GnoixReadLE32(base + 20);
+    if (ncmds == 0 || ncmds > 4096 || (uint64_t)32 + sizeofcmds > sliceLen) {
+        return nil;
+    }
+    uint64_t codesigOff = 0, codesigSize = 0;
+    size_t lcOff = 32;
+    for (uint32_t i = 0; i < ncmds; i++) {
+        if (lcOff + 8 > sliceLen) break;
+        uint32_t cmd = GnoixReadLE32(base + lcOff);
+        uint32_t cmdsize = GnoixReadLE32(base + lcOff + 4);
+        if (cmdsize < 8 || lcOff + cmdsize > sliceLen) break;
+        if (cmd == 0x1d /* LC_CODE_SIGNATURE */ && cmdsize >= 16) {
+            codesigOff = GnoixReadLE32(base + lcOff + 8);
+            codesigSize = GnoixReadLE32(base + lcOff + 12);
+            break;
+        }
+        lcOff += cmdsize;
+    }
+    if (codesigOff == 0 || codesigSize < 12 || codesigOff + codesigSize > sliceLen) {
+        return nil;
+    }
+    const uint8_t *sb = base + codesigOff;
+    if (GnoixReadBE32(sb) != 0xfade0cc0) {
+        return nil;
+    }
+    uint32_t sbLen = GnoixReadBE32(sb + 4);
+    uint32_t sbCount = GnoixReadBE32(sb + 8);
+    if (sbLen < 12 || sbLen > codesigSize || sbCount == 0 || sbCount > 32 || sbLen < 12 + sbCount * 8) {
+        return nil;
+    }
+    const uint8_t *cmsDER = NULL;
+    uint32_t cmsDERLen = 0;
+    for (uint32_t i = 0; i < sbCount; i++) {
+        uint32_t typ = GnoixReadBE32(sb + 12 + i * 8);
+        uint32_t off = GnoixReadBE32(sb + 12 + i * 8 + 4);
+        if (typ != 0x10000) continue;
+        if (off < 12 + sbCount * 8 || off + 8 > sbLen) continue;
+        const uint8_t *blob = sb + off;
+        uint32_t blobMagic = GnoixReadBE32(blob);
+        uint32_t blobLen = GnoixReadBE32(blob + 4);
+        if (blobMagic == 0xfade0b01 && blobLen > 8 && off + blobLen <= sbLen) {
+            cmsDER = blob + 8;
+            cmsDERLen = blobLen - 8;
+            break;
+        }
+    }
+    if (cmsDER == NULL || cmsDERLen == 0) {
+        return nil;
+    }
+
+    NSString *result = nil;
+    const unsigned char *p = cmsDER;
+    CMS_ContentInfo *cms = d2i_CMS_ContentInfo(NULL, &p, (long)cmsDERLen);
+    if (cms) {
+        STACK_OF(X509) *signers = CMS_get0_signers(cms);
+        if (signers && sk_X509_num(signers) > 0) {
+            X509 *leaf = sk_X509_value(signers, 0);
+            if (leaf) {
+                unsigned char md[EVP_MAX_MD_SIZE];
+                unsigned int mdLen = 0;
+                if (X509_digest(leaf, EVP_sha1(), md, &mdLen) == 1 && mdLen == 20) {
+                    result = GnoixHexString(md, mdLen);
+                }
+            }
+        }
+        if (signers) {
+            // CMS_get0_signers 返回非持有栈，仅释放容器避免 double-free
+            sk_X509_free(signers);
+        }
+        CMS_ContentInfo_free(cms);
+    }
+
+    if (!result) {
+        ERR_clear_error();
+        const unsigned char *p7Ptr = cmsDER;
+        PKCS7 *p7 = d2i_PKCS7(NULL, &p7Ptr, (long)cmsDERLen);
+        if (p7) {
+            STACK_OF(X509) *signers = PKCS7_get0_signers(p7, NULL, 0);
+            if (signers && sk_X509_num(signers) > 0) {
+                X509 *leaf = sk_X509_value(signers, 0);
+                if (leaf) {
+                    unsigned char md[EVP_MAX_MD_SIZE];
+                    unsigned int mdLen = 0;
+                    if (X509_digest(leaf, EVP_sha1(), md, &mdLen) == 1 && mdLen == 20) {
+                        result = GnoixHexString(md, mdLen);
+                    }
+                }
+            }
+            if (signers) {
+                // PKCS7_get0_signers 返回非持有栈，仅释放容器避免 double-free
+                sk_X509_free(signers);
+            }
+            PKCS7_free(p7);
+        }
+        ERR_clear_error();
+    }
+
+    return result;
+}
+
++ (nullable NSString *)getMachOLeafCertSHA1AtPath:(NSString *)machoPath {
+    if (!machoPath || machoPath.length == 0) return nil;
+    NSData *data = [NSData dataWithContentsOfFile:machoPath options:NSDataReadingMappedIfSafe error:nil];
+    if (!data || data.length < 32) return nil;
+    const uint8_t *bytes = (const uint8_t *)data.bytes;
+    size_t len = data.length;
+    uint32_t magicBE = GnoixReadBE32(bytes);
+    if (magicBE == 0xcafebabe || magicBE == 0xcafebabf) {
+        bool is64 = (magicBE == 0xcafebabf);
+        uint32_t nfat = GnoixReadBE32(bytes + 4);
+        if (nfat == 0 || nfat > 64) return nil;
+        size_t entrySize = is64 ? 32 : 20;
+        if (8 + (size_t)nfat * entrySize > len) return nil;
+
+        const uint8_t *fallbackSlice = NULL;
+        size_t fallbackLen = 0;
+        for (uint32_t i = 0; i < nfat; i++) {
+            const uint8_t *entry = bytes + 8 + (size_t)i * entrySize;
+            uint32_t cputype = GnoixReadBE32(entry);
+            uint64_t off = is64 ? GnoixReadBE64(entry + 8) : GnoixReadBE32(entry + 8);
+            uint64_t sz = is64 ? GnoixReadBE64(entry + 16) : GnoixReadBE32(entry + 12);
+            if (off + sz > len || sz < 32) continue;
+            if (GnoixReadLE32(bytes + off) != 0xfeedfacf) continue;
+            if (cputype == 0x0100000c /* CPU_TYPE_ARM64 */) {
+                return GnoixExtractThinMachOLeafCertSHA1(bytes + off, (size_t)sz);
+            }
+            if (!fallbackSlice) {
+                fallbackSlice = bytes + off;
+                fallbackLen = (size_t)sz;
+            }
+        }
+        if (fallbackSlice) {
+            return GnoixExtractThinMachOLeafCertSHA1(fallbackSlice, fallbackLen);
+        }
+        return nil;
+    }
+    return GnoixExtractThinMachOLeafCertSHA1(bytes, len);
 }
 
 @end

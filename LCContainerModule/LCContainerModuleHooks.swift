@@ -73,8 +73,14 @@ enum LCContainerModuleHooks {
     private static func installSigningHooks() {
         guard let lcUtilsClass = NSClassFromString("LCUtils") else { return }
 
-        let appSelector = NSSelectorFromString("signAppBundleWithZSign:completionHandler:")
-        if let method = class_getClassMethod(lcUtilsClass, appSelector) {
+        // 兼容上游 0f09479 重命名后的新选择器与旧版 ZSign 选择器
+        let appSelectorNames = [
+            "signAppBundleWithURL:completionHandler:",
+            "signAppBundleWithZSign:completionHandler:",
+        ]
+        for selectorName in appSelectorNames {
+            let appSelector = NSSelectorFromString(selectorName)
+            guard let method = class_getClassMethod(lcUtilsClass, appSelector) else { continue }
             let block: @convention(block) (
                 AnyObject,
                 NSURL,
@@ -89,8 +95,13 @@ enum LCContainerModuleHooks {
             method_setImplementation(method, imp_implementationWithBlock(block as Any))
         }
 
-        let filesSelector = NSSelectorFromString("signFilesWithZSignWithURLs:completionHandler:")
-        if let method = class_getClassMethod(lcUtilsClass, filesSelector) {
+        let filesSelectorNames = [
+            "signFilesWithURLs:completionHandler:",
+            "signFilesWithZSignWithURLs:completionHandler:",
+        ]
+        for selectorName in filesSelectorNames {
+            let filesSelector = NSSelectorFromString(selectorName)
+            guard let method = class_getClassMethod(lcUtilsClass, filesSelector) else { continue }
             let block: @convention(block) (
                 AnyObject,
                 NSArray,

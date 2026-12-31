@@ -279,7 +279,7 @@ public struct GnoixSetupWizardView: View {
                 Text("本机通道")
                     .font(.system(size: 28, weight: .bold, design: .rounded))
 
-                Text("Wi-Fi / 热点免 VPN 直连，或回环 VPN（Clash Mi / WireGuard / 内置回环）任一就绪即可")
+                Text("Wi-Fi / 热点免 VPN 直连，或 10.7.0.1 本地回环通道 / 内置回环任一就绪即可")
                     .font(.system(size: 15.5))
                     .foregroundColor(.secondary)
                     .multilineTextAlignment(.center)
@@ -336,17 +336,21 @@ public struct GnoixSetupWizardView: View {
                         }
 
                         Button {
-                            openLocalDevVPN()
+                            if let url = URL(string: UIApplication.openSettingsURLString) {
+                                UIApplication.shared.open(url)
+                            }
                         } label: {
-                            Text("改用 LocalDevVPN / 系统 VPN")
+                            Text("使用外部回环通道")
                                 .font(.system(size: 13.5, weight: .semibold))
                                 .foregroundColor(.blue)
                         }
                     } else {
-                        primaryActionButton(title: "打开 LocalDevVPN", color: .blue) {
-                            openLocalDevVPN()
+                        primaryActionButton(title: "打开系统 VPN 设置", color: .blue) {
+                            if let url = URL(string: UIApplication.openSettingsURLString) {
+                                UIApplication.shared.open(url)
+                            }
                         }
-                        Text("已支持 LocalDevVPN / WireGuard / 软路由 10.7.0.1 回环；开启后返回本页自动识别，也可连接 Wi‑Fi 或个人热点走免 VPN 直连。")
+                        Text("支持 10.7.0.1 本地回环通道；开启后返回本页自动识别，也可连接 Wi‑Fi 或个人热点走免 VPN 直连。")
                             .font(.system(size: 12))
                             .foregroundColor(.secondary)
                             .multilineTextAlignment(.center)
@@ -373,7 +377,7 @@ public struct GnoixSetupWizardView: View {
                                 showingWireGuardShareSheet = true
                             }
                         } label: {
-                            Text("WireGuard 配置")
+                            Text("导出回环配置")
                                 .font(.system(size: 13.5, weight: .medium))
                                 .foregroundColor(.secondary)
                         }
@@ -400,9 +404,9 @@ public struct GnoixSetupWizardView: View {
             return name.isEmpty || name == "未连接" ? "已完成真实握手检测" : "当前通道：\(name)"
         }
         if builtInLoopback.canEnable {
-            return "可开启内置回环，也可使用外部 LocalDevVPN / WireGuard"
+            return "可开启内置回环，也可使用外部 10.7.0.1 回环通道"
         }
-        return "当前安装包未启用内置回环，可使用 LocalDevVPN / WireGuard / 软路由"
+        return "当前安装包未启用内置回环，可使用外部 10.7.0.1 回环通道"
     }
 
     // MARK: - Step 2: 设备配对文件
@@ -680,19 +684,6 @@ public struct GnoixSetupWizardView: View {
     }
 
     // MARK: - 交互逻辑
-
-    private func openLocalDevVPN() {
-        let appStoreURL = URL(string: "https://apps.apple.com/app/localdevvpn/id6740113175")
-        if let schemeURL = URL(string: "localdevvpn://") {
-            UIApplication.shared.open(schemeURL) { success in
-                if !success, let appStoreURL {
-                    UIApplication.shared.open(appStoreURL)
-                }
-            }
-        } else if let appStoreURL {
-            UIApplication.shared.open(appStoreURL)
-        }
-    }
 
     private func goToNextStep() {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()

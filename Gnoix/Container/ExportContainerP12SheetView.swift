@@ -9,7 +9,12 @@ public struct ExportContainerP12SheetView: View {
     @ObservedObject private var manager = AutoSignManager.shared
     @ObservedObject private var containerManager = GnoixContainerManager.shared
     
+    @State private var certOptions: [AutoSignManager.ExternalCertOption] = []
+    @State private var selectedOptionID: String = ""
     @State private var exportPassword: String = ""
+    @State private var didManuallyEditPassword: Bool = false
+    /// 最近一次程序化回填的默认密码（用于区分用户手动输入，避免 onChange 误标记）
+    @State private var autoFilledPassword: String = ""
     @State private var isPasswordVisible: Bool = true
     @State private var isGenerating: Bool = false
     @State private var statusTip: String? = nil
@@ -19,10 +24,19 @@ public struct ExportContainerP12SheetView: View {
     
     public init() {}
     
+    private var selectedOption: AutoSignManager.ExternalCertOption? {
+        certOptions.first(where: { $0.id == selectedOptionID }) ?? certOptions.first
+    }
+    
     public var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 20) {
+                    // 0. 多账号/多证书选择卡片
+                    if certOptions.count > 1 {
+                        accountSelectionCard
+                    }
+                    
                     // 1. 顶部证书信息状态卡片
                     certificateSummaryCard
                     
@@ -51,17 +65,99 @@ public struct ExportContainerP12SheetView: View {
                 }
             }
             .onAppear {
-                initDefaultPassword()
+                let options = manager.availableExternalCertOptions()
+                self.certOptions = options
+                if let hostOpt = options.first(where: { $0.isHostTeam }) {
+                    self.selectedOptionID = hostOpt.id
+                } else {
+                    self.selectedOptionID = options.first?.id ?? ""
+                }
+                initDefaultPassword(for: selectedOption)
             }
         }
+    }
+    
+    // MARK: - 多账号证书选择卡片
+    
+    private var accountSelectionCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("选择要导出的账号证书")
+                .font(.system(size: 14, weight: .semibold))
+            
+            ForEach(certOptions) { opt in
+                let isSelected = (selectedOption?.id == opt.id)
+                Button {
+                    selectedOptionID = opt.id
+                    statusTip = nil
+                    if !didManuallyEditPassword {
+                        initDefaultPassword(for: opt)
+                    }
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                            .font(.system(size: 17))
+                            .foregroundColor(isSelected ? .purple : .secondary)
+                        
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(opt.title)
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundColor(.primary)
+                                .lineLimit(1)
+                            Text("Team ID: \(opt.teamID ?? "未知")")
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .foregroundColor(.secondary)
+                        }
+                        
+                        Spacer(minLength: 4)
+                        
+                        HStack(spacing: 4) {
+                            if opt.isLiveContainerOwner {
+                                optionBadge("LC 签名", color: .indigo)
+                            }
+                            if opt.isHostTeam {
+                                optionBadge("宿主", color: .purple)
+                            }
+                        }
+                    }
+                    .padding(12)
+                    .background(isSelected ? Color.purple.opacity(0.10) : Color(UIColor.tertiarySystemGroupedBackground))
+                    .cornerRadius(12)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12)
+                            .stroke(isSelected ? Color.purple.opacity(0.45) : Color.clear, lineWidth: 1)
+                    )
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(16)
+        .background(Color(UIColor.secondarySystemGroupedBackground))
+        .cornerRadius(16)
+    }
+    
+    private func optionBadge(_ text: String, color: Color) -> some View {
+        Text(text)
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundColor(color)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(color.opacity(0.12))
+            .clipShape(Capsule())
     }
     
     // MARK: - 证书摘要卡片
     
     private var certificateSummaryCard: some View {
         let diag = containerManager.diagnoseCertificate()
-        let teamId = diag.p12TeamId ?? diag.hostTeamId ?? manager.currentEffectiveTeamID ?? "未知"
-        let certName = diag.p12CertName ?? diag.hostCertName ?? "Apple 开发者证书"
+        let currentOpt = selectedOption
+        let fallbackToHost: Bool = {
+            guard let currentOpt else { return true }
+            if case .hostLocalSlot = currentOpt.source { return true }
+            return currentOpt.isHostTeam
+        }()
+        let teamId = currentOpt?.teamID ?? (fallbackToHost ? (diag.p12TeamId ?? diag.hostTeamId) : nil) ?? "未知"
+        let certName = currentOpt?.certName ?? (fallbackToHost ? (diag.p12CertName ?? diag.hostCertName) : nil) ?? "Apple 开发者证书"
+        let isMatched = fallbackToHost ? diag.isCertMatched : (currentOpt?.hasLocalCache == true)
         
         return VStack(spacing: 12) {
             HStack(spacing: 14) {
@@ -84,12 +180,12 @@ public struct ExportContainerP12SheetView: View {
                 
                 Spacer()
                 
-                Text(diag.isCertMatched ? "有效" : "已就绪")
+                Text(isMatched ? "有效" : (currentOpt?.hasLocalCache == false ? "待拉取" : "已就绪"))
                     .font(.system(size: 12, weight: .medium))
-                    .foregroundColor(.green)
+                    .foregroundColor(currentOpt?.hasLocalCache == false ? .orange : .green)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
-                    .background(Color.green.opacity(0.12))
+                    .background((currentOpt?.hasLocalCache == false ? Color.orange : Color.green).opacity(0.12))
                     .cornerRadius(6)
             }
             
@@ -132,9 +228,21 @@ public struct ExportContainerP12SheetView: View {
                         .font(.system(size: 15, design: .monospaced))
                         .autocapitalization(.none)
                         .disableAutocorrection(true)
+                        .onChange(of: exportPassword) { newValue in
+                            // 程序化回填默认密码也会触发 onChange，需排除，否则切换账号后密码框永不刷新
+                            if newValue != autoFilledPassword {
+                                didManuallyEditPassword = true
+                            }
+                        }
                 } else {
                     SecureField("设置解密密码", text: $exportPassword)
                         .font(.system(size: 15))
+                        .onChange(of: exportPassword) { newValue in
+                            // 程序化回填默认密码也会触发 onChange，需排除，否则切换账号后密码框永不刷新
+                            if newValue != autoFilledPassword {
+                                didManuallyEditPassword = true
+                            }
+                        }
                 }
                 
                 Button {
@@ -250,10 +358,27 @@ public struct ExportContainerP12SheetView: View {
     
     // MARK: - 内部生成与导出逻辑
     
-    private func initDefaultPassword() {
-        let stored = GnoixContainerManager.loadJITLessCertificatePassword()
-        let udPass = UserDefaults.standard.string(forKey: UDKey.Container.certificatePassword) ?? ""
-        let existing = stored.isEmpty ? udPass : stored
+    private func initDefaultPassword(for option: AutoSignManager.ExternalCertOption?) {
+        var existing = ""
+        switch option?.source {
+        case .appleAccount(let email):
+            if let cached = AppleAccountStore.shared.cachedP12(forEmail: email) {
+                existing = cached.password
+            } else if option?.isHostTeam == true {
+                let stored = GnoixContainerManager.loadJITLessCertificatePassword()
+                let udPass = UserDefaults.standard.string(forKey: UDKey.Container.certificatePassword) ?? ""
+                existing = stored.isEmpty ? udPass : stored
+            }
+        case .customCertificate:
+            if let creds = SigningEngine.shared.getActiveCustomSigningCredentialsData() {
+                existing = creds.password
+            }
+        case .hostLocalSlot, .none:
+            let stored = GnoixContainerManager.loadJITLessCertificatePassword()
+            let udPass = UserDefaults.standard.string(forKey: UDKey.Container.certificatePassword) ?? ""
+            existing = stored.isEmpty ? udPass : stored
+        }
+
         if !existing.isEmpty && existing != "password" && existing != "123456" {
             self.exportPassword = existing
         } else {
@@ -265,40 +390,23 @@ public struct ExportContainerP12SheetView: View {
                 self.exportPassword = UUID().uuidString.replacingOccurrences(of: "-", with: "")
             }
         }
+        self.autoFilledPassword = self.exportPassword
+        self.didManuallyEditPassword = false
     }
     
     private func generateExportFiles() async throws -> (p12URL: URL, passURL: URL) {
         let cleanNewPass = exportPassword.trimmingCharacters(in: .whitespacesAndNewlines)
         
-        // 1. 获取原始 P12 数据与当前密码
-        var rawP12Data: Data? = UserDefaults.standard.data(forKey: UDKey.Container.certificateData)
-        let kcPass = GnoixContainerManager.loadJITLessCertificatePassword()
-        var currentPass = kcPass.isEmpty ? (UserDefaults.standard.string(forKey: UDKey.Container.certificatePassword) ?? "") : kcPass
-        
-        if rawP12Data == nil || rawP12Data!.count < 500 {
-            // 尝试通过 SideSigner 或 AppleAuthService 获取
-            let targetAppleID = manager.config.appleID.isEmpty ? (SigningBackendRegistry.shared.current.getSavedAppleID() ?? "") : manager.config.appleID
-            if let (p12, pass) = try? await SigningBackendRegistry.shared.current.exportP12File(appleID: targetAppleID),
-               let d = try? Data(contentsOf: p12) {
-                rawP12Data = d
-                currentPass = pass
-            } else {
-                let (d, pass, _) = try await AppleAuthService.shared.fetchOrCreateDevelopmentCertificateP12(password: GnoixContainerManager.getOrCreateRandomJITLessPassword(), anisetteServerURL: manager.config.anisetteServerURL)
-                rawP12Data = d
-                currentPass = pass
-            }
-        }
-        
-        guard let p12Data = rawP12Data, p12Data.count >= 500 else {
-            throw NSError(domain: "GnoixExport", code: -1, userInfo: [NSLocalizedDescriptionKey: "本地未找到可导出的免 JIT 证书，请先在上方登录 Apple ID 或同步证书"])
-        }
+        // 1. 严格按用户所选账号 / 证书来源获取原始 P12 数据与当前密码（绝不误用宿主 LCCertificateData）
+        let resolved = try await manager.resolveP12ForExternalSync(option: selectedOption)
+        let p12Data = resolved.p12Data
+        let currentPass = resolved.password
+        let resolvedTeamID = resolved.teamID
         
         // 2. 使用用户自定义的新密码重新封装打包
-        let repackedData: Data
-        if let repacked = try? ZSignBridge.repackP12Data(p12Data, oldPassword: currentPass, newPassword: cleanNewPass) {
-            repackedData = repacked
-        } else {
-            repackedData = p12Data
+        // repack 失败必须中止：否则会导出旧密码加密的 P12，而凭据文件写的是新密码，用户将无法导入
+        guard let repackedData = try? ZSignBridge.repackP12Data(p12Data, oldPassword: currentPass, newPassword: cleanNewPass) else {
+            throw NSError(domain: "GnoixExport", code: 500, userInfo: [NSLocalizedDescriptionKey: "证书重新封装失败（可能原密码不匹配或证书数据损坏），已中止导出以避免产出密码不匹配的文件。"])
         }
         
         // 3. 写入临时目录
@@ -306,13 +414,15 @@ public struct ExportContainerP12SheetView: View {
         let p12URL = tempDir.appendingPathComponent("ALTCertificate.p12")
         try repackedData.write(to: p12URL, options: .atomic)
         
-        let passFileName = cleanNewPass.isEmpty ? "ALTCertificate_无密码.txt" : "ALTCertificate_密码_\(cleanNewPass).txt"
+        // 密码写进文件名会随「存储到文件」/分享进 iCloud 备份，改为固定文件名（密码只写在凭据文本内）
+        let passFileName = cleanNewPass.isEmpty ? "ALTCertificate_无密码.txt" : "ALTCertificate_密码.txt"
         let passURL = tempDir.appendingPathComponent(passFileName)
         let passContent = """
         ==========================================
         Gnoix 沙盒免 JIT 证书导出凭据
         ==========================================
         证书文件: ALTCertificate.p12
+        团队 ID: \(resolvedTeamID ?? "未知")
         解密密码: \(cleanNewPass)
         导出时间: \(Date())
         

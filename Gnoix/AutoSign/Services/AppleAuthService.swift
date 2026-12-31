@@ -2766,6 +2766,22 @@ public final class AppleAuthService {
         public let appIDs: [RegisteredAppID]
         public let availableQuantity: Int?
         public let maxQuantity: Int?
+        public let appleID: String
+        public let teamID: String?
+
+        public init(
+            appIDs: [RegisteredAppID],
+            availableQuantity: Int?,
+            maxQuantity: Int?,
+            appleID: String = "",
+            teamID: String? = nil
+        ) {
+            self.appIDs = appIDs
+            self.availableQuantity = availableQuantity
+            self.maxQuantity = maxQuantity
+            self.appleID = appleID
+            self.teamID = teamID
+        }
     }
 
     /// 从苹果开发者平台直接拉取当前账号在当前 Team 下注册的所有 App ID 列表及真实剩余创建额度
@@ -2773,8 +2789,16 @@ public final class AppleAuthService {
         return try await fetchRegisteredAppIDsWithQuota(anisetteServerURL: anisetteServerURL, retryOnExpired: retryOnExpired).appIDs
     }
 
-    public func fetchRegisteredAppIDsWithQuota(anisetteServerURL: String, retryOnExpired: Bool = true) async throws -> RegisteredAppIDsQuotaResult {
+    public func fetchRegisteredAppIDsWithQuota(
+        anisetteServerURL: String,
+        retryOnExpired: Bool = true,
+        expectedAppleID: String? = nil
+    ) async throws -> RegisteredAppIDsQuotaResult {
         let (token, validDSID, appleID) = try await ensureValidSessionAndCredentials(anisetteServerURL: anisetteServerURL)
+        let trimmedExpected = expectedAppleID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !trimmedExpected.isEmpty && appleID.caseInsensitiveCompare(trimmedExpected) != .orderedSame {
+            throw AuthError.apiError("当前底层会话账号 (\(appleID)) 与请求账号 (\(trimmedExpected)) 不一致，已中止配额同步")
+        }
         let accountID = SecureStore.value(for: accountIDKey) ?? UserDefaults.standard.string(forKey: accountIDKey) ?? ""
         
         let anisetteData = try await getSessionAnisetteData(fallbackServerURL: anisetteServerURL)
@@ -2801,12 +2825,17 @@ public final class AppleAuthService {
                 throw AuthError.noActiveTeams
             }
             
-            let altAppIDs: [ALTAppID] = try await withCheckedThrowingContinuation { continuation in
+            // 在发起前清空全局配额槽位，并在 completion 内同步捕获配额值，避免并发查询串写
+            ALTAppleAPI.shared.lastAvailableAppIDQuantity = nil
+            ALTAppleAPI.shared.lastMaxAppIDQuantity = nil
+            let (altAppIDs, availQty, maxQty): ([ALTAppID], Int?, Int?) = try await withCheckedThrowingContinuation { continuation in
                 ALTAppleAPI.shared.fetchAppIDs(for: team, session: session) { appIDs, error in
                     if let error = error {
                         continuation.resume(throwing: AuthError.apiError("获取 App ID 列表失败: \(error.localizedDescription)"))
                     } else {
-                        continuation.resume(returning: appIDs ?? [])
+                        let avail = ALTAppleAPI.shared.lastAvailableAppIDQuantity?.intValue
+                        let maxQ = ALTAppleAPI.shared.lastMaxAppIDQuantity?.intValue
+                        continuation.resume(returning: (appIDs ?? [], avail, maxQ))
                     }
                 }
             }
@@ -2819,16 +2848,24 @@ public final class AppleAuthService {
                     expirationDate: item.expirationDate
                 )
             }
-            let availQty = ALTAppleAPI.shared.lastAvailableAppIDQuantity?.intValue
-            let maxQty = ALTAppleAPI.shared.lastMaxAppIDQuantity?.intValue
-            NSLog("[AppleAuthService] 成功从苹果开发者平台获取 %d 个已注册 App ID (availableQuantity=%@, maxQuantity=%@)",
-                  list.count, availQty.map(String.init) ?? "nil", maxQty.map(String.init) ?? "nil")
-            return RegisteredAppIDsQuotaResult(appIDs: list, availableQuantity: availQty, maxQuantity: maxQty)
+            NSLog("[AppleAuthService] 成功从苹果开发者平台获取 %d 个已注册 App ID (appleID=%@, team=%@, availableQuantity=%@, maxQuantity=%@)",
+                  list.count, appleID, team.identifier, availQty.map(String.init) ?? "nil", maxQty.map(String.init) ?? "nil")
+            return RegisteredAppIDsQuotaResult(
+                appIDs: list,
+                availableQuantity: availQty,
+                maxQuantity: maxQty,
+                appleID: appleID,
+                teamID: team.identifier
+            )
         } catch {
             if retryOnExpired && isSessionExpiredError(error) {
                 NSLog("[AppleAuthService] ⚠️ App ID 查询提示过期 (1100)，尝试长效票据免密刷新后重试...")
                 try await recoverExpiredSession(anisetteServerURL: anisetteServerURL, allowSilentPasswordRelogin: false)
-                return try await fetchRegisteredAppIDsWithQuota(anisetteServerURL: anisetteServerURL, retryOnExpired: false)
+                return try await fetchRegisteredAppIDsWithQuota(
+                    anisetteServerURL: anisetteServerURL,
+                    retryOnExpired: false,
+                    expectedAppleID: trimmedExpected.isEmpty ? nil : trimmedExpected
+                )
             }
             throw error
         }

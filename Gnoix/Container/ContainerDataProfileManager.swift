@@ -793,6 +793,11 @@ public struct ContainerDataProfilesSheetView: View {
     }
 
     private func showToast(_ msg: String) {
+        // 成功类提示走全局气泡，失败仍保留弹窗
+        if GnoixToastCenter.isSuccessMessage(msg) {
+            GnoixToastCenter.shared.showSuccess(msg)
+            return
+        }
         toastMessage = msg
         showingToast = true
     }

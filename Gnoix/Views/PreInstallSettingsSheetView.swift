@@ -21,15 +21,20 @@ public struct PreInstallSettingsSheetView: View {
     public let localIPAURL: URL?
     public let signingRoute: SigningRoute
     public let isAdHocDirectSignMode: Bool
+    /// 当前弹窗内预选的安装目的地（沙盒 / 主屏幕），用于隐藏不生效的设置项；nil 表示未确定（两者均展示）
+    public let destination: MarketInstallDestination?
 
     @Environment(\.dismiss) private var dismiss
     @State private var selectedPhotoItem: PhotosPickerItem? = nil
+    @State private var cachedCustomIcon: UIImage? = nil
     @State private var showTweakImporter: Bool = false
     @State private var importErrorMessage: String? = nil
+    @State private var showingResetConfirm: Bool = false
 
     @State private var sharedTweaks: [ContainerTweakItem] = []
     @State private var detectedExtensions: [IPAParserService.IPAExtensionInfo] = []
     @State private var isScanningExtensions: Bool = false
+    @State private var hasScannedExtensions: Bool = false
     @State private var extensionSelectionModeTag: Int = 0 // 0=auto, 1=keepAll, 2=custom, 3=removeAll
     @State private var customSelectedExtensions: Set<String> = []
 
@@ -41,7 +46,8 @@ public struct PreInstallSettingsSheetView: View {
         originalIcon: UIImage? = nil,
         localIPAURL: URL? = nil,
         signingRoute: SigningRoute = .automatic,
-        isAdHocDirectSignMode: Bool = false
+        isAdHocDirectSignMode: Bool = false,
+        destination: MarketInstallDestination? = nil
     ) {
         self._settings = settings
         self.originalAppName = originalAppName
@@ -51,13 +57,22 @@ public struct PreInstallSettingsSheetView: View {
         self.localIPAURL = localIPAURL
         self.signingRoute = signingRoute
         self.isAdHocDirectSignMode = isAdHocDirectSignMode
+        self.destination = destination
+    }
+
+    /// 目的地明确为沙盒容器时，隐藏仅主屏幕签名生效的选项（Bundle ID 修改 / 扩展策略 / 仅导出）
+    private var isSandboxDestination: Bool {
+        destination == .sandbox
+    }
+
+    private var showsSandboxSection: Bool {
+        if destination == .sandbox { return true }
+        if destination == .springboard { return false }
+        return !isAdHocDirectSignMode
     }
 
     private var previewIconImage: UIImage? {
-        if let data = settings.customIconPNGData, let img = UIImage(data: data) {
-            return img
-        }
-        return originalIcon
+        cachedCustomIcon ?? originalIcon
     }
 
     private var tweakUTTypes: [UTType] {
@@ -72,9 +87,11 @@ public struct PreInstallSettingsSheetView: View {
             Form {
                 appearanceSection
                 tweaksSection
-                extensionsSection
+                if !isSandboxDestination {
+                    extensionsSection
+                }
                 enhancementsSection
-                if !isAdHocDirectSignMode {
+                if showsSandboxSection {
                     sandboxSection
                 }
             }
@@ -83,10 +100,7 @@ public struct PreInstallSettingsSheetView: View {
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
                     Button("重置") {
-                        settings.cleanupStagedTweaks()
-                        settings = PreInstallSettings()
-                        extensionSelectionModeTag = 0
-                        customSelectedExtensions = []
+                        showingResetConfirm = true
                     }
                     .foregroundColor(.red)
                 }
@@ -98,8 +112,16 @@ public struct PreInstallSettingsSheetView: View {
                     .fontWeight(.semibold)
                 }
             }
+            .confirmationDialog("重置全部安装设置？", isPresented: $showingResetConfirm, titleVisibility: .visible) {
+                Button("重置", role: .destructive) {
+                    resetAllSettings()
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("图标、名称、版本、Bundle ID、插件注入与扩展策略将全部恢复默认。")
+            }
             .onAppear {
-                sharedTweaks = GnoixContainerManager.shared.getSharedTweaks()
+                cachedCustomIcon = settings.customIconPNGData.flatMap { UIImage(data: $0) }
                 switch settings.extensionMode {
                 case .automatic:
                     extensionSelectionModeTag = 0
@@ -112,25 +134,47 @@ public struct PreInstallSettingsSheetView: View {
                     extensionSelectionModeTag = 3
                 }
             }
-            .task(id: localIPAURL) {
-                guard let url = localIPAURL else { return }
+            .onChange(of: settings.customIconPNGData) { newData in
+                cachedCustomIcon = newData.flatMap { UIImage(data: $0) }
+            }
+            .task {
+                let tweaks = await Task.detached(priority: .userInitiated) {
+                    await MainActor.run { GnoixContainerManager.shared.getSharedTweaks() }
+                }.value
+                sharedTweaks = tweaks
+            }
+            .task(id: "\(localIPAURL?.path ?? "")|\(extensionSelectionModeTag)") {
+                guard !isSandboxDestination,
+                      extensionSelectionModeTag == 2,
+                      !hasScannedExtensions,
+                      let url = localIPAURL else { return }
                 isScanningExtensions = true
                 let details = await Task.detached(priority: .userInitiated) {
                     IPAParserService.shared.inspectExtensionDetailsInIPA(at: url)
                 }.value
                 detectedExtensions = details
-                if case .automatic = settings.extensionMode, customSelectedExtensions.isEmpty {
+                hasScannedExtensions = true
+                if customSelectedExtensions.isEmpty {
                     customSelectedExtensions = Set(details.filter { isExtensionCompatible($0) }.map(\.name))
+                }
+                if extensionSelectionModeTag == 2 {
+                    syncExtensionModeToBinding()
                 }
                 isScanningExtensions = false
             }
             .onChange(of: selectedPhotoItem) { newItem in
                 guard let newItem else { return }
                 Task {
-                    if let data = try? await newItem.loadTransferable(type: Data.self),
-                       let img = UIImage(data: data),
-                       let png = img.pngData() {
+                    guard let data = try? await newItem.loadTransferable(type: Data.self) else { return }
+                    let encoded: (UIImage, Data)? = await Task.detached(priority: .userInitiated) {
+                        guard let raw = UIImage(data: data) else { return nil }
+                        let resized = Self.downscaleImage(raw, maxSide: 512)
+                        guard let png = resized.pngData() else { return nil }
+                        return (resized, png)
+                    }.value
+                    if let (resized, png) = encoded {
                         await MainActor.run {
+                            cachedCustomIcon = resized
                             settings.customIconPNGData = png
                         }
                     }
@@ -231,31 +275,33 @@ public struct PreInstallSettingsSheetView: View {
                 .autocorrectionDisabled()
             }
 
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text("Bundle ID")
-                        .frame(width: 78, alignment: .leading)
-                    TextField(originalBundleID ?? "保持原 Bundle ID", text: Binding(
-                        get: { settings.customBundleID ?? "" },
-                        set: { settings.customBundleID = $0.isEmpty ? nil : $0 }
-                    ))
-                    .font(.system(size: 13.5, design: .monospaced))
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                }
-                if let origID = originalBundleID, !origID.isEmpty {
-                    HStack(spacing: 12) {
-                        Button("+ 随机后缀（多开）") {
-                            let suffix = String(UUID().uuidString.prefix(4)).lowercased()
-                            settings.customBundleID = "\(origID).\(suffix)"
-                        }
-                        .font(.caption.weight(.medium))
-                        if settings.trimmedBundleID != nil {
-                            Button("还原") {
-                                settings.customBundleID = nil
+            if !isSandboxDestination {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("Bundle ID")
+                            .frame(width: 78, alignment: .leading)
+                        TextField(originalBundleID ?? "保持原 Bundle ID", text: Binding(
+                            get: { settings.customBundleID ?? "" },
+                            set: { settings.customBundleID = $0.isEmpty ? nil : $0 }
+                        ))
+                        .font(.system(size: 13.5, design: .monospaced))
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    }
+                    if let origID = originalBundleID, !origID.isEmpty {
+                        HStack(spacing: 12) {
+                            Button("+ 随机后缀（多开）") {
+                                let suffix = String(UUID().uuidString.prefix(4)).lowercased()
+                                settings.customBundleID = "\(origID).\(suffix)"
                             }
                             .font(.caption.weight(.medium))
-                            .foregroundColor(.red)
+                            if settings.trimmedBundleID != nil {
+                                Button("还原") {
+                                    settings.customBundleID = nil
+                                }
+                                .font(.caption.weight(.medium))
+                                .foregroundColor(.red)
+                            }
                         }
                     }
                 }
@@ -263,7 +309,9 @@ public struct PreInstallSettingsSheetView: View {
         } header: {
             Text("应用外观与标识")
         } footer: {
-            Text("改名会同步写入多语言名称表；改图标会自动清除 CFBundleIconName 防止被 Assets.car 覆盖。沙盒模式不会修改 Bundle ID。")
+            Text(isSandboxDestination
+                 ? "改名会同步写入多语言名称表；改图标会自动清除 CFBundleIconName 防止被 Assets.car 覆盖。沙盒模式不修改 Bundle ID。"
+                 : "改名会同步写入多语言名称表；改图标会自动清除 CFBundleIconName 防止被 Assets.car 覆盖。沙盒模式不会修改 Bundle ID。")
         }
     }
 
@@ -353,7 +401,7 @@ public struct PreInstallSettingsSheetView: View {
                             .foregroundColor(.secondary)
                     }
                 } else if localIPAURL == nil {
-                    Text("远程下载安装包将在下载完成后自动检测扩展")
+                    Text("远程安装包将在下载完成后按默认流程处理扩展；如需逐个指定，请使用本地安装包")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 } else if detectedExtensions.isEmpty {
@@ -439,12 +487,14 @@ public struct PreInstallSettingsSheetView: View {
                 }
             }
 
-            Toggle(isOn: $settings.exportOnlyWithoutInstall) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("仅修改并导出已签名 IPA")
-                    Text("点击「签名至主屏幕」后仅完成修改签名并弹出分享导出，不写入桌面。")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
+            if !isSandboxDestination {
+                Toggle(isOn: $settings.exportOnlyWithoutInstall) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("仅修改并导出已签名 IPA")
+                        Text("点击「签名至主屏幕」后仅完成修改签名并弹出分享导出，不写入桌面。")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
                 }
             }
         } header: {
@@ -518,12 +568,41 @@ public struct PreInstallSettingsSheetView: View {
         return point
     }
 
+    private static func downscaleImage(_ image: UIImage, maxSide: CGFloat) -> UIImage {
+        let size = image.size
+        let longest = max(size.width, size.height)
+        guard longest > maxSide, size.width > 0, size.height > 0 else { return image }
+        let ratio = maxSide / longest
+        let targetSize = CGSize(width: floor(size.width * ratio), height: floor(size.height * ratio))
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let renderer = UIGraphicsImageRenderer(size: targetSize, format: format)
+        return renderer.image { _ in
+            image.draw(in: CGRect(origin: .zero, size: targetSize))
+        }
+    }
+
+    private func resetAllSettings() {
+        settings.cleanupStagedTweaks()
+        settings = PreInstallSettings()
+        importErrorMessage = nil
+        selectedPhotoItem = nil
+        cachedCustomIcon = nil
+        extensionSelectionModeTag = 0
+        customSelectedExtensions = detectedExtensions.isEmpty
+            ? []
+            : Set(detectedExtensions.filter { isExtensionCompatible($0) }.map(\.name))
+    }
+
     private func syncExtensionModeToBinding() {
         switch extensionSelectionModeTag {
         case 1:
             settings.extensionMode = .keepAllCompatible
         case 2:
-            settings.extensionMode = .custom(customSelectedExtensions)
+            // 空集合（远程未扫描或本地全部取消勾选）回退默认策略，避免静默移除全部扩展
+            settings.extensionMode = customSelectedExtensions.isEmpty
+                ? .automatic
+                : .custom(customSelectedExtensions)
         case 3:
             settings.extensionMode = .removeAll
         default:
@@ -540,6 +619,8 @@ public struct PreInstallSettingsSheetView: View {
                 .appendingPathComponent(UUID().uuidString, isDirectory: true)
             try? fm.createDirectory(at: stageDir, withIntermediateDirectories: true)
             var skipped: [String] = []
+            var replaced: [String] = []
+            var failures: [String] = []
             for src in urls {
                 let scoped = src.startAccessingSecurityScopedResource()
                 defer { if scoped { src.stopAccessingSecurityScopedResource() } }
@@ -552,15 +633,30 @@ public struct PreInstallSettingsSheetView: View {
                 try? fm.removeItem(at: dst)
                 do {
                     try fm.copyItem(at: src, to: dst)
-                    if !settings.importedTweakFileURLs.contains(where: { $0.lastPathComponent == dst.lastPathComponent }) {
-                        settings.importedTweakFileURLs.append(dst)
+                    // 同名插件替换旧条目，避免静默覆盖造成列表与实际文件不一致
+                    let oldEntries = settings.importedTweakFileURLs.filter { $0.lastPathComponent == dst.lastPathComponent }
+                    for old in oldEntries where old != dst {
+                        try? fm.removeItem(at: old)
+                    }
+                    settings.importedTweakFileURLs.removeAll { $0.lastPathComponent == dst.lastPathComponent }
+                    settings.importedTweakFileURLs.append(dst)
+                    if !oldEntries.isEmpty {
+                        replaced.append(dst.lastPathComponent)
                     }
                 } catch {
-                    importErrorMessage = "拷贝 \(src.lastPathComponent) 失败: \(error.localizedDescription)"
+                    failures.append("拷贝 \(src.lastPathComponent) 失败：\(error.localizedDescription)")
                 }
             }
+            var messages: [String] = []
+            messages.append(contentsOf: failures)
+            if !replaced.isEmpty {
+                messages.append("已替换同名插件：\(replaced.joined(separator: "、"))")
+            }
             if !skipped.isEmpty {
-                importErrorMessage = "仅支持 .dylib 或 .deb 文件，已跳过：\(skipped.joined(separator: "、"))"
+                messages.append("仅支持 .dylib 或 .deb 文件，已跳过：\(skipped.joined(separator: "、"))")
+            }
+            if !messages.isEmpty {
+                importErrorMessage = messages.joined(separator: "\n")
             }
         case .failure(let error):
             importErrorMessage = error.localizedDescription

@@ -1683,6 +1683,7 @@ extension GnoixMultitaskManager: LCMultitaskSceneDelegate {
             }
             GnoixMultitaskOverlayController.shared.syncSessionUI(session)
             GnoixMultitaskOverlayController.shared.sessionDidBecomeReady(session)
+            GnoixMultitaskBridge.shared.notifySessionsChanged()
         }
     }
 

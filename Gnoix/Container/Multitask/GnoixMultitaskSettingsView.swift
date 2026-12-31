@@ -78,6 +78,7 @@ public struct GnoixMultitaskSettingsView: View {
 
     @State private var showingDiagnosisDetail = false
     @State private var showingCertDiagnosis = false
+    @State private var sharedTweakCount: Int = 0
 
     private let showsDoneButton: Bool
 
@@ -482,12 +483,11 @@ public struct GnoixMultitaskSettingsView: View {
                     NavigationLink {
                         ContainerSharedTweakManagerView()
                     } label: {
-                        let sharedCount = containerManager.getSharedTweaks().count
                         multitaskSummaryRow(
                             title: "公共沙盒插件库",
                             subtitle: "注入沙盒应用 · 按应用勾选启用",
-                            badge: sharedCount == 0 ? "未添加" : "\(sharedCount) 个",
-                            badgeTint: sharedCount == 0 ? .secondary : .orange,
+                            badge: sharedTweakCount == 0 ? "未添加" : "\(sharedTweakCount) 个",
+                            badgeTint: sharedTweakCount == 0 ? .secondary : .orange,
                             systemName: "tray.full.fill",
                             colors: [.indigo, .purple]
                         )
@@ -518,12 +518,38 @@ public struct GnoixMultitaskSettingsView: View {
             .padding(.bottom, 32)
         }
         .gnoixSoftTopScrollEdge()
+        .task {
+            await refreshSharedTweakCount()
+        }
+        .onAppear {
+            Task {
+                await refreshSharedTweakCount()
+            }
+        }
         .sheet(isPresented: $showingDiagnosisDetail) {
             diagnosisDetailSheet
         }
         .sheet(isPresented: $showingCertDiagnosis) {
             ContainerCertDiagnosisSheetView()
         }
+    }
+
+    private func refreshSharedTweakCount() async {
+        let count = await Task.detached(priority: .utility) {
+            await MainActor.run { GnoixContainerManager.shared.sharedTweaksDirectory }
+        }.value
+        let scanned = await Task.detached(priority: .utility) {
+            let fm = FileManager.default
+            guard let items = try? fm.contentsOfDirectory(at: count, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else {
+                return 0
+            }
+            return items.filter { url in
+                let name = url.lastPathComponent.lowercased()
+                return !name.hasPrefix(".") && name.hasSuffix(".dylib")
+                    && name != "tweakloader.dylib" && name != "gnoixtweakloader.dylib" && name != "lcswitcher.dylib"
+            }.count
+        }.value
+        sharedTweakCount = scanned
     }
 
     // MARK: - 顶部双列状态卡片

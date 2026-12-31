@@ -134,6 +134,7 @@ struct ContainerSettingsHubView: View {
     var onTestAnisette: () -> Void = {}
 
     @State private var selectedTab: ContainerSettingsTab
+    @State private var loadedTabs: Set<ContainerSettingsTab>
     @State private var presentedSubSheet: ContainerSettingsSubSheet?
     @Namespace private var tabNamespace
     @Environment(\.colorScheme) private var colorScheme
@@ -146,6 +147,7 @@ struct ContainerSettingsHubView: View {
         onTestAnisette: @escaping () -> Void = {}
     ) {
         self._selectedTab = State(initialValue: initialTab)
+        self._loadedTabs = State(initialValue: [initialTab])
         self._activeSheet = activeSheet
         self._activeModal = activeModal
         self.onTestAnisette = onTestAnisette
@@ -175,12 +177,16 @@ struct ContainerSettingsHubView: View {
 
     var body: some View {
         NavigationStack {
-            Group {
-                switch effectiveTab {
-                case .sandbox:
+            ZStack {
+                if !manager.isAdHocDirectSignMode && (loadedTabs.contains(.sandbox) || effectiveTab == .sandbox) {
                     GnoixMultitaskSettingsView(showsDoneButton: false)
-                        .transition(.opacity)
-                case .signing:
+                        .opacity(effectiveTab == .sandbox ? 1 : 0)
+                        .allowsHitTesting(effectiveTab == .sandbox)
+                        .accessibilityHidden(effectiveTab != .sandbox)
+                        .zIndex(effectiveTab == .sandbox ? 1 : 0)
+                }
+
+                if loadedTabs.contains(.signing) || effectiveTab == .signing {
                     AutoSignSettingsSheetView(
                         activeSheet: $activeSheet,
                         activeModal: $activeModal,
@@ -195,7 +201,10 @@ struct ContainerSettingsHubView: View {
                             }
                         }
                     )
-                    .transition(.opacity)
+                    .opacity(effectiveTab == .signing ? 1 : 0)
+                    .allowsHitTesting(effectiveTab == .signing)
+                    .accessibilityHidden(effectiveTab != .signing)
+                    .zIndex(effectiveTab == .signing ? 1 : 0)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -209,7 +218,6 @@ struct ContainerSettingsHubView: View {
                 }
             }
             .gnoixAmbientBackground(tint: ambientTint)
-            .animation(.easeInOut(duration: 0.35), value: effectiveTab)
             .navigationTitle(manager.isAdHocDirectSignMode ? "自签设置" : "容器设置")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -281,7 +289,8 @@ struct ContainerSettingsHubView: View {
                 Button {
                     guard selectedTab != tab else { return }
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    withAnimation(GnoixDS.select) {
+                    loadedTabs.insert(tab)
+                    withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
                         selectedTab = tab
                     }
                 } label: {
@@ -312,10 +321,10 @@ struct ContainerSettingsHubView: View {
                                         )
                                 )
                                 .shadow(
-                                    color: colorScheme == .dark ? .clear : Color.black.opacity(0.08),
-                                    radius: 8,
+                                    color: colorScheme == .dark ? .clear : Color.black.opacity(0.06),
+                                    radius: 2,
                                     x: 0,
-                                    y: 2
+                                    y: 1
                                 )
                                 .matchedGeometryEffect(id: "containerSettingsActiveTab", in: tabNamespace)
                         }
@@ -332,10 +341,10 @@ struct ContainerSettingsHubView: View {
                 .strokeBorder(Color.white.opacity(colorScheme == .dark ? 0.14 : 0.65), lineWidth: 0.7)
         )
         .shadow(
-            color: Color.black.opacity(colorScheme == .dark ? 0.28 : 0.08),
-            radius: 12,
+            color: Color.black.opacity(colorScheme == .dark ? 0.20 : 0.06),
+            radius: 4,
             x: 0,
-            y: 4
+            y: 2
         )
     }
 }
@@ -917,57 +926,75 @@ struct AutoSignSettingsSheetView: View {
         }()
         let daysColor: Color = displayedDays > 3 ? .green : .orange
 
-        let headerRowContent = HStack(spacing: 12) {
-            GnoixSoftIconBadge(
-                icon: heroIcon,
-                colors: heroColors,
-                size: 44,
-                iconSize: 19,
-                cornerRadius: 13
-            )
+        let trimmedActiveEmail = manager.displayedActiveAppleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let useAccountAvatar = !isDistribution && !manager.hasCustomCertificate && manager.isLoggedInApple && !trimmedActiveEmail.isEmpty
+        let accountInitial: String = {
+            if let ch = trimmedActiveEmail.first {
+                return String(ch).uppercased()
+            }
+            return "A"
+        }()
 
-            VStack(alignment: .leading, spacing: 5) {
+        let headerRowContent = HStack(spacing: 12) {
+            if useAccountAvatar {
+                let avatarColors = AppleAccountPalette.gradientColors(forEmail: trimmedActiveEmail)
+                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: avatarColors,
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                    .frame(width: 44, height: 44)
+                    .overlay(
+                        Text(accountInitial)
+                            .font(.system(size: 19, weight: .bold, design: .rounded))
+                            .foregroundColor(.white)
+                    )
+            } else {
+                GnoixSoftIconBadge(
+                    icon: heroIcon,
+                    colors: heroColors,
+                    size: 44,
+                    iconSize: 19,
+                    cornerRadius: 13
+                )
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
                 Text(heroTitle)
                     .font(.system(size: 15.5, weight: .bold))
                     .foregroundColor(.primary)
                     .lineLimit(1)
                     .truncationMode(.middle)
 
-                if canManageAccounts {
-                    let chipColor: Color = manager.isLoggedInApple ? .blue : .orange
-                    let chipTitle: String = {
-                        if !manager.isLoggedInApple {
-                            return "恢复账号 (\(manager.savedAppleAccounts.count))"
-                        }
-                        return manager.savedAppleAccounts.count > 1
-                            ? "切换账号 (\(manager.savedAppleAccounts.count))"
-                            : "管理账号"
-                    }()
-                    let chipIcon = (manager.isLoggedInApple && manager.savedAppleAccounts.count > 1)
-                        ? "chevron.up.chevron.down"
-                        : "chevron.right"
+                if manager.isLoggedInApple || isDualChannel {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(daysColor)
+                            .frame(width: 6, height: 6)
 
-                    HStack(spacing: 6) {
-                        HStack(spacing: 3.5) {
-                            Text(chipTitle)
-                                .font(.system(size: 11, weight: .semibold))
-                            Image(systemName: chipIcon)
-                                .font(.system(size: 8.5, weight: .bold))
-                        }
-                        .foregroundColor(chipColor)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(chipColor.opacity(0.12))
-                        .clipShape(Capsule())
+                        Text(isDualChannel ? "宿主剩 \(displayedDays) 天" : "剩余 \(displayedDays) 天")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundColor(daysColor)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
 
-                        if isDualChannel, !manager.displayedActiveAppleID.isEmpty {
-                            Text(manager.displayedActiveAppleID)
+                        if isDualChannel, !trimmedActiveEmail.isEmpty {
+                            Text("·")
+                                .font(.system(size: 11))
+                                .foregroundColor(.secondary)
+                            Text(trimmedActiveEmail)
                                 .font(.system(size: 11))
                                 .foregroundColor(.secondary)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
-                        } else if let rememberedID = manager.rememberedTeamIDForCurrentAccount, !rememberedID.isEmpty {
-                            Text(rememberedID)
+                        } else if let displayedTeam = manager.displayedTeamID, !displayedTeam.isEmpty {
+                            Text("·")
+                                .font(.system(size: 11))
+                                .foregroundColor(.secondary)
+                            Text(displayedTeam)
                                 .font(.system(size: 11, design: .monospaced))
                                 .foregroundColor(.secondary)
                                 .lineLimit(1)
@@ -978,8 +1005,14 @@ struct AutoSignSettingsSheetView: View {
                                 .font(.system(size: 10.5, weight: .medium))
                                 .foregroundColor(.orange)
                                 .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                         }
                     }
+                } else if !manager.savedAppleAccounts.isEmpty {
+                    Text("共保存 \(manager.savedAppleAccounts.count) 个账号 · 点击恢复")
+                        .font(.system(size: 12))
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
                 } else {
                     Text(heroFallbackSubtitle)
                         .font(.system(size: 12))
@@ -988,26 +1021,54 @@ struct AutoSignSettingsSheetView: View {
                 }
             }
 
-            Spacer(minLength: 6)
+            Spacer(minLength: 4)
 
-            VStack(alignment: .center, spacing: 1) {
-                HStack(alignment: .firstTextBaseline, spacing: 2) {
-                    Text("\(displayedDays)")
-                        .font(.system(size: 20, weight: .bold, design: .rounded))
-                    Text("天")
-                        .font(.system(size: 11, weight: .semibold))
+            if canManageAccounts {
+                let chipColor: Color = manager.isLoggedInApple ? .blue : .orange
+                let isMultiActive = manager.isLoggedInApple && manager.savedAppleAccounts.count > 1
+
+                HStack(spacing: 4) {
+                    if !manager.isLoggedInApple {
+                        Text("恢复(\(manager.savedAppleAccounts.count))")
+                            .font(.system(size: 11.5, weight: .semibold))
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9, weight: .bold))
+                    } else if isMultiActive {
+                        Image(systemName: "arrow.left.arrow.right")
+                            .font(.system(size: 9.5, weight: .bold))
+                        Text("\(manager.savedAppleAccounts.count) 账号")
+                            .font(.system(size: 11.5, weight: .semibold))
+                    } else {
+                        Text("账号")
+                            .font(.system(size: 11.5, weight: .semibold))
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9, weight: .bold))
+                    }
                 }
-                .foregroundColor(daysColor)
-                Text(isDualChannel ? "宿主有效期" : "证书有效期")
-                    .font(.system(size: 9.5, weight: .medium))
-                    .foregroundColor(daysColor.opacity(0.85))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .foregroundColor(chipColor)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(chipColor.opacity(0.12))
+                .overlay(
+                    Capsule().strokeBorder(chipColor.opacity(0.22), lineWidth: 0.7)
+                )
+                .clipShape(Capsule())
+            } else {
+                Text("\(displayedDays) 天")
+                    .font(.system(size: 12, weight: .bold, design: .rounded))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .foregroundColor(daysColor)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(daysColor.opacity(0.12))
+                    .overlay(
+                        Capsule().strokeBorder(daysColor.opacity(0.22), lineWidth: 0.7)
+                    )
+                    .clipShape(Capsule())
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(
-                RoundedRectangle(cornerRadius: 13, style: .continuous)
-                    .fill(daysColor.opacity(0.12))
-            )
         }
         .contentShape(Rectangle())
 
@@ -1030,7 +1091,7 @@ struct AutoSignSettingsSheetView: View {
                 headerRowContent
             }
 
-            if manager.isLoggedInApple && !manager.config.appleID.isEmpty {
+            if manager.isLoggedInApple && !manager.displayedActiveAppleID.isEmpty {
                 GnoixRowDivider(leadingInset: 0)
 
                 NavigationLink {
@@ -1045,7 +1106,7 @@ struct AutoSignSettingsSheetView: View {
                                 .font(.system(size: 13, weight: .semibold))
                                 .foregroundColor(.primary)
                             Spacer()
-                            Text("\(manager.effectiveUsedAppIDQuota)/\(manager.effectiveMaxAppIDQuota)")
+                            Text("\(manager.displayedUsedAppIDQuota)/\(manager.displayedMaxAppIDQuota)")
                                 .font(.system(size: 12, weight: .semibold, design: .monospaced))
                                 .foregroundColor(.secondary)
                             Image(systemName: "chevron.right")
@@ -1054,10 +1115,10 @@ struct AutoSignSettingsSheetView: View {
                         }
 
                         AppIDQuotaSlotBar(
-                            liveCount: manager.registeredAppIDs.count,
-                            coolingCount: manager.coolingHistoryAppIDs.count,
-                            unknownCount: manager.unknownHistoricalAppIDQuota,
-                            maxQuota: manager.effectiveMaxAppIDQuota,
+                            liveCount: manager.displayedRegisteredAppIDs.count,
+                            coolingCount: manager.displayedCoolingHistoryAppIDs.count,
+                            unknownCount: manager.displayedUnknownHistoricalAppIDQuota,
+                            maxQuota: manager.displayedMaxAppIDQuota,
                             barHeight: 5.5,
                             spacing: 4
                         )
@@ -1065,8 +1126,6 @@ struct AutoSignSettingsSheetView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(GnoixPressButtonStyle())
-
-                GnoixRowDivider(leadingInset: 0)
 
                 HStack(spacing: 10) {
                     Button {
@@ -1079,14 +1138,16 @@ struct AutoSignSettingsSheetView: View {
                                 .font(.system(size: 12.5, weight: .semibold))
                         }
                         .foregroundColor(.blue)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 7)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 36)
                         .background(Color.blue.opacity(0.11))
-                        .clipShape(Capsule())
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                .strokeBorder(Color.blue.opacity(0.20), lineWidth: 0.6)
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
                     }
                     .buttonStyle(GnoixPressButtonStyle())
-
-                    Spacer()
 
                     Button(role: .destructive) {
                         showingLogoutConfirm = true
@@ -1095,13 +1156,17 @@ struct AutoSignSettingsSheetView: View {
                             Image(systemName: "rectangle.portrait.and.arrow.right")
                                 .font(.system(size: 11.5, weight: .semibold))
                             Text("退出账号")
-                                .font(.system(size: 12.5, weight: .medium))
+                                .font(.system(size: 12.5, weight: .semibold))
                         }
                         .foregroundColor(.red)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 7)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 36)
                         .background(Color.red.opacity(0.10))
-                        .clipShape(Capsule())
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                .strokeBorder(Color.red.opacity(0.18), lineWidth: 0.6)
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
                     }
                     .buttonStyle(GnoixPressButtonStyle())
                 }

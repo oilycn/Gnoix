@@ -202,16 +202,53 @@ final class OfficialSigningBackend: SigningBackend {
         appleID: String,
         anisetteURL: String
     ) async throws -> AppleAuthService.RegisteredAppIDsQuotaResult {
-        try await AppleAuthService.shared.fetchRegisteredAppIDsWithQuota(anisetteServerURL: anisetteURL)
+        try await AppleAuthService.shared.fetchRegisteredAppIDsWithQuota(
+            anisetteServerURL: anisetteURL,
+            expectedAppleID: appleID
+        )
     }
 
     func exportCertificateConfig(appleID: String) async throws -> (certBase64: String, password: String) {
+        let trimmed = appleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty,
+           let cached = AppleAccountStore.shared.cachedP12(forEmail: trimmed) {
+            // 过期缓存直接跳过，避免导出已失效证书
+            let expired = ZSignBridge.getCertExpirationDate(fromP12Data: cached.p12Data, password: cached.password)
+                .map { $0 < Date() } ?? false
+            if !expired {
+                return (cached.p12Data.base64EncodedString(), cached.password)
+            }
+        }
+        let expectedTeamID = trimmed.isEmpty
+            ? nil
+            : AppleAccountStore.shared.record(forEmail: trimmed)?.lastTeamID
         let config = AutoSignConfig.loadCurrent()
-        let (p12Data, p12Password, _) = try await AppleAuthService.shared.fetchOrCreateDevelopmentCertificateP12(
-            password: GnoixContainerManager.getOrCreateRandomJITLessPassword(),
-            anisetteServerURL: config.anisetteServerURL
-        )
-        return (p12Data.base64EncodedString(), p12Password)
+        // 指定账号时先临时切号：服务内部以当前活跃账号会话申请/复用证书，不切号会拿到错误账号的证书
+        var snapshot: AutoSignManager.ScopedAppleAccountSnapshot? = nil
+        if !trimmed.isEmpty {
+            snapshot = await MainActor.run {
+                AutoSignManager.shared.beginScopedAppleAccount(email: trimmed)
+            }
+            guard snapshot != nil else {
+                throw SigningBackendError.unavailable("无法切换至账号 \(trimmed) 的签名会话，已中止证书导出")
+            }
+        }
+        do {
+            let (p12Data, p12Password, _) = try await AppleAuthService.shared.fetchOrCreateDevelopmentCertificateP12(
+                password: GnoixContainerManager.getOrCreateRandomJITLessPassword(),
+                anisetteServerURL: config.anisetteServerURL,
+                expectedTeamID: expectedTeamID
+            )
+            if let snapshot {
+                await MainActor.run { AutoSignManager.shared.restoreScopedAccountSnapshot(snapshot) }
+            }
+            return (p12Data.base64EncodedString(), p12Password)
+        } catch {
+            if let snapshot {
+                await MainActor.run { AutoSignManager.shared.restoreScopedAccountSnapshot(snapshot) }
+            }
+            throw error
+        }
     }
 
     func exportP12File(appleID: String) async throws -> (p12URL: URL, password: String) {

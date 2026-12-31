@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 import Darwin
 import ZIPFoundation
 import JavaScriptCore
@@ -471,6 +472,10 @@ public final class SideRemoteInstallerService {
             }
             if isBundleIDConflictOrInvalid {
                 return "Bundle ID 冲突或无效。\n\n若桌面已存在同 Bundle ID 但不同签名的旧版应用，请先在桌面卸载该应用后重试。"
+            }
+            // 该分支必须先于通用描述文件/签名错误判断：staged 切换失败的原始错误里可能同时带 "provisioning profile" 字样
+            if message.localizedCaseInsensitiveContains("staged background update") {
+                return "IPA 已传完并进入系统 installd 覆盖切换阶段，但 make staged background update live 失败。\n\n常见原因：原应用或扩展签名结构/配置与已安装版本冲突（例如 LiveContainer 的 LiveProcess 扩展）、跨源覆盖受限或进程占用。\n建议先彻底关闭目标 App 后重试，或在「安装设置」里尝试移除扩展 / 备份数据后卸载旧版再安装。\n\n原始错误：\(message) (code=\(code), sub=\(subCode))"
             }
             if isProvisioningProfileOrEntitlementsError {
                 return "应用签名或描述文件校验未通过 (0xe8008015 / 0xe8008016)。\n\n原始错误：\(message) (code=\(code), sub=\(subCode))\n\n请检查当前设备 UDID 是否匹配，或该应用是否包含免费个人证书不支持的权限。"
@@ -1221,22 +1226,8 @@ public final class SideRemoteInstallerService {
             candidateIPs.append("127.0.0.1")
         }
         
-        // 收集候选 RemotePairing 端口列表（Bonjour 阻塞等待下移至 Step 1 RemotePairing 分支，避免拖慢免 VPN 直连 Lockdown）
-        var candidatePorts: [UInt16] = []
-        
-        // 🌟 关键：无论何种网络，Bonjour 动态发现的真实端口永远具备最高优先级！
-        for p in RemotePairingPortDiscoverer.shared.allDiscoveredPorts where p > 0 && !candidatePorts.contains(p) {
-            candidatePorts.append(p)
-        }
-        if let disc = RemotePairingPortDiscoverer.shared.discoveredPort, disc > 0 && !candidatePorts.contains(disc) {
-            candidatePorts.append(disc)
-        }
-        
-        // 其次加入历史保存成功的端口与标准 49152
-        let savedPort = UInt16(UserDefaults.standard.integer(forKey: "DiscoveredRemotePairingPort"))
-        if savedPort > 0 && !candidatePorts.contains(savedPort) {
-            candidatePorts.append(savedPort)
-        }
+        // 收集候选 RemotePairing 端口列表（非 49152 的真实动态端口始终优先于默认 49152；Bonjour 阻塞等待下移至 Step 1 RemotePairing 分支）
+        var candidatePorts: [UInt16] = RemotePairingPortDiscoverer.shared.candidatePorts
         if !candidatePorts.contains(Self.rsdPort) {
             candidatePorts.append(Self.rsdPort)
         }
@@ -1351,12 +1342,11 @@ public final class SideRemoteInstallerService {
                             throw error
                         }
                         if let ffi = error as? FFIError, (ffi.isPairVerifyExpiredOrMismatched || ffi.isConnectionResetOrVPNInterference) {
-                            // 若为双协议文件且 Lockdown 半边已报 InvalidHostID，直接给出精准双协议失效提示
+                            // 若为双协议文件且 Lockdown 半边已报 InvalidHostID，记录精准双协议提示但不截断其它候选端口（如 59981）
                             if lockdownInvalidHostID && !remoteInvalidHostID {
-                                throw fail("免 VPN 配对已失效 (InvalidHostID)。请用 GnoixPair 重新配对，或开启 10.7.0.1 回环 VPN 后重试。")
+                                lastErr = fail("免 VPN 配对已失效 (InvalidHostID)。请用 GnoixPair 重新配对，或开启 10.7.0.1 回环 VPN 后重试。")
                             }
-                            // 端口可达但系统直接掐断握手，说明配对凭证在系统端失效或被 VPN 代理重置，立即中断其它无效端口探测
-                            throw ffi
+                            continue
                         }
                     }
                 }
@@ -1366,6 +1356,7 @@ public final class SideRemoteInstallerService {
             // Wi‑Fi 环境下扫描全部候选 IP；5G 断网窗口下仅当 10.7.0.1:62078 已打通时才扫 10.7.0.1，
             // 解决重启后动态 RSD 端口漂移导致断网/快捷指令第二步连接失败的问题。
             let canScanInOfflineGlitchWindow = isNoWiFi
+                && (utunInfo.ipAddress?.hasPrefix("10.7.") == true)
                 && candidateIPs.contains("10.7.0.1")
                 && LoopbackVPNManager.isHostPortReachable(host: "10.7.0.1", ports: [62078], timeoutSeconds: 0.25)
             if !stopRemoteForLockdownFallback
@@ -2042,28 +2033,51 @@ public final class SideRemoteInstallerService {
     }
     
     // MARK: - 通过 iOS 17+ 原生 RemotePairing RSD 隧道直接注入 7 天描述文件 (SideStore 官方方案，免重装应用/秒级生效)
-    public func installProvisioningProfile(profileData: Data, pairing: PairingFile, skipWaitForNetworkRestore: Bool = false) async throws {
+    public func installProvisioningProfile(
+        profileData: Data,
+        pairing: PairingFile,
+        skipWaitForNetworkRestore: Bool = false,
+        allowInteractiveGlitchPrompt: Bool = true
+    ) async throws {
         var lastError: Error? = nil
+        let directLockdownAlreadyAvailable = pairing.hasLockdownCredentials && LoopbackVPNManager.shared.hasDirectLockdownChannel
+        let isPureCellularNoDirect = CellularNetworkChecker.shared.isNoWiFi && !directLockdownAlreadyAvailable
+        let osVer = ProcessInfo.processInfo.operatingSystemVersion
+        let isPre174 = (osVer.majorVersion < 17) || (osVer.majorVersion == 17 && osVer.minorVersion < 4)
+        let shouldFastFailBeforeGlitch = allowInteractiveGlitchPrompt && isPureCellularNoDirect
         
         // 1. 常规快速尝试 (若处于 Wi-Fi，或本地 10.7.0.1 / WireGuard 隧道正处于活跃状态，毫秒级直接完成，绝不无故打扰用户)
         do {
-            try performInstallProvisioningProfile(profileData: profileData, pairing: pairing)
+            try performInstallProvisioningProfile(
+                profileData: profileData,
+                pairing: pairing,
+                fastFailSingleAttempt: shouldFastFailBeforeGlitch
+            )
             NSLog("[SideRemoteInstaller] 🎉 初次尝试直接注入成功！(本地通道活跃，无需断网)")
             return
         } catch {
             lastError = error
             disconnect()
-            if let ffi = error as? FFIError, ffi.isInvalidService {
+            if isInvalidHostIDError(error) {
+                NSLog("[SideRemoteInstaller] 🛑 检测到配对凭证失效 (InvalidHostID)，跳过断网弹窗")
+                throw error
+            }
+            if !isPureCellularNoDirect, (error as? FFIError)?.isPairVerifyExpiredOrMismatched == true {
+                NSLog("[SideRemoteInstaller] 🛑 非纯蜂窝环境下检测到配对校验失败，跳过断网弹窗")
+                throw error
+            }
+            if let ffi = error as? FFIError, ffi.isInvalidService, (isPre174 || !isPureCellularNoDirect) {
                 NSLog("[SideRemoteInstaller] ⚡️ 检测到系统不支持该远程隧道服务 (InvalidService)，跳过 VPN 回环与断网重试，秒级降级至兼容通道")
                 throw ffi
             }
             NSLog("[SideRemoteInstaller] 初次常规注入未直接通过: %@，准备切换自愈方案...", error.localizedDescription)
         }
         
-        // 1.1 关键自愈：若当前检测到本地 VPN (10.7.0.1 / utun) 已处于活跃状态，
+        // 1.1 关键自愈：非纯蜂窝交互弹窗场景下，若当前检测到本地 VPN (10.7.0.1 / utun) 已处于活跃状态，
         // 初次失败通常是由于「先开 Gnoix 后开 VPN」导致的旧 Socket 重置，断开后立即使用 VPN 新通道快速重试一次！
+        // 纯 5G 且允许弹断网窗时直接进入 Step 2，避免重复撞 5G 10.7.0.1 失败。
         let isVPNActive = LoopbackVPNManager.shared.is10_7_LoopbackActive
-        if isVPNActive {
+        if isVPNActive && !shouldFastFailBeforeGlitch {
             NSLog("[SideRemoteInstaller] ⚡️ 检测到本地 VPN 回环通道已激活，正在使用重置后的新通道极速重试注入...")
             try? await Task.sleep(nanoseconds: 300_000_000)
             do {
@@ -2074,12 +2088,18 @@ public final class SideRemoteInstallerService {
                 lastError = error
                 NSLog("[SideRemoteInstaller] VPN 回环通道重试未通过: %@", error.localizedDescription)
                 disconnect()
+                if isInvalidHostIDError(error) {
+                    throw error
+                }
+                if !isPureCellularNoDirect, (error as? FFIError)?.isPairVerifyExpiredOrMismatched == true {
+                    throw error
+                }
             }
         }
         
-        // 2. 交互式感知弹窗方案：若处于未连接 Wi-Fi (纯蜂窝) 环境且常规注入未通，无条件启动断网卡点引导流程！
-        if CellularNetworkChecker.shared.isNoWiFi {
-            NSLog("[SideRemoteInstaller] 📱 纯蜂窝免 Wi-Fi 环境系统监听休眠，启动交互式断网感知注入流程...")
+        // 2. 交互式感知弹窗方案：若处于未连接 Wi-Fi (纯蜂窝) 环境且常规注入未通、且无可用热点直连时，启动断网卡点引导流程
+        if allowInteractiveGlitchPrompt && isPureCellularNoDirect {
+            NSLog("[SideRemoteInstaller] 📱 纯蜂窝免 Wi-Fi 环境常规注入未通，启动交互式断网感知注入流程...")
             
             await MainActor.run {
                 AutoSignManager.shared.cellularGlitchStep = .waitingForTurnOff
@@ -2099,36 +2119,44 @@ public final class SideRemoteInstallerService {
                 // 留出 0.8 秒让 iOS 内核调度本地虚拟网卡路由
                 try? await Task.sleep(nanoseconds: 800_000_000)
                 
-                self.disconnect()
-                do {
-                    try performInstallProvisioningProfile(profileData: profileData, pairing: pairing)
+                var injected = false
+                for attempt in 1...2 {
+                    self.disconnect()
+                    do {
+                        try performInstallProvisioningProfile(profileData: profileData, pairing: pairing)
+                        injected = true
+                        break
+                    } catch {
+                        lastError = error
+                        NSLog("[SideRemoteInstaller] 交互式断网注入第 %d 次未通过: %@", attempt, error.localizedDescription)
+                        if isInvalidHostIDError(error) {
+                            break
+                        }
+                        if attempt == 1 {
+                            try? await Task.sleep(nanoseconds: 600_000_000)
+                        }
+                    }
+                }
+                
+                if injected {
                     NSLog("[SideRemoteInstaller] 🎉🎉 交互式断网卡点注入成功！")
-                    
                     await MainActor.run {
-                        AutoSignManager.shared.cellularGlitchStep = .waitingForTurnOn
-                        AutoSignManager.shared.statusMessage = "🎉 描述文件已成功注入！请在控制中心重新打开「蜂窝网络」恢复上网。"
-                    }
-                    
-                    if !skipWaitForNetworkRestore {
-                        // 异步等待用户重新开启蜂窝网络（或超时自动完成）
-                        _ = await CellularNetworkChecker.shared.waitForNetworkToRestore(timeoutSeconds: 25.0)
-                    }
-                    await MainActor.run {
+                        UINotificationFeedbackGenerator().notificationOccurred(.success)
                         AutoSignManager.shared.cellularGlitchStep = .idle
                     }
                     return
-                } catch {
-                    lastError = error
-                    NSLog("[SideRemoteInstaller] 交互式断网注入失败: %@", error.localizedDescription)
+                } else {
                     await MainActor.run {
                         AutoSignManager.shared.cellularGlitchStep = .idle
                     }
+                    throw lastError ?? fail("断网注入未通过，请先重新开启蜂窝网络，并检查当前回环 VPN 配置")
                 }
             } else {
                 NSLog("[SideRemoteInstaller] 等待关闭蜂窝网络超时或用户已取消")
                 await MainActor.run {
                     AutoSignManager.shared.cellularGlitchStep = .idle
                 }
+                throw fail(isGlitchActive ? "等待关闭蜂窝网络超时，请重试" : "已取消断网续签")
             }
         }
         
@@ -2206,6 +2234,8 @@ public final class SideRemoteInstallerService {
         onProgress: @escaping (String, Double) -> Void
     ) async throws -> OpaquePointer {
         var lastError: Error?
+        let directLockdownAlreadyAvailable = pairing.hasLockdownCredentials && LoopbackVPNManager.shared.hasDirectLockdownChannel
+        let isPureCellularNoDirect = CellularNetworkChecker.shared.isNoWiFi && !directLockdownAlreadyAvailable
         
         // 1. 优先直接复用现有持久通道或常规直连
         do {
@@ -2224,13 +2254,13 @@ public final class SideRemoteInstallerService {
                 }
                 throw error
             }
-            if let ffi = error as? FFIError, ffi.isPairVerifyExpiredOrMismatched {
+            if !isPureCellularNoDirect, let ffi = error as? FFIError, ffi.isPairVerifyExpiredOrMismatched {
                 throw ffi
             }
         }
         
-        // 1.1 若检测到本地 VPN 回环通道已激活，短暂等待路由收敛后重试一次
-        if LoopbackVPNManager.shared.is10_7_LoopbackActive {
+        // 1.1 非纯蜂窝下，若检测到本地 VPN 回环通道已激活，短暂等待路由收敛后重试一次
+        if LoopbackVPNManager.shared.is10_7_LoopbackActive && !isPureCellularNoDirect {
             try? await Task.sleep(nanoseconds: 300_000_000)
             do {
                 let afc = try connectSubServiceWithAutoHeal(pairing: pairing, serviceName: "AFC") { adapter, handshake, outClient in
@@ -2250,8 +2280,8 @@ public final class SideRemoteInstallerService {
             }
         }
         
-        // 2. 若处于纯蜂窝免 Wi-Fi 环境且尚未打通持久通道，自动启动断网卡点感知引导打通隧道
-        if CellularNetworkChecker.shared.isNoWiFi {
+        // 2. 若处于纯蜂窝免 Wi-Fi 环境且尚未打通持久通道（且无热点直连），自动启动断网卡点感知引导打通隧道
+        if isPureCellularNoDirect {
             NSLog("[SideRemoteInstaller] 📱 纯蜂窝免 Wi-Fi 环境安装应用，启动交互式断网感知打通持久通道...")
             onProgress("📱 请下拉控制中心关闭「蜂窝网络」以打通免 Wi-Fi 安装通道...", 0.16)
             
@@ -2260,7 +2290,7 @@ public final class SideRemoteInstallerService {
                 AutoSignManager.shared.statusMessage = "📱 请下拉控制中心轻点关闭「蜂窝网络」，App 会自动打通安装通道..."
             }
             
-            let didTurnOff = await CellularNetworkChecker.shared.waitForCellularToTurnOff(timeoutSeconds: 15.0)
+            let didTurnOff = await CellularNetworkChecker.shared.waitForCellularToTurnOff(timeoutSeconds: 40.0)
             let isGlitchActive = await MainActor.run { AutoSignManager.shared.cellularGlitchStep != .idle }
             
             if didTurnOff && isGlitchActive {
@@ -2277,20 +2307,10 @@ public final class SideRemoteInstallerService {
                         SideFFI.connectRsd(adapter, handshake, outClient)
                     }
                     NSLog("[SideRemoteInstaller] 🎉🎉 免 Wi-Fi 断网卡点成功打通 AFC 安装通道（通道已持久保活）！")
-                    
                     await MainActor.run {
-                        AutoSignManager.shared.cellularGlitchStep = .waitingForTurnOn
-                        AutoSignManager.shared.statusMessage = "🎉 通道已锁定并开始安装！您现在可以重新打开「蜂窝网络」。"
-                    }
-                    
-                    // 异步监听恢复上网并自动收起引导状态，不阻塞当前正在进行的本地 IPA 传输安装
-                    Task {
-                        _ = await CellularNetworkChecker.shared.waitForNetworkToRestore(timeoutSeconds: 25.0)
-                        await MainActor.run {
-                            if AutoSignManager.shared.cellularGlitchStep == .waitingForTurnOn {
-                                AutoSignManager.shared.cellularGlitchStep = .idle
-                            }
-                        }
+                        UINotificationFeedbackGenerator().notificationOccurred(.success)
+                        AutoSignManager.shared.cellularGlitchStep = .idle
+                        GnoixToastCenter.shared.showSuccess("本地通道已打通并开始安装，可重新开启蜂窝网络", title: "通道已锁定")
                     }
                     return afc
                 } catch {
@@ -2300,13 +2320,14 @@ public final class SideRemoteInstallerService {
                     }
                     if isInvalidHostIDError(error) {
                         flagPairingCredentialRejected()
-                        throw error
                     }
+                    throw error
                 }
             } else {
                 await MainActor.run {
                     AutoSignManager.shared.cellularGlitchStep = .idle
                 }
+                throw fail(isGlitchActive ? "等待关闭蜂窝网络超时，请重试" : "已取消断网安装")
             }
         }
         
@@ -2561,12 +2582,14 @@ public final class SideRemoteInstallerService {
         }
     }
 
-    private func performInstallProvisioningProfile(profileData: Data, pairing: PairingFile) throws {
+    private func performInstallProvisioningProfile(profileData: Data, pairing: PairingFile, fastFailSingleAttempt: Bool = false) throws {
         // 1. 若具备 Classic Lockdown 凭证，优先走原生 IDevice Lockdown 62078 直连（内核 TCP，~50ms），
         //    彻底避开 CoreDeviceProxy 用户态 jktcp 栈在 misagent 写入时的 18s 超时，也不干扰 TXMDebugger 的 RSD 隧道。
-        //    最多尝试 2 次：首次复用/按需新建 heartbeat，若因旧心跳失效被系统挂断（early eof），则强制重建心跳后重试一次。
+        //    最多尝试 2 次：首次复用/按需新建 heartbeat，若因旧心跳失效被系统挂断（early eof），则强制重建心跳后重试一次；
+        //    纯 5G 断网前快探仅试 1 次，避免重复等待心跳超时。
         if pairing.hasLockdownCredentials, let lockdownMisagentFn = SideFFI.misagentConnect {
-            for attempt in 1...2 {
+            let maxAttempts = fastFailSingleAttempt ? 1 : 2
+            for attempt in 1...maxAttempts {
                 let forceRefresh = (attempt == 2)
                 do {
                     NSLog("[SideRemoteInstaller] 正在通过原生 Lockdown 62078 建立 misagent 会话%@...",
@@ -4400,36 +4423,42 @@ public final class RemotePairingPortDiscoverer: NSObject, NetServiceBrowserDeleg
     private var _discoveredPorts: [UInt16] = []
     private var isStarted = false
     
+    private static let persistedPortsKey = "DiscoveredRemotePairingPorts"
+    private static let legacyPortKey = "DiscoveredRemotePairingPort"
+
+    /// 优先将非默认 49152 的真实动态端口（如 59981）排在前面，防止 49152 覆盖有效动态端口
+    private static func sortPortsPreferringDynamic(_ ports: [UInt16]) -> [UInt16] {
+        var unique: [UInt16] = []
+        for p in ports where p > 0 && !unique.contains(p) {
+            unique.append(p)
+        }
+        let dynamic = unique.filter { $0 != SideRemoteInstallerService.rsdPort }
+        let defaults = unique.filter { $0 == SideRemoteInstallerService.rsdPort }
+        return dynamic + defaults
+    }
+
     public var discoveredPort: UInt16? {
-        lock.lock()
-        defer { lock.unlock() }
-        if let first = _discoveredPorts.first {
-            return first
-        }
-        if let cached = UserDefaults.standard.value(forKey: "DiscoveredRemotePairingPort") as? Int, cached > 0 {
-            return UInt16(cached)
-        }
-        return nil
+        return candidatePorts.first
     }
     
-    /// 探测与判定共用的 RSD 候选端口：持久化缓存端口 + 本次 Bonjour 实时发现端口。
-    /// 注意：`invalidateAndRefresh` 或冷启动会清空实时列表，必须保留 UserDefaults 最近有效端口兜底。
+    /// 探测与判定共用的 RSD 候选端口：实时 Bonjour 发现端口 + 持久化数组 + 旧单键兜底。
+    /// 保证非 49152 动态端口永远排在默认 49152 之前。
     public var candidatePorts: [UInt16] {
-        var result: [UInt16] = []
+        var raw: [UInt16] = []
         lock.lock()
         let live = _discoveredPorts
         lock.unlock()
-        for p in live where p > 0 && !result.contains(p) {
-            result.append(p)
-        }
-        if let cached = UserDefaults.standard.value(forKey: "DiscoveredRemotePairingPort") as? Int,
-           cached > 0, cached <= Int(UInt16.max) {
-            let port = UInt16(cached)
-            if !result.contains(port) {
-                result.append(port)
+        raw.append(contentsOf: live)
+        if let savedArray = UserDefaults.standard.array(forKey: Self.persistedPortsKey) as? [Int] {
+            for val in savedArray where val > 0 && val <= Int(UInt16.max) {
+                raw.append(UInt16(val))
             }
         }
-        return result
+        if let cached = UserDefaults.standard.value(forKey: Self.legacyPortKey) as? Int,
+           cached > 0, cached <= Int(UInt16.max) {
+            raw.append(UInt16(cached))
+        }
+        return Self.sortPortsPreferringDynamic(raw)
     }
 
     public var allDiscoveredPorts: [UInt16] {
@@ -4443,8 +4472,24 @@ public final class RemotePairingPortDiscoverer: NSObject, NetServiceBrowserDeleg
         lock.lock()
         _discoveredPorts.removeAll { $0 == port }
         _discoveredPorts.insert(port, at: 0)
+        _discoveredPorts = Self.sortPortsPreferringDynamic(_discoveredPorts)
         lock.unlock()
-        UserDefaults.standard.set(Int(port), forKey: "DiscoveredRemotePairingPort")
+
+        // 持久化最近最多 6 个端口，动态端口始终置顶，绝不用 49152 覆盖真实动态端口
+        var saved: [UInt16] = [port]
+        if let existing = UserDefaults.standard.array(forKey: Self.persistedPortsKey) as? [Int] {
+            for val in existing where val > 0 && val <= Int(UInt16.max) {
+                let u = UInt16(val)
+                if !saved.contains(u) { saved.append(u) }
+            }
+        }
+        let sorted = Array(Self.sortPortsPreferringDynamic(saved).prefix(6))
+        UserDefaults.standard.set(sorted.map { Int($0) }, forKey: Self.persistedPortsKey)
+
+        let existingLegacy = UserDefaults.standard.integer(forKey: Self.legacyPortKey)
+        if port != SideRemoteInstallerService.rsdPort || existingLegacy <= 0 {
+            UserDefaults.standard.set(Int(port), forKey: Self.legacyPortKey)
+        }
         
         // 发现有效端口后延时安全停止 Bonjour 探测，彻底避免后台 RunLoop 句柄累积导致发热与卡死
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in

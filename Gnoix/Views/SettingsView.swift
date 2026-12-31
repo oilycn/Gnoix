@@ -127,11 +127,11 @@ struct SettingsView: View {
         ) { result in
             switch result {
             case .success:
-                alertMessage = "备份导出成功"
+                GnoixToastCenter.shared.showSuccess("备份导出成功", title: "导出完成")
             case .failure(let error):
                 alertMessage = "导出失败：\(error.localizedDescription)"
+                showingAlert = true
             }
-            showingAlert = true
             exportConfigDocument = nil
         }
         .gnoixConfirmationDialog(
@@ -1050,11 +1050,8 @@ struct SettingsView: View {
                     NotificationCenter.default.post(name: NSNotification.Name("ReplaceRulesChanged"), object: nil)
                     NotificationCenter.default.post(name: NSNotification.Name("PlayHistoryChanged"), object: nil)
 
-                    // 弹出专属高质感结果卡片，确保 100% 可见
-                    self.restoreResultTitle = "恢复完成"
-                    self.restoreResultMessage = summary.description
-                    self.restoreResultIsSuccess = true
-                    self.showingRestoreResult = true
+                    // 恢复成功改为顶部气泡通知，无需手动点击确认
+                    GnoixToastCenter.shared.showSuccess(summary.description, title: "恢复完成")
                 }
             } catch {
                 DispatchQueue.main.async {

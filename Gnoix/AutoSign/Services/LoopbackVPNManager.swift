@@ -52,6 +52,8 @@ public final class LoopbackVPNManager: ObservableObject {
     private var lastSoftRouterProbeTime: Date = .distantPast
 
     private init() {
+        // 冷启动即刻开启 Bonjour 动态 RemotePairing 端口发现并持久化，避免 Wi-Fi 停留期间错失真实动态端口（如 59981）
+        RemotePairingPortDiscoverer.shared.start()
         // 初始检测一次状态
         refreshStatus(forceProbe: true)
 
@@ -121,7 +123,8 @@ public final class LoopbackVPNManager: ObservableObject {
         loopbackLockdown: Bool,
         loopbackRSD: Bool,
         loopbackDetected: Bool = false,
-        cellularGlitch: Bool = false
+        cellularGlitch: Bool = false,
+        fakeAcceptProxy: Bool = false
     ) -> PairingShieldResult {
         let mode = pairingChannelMode(pairing)
         guard mode != .none, let pairing else {
@@ -173,6 +176,14 @@ public final class LoopbackVPNManager: ObservableObject {
                 ready: true,
                 label: hasRemote && !hasLockdown ? "回环 VPN（5G 断网卡点）" : "10.7.0.1 回环（5G 断网卡点）",
                 requiresLoopback: false,
+                mode: mode
+            )
+        }
+        if fakeAcceptProxy {
+            return PairingShieldResult(
+                ready: false,
+                label: "当前 VPN 未开启 10.7.0.1 回环反射",
+                requiresLoopback: requiresLoopback,
                 mode: mode
             )
         }
@@ -348,23 +359,21 @@ public final class LoopbackVPNManager: ObservableObject {
                 // 1) 实测免 VPN 本机直连（::ffff:<en0/bridge100>:62078）
                 let directCand = self.directLockdownCandidate(timeoutSeconds: 0.25)
 
-                // 2) 实测 10.7.0.1 回环端口：分别区分 Lockdown 62078 与 RemotePairing RSD 49152/动态端口
-                let loopbackLockdownReachable = Self.isHostPortReachable(
-                    host: "10.7.0.1",
-                    ports: [62078],
-                    timeoutSeconds: 0.35
-                )
-                let rsdPorts = Self.rsdProbePorts()
-                let loopbackRSDReachable = Self.isHostPortReachable(
-                    host: "10.7.0.1",
-                    ports: rsdPorts,
-                    timeoutSeconds: 0.35
-                )
+                // 2) 实测 10.7.0.1 回环端口：分别区分 Lockdown 62078 与 RemotePairing RSD 49152/动态端口（含防 L4 假 SYN-ACK 检测）
+                let loopbackProbe = Self.probeLoopback10_7Reachability(timeoutSeconds: 0.35)
+                let loopbackLockdownReachable = loopbackProbe.lockdown
+                let loopbackRSDReachable = loopbackProbe.rsd
+                let fakeAcceptProxy = loopbackProbe.fakeAcceptProxy
                 let hasDedicatedLoopbackInterface = utunInfo.active && (utunInfo.ipAddress?.hasPrefix("10.7.") == true)
                 let loopbackDetected = loopbackLockdownReachable || loopbackRSDReachable || hasDedicatedLoopbackInterface
                 let loopbackReachable = loopbackLockdownReachable || loopbackRSDReachable
-                let cellularGlitch = directCand == nil && !loopbackReachable
-                    && Self.isCellularGlitchEligible(hasDedicatedLoopbackInterface: hasDedicatedLoopbackInterface)
+                let isRemoteOnly = (pairingMode == .remoteOnly)
+                let cellularGlitch = fakeAcceptProxy ? false : Self.isCellularGlitchEligible(
+                    hasDedicatedLoopbackInterface: hasDedicatedLoopbackInterface,
+                    hasReachableDirectChannel: isRemoteOnly ? false : (directCand != nil),
+                    loopbackReachable: loopbackReachable,
+                    ignoreDirectLockdownCandidates: isRemoteOnly
+                )
                 if pairingSnapshot?.hasRemotePairingCredentials == true && loopbackLockdownReachable && !loopbackRSDReachable {
                     RemotePairingPortDiscoverer.shared.start()
                 }
@@ -377,6 +386,9 @@ public final class LoopbackVPNManager: ObservableObject {
                 } else if loopbackReachable {
                     rawReady = true
                     rawName = hasDedicatedLoopbackInterface ? "回环 VPN 已就绪 (10.7.0.1)" : "软路由/代理回环 (10.7.0.1)"
+                } else if fakeAcceptProxy {
+                    rawReady = false
+                    rawName = "当前 VPN 未开启回环反射"
                 } else if cellularGlitch {
                     rawReady = false
                     rawName = "回环 VPN（5G 断网卡点）"
@@ -392,7 +404,8 @@ public final class LoopbackVPNManager: ObservableObject {
                     loopbackLockdown: loopbackLockdownReachable,
                     loopbackRSD: loopbackRSDReachable,
                     loopbackDetected: loopbackDetected,
-                    cellularGlitch: cellularGlitch
+                    cellularGlitch: cellularGlitch,
+                    fakeAcceptProxy: fakeAcceptProxy
                 )
 
                 self.lastSoftRouterReachable = rawReady
@@ -446,11 +459,8 @@ public final class LoopbackVPNManager: ObservableObject {
             return (true, "检测到免 VPN 本机直连通道 (\(cand.interfaceName))")
         }
 
-        let loopbackReady = LoopbackVPNManager.isHostPortReachable(
-            host: "10.7.0.1",
-            ports: [62078] + LoopbackVPNManager.rsdProbePorts(),
-            timeoutSeconds: 0.35
-        )
+        let loopbackProbe = Self.probeLoopback10_7Reachability(timeoutSeconds: 0.35)
+        let loopbackReady = loopbackProbe.lockdown || loopbackProbe.rsd
         if loopbackReady {
             let utunInfo = getActiveUtunInfo()
             let isDedicated = utunInfo.active && (utunInfo.ipAddress?.hasPrefix("10.7.") == true)
@@ -464,7 +474,7 @@ public final class LoopbackVPNManager: ObservableObject {
         }
 
         let utunInfo = getActiveUtunInfo()
-        let failLabel = utunInfo.active ? "VPN 接口未打通回环" : "未就绪"
+        let failLabel = loopbackProbe.fakeAcceptProxy ? "当前 VPN 未开启回环反射" : (utunInfo.active ? "VPN 接口未打通回环" : "未就绪")
         await MainActor.run {
             self.isConnected = false
             self.isConnecting = false
@@ -509,11 +519,8 @@ public final class LoopbackVPNManager: ObservableObject {
 
     /// 仅判断 10.7.0.1 回环端口是否真实可达（不含免 VPN 直连）
     public var has10_7LoopbackOnly: Bool {
-        LoopbackVPNManager.isHostPortReachable(
-            host: "10.7.0.1",
-            ports: [62078] + LoopbackVPNManager.rsdProbePorts(),
-            timeoutSeconds: 0.3
-        )
+        let r = Self.probeLoopback10_7Reachability(timeoutSeconds: 0.3)
+        return r.lockdown || r.rsd
     }
 
     /// 当前是否存在已实测可达的本机通道（与左上角标志完全同源，避免任何假阳性）
@@ -552,15 +559,37 @@ public final class LoopbackVPNManager: ObservableObject {
         }
     }
 
-    /// 仅当无 Wi‑Fi、无个人热点等直连候选、蜂窝网卡 pdp_ip* 活跃且已挂载 10.7.* 回环 utun 时，
-    /// 才判定可使用 5G 断网卡点模式，避免 Wi‑Fi / 飞行模式 / 普通代理 VPN 误报绿灯。
-    private static func isCellularGlitchEligible(hasDedicatedLoopbackInterface: Bool) -> Bool {
-        guard hasDedicatedLoopbackInterface else { return false }
+    /// 纯蜂窝环境：无 Wi‑Fi，且蜂窝数据处于活跃状态。
+    /// - Parameter ignoreDirectLockdownCandidates: 纯 RemotePairing 模式下无法使用 `bridge100:62078` 免 VPN 直连，
+    ///   因此即使个人热点接口存在，仍视为需要回环 / 断网卡点的蜂窝环境。
+    private static func isPureCellularEnvironment(ignoreDirectLockdownCandidates: Bool = false) -> Bool {
         guard !NetworkInterface.isWiFiActive() else { return false }
-        guard NetworkInterface.directLockdownCandidates().isEmpty else { return false }
-        return NetworkInterface.ipv4Entries().contains {
-            $0.name.hasPrefix("pdp_ip") && $0.isActive
+        if !ignoreDirectLockdownCandidates {
+            guard NetworkInterface.directLockdownCandidates().isEmpty else { return false }
         }
+        return CellularNetworkChecker.shared.isCellularDataActiveNow || NetworkInterface.isCellularInterfaceActive()
+    }
+
+    /// 判定是否可使用 5G 断网卡点模式（仅在纯蜂窝、无可用直连、10.7.0.1 尚未握手时调用）：
+    /// 1) 标准 10.7.* 回环虚拟网卡（LocalDevVPN / WireGuard / 内置回环）；
+    /// 2) 小火箭 / Loon / Stash 等第三方代理隧道：utun 不是 10.7.*，但 10.7.0.1 的 TCP 探测收到了
+    ///    本机 RST（ECONNREFUSED / ECONNRESET）。这说明代理已把 10.7.0.1 反射回本机，只是纯蜂窝下
+    ///    iOS 会把本地 lockdownd/RSD 收回 127.0.0.1，未在 10.7.0.1 上监听；此类场景可以通过
+    ///    “断开蜂窝触发网络栈/接口重建 → 本地服务重新监听”的断网卡点窗口完成握手。
+    /// 不能仅凭“存在任意 utun”放行：普通代理若未配置 10.7.0.1 本机反射，探测通常是超时 / 无路由，
+    /// 必须继续判为未就绪，避免误报绿灯。
+    private static func isCellularGlitchEligible(
+        hasDedicatedLoopbackInterface: Bool,
+        hasReachableDirectChannel: Bool,
+        loopbackReachable: Bool,
+        ignoreDirectLockdownCandidates: Bool = false
+    ) -> Bool {
+        guard !hasReachableDirectChannel, !loopbackReachable else { return false }
+        guard isPureCellularEnvironment(ignoreDirectLockdownCandidates: ignoreDirectLockdownCandidates) else { return false }
+        if hasDedicatedLoopbackInterface { return true }
+        guard activeUtunInfoSnapshot().active else { return false }
+        let diagnostic = probeHostPortDiagnostic(host: "10.7.0.1", port: 62078, timeoutSeconds: 0.35)
+        return diagnostic.failureKind.indicatesLocalReflect
     }
 
     /// RSD 候选端口（49152 + 动态发现/缓存端口）
@@ -588,14 +617,21 @@ public final class LoopbackVPNManager: ObservableObject {
 
         let directEntry = directLockdownCandidate(timeoutSeconds: 0.18)
         let directLockdownReady = directEntry != nil
-        let loopbackLockdownReady = Self.isHostPortReachable(host: "10.7.0.1", ports: [62078], timeoutSeconds: 0.35)
-        let loopbackRSDReady = Self.isHostPortReachable(host: "10.7.0.1", ports: Self.rsdProbePorts(), timeoutSeconds: 0.35)
+        let loopbackProbe = Self.probeLoopback10_7Reachability(timeoutSeconds: 0.35)
+        let loopbackLockdownReady = loopbackProbe.lockdown
+        let loopbackRSDReady = loopbackProbe.rsd
+        let fakeAcceptProxy = loopbackProbe.fakeAcceptProxy
         let utunInfo = Self.activeUtunInfoSnapshot()
         let hasDedicatedLoopbackInterface = utunInfo.active && (utunInfo.ipAddress?.hasPrefix("10.7.") == true)
         let loopbackReachable = loopbackLockdownReady || loopbackRSDReady
         let loopbackDetected = loopbackReachable || hasDedicatedLoopbackInterface
-        let cellularGlitch = !directLockdownReady && !loopbackReachable
-            && Self.isCellularGlitchEligible(hasDedicatedLoopbackInterface: hasDedicatedLoopbackInterface)
+        let remoteOnly = hasRemote && !hasLockdown
+        let cellularGlitch = fakeAcceptProxy ? false : Self.isCellularGlitchEligible(
+            hasDedicatedLoopbackInterface: hasDedicatedLoopbackInterface,
+            hasReachableDirectChannel: remoteOnly ? false : directLockdownReady,
+            loopbackReachable: loopbackReachable,
+            ignoreDirectLockdownCandidates: remoteOnly
+        )
 
         if hasRemote && loopbackLockdownReady && !loopbackRSDReady {
             RemotePairingPortDiscoverer.shared.start()
@@ -633,7 +669,7 @@ public final class LoopbackVPNManager: ObservableObject {
             isGlitchMode = true
         } else {
             ready = false
-            label = "未就绪"
+            label = fakeAcceptProxy ? "当前 VPN 未开启回环反射" : "未就绪"
         }
 
         if ready {
@@ -651,14 +687,20 @@ public final class LoopbackVPNManager: ObservableObject {
         }
 
         let message: String
-        if hasRemote && !hasLockdown {
-            message = "RemotePairing 模式必须开启本地回环 VPN（LocalDevVPN / WireGuard / 软路由 / 内置回环）；也可以在 Wi‑Fi 下导入 GnoixPair Lockdown 配对文件，自动合并后走免 VPN 直连。"
+        if fakeAcceptProxy {
+            if hasRemote && !hasLockdown {
+                message = "检测到当前 VPN 仅拦截了 10.7.0.1 但未反射回本机。请切换至支持 10.7.0.1 本地反射的回环 VPN，或在 Wi‑Fi 下导入 Lockdown 配对文件以支持免 VPN 直连。"
+            } else {
+                message = "检测到当前 VPN 仅拦截了 10.7.0.1 但未反射回本机，无法完成回环握手。请连接 Wi‑Fi/热点免 VPN 直连，或切换至支持 10.7.0.1 本地反射的回环 VPN。"
+            }
+        } else if hasRemote && !hasLockdown {
+            message = "RemotePairing 模式不支持免 VPN 直连（含 Wi‑Fi/热点），请开启 10.7.0.1 本地回环通道或内置回环；纯 5G 需配合断网卡点/两段续签。也可在 Wi‑Fi 下导入 GnoixPair Lockdown 配对文件，自动合并后免 VPN 直连。"
         } else if hasLockdown && hasRemote {
-            message = "连接 Wi‑Fi/个人热点可免 VPN 直连；纯蜂窝请开启 10.7.0.1 回环 VPN（LocalDevVPN / WireGuard / 软路由 / 内置回环）。"
+            message = "Wi‑Fi 或热点激活时可免 VPN 直连；5G 未开热点请开启 10.7.0.1 本地回环通道并配合断网卡点/两段续签。"
         } else if hasLockdown {
-            message = "连接 Wi‑Fi/个人热点可免 VPN 直连；纯蜂窝请开启 10.7.0.1 回环 VPN（LocalDevVPN / WireGuard / 软路由 / 内置回环）。"
+            message = "Wi‑Fi 或热点激活时可免 VPN 直连；5G 未开热点请开启 10.7.0.1 本地回环通道并配合断网卡点/两段续签。"
         } else {
-            message = "连接 Wi‑Fi/个人热点可免 VPN 直连；纯蜂窝请开启 10.7.0.1 回环 VPN（LocalDevVPN / WireGuard / 软路由 / 内置回环）。"
+            message = "Wi‑Fi 或热点激活时可免 VPN 直连；5G 未开热点请开启 10.7.0.1 本地回环通道并配合断网卡点/两段续签。"
         }
         return InstallChannelAssessment(
             ready: false,
@@ -754,16 +796,19 @@ public final class LoopbackVPNManager: ObservableObject {
             )
         }
 
-        // 2) 10.7.0.1：软路由反射 / 本地回环 VPN 的出口地址（包含持久化动态 RSD 端口）
-        var loopbackProbePorts = [62078]
-        for port in Self.rsdProbePorts() where !loopbackProbePorts.contains(port) {
-            loopbackProbePorts.append(port)
-        }
-        if let port = Self.firstReachablePort(host: "10.7.0.1", ports: loopbackProbePorts, timeoutSeconds: 0.35) {
-            let kind: ChannelKind = (utunInfo.active && (utunAddress?.hasPrefix("10.7.") ?? false))
-                ? .loopbackVPN
-                : .routerReflect
-            return ChannelProbe(kind: kind, endpoint: "10.7.0.1:\(port)", utunAddress: utunAddress)
+        // 2) 10.7.0.1：软路由反射 / 本地回环 VPN 的出口地址（包含持久化动态 RSD 端口，且防 L4 假 SYN-ACK 误报）
+        let loopbackProbe = Self.probeLoopback10_7Reachability(timeoutSeconds: 0.35)
+        if loopbackProbe.lockdown || loopbackProbe.rsd {
+            var loopbackProbePorts = [62078]
+            for port in Self.rsdProbePorts() where !loopbackProbePorts.contains(port) {
+                loopbackProbePorts.append(port)
+            }
+            if let port = Self.firstReachablePort(host: "10.7.0.1", ports: loopbackProbePorts, timeoutSeconds: 0.35) {
+                let kind: ChannelKind = (utunInfo.active && (utunAddress?.hasPrefix("10.7.") ?? false))
+                    ? .loopbackVPN
+                    : .routerReflect
+                return ChannelProbe(kind: kind, endpoint: "10.7.0.1:\(port)", utunAddress: utunAddress)
+            }
         }
 
         // 3) 存在 utun 但 10.7.0.1 不可达（代理软件，或 VPN 半通）
@@ -804,8 +849,33 @@ public final class LoopbackVPNManager: ObservableObject {
     }
 
     public struct HostPortProbeDiagnostic {
+        /// TCP 探测失败分类，用于区分「本机反射已生效但端口未监听」与「无路由 / 超时」，
+        /// 避免把未配置 10.7.0.1 回环的普通代理 VPN 误判为 5G 断网卡点就绪。
+        public enum FailureKind: String {
+            case none
+            case refused
+            case reset
+            case timeout
+            case unreachable
+            case notPermitted
+            case resolution
+            case other
+
+            /// 是否收到了本机 TCP RST：说明 10.7.0.1 已被代理/回环隧道反射回本机，只是对应端口暂未监听。
+            public var indicatesLocalReflect: Bool {
+                self == .refused || self == .reset
+            }
+        }
+
         public let reachable: Bool
         public let reason: String
+        public let failureKind: FailureKind
+
+        public init(reachable: Bool, reason: String, failureKind: FailureKind = .other) {
+            self.reachable = reachable
+            self.reason = reason
+            self.failureKind = reachable ? .none : failureKind
+        }
     }
 
     /// 单端口 TCP 探测并返回可读失败原因（用于体检页定位 LocalDevVPN/路由/权限问题）
@@ -814,6 +884,8 @@ public final class LoopbackVPNManager: ObservableObject {
         port: Int = 62078,
         timeoutSeconds: Double = 0.5
     ) -> HostPortProbeDiagnostic {
+        typealias FailureKind = HostPortProbeDiagnostic.FailureKind
+
         func describe(_ code: Int32) -> String {
             switch code {
             case EPERM:
@@ -821,11 +893,27 @@ public final class LoopbackVPNManager: ObservableObject {
             case ECONNREFUSED:
                 return "连接被拒绝（路由已进入隧道但端口未监听；蜂窝数据下系统会拒绝新连接）"
             case EHOSTUNREACH, ENETUNREACH:
-                return "无路由（10.7.0.1 未进入 LocalDevVPN 隧道）"
+                return "无路由（10.7.0.1 未进入回环隧道）"
             case ETIMEDOUT:
                 return "连接超时（回环数据包未返回）"
             default:
                 return "连接失败 (errno=\(code))"
+            }
+        }
+        func failureKind(_ code: Int32) -> FailureKind {
+            switch code {
+            case ECONNREFUSED:
+                return .refused
+            case ECONNRESET:
+                return .reset
+            case ETIMEDOUT:
+                return .timeout
+            case EHOSTUNREACH, ENETUNREACH:
+                return .unreachable
+            case EPERM, EACCES:
+                return .notPermitted
+            default:
+                return .other
             }
         }
 
@@ -836,7 +924,7 @@ public final class LoopbackVPNManager: ObservableObject {
         let status = getaddrinfo(host, String(port), &hints, &servinfo)
         guard status == 0, servinfo != nil else {
             if let servinfo { freeaddrinfo(servinfo) }
-            return HostPortProbeDiagnostic(reachable: false, reason: "地址解析失败")
+            return HostPortProbeDiagnostic(reachable: false, reason: "地址解析失败", failureKind: .resolution)
         }
         defer { freeaddrinfo(servinfo) }
 
@@ -847,10 +935,12 @@ public final class LoopbackVPNManager: ObservableObject {
             cursor = info.pointee.ai_next
         }
         var lastReason = "未取得可用地址"
+        var lastKind: FailureKind = .other
         for info in addresses {
             let sock = socket(info.ai_family, info.ai_socktype, info.ai_protocol)
             guard sock >= 0 else {
                 lastReason = "创建 socket 失败 (errno=\(errno))"
+                lastKind = .other
                 continue
             }
             defer { Darwin.close(sock) }
@@ -867,11 +957,13 @@ public final class LoopbackVPNManager: ObservableObject {
             }
             if errno != EINPROGRESS {
                 lastReason = describe(errno)
+                lastKind = failureKind(errno)
                 continue
             }
 
             let deadline = Date().addingTimeInterval(timeoutSeconds)
             var reason: String? = nil
+            var kind: FailureKind = .other
             while true {
                 let remainingMs = Int32(max(1, deadline.timeIntervalSinceNow * 1000))
                 var pfd = pollfd(fd: sock, events: Int16(POLLOUT), revents: 0)
@@ -884,24 +976,31 @@ public final class LoopbackVPNManager: ObservableObject {
                             return HostPortProbeDiagnostic(reachable: true, reason: "已连接")
                         }
                         reason = describe(err)
+                        kind = failureKind(err)
                     } else {
                         reason = "读取 socket 状态失败 (errno=\(errno))"
+                        kind = .other
                     }
                     break
                 }
                 if pollRes == 0 {
                     reason = "等待握手超时（10.7.0.1 数据包未回环）"
+                    kind = .timeout
                     break
                 }
                 if errno == EINTR && deadline.timeIntervalSinceNow > 0 {
                     continue
                 }
                 reason = "轮询失败 (errno=\(errno))"
+                kind = .other
                 break
             }
-            if let reason { lastReason = reason }
+            if let reason {
+                lastReason = reason
+                lastKind = kind
+            }
         }
-        return HostPortProbeDiagnostic(reachable: false, reason: lastReason)
+        return HostPortProbeDiagnostic(reachable: false, reason: lastReason, failureKind: lastKind)
     }
 
     /// 毫秒级非阻塞探测关键回环端口是否畅通（同时支持 IPv4 与 ::ffff:<ip> IPv6 映射地址）
@@ -912,6 +1011,135 @@ public final class LoopbackVPNManager: ObservableObject {
             }
         }
         return false
+    }
+
+    /// 向 10.7.0.1:62078 发送无鉴权 Lockdown QueryType 请求，验证是否真正通到本机 lockdownd（区分 L4 代理假 SYN-ACK）
+    private static func probeLockdownQueryType(host: String = "10.7.0.1", port: Int = 62078, timeoutSeconds: Double = 0.4) -> Bool {
+        var hints = addrinfo()
+        hints.ai_family = AF_UNSPEC
+        hints.ai_socktype = SOCK_STREAM
+        var servinfo: UnsafeMutablePointer<addrinfo>?
+        let status = getaddrinfo(host, String(port), &hints, &servinfo)
+        guard status == 0, let info = servinfo else {
+            if let servinfo { freeaddrinfo(servinfo) }
+            return false
+        }
+        defer { freeaddrinfo(servinfo) }
+
+        let sock = socket(info.pointee.ai_family, info.pointee.ai_socktype, info.pointee.ai_protocol)
+        guard sock >= 0 else { return false }
+        defer { Darwin.close(sock) }
+
+        var noSigPipe: Int32 = 1
+        _ = setsockopt(sock, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+
+        let flags = fcntl(sock, F_GETFL, 0)
+        _ = fcntl(sock, F_SETFL, flags | O_NONBLOCK)
+
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        var res = connect(sock, info.pointee.ai_addr, info.pointee.ai_addrlen)
+        if res != 0 && errno == EINTR {
+            res = connect(sock, info.pointee.ai_addr, info.pointee.ai_addrlen)
+        }
+        if res != 0 {
+            guard errno == EINPROGRESS else { return false }
+            while true {
+                let remainingMs = Int32(max(1, deadline.timeIntervalSinceNow * 1000))
+                var pfd = pollfd(fd: sock, events: Int16(POLLOUT), revents: 0)
+                let pollRes = poll(&pfd, 1, remainingMs)
+                if pollRes > 0 {
+                    var err: Int32 = 0
+                    var errLen = socklen_t(MemoryLayout<Int32>.size)
+                    guard getsockopt(sock, SOL_SOCKET, SO_ERROR, &err, &errLen) == 0, err == 0 else {
+                        return false
+                    }
+                    break
+                } else if pollRes == 0 {
+                    return false
+                } else if errno == EINTR && deadline.timeIntervalSinceNow > 0 {
+                    continue
+                } else {
+                    return false
+                }
+            }
+        }
+
+        let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\"><plist version=\"1.0\"><dict><key>Request</key><string>QueryType</string></dict></plist>"
+        let body = Data(xml.utf8)
+        var lengthBE = UInt32(body.count).bigEndian
+        var packet = Data(bytes: &lengthBE, count: 4)
+        packet.append(body)
+
+        var sentTotal = 0
+        let packetBytes = [UInt8](packet)
+        while sentTotal < packetBytes.count {
+            let written = packetBytes.withUnsafeBytes { raw -> Int in
+                guard let base = raw.baseAddress else { return -1 }
+                return Darwin.send(sock, base.advanced(by: sentTotal), packetBytes.count - sentTotal, 0)
+            }
+            if written > 0 {
+                sentTotal += written
+            } else if written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && deadline.timeIntervalSinceNow > 0 {
+                let remainingMs = Int32(max(1, deadline.timeIntervalSinceNow * 1000))
+                var pfd = pollfd(fd: sock, events: Int16(POLLOUT), revents: 0)
+                if poll(&pfd, 1, remainingMs) <= 0 { return false }
+            } else {
+                return false
+            }
+        }
+
+        var buffer = [UInt8](repeating: 0, count: 512)
+        var received = 0
+        while received < buffer.count && deadline.timeIntervalSinceNow > 0 {
+            let remainingMs = Int32(max(1, deadline.timeIntervalSinceNow * 1000))
+            var pfd = pollfd(fd: sock, events: Int16(POLLIN), revents: 0)
+            let pollRes = poll(&pfd, 1, remainingMs)
+            if pollRes < 0 {
+                if errno == EINTR { continue }
+                return false
+            }
+            if pollRes == 0 { break }
+            let n = Darwin.recv(sock, &buffer[received], buffer.count - received, 0)
+            if n > 0 {
+                received += n
+                if received >= 4 {
+                    let respLen = (Int(buffer[0]) << 24) | (Int(buffer[1]) << 16) | (Int(buffer[2]) << 8) | Int(buffer[3])
+                    if respLen < 16 || respLen > 65536 { return false }
+                    if received >= 4 + min(respLen, buffer.count - 4) { break }
+                }
+            } else if n == 0 {
+                // 对端 EOF：若已收到合法包头与足够正文则继续校验，否则视为假握手秒断
+                break
+            } else {
+                if errno == EAGAIN || errno == EWOULDBLOCK { continue }
+                return false
+            }
+        }
+
+        guard received > 4 else { return false }
+        let respLen = (Int(buffer[0]) << 24) | (Int(buffer[1]) << 16) | (Int(buffer[2]) << 8) | Int(buffer[3])
+        guard respLen >= 16 && respLen <= 65536 else { return false }
+        let payload = String(decoding: buffer[4..<received], as: UTF8.self)
+        return payload.contains("com.apple.mobile.lockdown") || payload.contains("plist")
+    }
+
+    /// 统一探测 10.7.0.1 的 Lockdown 与 RemotePairing RSD 可达性，并使用哨兵端口 + QueryType 过滤 L4 代理假 SYN-ACK 误报
+    static func probeLoopback10_7Reachability(timeoutSeconds: Double = 0.35) -> (lockdown: Bool, rsd: Bool, fakeAcceptProxy: Bool) {
+        let rawLockdown = isHostPortReachable(host: "10.7.0.1", ports: [62078], timeoutSeconds: timeoutSeconds)
+        let rawRSD = isHostPortReachable(host: "10.7.0.1", ports: rsdProbePorts(), timeoutSeconds: timeoutSeconds)
+        guard rawLockdown || rawRSD else {
+            return (false, false, false)
+        }
+        // 哨兵端口 62077 必然未监听：若真实返回 ECONNREFUSED 则为内核/L3 反射，可直接采信
+        let sentinelAccepted = isHostPortReachable(host: "10.7.0.1", ports: [62077], timeoutSeconds: min(timeoutSeconds, 0.2))
+        guard sentinelAccepted else {
+            return (rawLockdown, rawRSD, false)
+        }
+        // 检测到 L4 假 SYN-ACK 接管，进一步发无鉴权 QueryType 确认是否真的通到本机 lockdownd
+        if probeLockdownQueryType(host: "10.7.0.1", port: 62078, timeoutSeconds: 0.4) {
+            return (rawLockdown, rawRSD, false)
+        }
+        return (false, false, true)
     }
 
     /// 当前活跃 utun 的可读摘要（例如 `utun6 10.7.1.1/32`），供体检页与日志定位

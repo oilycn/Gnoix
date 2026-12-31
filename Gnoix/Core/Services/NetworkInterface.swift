@@ -121,6 +121,48 @@ enum NetworkInterface {
         }
     }
 
+    /// 底层物理蜂窝网卡（pdp_ip*）是否处于活跃且持有有效非链路本地 IPv4 / IPv6 地址（兼容纯 IPv6 5G）。
+    /// 注意：iOS 上 VoLTE/IMS 专用副网卡可能也以 pdp_ip* 出现，因此上层应优先结合 NWPathMonitor(requiredInterfaceType: .cellular)。
+    static func isCellularInterfaceActive() -> Bool {
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return false }
+        defer { freeifaddrs(ifaddr) }
+
+        var ptr: UnsafeMutablePointer<ifaddrs>? = first
+        while let current = ptr {
+            defer { ptr = current.pointee.ifa_next }
+
+            let name = String(cString: current.pointee.ifa_name)
+            guard name.hasPrefix("pdp_ip") else { continue }
+
+            let flags = Int32(current.pointee.ifa_flags)
+            guard (flags & IFF_UP) != 0, (flags & IFF_RUNNING) != 0,
+                  let addr = current.pointee.ifa_addr else { continue }
+
+            let family = addr.pointee.sa_family
+            guard family == sa_family_t(AF_INET) || family == sa_family_t(AF_INET6) else { continue }
+
+            var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            let len = socklen_t(family == sa_family_t(AF_INET)
+                                ? MemoryLayout<sockaddr_in>.size
+                                : MemoryLayout<sockaddr_in6>.size)
+            guard getnameinfo(addr, len, &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 else { continue }
+
+            let ip = String(cString: host).lowercased()
+            if family == sa_family_t(AF_INET) {
+                if !ip.isEmpty && ip != "0.0.0.0" && !ip.hasPrefix("127.") && !ip.hasPrefix("169.254.") {
+                    return true
+                }
+            } else {
+                // 排除 IPv6 环回、未指定与链路本地 fe80::
+                if !ip.isEmpty && !ip.hasPrefix("fe80:") && ip != "::1" && ip != "::" {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     /// 已启用的 utun 虚拟网卡（VPN），优先返回 10.7.* 网段
     static func activeUtunIPv4() -> Entry? {
         let candidates = ipv4Entries().filter {

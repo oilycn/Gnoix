@@ -514,13 +514,18 @@ public struct ContainerBorrowShellInstallSheetView: View {
                 await MainActor.run {
                     self.isExecuting = false
                     self.isSuccessResult = result.success
-                    let title = result.success ? "🎉 借壳安装成功" : "安装未完成"
-                    let msg = result.success
-                        ? "《\(app.name)》已成功借壳安装至您的 iOS 主屏幕！现在返回手机桌面即可像原生应用一样直接使用，享有独立沙盒与完整设备运存。"
-                        : result.message
-                    self.alertTitle = title
-                    self.alertMessage = msg
-                    self.executionResult = (result.success, title, msg)
+                    if result.success {
+                        let msg = "《\(app.name)》已成功借壳安装至您的 iOS 主屏幕！现在返回手机桌面即可像原生应用一样直接使用，享有独立沙盒与完整设备运存。"
+                        self.executionResult = (true, "借壳安装成功", msg)
+                        GnoixToastCenter.shared.showSuccess(msg, title: "🎉 借壳安装成功")
+                        self.dismiss()
+                    } else {
+                        let title = "安装未完成"
+                        let msg = result.message
+                        self.alertTitle = title
+                        self.alertMessage = msg
+                        self.executionResult = (false, title, msg)
+                    }
                 }
             } catch {
                 if let tempURL = exportedIPAURL {

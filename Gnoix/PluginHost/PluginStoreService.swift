@@ -55,7 +55,16 @@ public enum PluginStoreCategory: String, CaseIterable, Identifiable, Codable {
         }
 
         let lowerID = pluginID.lowercased()
-        if lowerID.contains("runtime") || lowerID.contains("engine") || lowerID.contains("bridge") {
+        if lowerID == "yingmu" || lowerID == "video" {
+            return .media
+        }
+        if lowerID == "novel" || lowerID == "bookshelf" {
+            return .reading
+        }
+        if lowerID == "music" {
+            return .music
+        }
+        if lowerID.contains("runtime") || lowerID.contains("engine") || lowerID.contains("bridge") || lowerID == "minimuxer" {
             return .runtime
         }
         return .utility
@@ -183,10 +192,12 @@ public final class PluginStoreService: ObservableObject {
            let officialURL = URL(string: officialRaw),
            officialURL.scheme?.lowercased() == "https",
            officialURL.host != nil {
+            let officialURLString = officialURL.absoluteString
+            loaded.removeAll { $0.url.caseInsensitiveCompare(officialURLString) == .orderedSame }
             let officialSource = PluginStoreSource(
                 id: Self.officialSourceID,
                 name: "官方商店",
-                url: officialURL.absoluteString,
+                url: officialURLString,
                 isOfficial: true,
                 isEnabled: true
             )

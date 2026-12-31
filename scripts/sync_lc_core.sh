@@ -76,7 +76,7 @@ fi
 echo "📦 [2/4] 正在同步子模块与编译依赖..."
 git -C "$LC_DIR" submodule update --init --recursive --depth 1
 
-if [[ ! -d "$LC_DIR/Dependencies/OpenSSL.xcframework" ]]; then
+if [[ -f "$LC_DIR/.github/prepare_dependencies.sh" && ! -d "$LC_DIR/Dependencies/OpenSSL.xcframework" ]]; then
     echo "📥 正在准备官方 OpenSSL.xcframework..."
     (
         cd "$LC_DIR"
@@ -146,7 +146,12 @@ sync_framework "CydiaSubstrate.framework"
 # Gnoix 的 LCContainerModule target 会直接编译 Vendor/LiveContainer/LiveContainerSwiftUI 源码，
 # 避免手工维护分叉，并保证上游 UI/逻辑更新后可直接同步生效。
 sync_dylib "TweakLoader.dylib"
-sync_dylib "ZSign.dylib"
+if [[ -f "$LC_FW/ZSign.dylib" ]]; then
+    sync_dylib "ZSign.dylib"
+elif [[ -f "$FRAMEWORKS_DIR/ZSign.dylib" ]]; then
+    rm -f "$FRAMEWORKS_DIR/ZSign.dylib"
+    echo "  - [removed]   ZSign.dylib（上游已切换为 Security.framework 签名器）"
+fi
 sync_dylib "TestJITLess.dylib"
 
 cat > "$FRAMEWORKS_DIR/LC_CORE_VERSION.txt" <<EOF

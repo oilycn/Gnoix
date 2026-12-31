@@ -545,9 +545,10 @@ public struct ContainerTweakManagerView: View {
         do {
             try containerManager.cleanAllTweaks(for: app)
             reloadTweaks()
-            alertTitle = "已清空"
-            alertMessage = "已彻底移除《\(app.name)》注入的所有沙盒插件动态库。"
-            showingAlert = true
+            GnoixToastCenter.shared.showSuccess(
+                "已彻底移除《\(app.name)》注入的所有沙盒插件动态库。",
+                title: "已清空"
+            )
         } catch {
             alertTitle = "清空失败"
             alertMessage = error.localizedDescription
@@ -630,9 +631,10 @@ public struct ContainerTweakManagerView: View {
                         self.alertMessage = "\(successInfo)失败原因:\n\(failedMessages.joined(separator: "\n"))"
                         self.showingAlert = true
                     } else if !successNames.isEmpty {
-                        self.alertTitle = "导入成功"
-                        self.alertMessage = "已为《\(app.name)》导入 \(successNames.count) 个沙盒插件：\n\(successNames.joined(separator: ", "))\n\n请重新启动该应用以加载插件。若应用无法启动，请关闭最近导入的插件后重试。"
-                        self.showingAlert = true
+                        GnoixToastCenter.shared.showSuccess(
+                            "已为《\(app.name)》导入 \(successNames.count) 个沙盒插件：\n\(successNames.joined(separator: ", "))\n\n请重新启动该应用以加载插件。若应用无法启动，请关闭最近导入的插件后重试。",
+                            title: "导入成功"
+                        )
                     }
                 }
             }

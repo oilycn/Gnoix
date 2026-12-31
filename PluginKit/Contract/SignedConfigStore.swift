@@ -48,6 +48,7 @@ public enum SignedConfigStore {
         guard let raw = try? Data(contentsOf: url) else { return nil }
         guard let envelope = try? JSONDecoder().decode(Envelope.self, from: raw) else {
             NSLog("[SignedConfig] ⚠️ 配置 %@ 格式损坏，已丢弃并回退默认配置", name)
+            try? FileManager.default.removeItem(at: url)
             return nil
         }
         guard envelope.version == 1,
@@ -59,6 +60,7 @@ public enum SignedConfigStore {
         let expected = hmacHex(name: name, payloadBase64: envelope.payload, key: key)
         guard constantTimeEquals(expected, envelope.mac) else {
             NSLog("[SignedConfig] ⚠️ 配置 %@ HMAC 验签失败，已丢弃并回退默认配置", name)
+            try? FileManager.default.removeItem(at: url)
             return nil
         }
         return payloadData

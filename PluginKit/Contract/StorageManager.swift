@@ -286,10 +286,11 @@ public final class StorageManager: ObservableObject {
 
             // 2. 深度扫描各分类
             let ipas = Self.scanIPAFiles()
-            let (containers, matchedDataDirs) = Self.scanContainerApplications()
+            let (containers, brokenContainers, matchedDataDirs) = Self.scanContainerApplications()
             let books = Self.scanBookFiles()
             let logs = Self.scanLogFiles()
-            let temps = Self.scanTempFiles()
+            let temps = (Self.scanTempFiles() + brokenContainers).sorted { $0.size > $1.size }
+            let brokenContainerSize = brokenContainers.reduce(Int64(0)) { $0 + $1.size }
             let (mediaSize, mediaCount) = Self.calculateMediaCaches()
             var others = Self.scanOtherDocuments(ipaItems: ipas, matchedDataDirNames: matchedDataDirs)
             let apps = Self.scanAppBundle()
@@ -322,6 +323,7 @@ public final class StorageManager: ObservableObject {
             if let docsURL {
                 let accountedDocs = docsIPASize
                     + containers.reduce(Int64(0)) { $0 + $1.size }
+                    + brokenContainerSize
                     + books.reduce(Int64(0)) { $0 + $1.size }
                     + logs.reduce(Int64(0)) { $0 + $1.size }
                     + others.reduce(Int64(0)) { $0 + $1.size }
@@ -345,12 +347,12 @@ public final class StorageManager: ObservableObject {
             let containerSize = containers.reduce(Int64(0)) { $0 + $1.size }
             let bookSize = books.reduce(Int64(0)) { $0 + $1.size }
             let logSize = logs.reduce(Int64(0)) { $0 + $1.size }
-            let tempSize = tmpDirSize
+            let tempSize = tmpDirSize + brokenContainerSize
             let otherSize = others.reduce(Int64(0)) { $0 + $1.size }
             let appSize = apps.reduce(Int64(0)) { $0 + $1.size }
             let groupSize = groupItems.reduce(Int64(0)) { $0 + $1.size }
 
-            let systemSize = max(0, sandboxTotal - docsTotal - tempSize - mediaSize - libraryIPASize)
+            let systemSize = max(0, sandboxTotal - docsTotal - tmpDirSize - mediaSize - libraryIPASize)
             let extItems = Self.scanExtensionStorageReports()
             let extContainerBytes = extItems.reduce(Int64(0)) { $0 + $1.size }
             var systems: [StorageItem] = []
@@ -384,8 +386,8 @@ public final class StorageManager: ObservableObject {
                 ByteCountFormatter.string(fromByteCount: documentsAndDataBytes, countStyle: .file),
                 ByteCountFormatter.string(fromByteCount: docsTotal, countStyle: .file),
                 ByteCountFormatter.string(fromByteCount: mediaSize + libraryIPASize + systemSize, countStyle: .file),
-                ByteCountFormatter.string(fromByteCount: tempSize, countStyle: .file),
-                ByteCountFormatter.string(fromByteCount: max(0, sandboxTotal - docsTotal - tempSize - mediaSize - libraryIPASize - systemSize), countStyle: .file),
+                ByteCountFormatter.string(fromByteCount: tmpDirSize, countStyle: .file),
+                ByteCountFormatter.string(fromByteCount: max(0, sandboxTotal - docsTotal - tmpDirSize - mediaSize - libraryIPASize - systemSize), countStyle: .file),
                 ByteCountFormatter.string(fromByteCount: extContainerBytes, countStyle: .file),
                 ByteCountFormatter.string(fromByteCount: groupSize, countStyle: .file)
             )
@@ -405,7 +407,7 @@ public final class StorageManager: ObservableObject {
             ]
 
             let safeTotal = max(settingsAligned, 1)
-            for (cat, size, count) in catData where size > 0 {
+            for (cat, size, count) in catData where size > 0 || (cat == .temp && !brokenContainers.isEmpty) {
                 let pct = Double(size) / Double(safeTotal)
                 summaries.append(CategorySummary(category: cat, size: size, itemCount: count, percentage: pct))
             }
@@ -498,6 +500,16 @@ public final class StorageManager: ObservableObject {
                         let name = file.lastPathComponent
                         if name.hasPrefix("Gnoix_System_Logs_") && name.hasSuffix(".txt") {
                             try? FileManager.default.removeItem(at: file)
+                        }
+                    }
+                }
+                
+                // 7. 清理 Documents/Applications 下缺少有效 Info.plist 的残留损坏 .app 条目（不触碰合法应用与用户数据）
+                let appsDir = docs.appendingPathComponent("Applications", isDirectory: true)
+                if let appEntries = try? FileManager.default.contentsOfDirectory(at: appsDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
+                    for item in appEntries where item.pathExtension.lowercased() == "app" {
+                        if !Self.isValidContainerAppBundle(item) {
+                            try? FileManager.default.removeItem(at: item)
                         }
                     }
                 }
@@ -738,11 +750,26 @@ public final class StorageManager: ObservableObject {
         #endif
     }
     
-    private nonisolated static func scanContainerApplications() -> (items: [StorageItem], matchedDataDirNames: Set<String>) {
+    private nonisolated static func isValidContainerAppBundle(_ url: URL) -> Bool {
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir),
+              isDir.boolValue else {
+            return false
+        }
+        let infoPlistURL = url.appendingPathComponent("Info.plist")
+        guard let data = try? Data(contentsOf: infoPlistURL),
+              (try? PropertyListSerialization.propertyList(from: data, options: [], format: nil)) as? [String: Any] != nil else {
+            return false
+        }
+        return true
+    }
+
+    private nonisolated static func scanContainerApplications() -> (items: [StorageItem], brokenItems: [StorageItem], matchedDataDirNames: Set<String>) {
         #if targetEnvironment(macCatalyst)
-        return ([], [])
+        return ([], [], [])
         #else
         var results: [StorageItem] = []
+        var brokenItems: [StorageItem] = []
         var matchedDataDirNames = Set<String>()
         let fm = FileManager.default
         let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first!
@@ -750,8 +777,25 @@ public final class StorageManager: ObservableObject {
         let dataRoot = docs.appendingPathComponent("Data/Application", isDirectory: true)
         
         if fm.fileExists(atPath: appsDir.path),
-           let contents = try? fm.contentsOfDirectory(at: appsDir, includingPropertiesForKeys: [.contentModificationDateKey]) {
-            for appURL in contents where appURL.pathExtension == "app" {
+           let contents = try? fm.contentsOfDirectory(at: appsDir, includingPropertiesForKeys: [.contentModificationDateKey, .isDirectoryKey]) {
+            for appURL in contents where appURL.pathExtension.lowercased() == "app" {
+                let modDate = (try? appURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
+                if !isValidContainerAppBundle(appURL) {
+                    let isDir = (try? appURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+                    let size = isDir ? calculateDirectorySize(appURL) : getFileSize(appURL)
+                    brokenItems.append(StorageItem(
+                        id: appURL.path,
+                        name: "\(appURL.lastPathComponent) (残留损坏容器)",
+                        url: appURL,
+                        size: size,
+                        isDirectory: isDir,
+                        category: .temp,
+                        modificationDate: modDate,
+                        isSystemProtected: false
+                    ))
+                    continue
+                }
+                
                 let appSize = calculateDirectorySize(appURL)
                 // 真实数据目录：Documents/Data/Application/<LCDataUUID>
                 var dataUUID: String?
@@ -771,7 +815,6 @@ public final class StorageManager: ObservableObject {
                 }
                 
                 let totalSize = appSize + dataSize
-                let modDate = (try? appURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
                 
                 results.append(StorageItem(
                     id: appURL.path,
@@ -786,7 +829,11 @@ public final class StorageManager: ObservableObject {
             }
         }
         
-        return (results.sorted { $0.size > $1.size }, matchedDataDirNames)
+        return (
+            results.sorted { $0.size > $1.size },
+            brokenItems.sorted { $0.size > $1.size },
+            matchedDataDirNames
+        )
         #endif
     }
     
